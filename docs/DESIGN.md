@@ -1,0 +1,116 @@
+# rhYdesk product design 0.1
+
+Transcribed from rhY's design document (11 December 2026, priority 1): [docs/design/rhYdesk-design-0.1.pdf](design/rhYdesk-design-0.1.pdf),
+issue [#1](https://github.com/crhy/rhYdesk/issues/1). Mockups: [computer list](design/computers-list.png),
+[sharing and Android](design/share-and-android.png). rhY: "the QR code should be inverted in dark mode."
+
+rhY 2026-12-11: **build rhYdesk from scratch, borrowing as much code as needed from RustDesk and Headscale.** Where the
+text below says "fork", read "new codebase that reuses RustDesk's capture/encode/input code and runs Headscale".
+
+Product design 0.1 / 11 December 2026 / Priority 1 Open rhYdesk, recognize the machine you want and click Connect. A phone can carry an invitation from one computer to another. Once paired, the two computers work independently of the phone.
+
+### The product promise
+
+A RustDesk fork for people who want to manage their own computers. No sign-up, public directory, subscription, vendor relay or required always-on third machine. Each installation owns its identity, address book and access rules. Direct is the default. It works on a LAN and across networks when peers have a usable route. Managed mesh adds optional Headscale coordination on a designated owner PC. Both modes require a direct path for remote desktop traffic. The first release targets Spaced Linux on both ends and Android as the pairing companion. Windows and Mint in the mockup illustrate the intended cross-platform experience. This is a design proposal. All numbers below are acceptance targets pending testing.
+
+## 01 The computer list
+
+Computers answers “What can I connect to?” Access answers “Who can connect here?” Keep these lists independent. Sharing Studio with Road never grants Studio access to Road.
+
+### Window and controls
+
+Follow Spaced Monitor and Spaced RGB. Use the system window frame, compact tabs, raised controls and thin blue separators. Start at 1080 × 720 logical pixels. Two columns above 900, one below, three above 1360. At 640 × 480 switch to condensed rows, keep the actions visible and scroll only the list. Use system sans, 14 px body, 18 px semibold names and 22 px headings. Base spacing 8 px, panel padding 16 px, corner radius 8 px. Dark surfaces #0D1721 and #172632, text #EDF5FC. Light surfaces #EDF1F6 and white, text #142436. Primary blue #075DA6 with white text. Follow the system theme, with a persistent manual override. Cards show local alias, device artwork, platform, status in words, path or last contact, Connect and a menu. Use stock wallpaper art. Never collect screenshots for thumbnails. Pin favorites first, then sort alphabetically. Preserve order during status changes. Offer a compact list and filters for Online and All. Rename by pencil or F2. Select the existing name. Enter saves locally, Escape cancels. Trim whitespace, reject empty names and control characters, allow 64 visible characters. Keep duplicate names distinct with a short fingerprint. Details always shows the original host name and full identity. Renaming never changes trust. Search with Ctrl+F across alias and advertised name. Ctrl+N opens Add computer. Tab follows reading order. Enter on Connect starts one request. Show keyboard focus, accessible status labels, 4.5 to 1 text contrast and usable controls at 200% scale.
+
+### First run
+
+Create the identity locally. Ask for a display name. Incoming connections start disabled. Offer Add computer and Share this computer with one sentence explaining direction. Sharing asks the host to enable approval for this peer. Never open router ports automatically. The bottom strip always identifies this machine. Show its incoming policy and Show QR code. If individual exceptions exist, show “Custom access” with a count. The menu offers Details, Pin, Rename, Refresh route and Forget. Forget ends local sessions and removes this outgoing record. Explain where to revoke incoming access separately.
+
+## 02 One scan, one destination
+
+Example Add Studio PC to Road laptop using Android. The image shows the quick invitation before transfer. The QR is illustrative.
+1. On Road, choose Add computer → Link phone once. Scan its temporary code, compare the verification phrase on both devices and confirm. The phone may deliver invitations only. Repeat for any other destination.
+2. On Studio, choose Show QR code. Scan inside rhYdesk. Android decodes in memory, shows the claimed name and lets you choose Road from linked computers. Tap Send invitation.
+3. Road accepts the invitation over its authenticated phone link. If unreachable, Android offers Show transfer QR for Road’s camera. An unlinked Road can instead scan Studio’s original QR directly. A camera-free PC can import an invitation file.
+4. Road contacts Studio, proves possession of its own key and asks to pair. Both PCs display the same verification phrase. Studio approves Road and chooses its permissions. Road saves Studio once the authenticated receipt arrives.
+5. Road now shows Studio. The phone can go offline. For another destination, issue a fresh invitation. No machine inherits another machine’s permissions.
+
+## 03 Invitation and identity design
+
+### Two ways to share
+
+Quick scan carries a fresh single-use invitation secret in the QR. Treat it like a temporary password. Host approval and identity comparison remain mandatory. “Show 12 words” renders that same secret for manual entry with the invitation’s public connection details. A photograph of the QR contains the secret. Protected transfer is the choice for sending a QR through another channel. The QR contains an encrypted invitation. The host reveals twelve words separately, never inside that QR. Android can carry the locked envelope without unlocking it. Enter the words on Road or use an explicit second live camera scan of the printed words with on-device recognition and correction. A locked envelope shows “Protected invitation” until verified. Never upload camera frames or save them to the photo roll. Generate 128 random bits with the OS random source. Use the BIP-39 English word list and four checksum bits for twelve words. This is an invitation key, unrelated to any wallet or device recovery seed. Never request an existing wallet phrase. Words alone cannot locate a remote machine. For typing without a QR, transfer the public descriptor separately or select the matching local invitation.
+
+### Proposed security contract
+
+- Each install generates its own long-lived signing identity. Use a pinned public key digest as the device ID. Keep private material in the OS key store or a locally encrypted vault. Disable persistent unattended access when secure storage is unavailable.
+- Bound the versioned invitation to 1 KiB. Include format, random invitation ID, host public key, compact endpoint hints, expiration, permission ceiling and a fresh pairing secret. Sign the canonical contents. Validate sizes and versions before use. Never interpret scans as commands or open arbitrary URLs.
+- In protected mode use a reviewed authenticated encryption library, a fresh salt, HKDF-SHA-256 with a dedicated context and XChaCha20-Poly1305 with a unique nonce. Authenticate the outer version and mode. Keep private endpoints inside the envelope. The encrypted secret is independent of the words.
+- Use a reviewed mutually authenticated transport with pinned host identity, client key proof and a challenge bound to the session and invitation. Compare a short phrase derived from the handshake transcript on both endpoints. A self-signature alone cannot verify the human’s intended peer. Require independent security review before freezing the protocol.
+- Expire after five minutes on the host’s monotonic clock. Cancel on restart or regeneration. Serialize approvals and atomically consume on approval. Retry a lost receipt only for the approved key. Limit failed claims and never grant a waiting claimant access automatically.
+
+## 04 The direct network
+
+### Find a route
+
+Local network. On trusted interfaces, advertise only a rotating opaque invitation identifier while the share window is open. Use local multicast discovery with an explicit address fallback when multicast is blocked. Paired machines can discover one another with rotating pair-specific tokens. Restrict discovery to selected interfaces. Across networks. Try the last authenticated address, fresh invitation hints and user-supplied reachable addresses. Support IPv6 where inbound policy permits, manually mapped IPv4 and an existing private network. Exchange new endpoint hints over authenticated links. Race viable paths, cancel losers and verify the pinned identity before sending any desktop data. Restrict candidates to allowed address scopes and the rhYdesk service. Reject unrelated local services and untrusted redirects. When routes disappear. Offer Retry, Update address and Exchange fresh QR. If both peers change addresses while disconnected, there is no shared directory to locate them. Two restrictive NATs may have no viable direct route. A QR transfers information and cannot change a firewall. Never silently switch to a relay.
+
+### What the status means
+
+- Online requires an authenticated response within 45 seconds. Display Local network, Direct or Mesh direct. A reachable device can still require approval.
+- Checking appears on launch, wake and network changes. Probe visible peers first, with up to eight concurrent checks. Refresh visible active peers every 15 seconds with jitter. Back off unreachable peers to five minutes. Refresh on demand.
+- Offline follows authenticated graceful shutdown. Show last contact. Unreachable follows a timeout or stale evidence. Explain “No direct route from here.” Never infer power state from silence.
+- Pending has no confirmed grant. Access revoked follows an authenticated denial. Identity changed blocks reconnection until a new physical or independently verified pairing. Count only verified online peers.
+
+### No hidden dependencies
+
+Direct mode must function with internet disconnected. Disable upstream ID registration, rendezvous, relay, public STUN, hosted address books, telemetry, automatic update checks and third-party assets. Use OS package updates. Test with process-level network capture at startup, idle, scanning, connection, disconnection and failure. Allow only selected peers and intended local discovery in the isolated test. User-entered hostnames require explicit DNS resolution.
+
+## 05 Built-in Headscale
+
+**Design decision.** Headscale coordinates a network. A literal zero-server deployment cannot depend on it. Bundle it as a separately enabled local service. Keep direct pairing fully functional if that component is absent or stopped.
+
+### Managed mesh setup
+
+1. In Settings → Network, choose Host a mesh on this computer. Explain uptime, public reachability, certificate and backup responsibilities before enabling anything. Show the owner PC and its verified HTTPS name.
+2. Run a version-pinned Headscale process under a dedicated account, with local-only administrative access, persistent state and a SysVinit service on Spaced. Use a compatible Tailscale client on participating PCs. Detect an existing managed client and never replace its configuration silently.
+3. Enroll each PC with a short-lived single-use grant, bound to the intended mesh and confirmed by its owner. Keep mesh enrollment distinct from desktop authorization. Apply default-deny policy allowing only approved peer pairs on the desktop service. Disable subnet routes, exit nodes and unrelated administration.
+4. Supply a controlled discovery configuration. Exclude public DERP maps and vendor fallbacks. Test whether the selected client can establish and maintain direct paths without relay infrastructure. Do not assume that disabling relays preserves discovery. If this cannot be demonstrated, keep mesh mode experimental and unavailable in the strict release.
+5. Show Coordinator unavailable separately from peer status. Existing routes may continue while valid. New enrollment and route updates can fail. Offer native direct mode for already pinned peers. Preserve all access checks. Export an encrypted coordinator backup and test restoration before upgrades.
+
+### Fork boundaries
+
+Retain RustDesk’s Rust session engine, capture, encoding, input and Flutter UI foundations where feasible. Audit direct-path encryption and every connection entry point before reuse. Place peer selection, authorization and authenticated transport between the UI and session engine. Disable alternate legacy login paths and prevent direct access to an unprotected upstream listener. Keep the directory, pairing and transport modules independent of Headscale. Pass only a verified peer identity, allowed capabilities and authenticated stream into the session. Mesh membership alone never authorizes control. Keep upstream patches small, track security updates, preserve notices and review RustDesk AGPL obligations, bundled dependencies and branding before distribution.
+
+## 06 Access and session behavior
+
+### Host authority
+
+The Access tab lists approved controllers, key fingerprints, permissions, last use and expiry. A separate section lists delivery-only phones. The host checks its current grant on every new session and every change in requested permissions. Ask every time is the default. Show the requesting computer’s locally verified name, identity suffix and requested actions. Offer Deny, View only and Allow control. Timeout after 30 seconds denies. Never accept a request using input originating from a remote session. Unattended control requires a separate local administrator confirmation per controller, an explicit expiry choice and a working protected key store. No global password. Start with screen viewing and optional pointer and keyboard input. Clipboard text is separately approved and session-scoped. File transfer, audio, terminal access, tunneling and remote privilege elevation stay disabled in the first release.
+
+### During a session
+
+Show a persistent host strip with the controller, elapsed time and Stop sharing. Reserve a configurable local disconnect shortcut. On the viewer show path, display selector, fit or actual size, fullscreen, clipboard state and Disconnect. Begin with one active controller. A second request cannot displace the first. Release held keys and buttons immediately on transport loss. Blank the viewer on lock. End attended sessions on lock, logout or identity change. Reconnection must reauthenticate and enforce the current policy. Require fresh consent after an attended session ends.
+
+### Records and recovery
+
+Store the peer key, local alias, verified platform, last good routes, last authenticated time and grant reference locally. Store inbound grants separately with issuer, subject, scope, expiry and revocation state. Keep a local seven-day event history with a clear button. Exclude phrases, QR payloads, clipboard contents, screen images and raw credentials. Revoke immediately closes sessions and invalidates outstanding authorization for that key. Lost phone means unlink it on each destination and cancel outstanding invitations. The phone holds no reusable PC login. Protect its delivery key with Android Keystore, require local unlock to send and exclude secrets from backup. Reinstalled PC creates a new identity. Keep the old record blocked until explicitly replaced. Re-pair and revoke the old key at each host. An address book export may restore names and public fingerprints only. It cannot restore access.
+
+## 07 Delivery plan and release gates
+
+Each milestone ends with a demonstration. The sequence prioritizes the direct desktop experience. No production schedule is assumed.
+
+- **01 Prove** the fork boundary. Pin upstream versions. Inventory outbound connections, privileges and login paths. Trace one encrypted session on Spaced MATE with Compiz and SysVinit. Gate on two isolated PCs connecting with no public traffic and no bypass of host authorization.
+
+- **02 Build** the desktop experience. Implement the two themes, first run, local directory, rename, status, access and consent screens. Validate keyboard-only operation, 200% scaling, duplicate names, suspend and resume, and a directory of 100 peers. Target a usable local directory in one second and LAN presence within three seconds for four responsive peers.
+
+- **03 Pair** two PCs. Deliver direct QR, protected transfer and manual import. Verify expiry, clock changes, cancellation, replay, wrong words, altered endpoints, simultaneous claims and host restart. Exactly one destination can redeem an invitation. A copied QR alone cannot authorize a session.
+
+- **04 Add** Android delivery. Link two destinations, choose one, deliver over LAN and repeat with the phone disconnected using a transfer QR. Verify camera denial, interrupted scans, expired delivery, lost receipt and unlinking. With the phone powered off, reconnect the approved PCs. Target first-time pairing in under a minute for four of five new testers.
+
+- **05 Validate** remote use. Test routed IPv6, manual IPv4 mapping, blocked multicast, double NAT, changing addresses and disconnected internet. Target a first frame within three seconds of LAN approval at 1080p on reference hardware. Measure CPU, bandwidth and input delay. Verify immediate local stop and revocation. Review the protocol independently before enabling unattended use.
+
+- **06 Validate** Headscale separately. Test owner-hosted enrollment, coordinator outage, upgrade rollback, backup restoration and direct-only enforcement. Capture network traffic during failed traversal. Reject any hidden relay or external service dependency. Publish a compatibility matrix before enabling mesh mode. Extend to Windows and Wayland after platform-specific capture and consent tests.
+
+### Technical references
+
+RustDesk source and license / Headscale project / Deployment requirements / Direct and relayed paths / BIP-39 word encoding

@@ -1,0 +1,43 @@
+# rhYdesk architecture (plan 0.1, 2026-12-11)
+
+How the design in [DESIGN.md](DESIGN.md) is built. rhY's direction: a new codebase, reusing as much RustDesk and
+Headscale code as needed. Everything here is a plan until a milestone's demonstration passes.
+
+## Shape
+
+One Rust workspace (`crates/*`), one Flutter app later (Linux desktop + Android, bridged to Rust like RustDesk does).
+The security and networking core is plain Rust libraries with tests and no UI, so it can be built and checked first.
+
+| Crate | Job | Reuse |
+|---|---|---|
+| `rhydesk-identity` | Per-install Ed25519 signing identity, device ID = pinned public key digest, short fingerprint, protected key storage | new |
+| `rhydesk-invite` | Versioned signed invitation (<= 1 KiB), QR text encoding, 12-word secret (BIP-39), protected envelope (HKDF-SHA-256 + XChaCha20-Poly1305) | new |
+| `rhydesk-directory` | Outgoing computer list (aliases, pins, routes) and the separate inbound access grants; local persistence | new |
+| `rhydesk-status` | Online / Checking / Offline / Unreachable / Pending / Access revoked / Identity changed, probe scheduling | new |
+| `rhydesk-transport` | Mutually authenticated encrypted stream with pinned keys and a verification phrase from the handshake transcript | Noise (`snow`) |
+| `rhydesk-discovery` | LAN discovery with rotating opaque tokens, explicit address fallback | mDNS crate |
+| `rhydesk-session` | Screen capture, video encoding, input injection, clipboard | RustDesk `scrap`, `enigo`, codec code (AGPL) |
+| `rhydesk-daemon` | Host service: identity, access checks, consent prompts, sessions; SysVinit script on Spaced | new |
+| `rhydesk-cli` | Developer tool used by the gates: generate identities, issue/redeem invitations, pair two processes | new |
+| `rhydesk-mesh` | Optional managed mesh: runs a version-pinned Headscale and a Tailscale client, default-deny policy, no public DERP | Headscale binary (BSD) |
+
+Boundary rule from the design: the session engine only ever receives a verified peer identity, the allowed capabilities and an
+authenticated stream. Mesh membership never authorizes control. Directory, pairing and transport never depend on the mesh.
+
+## Licensing
+
+Code copied from RustDesk is AGPL-3.0, so rhYdesk is AGPL-3.0 (see LICENSE). Every copied file keeps its original copyright
+notice and gets a header naming the RustDesk file and commit it came from. Headscale (BSD-3-Clause) is run as a separate,
+pinned program, not linked; its licence ships alongside it.
+
+## Order of work
+
+1. **Core (now):** identity, invite, directory, status, transport, plus the CLI. Gate: `cargo test`, `cargo clippy -D warnings`,
+   `cargo fmt --check`; two CLI processes pair over loopback and show the same verification phrase.
+2. **Session:** borrow RustDesk capture/encode/input; first frame between two processes on Spaced MATE (X11, Compiz).
+3. **Desktop app:** Flutter UI per the mockups (themes, list, rename, access, consent).
+4. **Android companion:** scan, link phone, deliver invitation, transfer QR.
+5. **Remote use:** IPv6, manual IPv4, double NAT, changing addresses, no internet.
+6. **Managed mesh:** Headscale on an owner PC, direct paths only, outage and backup tests.
+
+Independent security review is required before the invitation and transport formats are frozen (design section 03).
