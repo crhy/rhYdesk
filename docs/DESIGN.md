@@ -136,3 +136,11 @@ lock anyway, exclude it from cloud backup, and let the user wipe it.
 random bundle ID) and delivers it over its authenticated link to a linked computer, or as a transfer QR / file. The client
 verifies the signature and size limits, then adds each desktop as Pending, never as approved. Desktops already in the client's
 list are left alone; a changed public key for a known device ID shows Identity changed and is not overwritten.
+
+### Instant revoke and new QR (rhY, 11 December 2026)
+
+On every host, the Access tab and the bottom strip offer **Revoke** (one client, or all clients) and **New QR code**. Each asks
+"Are you sure?" first, naming exactly what changes ("Road laptop will be disconnected and can no longer connect" /
+"Every outstanding QR code and 12-word invitation stops working"). On Yes it happens at once: revoked clients' sessions close
+immediately and their next connection is refused; a new QR cancels every outstanding invitation and shows a fresh one.
+Cancel changes nothing. Wallets that still hold this desktop's public card keep it; they simply cannot get a revoked client in.
