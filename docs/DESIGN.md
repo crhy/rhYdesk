@@ -114,3 +114,25 @@ Each milestone ends with a demonstration. The sequence prioritizes the direct de
 ### Technical references
 
 RustDesk source and license / Headscale project / Deployment requirements / Direct and relayed paths / BIP-39 word encoding
+
+## 08 The Android wallet (rhY, 11 December 2026)
+
+This section changes section 02 and the phone rules in section 06, and wins where they disagree.
+
+The Android app is a **wallet of remote desktops**. Add a desktop to the wallet by scanning its Show QR code (or a transfer QR,
+or an invitation file). The wallet can send **one desktop, a few selected desktops, or all of them** to any rhYdesk client
+instantly: pick the client (a linked computer, or the client's own QR shown on its screen), pick the desktops, tap Send.
+
+**The host still asks.** The first time a client the wallet sent connects, the host shows its usual request: the client's
+verified name and identity suffix, "Sent from <phone name>'s wallet" when the host knows that phone, and Deny / View only /
+Allow control. The host chooses the permissions. After approval the client is an ordinary approved controller.
+
+**The wallet holds no keys to your PCs.** A wallet entry is the desktop's public card: device ID, public key, name, platform
+and endpoint hints. No invitation secrets, passwords or grants. A lost phone reveals names and addresses only; it cannot open
+anything, because every new client still needs the host's approval. Protect the wallet with the Android Keystore and screen
+lock anyway, exclude it from cloud backup, and let the user wipe it.
+
+**Sending.** The phone signs a wallet bundle (its own identity key, the selected entries, an expiry of five minutes and a
+random bundle ID) and delivers it over its authenticated link to a linked computer, or as a transfer QR / file. The client
+verifies the signature and size limits, then adds each desktop as Pending, never as approved. Desktops already in the client's
+list are left alone; a changed public key for a known device ID shows Identity changed and is not overwritten.
