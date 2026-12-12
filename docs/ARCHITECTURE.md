@@ -40,4 +40,17 @@ pinned program, not linked; its licence ships alongside it.
 5. **Remote use:** IPv6, manual IPv4, double NAT, changing addresses, no internet.
 6. **Managed mesh:** Headscale on an owner PC, direct paths only, outage and backup tests.
 
+## Done means two VMs control each other (rhY, 11 December 2026)
+
+rhYdesk is not finished until this passes, and every release re-runs it:
+
+- Two fresh Spaced Linux VMs (KVM, the live ISO or an install), on one private virtual network with **no internet access**, built
+  like the Spaced repo's two-machine `network-services-gate` (two guests, socket networking, headless with VNC for screenshots).
+- rhYdesk installed on both. A pairs with B through the real flow (QR text or 12 words, B approves), and B pairs with A.
+- **A controls B:** A sees B's desktop (a screenshot of A's viewer matches B's screen), moves B's pointer and types into a B window,
+  and B's screen shows the result. Then **B controls A** the same way.
+- The host strip shows the controller; Stop sharing and Revoke end the session at once; a revoked peer cannot reconnect.
+- A network capture on the private network shows only traffic between A and B (no rendezvous, relay, STUN or DNS lookups).
+- The gate script lives in `scripts/vm/` and runs headless; it saves the screenshots and the capture as evidence.
+
 Independent security review is required before the invitation and transport formats are frozen (design section 03).
