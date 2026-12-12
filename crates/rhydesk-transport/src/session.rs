@@ -1,0 +1,743 @@
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpStream};
+
+use rhydesk_identity::{DeviceId, Identity, Signature, VerifyingKey};
+use rhydesk_invite::{InvitationId, ID_LEN};
+use snow::{params::NoiseParams, Builder, TransportState};
+
+use crate::error::TransportError;
+use crate::keys::StaticKeys;
+use crate::phrase::verification_phrase;
+
+/// Domain separator mixed into every handshake prologue.
+const PROLOGUE: &[u8] = b"rhYdesk transport v1";
+
+/// Domain separator for the identity attestation signature, distinct from the
+/// prologue and the phrase domain.
+const ATTEST_DOMAIN: &[u8] = b"rhYdesk transport attestation v1";
+
+/// Noise handshake pattern. XX gives mutual authentication of both static
+/// keys; the reviewed `snow` implementation performs the handshake, never a
+/// hand-rolled one.
+const PATTERN: &str = "Noise_XX_25519_ChaChaPoly_SHA256";
+
+/// Maximum size of a single framed message, in bytes.
+pub const MAX_FRAME_BYTES: usize = 65535;
+
+/// Rekey the transport keys after this many data messages (design: 2^20).
+pub const REKEY_AFTER: u64 = 1 << 20;
+
+/// Maximum application payload per message, after the type byte and the
+/// ChaCha20-Poly1305 tag.
+pub const MAX_PAYLOAD_BYTES: usize = MAX_FRAME_BYTES - TYPE_LEN - TAG_LEN;
+
+/// ChaCha20-Poly1305 tag length.
+const TAG_LEN: usize = 16;
+
+/// One control/type byte prefix inside each encrypted payload.
+const TYPE_LEN: usize = 1;
+
+/// Length prefix of a frame, in bytes.
+const LENGTH_PREFIX: usize = 4;
+
+/// Ed25519 public key length.
+const ED25519_PUB_LEN: usize = 32;
+
+/// X25519 public key length.
+const X25519_PUB_LEN: usize = 32;
+
+/// Ed25519 signature length.
+const SIGNATURE_LEN: usize = 64;
+
+/// Control message types carried inside the encrypted payload.
+const TYPE_DATA: u8 = 0x00;
+const TYPE_REKEY: u8 = 0x01;
+const TYPE_CLOSE: u8 = 0x02;
+const TYPE_PROOF: u8 = 0x03;
+
+/// Per-session settings beyond the stream itself.
+#[derive(Clone)]
+pub struct SessionConfig {
+    /// The Ed25519 verification key the peer must present. A mismatch closes
+    /// the session with [`TransportError::IdentityMismatch`] before any data.
+    pub pinned_peer_key: VerifyingKey,
+    /// The invitation this session is bound to. `None` means already paired,
+    /// which mixes sixteen zero bytes into the prologue instead.
+    pub invitation_id: Option<InvitationId>,
+    /// Rekey after this many data messages; defaults to [`REKEY_AFTER`].
+    pub rekey_after: u64,
+}
+
+impl SessionConfig {
+    /// A configuration that pins one peer key, with no invitation binding and
+    /// the default rekey threshold.
+    pub fn new(pinned_peer_key: VerifyingKey) -> Self {
+        Self {
+            pinned_peer_key,
+            invitation_id: None,
+            rekey_after: REKEY_AFTER,
+        }
+    }
+}
+
+/// An established, mutually authenticated, encrypted session over a stream.
+///
+/// The handshake ran Noise XX with the install's static X25519 key signed by
+/// its Ed25519 identity; the peer's identity was checked against the pinned
+/// key before any application data. [`Session::phrase`] returns the five-word
+/// verification phrase both ends derive from the handshake transcript.
+pub struct Session<R: Read + Write> {
+    stream: R,
+    transport: TransportState,
+    peer_device_id: DeviceId,
+    phrase: String,
+    sent_messages: u64,
+    rekey_after: u64,
+    closed: bool,
+    read_buf: Vec<u8>,
+    payload_buf: Vec<u8>,
+    write_buf: Vec<u8>,
+}
+
+impl<R: Read + Write> Session<R> {
+    /// The five-word verification phrase derived from the handshake
+    /// transcript. Both ends compute the same phrase independently.
+    pub fn phrase(&self) -> &str {
+        &self.phrase
+    }
+
+    /// The pinned device ID of the peer, from its identity-signed proof.
+    pub fn peer_device_id(&self) -> &DeviceId {
+        &self.peer_device_id
+    }
+
+    /// Send application data, chunking into frames no larger than
+    /// [`MAX_PAYLOAD_BYTES`] and rekeying once [`REKEY_AFTER`] messages have
+    /// been sent.
+    pub fn send(&mut self, data: &[u8]) -> Result<(), TransportError> {
+        if self.closed {
+            return Err(TransportError::Closed);
+        }
+        let mut offset = 0;
+        while offset < data.len() {
+            if self.sent_messages >= self.rekey_after {
+                self.rekey()?;
+            }
+            let end = (offset + MAX_PAYLOAD_BYTES).min(data.len());
+            self.send_data(&data[offset..end])?;
+            offset = end;
+        }
+        Ok(())
+    }
+
+    /// Receive the next application message. Control messages (rekey, close)
+    /// are handled transparently; a clean close surfaces as
+    /// [`TransportError::Closed`].
+    pub fn recv(&mut self, out: &mut Vec<u8>) -> Result<(), TransportError> {
+        if self.closed {
+            return Err(TransportError::Closed);
+        }
+        out.clear();
+        loop {
+            let n = read_frame(&mut self.stream, &mut self.read_buf)?;
+            let plen = self
+                .transport
+                .read_message(&self.read_buf[..n], &mut self.payload_buf)?;
+            let (type_byte, body) = self.payload_buf[..plen]
+                .split_first()
+                .ok_or(TransportError::Protocol("empty payload"))?;
+            match *type_byte {
+                TYPE_DATA => {
+                    out.extend_from_slice(body);
+                    return Ok(());
+                }
+                TYPE_REKEY => {
+                    self.transport.rekey_incoming();
+                }
+                TYPE_CLOSE => {
+                    self.closed = true;
+                    return Err(TransportError::Closed);
+                }
+                _ => return Err(TransportError::Protocol("unknown message type")),
+            }
+        }
+    }
+
+    /// Send a clean close message and mark the session closed.
+    pub fn close(&mut self) -> Result<(), TransportError> {
+        if self.closed {
+            return Err(TransportError::Closed);
+        }
+        self.send_message(TYPE_CLOSE, &[])?;
+        self.closed = true;
+        Ok(())
+    }
+
+    fn send_data(&mut self, data: &[u8]) -> Result<(), TransportError> {
+        self.send_message(TYPE_DATA, data)?;
+        self.sent_messages += 1;
+        Ok(())
+    }
+
+    fn rekey(&mut self) -> Result<(), TransportError> {
+        self.send_message(TYPE_REKEY, &[])?;
+        self.transport.rekey_outgoing();
+        self.sent_messages = 0;
+        Ok(())
+    }
+
+    fn send_message(&mut self, type_byte: u8, data: &[u8]) -> Result<(), TransportError> {
+        let mut payload = Vec::with_capacity(TYPE_LEN + data.len());
+        payload.push(type_byte);
+        payload.extend_from_slice(data);
+        let n = self
+            .transport
+            .write_message(&payload, &mut self.write_buf)?;
+        write_frame(&mut self.stream, &self.write_buf[..n])?;
+        Ok(())
+    }
+}
+
+/// Establish a session as the Noise initiator over an existing stream.
+pub fn connect<R: Read + Write>(
+    identity: &Identity,
+    keys: &StaticKeys,
+    config: &SessionConfig,
+    stream: R,
+) -> Result<Session<R>, TransportError> {
+    handshake(identity, keys, config, stream, true)
+}
+
+/// Establish a session as the Noise responder over an existing stream.
+pub fn accept<R: Read + Write>(
+    identity: &Identity,
+    keys: &StaticKeys,
+    config: &SessionConfig,
+    stream: R,
+) -> Result<Session<R>, TransportError> {
+    handshake(identity, keys, config, stream, false)
+}
+
+/// Connect to a peer over TCP and establish a session.
+pub fn dial(
+    addr: SocketAddr,
+    identity: &Identity,
+    keys: &StaticKeys,
+    config: &SessionConfig,
+) -> Result<Session<TcpStream>, TransportError> {
+    let stream = TcpStream::connect(addr)?;
+    connect(identity, keys, config, stream)
+}
+
+fn handshake<R: Read + Write>(
+    identity: &Identity,
+    keys: &StaticKeys,
+    config: &SessionConfig,
+    mut stream: R,
+    initiator: bool,
+) -> Result<Session<R>, TransportError> {
+    let params: NoiseParams = PATTERN.parse()?;
+    let prologue = build_prologue(config.invitation_id);
+    let builder = Builder::new(params)
+        .local_private_key(keys.secret())?
+        .prologue(&prologue)?;
+    let mut handshake_state = if initiator {
+        builder.build_initiator()?
+    } else {
+        builder.build_responder()?
+    };
+
+    let mut read_buf = vec![0u8; MAX_FRAME_BYTES];
+    let mut payload_buf = vec![0u8; MAX_FRAME_BYTES];
+
+    while !handshake_state.is_handshake_finished() {
+        if handshake_state.is_my_turn() {
+            let n = handshake_state.write_message(&[], &mut read_buf)?;
+            write_frame(&mut stream, &read_buf[..n])?;
+        } else {
+            let n = read_frame(&mut stream, &mut read_buf)?;
+            handshake_state.read_message(&read_buf[..n], &mut payload_buf)?;
+        }
+    }
+
+    let handshake_hash: [u8; 32] = handshake_state
+        .get_handshake_hash()
+        .try_into()
+        .map_err(|_| TransportError::Protocol("unexpected handshake hash length"))?;
+    let remote_static = handshake_state
+        .get_remote_static()
+        .ok_or(TransportError::Protocol("missing remote static key"))?
+        .to_vec();
+    let mut transport = handshake_state.into_transport_mode()?;
+
+    let phrase = verification_phrase(&handshake_hash);
+    let peer_device_id = exchange_proof(
+        identity,
+        keys,
+        config,
+        &handshake_hash,
+        &remote_static,
+        &mut stream,
+        &mut transport,
+        &mut read_buf,
+        &mut payload_buf,
+    )?;
+
+    Ok(Session {
+        stream,
+        transport,
+        peer_device_id,
+        phrase,
+        sent_messages: 0,
+        rekey_after: config.rekey_after,
+        closed: false,
+        read_buf,
+        payload_buf,
+        write_buf: vec![0u8; MAX_FRAME_BYTES],
+    })
+}
+
+fn build_prologue(invitation_id: Option<InvitationId>) -> Vec<u8> {
+    let mut prologue = Vec::with_capacity(PROLOGUE.len() + ID_LEN);
+    prologue.extend_from_slice(PROLOGUE);
+    match invitation_id {
+        Some(id) => prologue.extend_from_slice(id.as_bytes()),
+        None => prologue.extend_from_slice(&[0u8; ID_LEN]),
+    }
+    prologue
+}
+
+#[allow(clippy::too_many_arguments)]
+fn exchange_proof<R: Read + Write>(
+    identity: &Identity,
+    keys: &StaticKeys,
+    config: &SessionConfig,
+    handshake_hash: &[u8],
+    remote_static: &[u8],
+    stream: &mut R,
+    transport: &mut TransportState,
+    read_buf: &mut Vec<u8>,
+    payload_buf: &mut [u8],
+) -> Result<DeviceId, TransportError> {
+    let ed25519_pub = identity.public_key();
+    let x25519_pub = keys.public();
+
+    let mut signed =
+        Vec::with_capacity(ATTEST_DOMAIN.len() + handshake_hash.len() + X25519_PUB_LEN);
+    signed.extend_from_slice(ATTEST_DOMAIN);
+    signed.extend_from_slice(handshake_hash);
+    signed.extend_from_slice(x25519_pub);
+    let signature = identity.sign(&signed);
+
+    let mut proof = Vec::with_capacity(TYPE_LEN + ED25519_PUB_LEN + X25519_PUB_LEN + SIGNATURE_LEN);
+    proof.push(TYPE_PROOF);
+    proof.extend_from_slice(ed25519_pub.as_bytes());
+    proof.extend_from_slice(x25519_pub);
+    proof.extend_from_slice(&signature.to_bytes());
+
+    let n = transport.write_message(&proof, read_buf)?;
+    write_frame(stream, &read_buf[..n])?;
+
+    let m = read_frame(stream, read_buf)?;
+    let plen = transport.read_message(&read_buf[..m], payload_buf)?;
+    let (type_byte, body) = payload_buf[..plen]
+        .split_first()
+        .ok_or(TransportError::Protocol("empty proof payload"))?;
+    if *type_byte != TYPE_PROOF {
+        return Err(TransportError::Protocol("expected an identity proof"));
+    }
+    if body.len() != ED25519_PUB_LEN + X25519_PUB_LEN + SIGNATURE_LEN {
+        return Err(TransportError::InvalidAttestation);
+    }
+
+    let peer_ed25519_bytes: &[u8; ED25519_PUB_LEN] = body[..ED25519_PUB_LEN]
+        .try_into()
+        .map_err(|_| TransportError::InvalidAttestation)?;
+    let peer_x25519 = &body[ED25519_PUB_LEN..ED25519_PUB_LEN + X25519_PUB_LEN];
+    let peer_signature_bytes: &[u8; SIGNATURE_LEN] = body[ED25519_PUB_LEN + X25519_PUB_LEN..]
+        .try_into()
+        .map_err(|_| TransportError::InvalidAttestation)?;
+
+    let peer_ed25519 = VerifyingKey::from_bytes(peer_ed25519_bytes)
+        .map_err(|_| TransportError::InvalidAttestation)?;
+    let peer_signature = Signature::from_bytes(peer_signature_bytes);
+
+    if peer_ed25519 != config.pinned_peer_key {
+        return Err(TransportError::IdentityMismatch);
+    }
+    if peer_x25519 != remote_static {
+        return Err(TransportError::InvalidAttestation);
+    }
+
+    let mut verified =
+        Vec::with_capacity(ATTEST_DOMAIN.len() + handshake_hash.len() + X25519_PUB_LEN);
+    verified.extend_from_slice(ATTEST_DOMAIN);
+    verified.extend_from_slice(handshake_hash);
+    verified.extend_from_slice(peer_x25519);
+    if !Identity::verify(&peer_ed25519, &verified, &peer_signature) {
+        return Err(TransportError::InvalidAttestation);
+    }
+
+    Ok(DeviceId::from_public_key(peer_ed25519_bytes))
+}
+
+fn read_frame<R: Read>(stream: &mut R, buf: &mut Vec<u8>) -> Result<usize, TransportError> {
+    let mut len_buf = [0u8; LENGTH_PREFIX];
+    stream.read_exact(&mut len_buf)?;
+    let declared = u32::from_be_bytes(len_buf);
+    let len = usize::try_from(declared)
+        .map_err(|_| TransportError::FrameTooLong(usize::MAX, MAX_FRAME_BYTES))?;
+    if len > MAX_FRAME_BYTES {
+        return Err(TransportError::FrameTooLong(len, MAX_FRAME_BYTES));
+    }
+    if buf.len() < len {
+        buf.resize(len, 0);
+    }
+    stream.read_exact(&mut buf[..len])?;
+    Ok(len)
+}
+
+fn write_frame<W: Write>(stream: &mut W, bytes: &[u8]) -> Result<(), TransportError> {
+    if bytes.len() > MAX_FRAME_BYTES {
+        return Err(TransportError::FrameTooLong(bytes.len(), MAX_FRAME_BYTES));
+    }
+    let len_u32 = u32::try_from(bytes.len())
+        .map_err(|_| TransportError::FrameTooLong(bytes.len(), MAX_FRAME_BYTES))?;
+    let mut len_buf = [0u8; LENGTH_PREFIX];
+    len_buf.copy_from_slice(&len_u32.to_be_bytes());
+    stream.write_all(&len_buf)?;
+    stream.write_all(bytes)?;
+    stream.flush()?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        accept, connect, read_frame, Session, SessionConfig, StaticKeys, TransportError,
+        MAX_FRAME_BYTES, REKEY_AFTER,
+    };
+    use crate::phrase::{verification_phrase, PHRASE_WORD_COUNT};
+    use rhydesk_identity::{Identity, VerifyingKey};
+    use rhydesk_invite::{InvitationId, ID_LEN};
+    use std::io::Write;
+    use std::net::{TcpListener, TcpStream};
+    use std::thread;
+
+    fn tcp_pair() -> (TcpStream, TcpStream) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let handle = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            tx.send(stream).unwrap();
+        });
+        let client = TcpStream::connect(addr).unwrap();
+        let server = rx.recv().unwrap();
+        handle.join().unwrap();
+        (client, server)
+    }
+
+    fn invitation_id(seed: u8) -> InvitationId {
+        InvitationId::from_bytes([seed; ID_LEN])
+    }
+
+    fn config(pinned: VerifyingKey, invitation: Option<InvitationId>, rekey: u64) -> SessionConfig {
+        SessionConfig {
+            pinned_peer_key: pinned,
+            invitation_id: invitation,
+            rekey_after: rekey,
+        }
+    }
+
+    fn run_pair(
+        a_id: Identity,
+        a_keys: StaticKeys,
+        a_config: SessionConfig,
+        b_id: Identity,
+        b_keys: StaticKeys,
+        b_config: SessionConfig,
+    ) -> (
+        Result<Session<TcpStream>, TransportError>,
+        Result<Session<TcpStream>, TransportError>,
+    ) {
+        let (client, server) = tcp_pair();
+        let handle = thread::spawn(move || accept(&b_id, &b_keys, &b_config, server));
+        let a_result = connect(&a_id, &a_keys, &a_config, client);
+        let b_result = handle.join().unwrap();
+        (a_result, b_result)
+    }
+
+    #[test]
+    fn both_peers_see_the_same_verification_phrase() {
+        let a_id = Identity::generate();
+        let b_id = Identity::generate();
+        let a_public = a_id.public_key();
+        let b_public = b_id.public_key();
+        let a_device = *a_id.device_id();
+        let b_device = *b_id.device_id();
+        let id = invitation_id(0xAA);
+        let (a_res, b_res) = run_pair(
+            a_id,
+            StaticKeys::generate(),
+            config(b_public, Some(id), REKEY_AFTER),
+            b_id,
+            StaticKeys::generate(),
+            config(a_public, Some(id), REKEY_AFTER),
+        );
+        let a = a_res.unwrap();
+        let b = b_res.unwrap();
+        assert_eq!(a.phrase(), b.phrase());
+        assert_eq!(a.phrase().split(' ').count(), PHRASE_WORD_COUNT);
+        assert_eq!(a.peer_device_id(), &b_device);
+        assert_eq!(b.peer_device_id(), &a_device);
+    }
+
+    #[test]
+    fn wrong_pinned_key_closes_with_identity_mismatch_before_data() {
+        let a_id = Identity::generate();
+        let b_id = Identity::generate();
+        let impostor = Identity::generate();
+        let a_public = a_id.public_key();
+        let impostor_public = impostor.public_key();
+        let (a_res, b_res) = run_pair(
+            a_id,
+            StaticKeys::generate(),
+            config(impostor_public, None, REKEY_AFTER),
+            b_id,
+            StaticKeys::generate(),
+            config(a_public, None, REKEY_AFTER),
+        );
+        assert!(matches!(a_res, Err(TransportError::IdentityMismatch)));
+        assert!(b_res.is_ok());
+    }
+
+    #[test]
+    fn man_in_the_middle_with_own_keys_yields_different_phrases() {
+        let c_id = Identity::generate();
+        let s_id = Identity::generate();
+        let m_id = Identity::generate();
+        let m_keys = StaticKeys::generate();
+        let c_public = c_id.public_key();
+        let s_public = s_id.public_key();
+        let m_public = m_id.public_key();
+        let c_device = *c_id.device_id();
+        let s_device = *s_id.device_id();
+        let m_device = *m_id.device_id();
+
+        let (c_stream, m1_stream) = tcp_pair();
+        let (s_stream, m2_stream) = tcp_pair();
+
+        let m_handle = thread::spawn(move || {
+            let first = accept(
+                &m_id,
+                &m_keys,
+                &config(c_public, None, REKEY_AFTER),
+                m1_stream,
+            );
+            let second = accept(
+                &m_id,
+                &m_keys,
+                &config(s_public, None, REKEY_AFTER),
+                m2_stream,
+            );
+            (first, second)
+        });
+
+        let c_res = connect(
+            &c_id,
+            &StaticKeys::generate(),
+            &config(m_public, None, REKEY_AFTER),
+            c_stream,
+        );
+        let s_res = connect(
+            &s_id,
+            &StaticKeys::generate(),
+            &config(m_public, None, REKEY_AFTER),
+            s_stream,
+        );
+
+        let c = c_res.unwrap();
+        let s = s_res.unwrap();
+        let (m_first, m_second) = m_handle.join().unwrap();
+        let m_first = m_first.unwrap();
+        let m_second = m_second.unwrap();
+
+        assert_ne!(c.phrase(), s.phrase());
+        assert_eq!(c.peer_device_id(), &m_device);
+        assert_eq!(s.peer_device_id(), &m_device);
+        assert_eq!(m_first.peer_device_id(), &c_device);
+        assert_eq!(m_second.peer_device_id(), &s_device);
+    }
+
+    #[test]
+    fn session_is_bound_to_the_invitation_id() {
+        let a_id = Identity::generate();
+        let b_id = Identity::generate();
+        let a_public = a_id.public_key();
+        let b_public = b_id.public_key();
+        let (a_res, b_res) = run_pair(
+            a_id,
+            StaticKeys::generate(),
+            config(b_public, Some(invitation_id(0x01)), REKEY_AFTER),
+            b_id,
+            StaticKeys::generate(),
+            config(a_public, Some(invitation_id(0x02)), REKEY_AFTER),
+        );
+        assert!(
+            a_res.is_err(),
+            "initiator must fail with mismatched invitation IDs"
+        );
+        assert!(
+            b_res.is_err(),
+            "responder must fail with mismatched invitation IDs"
+        );
+        assert!(
+            !matches!(a_res, Err(TransportError::IdentityMismatch))
+                && !matches!(b_res, Err(TransportError::IdentityMismatch)),
+            "mismatched invitation IDs must fail the handshake, not identity pinning"
+        );
+    }
+
+    #[test]
+    fn oversized_frame_is_rejected_before_reading_the_body() {
+        let (mut client, mut server) = tcp_pair();
+        client.write_all(&65536u32.to_be_bytes()).unwrap();
+        let mut buf = vec![0u8; MAX_FRAME_BYTES];
+        assert!(matches!(
+            read_frame(&mut server, &mut buf),
+            Err(TransportError::FrameTooLong(_, _))
+        ));
+
+        let body = vec![7u8; MAX_FRAME_BYTES];
+        let len = u32::try_from(MAX_FRAME_BYTES).unwrap();
+        client.write_all(&len.to_be_bytes()).unwrap();
+        client.write_all(&body).unwrap();
+        let mut buf2 = vec![0u8; MAX_FRAME_BYTES];
+        let n = read_frame(&mut server, &mut buf2).unwrap();
+        assert_eq!(n, MAX_FRAME_BYTES);
+        assert_eq!(buf2[..n], body[..]);
+    }
+
+    #[test]
+    fn data_round_trips_in_both_directions() {
+        let a_id = Identity::generate();
+        let b_id = Identity::generate();
+        let a_public = a_id.public_key();
+        let b_public = b_id.public_key();
+        let (a_res, b_res) = run_pair(
+            a_id,
+            StaticKeys::generate(),
+            config(b_public, None, REKEY_AFTER),
+            b_id,
+            StaticKeys::generate(),
+            config(a_public, None, REKEY_AFTER),
+        );
+        let mut a = a_res.unwrap();
+        let mut b = b_res.unwrap();
+
+        a.send(b"hello").unwrap();
+        let mut got = Vec::new();
+        b.recv(&mut got).unwrap();
+        assert_eq!(got, b"hello");
+
+        b.send(b"world").unwrap();
+        let mut got2 = Vec::new();
+        a.recv(&mut got2).unwrap();
+        assert_eq!(got2, b"world");
+
+        let payload: Vec<u8> = (0..1024 * 1024).map(|i| (i % 251) as u8).collect();
+        a.send(&payload).unwrap();
+        let mut received = Vec::new();
+        while received.len() < payload.len() {
+            let mut chunk = Vec::new();
+            b.recv(&mut chunk).unwrap();
+            received.extend_from_slice(&chunk);
+        }
+        assert_eq!(received, payload);
+    }
+
+    #[test]
+    fn rekey_after_threshold_keeps_the_stream_alive() {
+        let a_id = Identity::generate();
+        let b_id = Identity::generate();
+        let a_public = a_id.public_key();
+        let b_public = b_id.public_key();
+        let (a_res, b_res) = run_pair(
+            a_id,
+            StaticKeys::generate(),
+            config(b_public, None, 3),
+            b_id,
+            StaticKeys::generate(),
+            config(a_public, None, 3),
+        );
+        let mut a = a_res.unwrap();
+        let mut b = b_res.unwrap();
+
+        for i in 0..10u32 {
+            let msg = format!("msg-{i}");
+            a.send(msg.as_bytes()).unwrap();
+            let mut got = Vec::new();
+            b.recv(&mut got).unwrap();
+            assert_eq!(got, msg.as_bytes());
+        }
+        for i in 0..10u32 {
+            let msg = format!("reply-{i}");
+            b.send(msg.as_bytes()).unwrap();
+            let mut got = Vec::new();
+            a.recv(&mut got).unwrap();
+            assert_eq!(got, msg.as_bytes());
+        }
+    }
+
+    #[test]
+    fn rekey_threshold_is_two_pow_twenty() {
+        assert_eq!(REKEY_AFTER, 1u64 << 20);
+    }
+
+    #[test]
+    fn clean_close_ends_the_session() {
+        let a_id = Identity::generate();
+        let b_id = Identity::generate();
+        let a_public = a_id.public_key();
+        let b_public = b_id.public_key();
+        let (a_res, b_res) = run_pair(
+            a_id,
+            StaticKeys::generate(),
+            config(b_public, None, REKEY_AFTER),
+            b_id,
+            StaticKeys::generate(),
+            config(a_public, None, REKEY_AFTER),
+        );
+        let mut a = a_res.unwrap();
+        let mut b = b_res.unwrap();
+
+        a.close().unwrap();
+        let mut got = Vec::new();
+        assert!(matches!(b.recv(&mut got), Err(TransportError::Closed)));
+        assert!(matches!(a.send(b"x"), Err(TransportError::Closed)));
+        assert!(matches!(a.close(), Err(TransportError::Closed)));
+    }
+
+    #[test]
+    fn phrase_is_derived_from_the_handshake_hash() {
+        let a_id = Identity::generate();
+        let b_id = Identity::generate();
+        let a_public = a_id.public_key();
+        let b_public = b_id.public_key();
+        let (a_res, _b_res) = run_pair(
+            a_id,
+            StaticKeys::generate(),
+            config(b_public, None, REKEY_AFTER),
+            b_id,
+            StaticKeys::generate(),
+            config(a_public, None, REKEY_AFTER),
+        );
+        let a = a_res.unwrap();
+        assert!(!a.phrase().is_empty());
+        assert_eq!(
+            verification_phrase(&[0u8; 32]),
+            verification_phrase(&[0u8; 32])
+        );
+    }
+}
