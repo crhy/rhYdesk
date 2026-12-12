@@ -253,7 +253,7 @@ mod tests {
     };
 
     use super::*;
-    use crate::bundle::Selection;
+    use crate::bundle::{BundleError, Selection};
     use crate::wallet::Wallet;
 
     fn temp_dir(name: &str) -> PathBuf {
@@ -580,6 +580,49 @@ mod tests {
             Err(ImportError::InvalidBase64)
         ));
 
+        cleanup(&dir);
+    }
+
+    #[test]
+    fn sending_257_entries_is_rejected() {
+        let dir = temp_dir("send257");
+        let mut wallet = Wallet::open(&dir).unwrap();
+        for i in 0..=MAX_ENTRIES {
+            let (_host, invitation) = issue_invitation(&format!("PC {i}"));
+            wallet.add_from_invitation(&invitation).unwrap();
+        }
+        let phone = Identity::generate();
+        let clock = FixedClock::new(0);
+        assert!(matches!(
+            wallet.bundle(Selection::All, &phone, &clock),
+            Err(BundleError::TooManyEntries(257))
+        ));
+        cleanup(&dir);
+    }
+
+    #[test]
+    fn importing_a_bundle_that_claims_257_entries_is_rejected() {
+        let dir = temp_dir("import257");
+        let wallet_dir = dir.join("wallet");
+        std::fs::create_dir_all(&wallet_dir).unwrap();
+        let (wallet, _host) = wallet_with_one_desktop(&wallet_dir);
+        let computers_dir = dir.join("computers");
+        std::fs::create_dir_all(&computers_dir).unwrap();
+        let mut computers =
+            Computers::open_with(&computers_dir, Arc::new(FixedClock::new(0))).unwrap();
+        let clock = Arc::new(FixedClock::new(0));
+        let bundle = wallet
+            .bundle(Selection::All, &Identity::generate(), &*clock)
+            .unwrap();
+
+        // The entry count is the big-endian u16 after 1 version + 16 bundle ID + 32 sender key
+        // + 8 issued + 8 expires = offset 65; it is checked before any entry is read.
+        let mut forged = bundle.signed_bytes().to_vec();
+        forged[65..67].copy_from_slice(&257u16.to_be_bytes());
+        assert!(matches!(
+            import(&forged, &mut computers, &*clock),
+            Err(ImportError::TooManyEntries(257))
+        ));
         cleanup(&dir);
     }
 
