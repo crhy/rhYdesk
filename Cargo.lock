@@ -847,6 +847,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "rhydesk-wallet"
+version = "0.1.0"
+dependencies = [
+ "base64ct",
+ "rand_core 0.6.4",
+ "rhydesk-directory",
+ "rhydesk-identity",
+ "rhydesk-invite",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "unicode-segmentation",
+]
+
+[[package]]
 name = "ring"
 version = "0.17.14"
 source = "registry+https://github.com/rust-lang/crates.io-index"
