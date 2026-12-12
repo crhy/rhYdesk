@@ -1,0 +1,14 @@
+[package]
+name = "rhydesk-directory"
+description = "Local computer list and inbound access grants for rhYdesk"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+rhydesk-identity = { path = "../rhydesk-identity" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+unicode-segmentation = "1"

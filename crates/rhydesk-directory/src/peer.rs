@@ -1,0 +1,134 @@
+use std::fmt;
+
+use rhydesk_identity::DeviceId;
+use serde::{Deserialize, Serialize};
+
+/// The verified platform of a paired computer (design section 01: cards show
+/// the platform; the value is what the pairing verified, never a guess).
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Platform {
+    Linux,
+    Windows,
+    Android,
+    Unknown,
+}
+
+impl Platform {
+    /// The display name of the platform.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Linux => "Linux",
+            Self::Windows => "Windows",
+            Self::Android => "Android",
+            Self::Unknown => "Unknown",
+        }
+    }
+}
+
+impl fmt::Display for Platform {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// One computer in the outgoing list (design sections 01 and 06,
+/// "Records and recovery"): what the local machine knows about a peer it can
+/// connect to. Stored in `computers.json`.
+///
+/// The record is anchored by the device ID; the public key is kept beside it
+/// so a peer whose key changed can be flagged [`Computers::update_public_key`]
+/// as IdentityChanged and blocked until explicitly replaced. Renaming only
+/// ever changes [`PeerRecord::alias`].
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct PeerRecord {
+    pub(crate) device_id: DeviceId,
+    #[serde(with = "crate::hex")]
+    pub(crate) public_key: [u8; 32],
+    pub(crate) alias: String,
+    pub(crate) advertised_name: String,
+    pub(crate) platform: Platform,
+    pub(crate) pinned: bool,
+    pub(crate) routes: Vec<String>,
+    pub(crate) last_authenticated: Option<u64>,
+    pub(crate) grant_ref: Option<DeviceId>,
+    pub(crate) identity_changed: bool,
+}
+
+impl PeerRecord {
+    /// A record for a paired peer. The alias and advertised name are stored
+    /// as given; [`crate::Computers::add`] enforces the name rules.
+    pub fn new(
+        device_id: DeviceId,
+        public_key: [u8; 32],
+        alias: &str,
+        advertised_name: &str,
+        platform: Platform,
+    ) -> Self {
+        Self {
+            device_id,
+            public_key,
+            alias: alias.to_string(),
+            advertised_name: advertised_name.to_string(),
+            platform,
+            pinned: false,
+            routes: Vec::new(),
+            last_authenticated: None,
+            grant_ref: None,
+            identity_changed: false,
+        }
+    }
+
+    /// The pinned device ID anchoring this record.
+    pub fn device_id(&self) -> DeviceId {
+        self.device_id
+    }
+
+    /// The 32-byte public key verified for this peer.
+    pub fn public_key(&self) -> &[u8; 32] {
+        &self.public_key
+    }
+
+    /// The local alias shown in the computer list.
+    pub fn alias(&self) -> &str {
+        &self.alias
+    }
+
+    /// The name the peer advertises about itself.
+    pub fn advertised_name(&self) -> &str {
+        &self.advertised_name
+    }
+
+    /// The verified platform.
+    pub fn platform(&self) -> Platform {
+        self.platform
+    }
+
+    /// Whether the peer is pinned (favorites list first).
+    pub fn is_pinned(&self) -> bool {
+        self.pinned
+    }
+
+    /// The last good routes, most recent first, at most eight.
+    pub fn routes(&self) -> &[String] {
+        &self.routes
+    }
+
+    /// When the peer last authenticated successfully, in Unix seconds.
+    pub fn last_authenticated(&self) -> Option<u64> {
+        self.last_authenticated
+    }
+
+    /// The device ID of the access grant governing this peer, if any.
+    /// The grant is looked up by subject in the access list; `None` means no
+    /// grant references this peer.
+    pub fn grant_ref(&self) -> Option<DeviceId> {
+        self.grant_ref
+    }
+
+    /// Whether the peer's public key changed since it was last verified;
+    /// a flagged record is blocked until explicitly replaced.
+    pub fn is_identity_changed(&self) -> bool {
+        self.identity_changed
+    }
+}
