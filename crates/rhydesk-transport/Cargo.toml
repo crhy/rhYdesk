@@ -1,0 +1,18 @@
+[package]
+name = "rhydesk-transport"
+description = "Mutually authenticated Noise transport with pinned Ed25519 identity and a handshake verification phrase"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+rhydesk-identity = { path = "../rhydesk-identity" }
+rhydesk-invite = { path = "../rhydesk-invite" }
+snow = "0.10"
+sha2 = "0.10"
+bip39 = { version = "2.2", default-features = false, features = ["alloc"] }
+x25519-dalek = { version = "2.0", features = ["static_secrets", "zeroize"] }
+rand_core = { version = "0.6", features = ["std"] }
+thiserror = "2"
+zeroize = "1"
