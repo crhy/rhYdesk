@@ -568,6 +568,15 @@ mod tests {
     }
 
     #[test]
+    fn debug_output_never_shows_the_pairing_secret() {
+        // The sample's secret is sixteen 0x11 bytes: neither its hex nor its decimal bytes may appear.
+        let shown = format!("{:?}", sample_invitation());
+        assert!(shown.contains("[redacted]"), "{shown}");
+        assert!(!shown.contains(&"11".repeat(SECRET_LEN)), "{shown}");
+        assert!(!shown.contains("17, 17"), "{shown}");
+    }
+
+    #[test]
     fn canonical_encoding_is_bounded_to_1_kib() {
         // Worst case: 64 four-byte UTF-8 characters and eight IPv6 hints.
         let long_name = "a".repeat(MAX_NAME_CHARS);
