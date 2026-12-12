@@ -14,14 +14,21 @@
 
 mod book;
 mod clock;
+mod envelope;
 mod invitation;
 mod qr;
+mod words;
 
 pub use book::{InvitationBook, IssueError, RedeemError};
 pub use clock::{Clock, FakeClock, MonotonicClock};
+pub use envelope::{
+    open, seal, OpenError, SealedEnvelope, ENVELOPE_QR_PREFIX, ENVELOPE_VERSION,
+    MAX_ENVELOPE_BYTES, NONCE_LEN, SALT_LEN,
+};
 pub use invitation::{
     canonical_bytes, signed_bytes, DecodeError, EndpointHint, Invitation, InvitationId, IssueSpec,
     Mode, Permissions, ID_LEN, INVITE_VERSION, MAX_EXPIRY_SECS, MAX_HINTS, MAX_INPUT_BYTES,
     MAX_NAME_CHARS, PUBLIC_KEY_LEN, SECRET_LEN, SIGNATURE_LEN,
 };
 pub use qr::{decode_qr, encode_qr, QR_PREFIX};
+pub use words::{parse_words, InvitationWords, WordsError, WORD_COUNT};
