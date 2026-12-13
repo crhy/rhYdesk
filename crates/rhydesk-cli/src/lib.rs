@@ -18,12 +18,14 @@
 
 mod client;
 mod commands;
+mod discovery;
 mod host;
 mod messages;
 mod preface;
 
 pub use client::{run_add, AddOptions};
 pub use commands::{run_access, run_init, run_list, run_revoke};
+pub use discovery::{discovered_host, DISCOVER_TIMEOUT};
 pub use host::{run_share, ClaimOutcome, ShareOptions, DEFAULT_PORT, DEFAULT_TIMEOUT_SECS};
 pub use preface::{read_preface, write_preface, PREFACE_MAX_BYTES};
 
@@ -50,6 +52,8 @@ pub enum CliError {
     Invite(#[from] rhydesk_invite::DecodeError),
     #[error("words rejected: {0}")]
     Words(#[from] rhydesk_invite::WordsError),
+    #[error("discovery failed: {0}")]
+    Discovery(#[from] rhydesk_discovery::DiscoveryError),
     #[error(transparent)]
     Computers(#[from] rhydesk_directory::ComputersError),
     #[error(transparent)]

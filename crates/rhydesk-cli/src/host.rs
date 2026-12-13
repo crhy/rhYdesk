@@ -18,6 +18,7 @@ use std::time::{Duration, Instant};
 use rhydesk_directory::{
     validate_name, Access, Computers, ComputersError, PeerRecord, Platform, ScopeFlag, ScopeFlags,
 };
+use rhydesk_discovery::Announcer;
 use rhydesk_identity::{DeviceId, Identity};
 use rhydesk_invite::{
     encode_qr, EndpointHint, Invitation, InvitationBook, InvitationWords, IssueSpec, Mode,
@@ -49,6 +50,9 @@ pub struct ShareOptions {
     pub name: String,
     /// Print the twelve words plus the public descriptor instead of the QR.
     pub words: bool,
+    /// Advertise the rotating invitation identifier over mDNS while the window
+    /// is open, so a client can discover this host with `add --discover`.
+    pub advertise: bool,
     /// Length of the share window, in seconds.
     pub timeout_secs: u64,
 }
@@ -113,6 +117,19 @@ pub fn run_share(
     )?;
     out.flush()?;
 
+    // Advertise the rotating invitation identifier over mDNS while the window is
+    // open, so a client on the LAN can find this host with `add --discover`. The
+    // announcement stops when the announcer closes (or drops).
+    let mut announcer = if options.advertise {
+        let announcer = Announcer::open_mdns(invitation.pairing_secret(), options.port, &[])
+            .map_err(CliError::Discovery)?;
+        writeln!(out, "advertising on the LAN for discovery")?;
+        out.flush()?;
+        Some(announcer)
+    } else {
+        None
+    };
+
     let deadline = Instant::now() + Duration::from_secs(options.timeout_secs);
     listener.set_nonblocking(true)?;
     loop {
@@ -143,6 +160,9 @@ pub fn run_share(
             writeln!(out, "claim failed: {error}")?;
             out.flush()?;
         }
+    }
+    if let Some(mut announcer) = announcer.take() {
+        announcer.close().map_err(CliError::Discovery)?;
     }
     writeln!(out, "share window closed")?;
     out.flush()?;

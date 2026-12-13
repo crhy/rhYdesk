@@ -15,10 +15,12 @@ use std::path::Path;
 use std::time::Duration;
 
 use rhydesk_directory::{validate_name, Computers, ComputersError, PeerRecord, Platform};
+use rhydesk_discovery::{MdnsWire, SystemClock, SECRET_LEN};
 use rhydesk_identity::{DeviceId, VerifyingKey};
 use rhydesk_invite::{decode_qr, parse_words, Invitation};
 use rhydesk_transport::{connect, SessionConfig, StaticKeys};
 
+use crate::discovery::{discovered_host, DISCOVER_TIMEOUT};
 use crate::messages::{SessionMessage, SessionOutcome};
 use crate::preface::{
     read_preface, write_preface, ClientPreface, HostError, HostPreface, PREFACE_VERSION,
@@ -36,6 +38,8 @@ pub struct AddOptions {
     pub words: Option<String>,
     /// Host address; required for words, optional for a QR with hints.
     pub host: Option<SocketAddr>,
+    /// Look the host up on the LAN by its rotating invitation identifier.
+    pub discover: bool,
     /// This machine's display name sent to the host.
     pub name: String,
 }
@@ -61,22 +65,9 @@ pub fn run_add(
         }
     };
 
-    // Resolve the host address: --host wins, else the QR's first hint.
-    let addr = match options.host {
-        Some(addr) => addr,
-        None => match invitation
-            .as_ref()
-            .and_then(|inv| inv.hints().first())
-            .map(|hint| SocketAddr::from((hint.addr(), hint.port())))
-        {
-            Some(addr) => addr,
-            None => {
-                return Err(CliError::Argument(
-                    "no endpoint: pass --host ip:port".into(),
-                ))
-            }
-        },
-    };
+    // Resolve the host address: --host wins; else, when --discover is set, LAN
+    // discovery by the pairing secret; else the QR's first hint.
+    let addr = resolve_host(options, invitation.as_ref(), secret.as_ref())?;
 
     let mut stream = TcpStream::connect(addr)?;
     stream.set_read_timeout(Some(Duration::from_secs(ADD_TIMEOUT_SECS)))?;
@@ -167,6 +158,41 @@ pub fn run_add(
     out.flush()?;
     let _ = session.close();
     Ok(())
+}
+
+/// Resolve the host address for `add`: `--host` wins; else, when `--discover`
+/// is set and a pairing secret is available, LAN discovery by the rotating
+/// invitation identifier; else the QR's first hint; else an error naming both
+/// ways to supply an endpoint.
+fn resolve_host(
+    options: &AddOptions,
+    invitation: Option<&Invitation>,
+    words_secret: Option<&[u8; SECRET_LEN]>,
+) -> Result<SocketAddr, CliError> {
+    if let Some(addr) = options.host {
+        return Ok(addr);
+    }
+    // LAN discovery: match the identifier derived from the pairing secret. The
+    // QR flow carries the secret in the signed invitation; the words flow
+    // carries it in the words, which round-trip to the same secret.
+    if options.discover {
+        let secret = invitation
+            .map(|inv| *inv.pairing_secret())
+            .or(words_secret.copied());
+        if let Some(secret) = secret {
+            let bus = MdnsWire::new(&[]).map_err(CliError::Discovery)?;
+            if let Some(addr) = discovered_host(&secret, &bus, &SystemClock, DISCOVER_TIMEOUT)? {
+                return Ok(addr);
+            }
+        }
+    }
+    // Explicit fallback: the QR's first hint.
+    if let Some(hint) = invitation.and_then(|inv| inv.hints().first()) {
+        return Ok(SocketAddr::from((hint.addr(), hint.port())));
+    }
+    Err(CliError::Argument(
+        "no endpoint: pass --host ip:port or --discover".into(),
+    ))
 }
 
 /// The alias to store for the host: its display name when it passes the name

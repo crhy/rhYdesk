@@ -58,11 +58,13 @@ fn parse_share_args(args: &[String]) -> Result<ShareOptions, CliError> {
     let mut port = DEFAULT_PORT;
     let mut name = local_hostname();
     let mut words = false;
+    let mut advertise = false;
     let mut timeout_secs = DEFAULT_TIMEOUT_SECS;
     let mut index = 0;
     while index < args.len() {
         match args[index].as_str() {
             "--words" => words = true,
+            "--advertise" => advertise = true,
             "--port" => {
                 port = flag_value(args, &mut index, "--port")?
                     .parse()
@@ -82,6 +84,7 @@ fn parse_share_args(args: &[String]) -> Result<ShareOptions, CliError> {
         port,
         name,
         words,
+        advertise,
         timeout_secs,
     })
 }
@@ -91,6 +94,7 @@ fn parse_add_args(args: &[String]) -> Result<AddOptions, CliError> {
     let mut qr = None;
     let mut words = None;
     let mut host = None;
+    let mut discover = false;
     let mut name = local_hostname();
     let mut index = 0;
     while index < args.len() {
@@ -104,6 +108,8 @@ fn parse_add_args(args: &[String]) -> Result<AddOptions, CliError> {
                     .parse()
                     .map_err(|_| CliError::Argument(format!("invalid host address: {value}")))?,
             );
+        } else if arg == "--discover" {
+            discover = true;
         } else if arg == "--name" {
             name = flag_value(args, &mut index, "--name")?;
         } else if arg.starts_with('-') {
@@ -117,6 +123,7 @@ fn parse_add_args(args: &[String]) -> Result<AddOptions, CliError> {
         qr,
         words,
         host,
+        discover,
         name,
     })
 }
@@ -137,10 +144,10 @@ fn print_usage() {
 
 usage:
   rhydesk init                                   create this install's identity
-  rhydesk share [--words] [--port N] [--name NAME] [--timeout SECS]
+  rhydesk share [--words] [--advertise] [--port N] [--name NAME] [--timeout SECS]
   rhydesk new-qr                                 a fresh invitation, like share
-  rhydesk add <qr-text> [--host ip:port] [--name NAME]
-  rhydesk add --words "..." --host ip:port [--name NAME]
+  rhydesk add <qr-text> [--discover] [--host ip:port] [--name NAME]
+  rhydesk add --words "..." [--discover] [--host ip:port] [--name NAME]
   rhydesk list                                   show paired computers
   rhydesk access                                 show inbound grants
   rhydesk revoke <device-id>                     revoke a device's access now"#
