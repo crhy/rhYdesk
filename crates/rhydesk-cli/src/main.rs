@@ -5,8 +5,9 @@ use std::io;
 use std::process::ExitCode;
 
 use rhydesk_cli::{
-    data_dir, local_hostname, run_access, run_add, run_init, run_list, run_revoke, run_share,
-    AddOptions, CliError, ShareOptions, DEFAULT_PORT, DEFAULT_TIMEOUT_SECS,
+    data_dir, local_hostname, run_access, run_add, run_connect, run_init, run_list, run_revoke,
+    run_share, AddOptions, CliError, ConnectOptions, ShareOptions, DEFAULT_PORT,
+    DEFAULT_TIMEOUT_SECS,
 };
 
 fn main() -> ExitCode {
@@ -44,6 +45,10 @@ fn run(args: &[String]) -> Result<(), CliError> {
         "add" => {
             let options = parse_add_args(&args[1..])?;
             run_add(&data_dir, &options, &mut stdout)
+        }
+        "connect" => {
+            let options = parse_connect_args(&args[1..])?;
+            run_connect(&data_dir, &options, &mut stdout)
         }
         "" | "help" | "-h" | "--help" => {
             print_usage();
@@ -128,6 +133,40 @@ fn parse_add_args(args: &[String]) -> Result<AddOptions, CliError> {
     })
 }
 
+/// Parse `connect` flags and the positional computer name.
+fn parse_connect_args(args: &[String]) -> Result<ConnectOptions, CliError> {
+    let mut name = None;
+    let mut host = None;
+    let mut port = None;
+    let mut index = 0;
+    while index < args.len() {
+        let arg = args[index].as_str();
+        if arg == "--host" {
+            let value = flag_value(args, &mut index, "--host")?;
+            host = Some(
+                value
+                    .parse()
+                    .map_err(|_| CliError::Argument(format!("invalid host address: {value}")))?,
+            );
+        } else if arg == "--port" {
+            port = Some(
+                flag_value(args, &mut index, "--port")?
+                    .parse()
+                    .map_err(|_| CliError::Argument("invalid port".into()))?,
+            );
+        } else if arg.starts_with('-') {
+            return Err(CliError::Argument(format!("unknown connect option: {arg}")));
+        } else if name.is_none() {
+            name = Some(arg.to_string());
+        } else {
+            return Err(CliError::Argument("connect takes one computer name".into()));
+        }
+        index += 1;
+    }
+    let name = name.ok_or_else(|| CliError::Argument("usage: rhydesk connect <name>".into()))?;
+    Ok(ConnectOptions { name, host, port })
+}
+
 /// Read the value that follows a flag, advancing the index past it.
 fn flag_value(args: &[String], index: &mut usize, flag: &str) -> Result<String, CliError> {
     let value = args
@@ -148,6 +187,7 @@ usage:
   rhydesk new-qr                                 a fresh invitation, like share
   rhydesk add <qr-text> [--discover] [--host ip:port] [--name NAME]
   rhydesk add --words "..." [--discover] [--host ip:port] [--name NAME]
+  rhydesk connect <name> [--host ip:port] [--port N]  open a session with a paired computer
   rhydesk list                                   show paired computers
   rhydesk access                                 show inbound grants
   rhydesk revoke <device-id>                     revoke a device's access now"#

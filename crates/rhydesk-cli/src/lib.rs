@@ -18,6 +18,7 @@
 
 mod client;
 mod commands;
+mod connect;
 mod discovery;
 mod host;
 mod messages;
@@ -25,6 +26,7 @@ mod preface;
 
 pub use client::{run_add, AddOptions};
 pub use commands::{run_access, run_init, run_list, run_revoke};
+pub use connect::{run_connect, ConnectOptions};
 pub use discovery::{discovered_host, DISCOVER_TIMEOUT};
 pub use host::{run_share, ClaimOutcome, ShareOptions, DEFAULT_PORT, DEFAULT_TIMEOUT_SECS};
 pub use preface::{read_preface, write_preface, PREFACE_MAX_BYTES};
