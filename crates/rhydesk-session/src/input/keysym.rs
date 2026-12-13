@@ -222,7 +222,7 @@ mod tests {
     #[test]
     fn chars_above_latin1_use_the_unicode_keysym_form() {
         assert_eq!(Key::Char('€').keysym(), 0x0100_0000 + 0x20ac);
-        assert_eq!(Key::Char('中').keysym(), 0x0100_0000 + 0x4e2d);
+        assert_eq!(Key::Char('\u{4e2d}').keysym(), 0x0100_0000 + 0x4e2d);
     }
 
     #[test]

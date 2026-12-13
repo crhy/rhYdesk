@@ -580,7 +580,7 @@ mod tests {
     fn type_text_stops_at_an_uninjectable_character() {
         let (mut input, backend) = controller();
         backend.fail_keysym(0x0100_4e2d); // a CJK code point the keymap lacks
-        let err = input.type_text("a中").unwrap_err();
+        let err = input.type_text("a\u{4e2d}").unwrap_err();
         assert_eq!(err, SessionError::KeysymNotInKeymap(0x0100_4e2d));
         // 'a' was typed and released before the failure.
         assert_eq!(
