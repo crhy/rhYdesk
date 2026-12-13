@@ -1,15 +1,23 @@
 //! Private Xvfb displays and the X11 bindings the tests need.
 //!
-//! Every test that needs X spawns its own Xvfb on a free display number and
-//! connects by explicit name; `$DISPLAY` is never read, so rhY's desktop is
-//! never touched. Tests skip (return early) when Xvfb is not installed.
+//! Every test that needs X spawns its own Xvfb and connects by explicit name;
+//! `$DISPLAY` is never read, so rhY's desktop is never touched. The server is
+//! started with `-displayfd`: Xvfb picks a free display number itself (its own
+//! lock check is atomic, so parallel tests and other X servers can never collide)
+//! and writes the number to the pipe only once it is ready to accept
+//! connections. The test waits on that write instead of polling for a socket
+//! file, so a server is never used while it is still starting. Tests skip
+//! (return early) when Xvfb is not installed or never announces a display.
 //!
 //! These bindings exist only for tests: reading events back and focusing a
 //! window is something production never does, so they stay out of
 //! [`crate::ffi`] and out of the shipped crate.
 
+use std::io::Read;
+use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::raw;
 use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
 
 use crate::ffi;
 
@@ -96,6 +104,16 @@ extern "C" {
     ) -> raw::c_int;
 }
 
+/// How long `start` waits for Xvfb to announce its display. The announcement
+/// normally arrives within a fraction of a second; the bound only fires when
+/// the server is broken or the machine is wedged.
+const START_TIMEOUT: Duration = Duration::from_secs(10);
+
+extern "C" {
+    // pipe(2): the displayfd channel between the test and the Xvfb child.
+    fn pipe(fds: *mut raw::c_int) -> raw::c_int;
+}
+
 /// A private Xvfb server; killed and cleaned up when dropped.
 pub struct Xvfb {
     child: Child,
@@ -104,8 +122,6 @@ pub struct Xvfb {
     /// The display name, e.g. `":91"`.
     pub display: String,
 }
-
-static CLAIMED: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
 
 fn socket_path(number: u32) -> std::path::PathBuf {
     std::path::PathBuf::from(format!("/tmp/.X11-unix/X{number}"))
@@ -124,46 +140,44 @@ fn lock_pid(number: u32) -> Option<u32> {
         .ok()
 }
 
-fn pid_alive(pid: u32) -> bool {
-    std::path::Path::new(&format!("/proc/{pid}")).exists()
-}
-
 impl Xvfb {
-    /// Start a private Xvfb on a free display number. `None` when Xvfb is not
-    /// installed or no display number is free (the test then skips).
+    /// Start a private Xvfb. `None` when Xvfb is not installed or the server
+    /// never announces a display (the test then skips).
     pub fn start() -> Option<Xvfb> {
-        let number = claim_display_number()?;
-        let display = format!(":{number}");
-        let child = Command::new("Xvfb")
-            .arg(&display)
+        let mut fds: [raw::c_int; 2] = [0; 2];
+        if unsafe { pipe(fds.as_mut_ptr()) } != 0 {
+            return None;
+        }
+        // The write end becomes the child's stdin: Xvfb writes the display
+        // number to fd 0 once it is ready to accept connections. Xvfb picks
+        // the number itself, so parallel tests and other X servers can never
+        // collide on a display.
+        let mut child = Command::new("Xvfb")
+            .arg("-displayfd")
+            .arg("0")
             .arg("-screen")
             .arg("0")
             .arg("1024x768x24")
+            .stdin(Stdio::from(unsafe { std::fs::File::from_raw_fd(fds[1]) }))
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
             .ok()?;
-        // Wait until the display answers: the socket file appears first, then
-        // XOpenDisplay succeeds. Bounded tight loop, no sleeps.
-        let socket = socket_path(number);
-        for _ in 0..1_000_000 {
-            if socket.exists() {
-                if let Some(dpy) = open_raw(&display) {
-                    unsafe {
-                        ffi::XCloseDisplay(dpy);
-                    }
-                    return Some(Xvfb {
-                        child,
-                        number,
-                        display,
-                    });
-                }
+        let mut announced = unsafe { std::fs::File::from_raw_fd(fds[0]) };
+        match read_announced_display(&mut announced) {
+            Some(number) => Some(Xvfb {
+                child,
+                number,
+                display: format!(":{number}"),
+            }),
+            None => {
+                // Never came up: kill it so neither the server nor its display
+                // number leaks.
+                let _ = child.kill();
+                let _ = child.wait();
+                None
             }
         }
-        // Never came up: do not leak the display number.
-        let _ = std::fs::remove_file(&socket);
-        let _ = std::fs::remove_file(lock_path(number));
-        None
     }
 }
 
@@ -172,38 +186,61 @@ impl Drop for Xvfb {
         let _ = self.child.kill();
         let _ = self.child.wait();
         // Xvfb is SIGKILLed and cannot clean up after itself, so remove its
-        // socket and lock files here. Otherwise every test leaks them and the
-        // display-number range fills up with dead numbers.
-        let _ = std::fs::remove_file(socket_path(self.number));
-        let _ = std::fs::remove_file(lock_path(self.number));
+        // socket and lock files here - but only while they still name our
+        // server: the moment it dies its display number is free again, and a
+        // server that claimed it since must keep its own files.
+        if lock_pid(self.number) == Some(self.child.id()) {
+            let _ = std::fs::remove_file(socket_path(self.number));
+            let _ = std::fs::remove_file(lock_path(self.number));
+        }
     }
 }
 
-fn claim_display_number() -> Option<u32> {
-    let mut claimed = CLAIMED.lock().unwrap();
-    for number in 90..=199u32 {
-        if claimed.contains(&number) {
+/// Read the display number Xvfb announces on the pipe. The write happens when
+/// the server is ready to accept connections, so an announced number means the
+/// display answers; `None` on timeout, server death, or garbage.
+fn read_announced_display(announced: &mut std::fs::File) -> Option<u32> {
+    let deadline = Instant::now() + START_TIMEOUT;
+    let mut bytes = Vec::new();
+    let mut chunk = [0u8; 16];
+    loop {
+        if Instant::now() >= deadline {
+            return None;
+        }
+        let mut pf = ffi::PollFd {
+            fd: announced.as_raw_fd(),
+            events: ffi::POLLIN,
+            revents: 0,
+        };
+        let ready = unsafe { ffi::poll(&mut pf, 1, 250) };
+        if ready < 0 {
+            return None;
+        }
+        if ready == 0 {
             continue;
         }
-        let socket = socket_path(number);
-        let lock = lock_path(number);
-        if socket.exists() || lock.exists() {
-            // Files here mean either a live server or a leftover from a crashed
-            // one. The lock file names the server's PID, so a dead PID means
-            // stale: clean it up and reuse the number. A live PID (the fleet's
-            // :102, rhY's desktop) is never touched.
-            match lock_pid(number) {
-                Some(pid) if pid_alive(pid) => continue,
-                _ => {
-                    let _ = std::fs::remove_file(&socket);
-                    let _ = std::fs::remove_file(&lock);
-                }
-            }
+        let read = match announced.read(&mut chunk) {
+            Ok(0) => return None, // the server died before announcing
+            Ok(n) => n,
+            Err(_) => return None,
+        };
+        bytes.extend_from_slice(&chunk[..read]);
+        if bytes.contains(&b'\n') {
+            break;
         }
-        claimed.push(number);
-        return Some(number);
+        if bytes.len() > chunk.len() {
+            return None; // not a display number
+        }
     }
-    None
+    let text = String::from_utf8_lossy(&bytes);
+    let number = text
+        .split('\n')
+        .next()?
+        .trim()
+        .trim_start_matches(':')
+        .parse()
+        .ok()?;
+    Some(number)
 }
 
 /// A test-owned X connection, closed on drop.
