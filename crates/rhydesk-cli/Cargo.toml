@@ -1,0 +1,25 @@
+[package]
+name = "rhydesk-cli"
+description = "rhYdesk developer CLI: pair two machines end to end"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "rhydesk"
+path = "src/main.rs"
+
+[lib]
+name = "rhydesk_cli"
+path = "src/lib.rs"
+
+[dependencies]
+rhydesk-identity = { path = "../rhydesk-identity" }
+rhydesk-invite = { path = "../rhydesk-invite" }
+rhydesk-directory = { path = "../rhydesk-directory" }
+rhydesk-transport = { path = "../rhydesk-transport" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+subtle = "2.6"
+thiserror = "2"

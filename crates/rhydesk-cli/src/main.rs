@@ -1,0 +1,148 @@
+//! The `rhydesk` binary: a hand-written argument parser over the CLI commands.
+//! No third-party CLI framework; the verbs are few and the flags are fixed.
+
+use std::io;
+use std::process::ExitCode;
+
+use rhydesk_cli::{
+    data_dir, local_hostname, run_access, run_add, run_init, run_list, run_revoke, run_share,
+    AddOptions, CliError, ShareOptions, DEFAULT_PORT, DEFAULT_TIMEOUT_SECS,
+};
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match run(&args) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("error: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run(args: &[String]) -> Result<(), CliError> {
+    let mut stdout = io::stdout();
+    let data_dir = data_dir()?;
+    let command = args.first().map(String::as_str).unwrap_or("");
+    match command {
+        "init" => run_init(&data_dir, &mut stdout),
+        "list" => run_list(&data_dir, &mut stdout),
+        "access" => run_access(&data_dir, &mut stdout),
+        "revoke" => {
+            let id = args
+                .get(1)
+                .ok_or_else(|| CliError::Argument("usage: rhydesk revoke <device-id>".into()))?;
+            let device_id = id
+                .parse()
+                .map_err(|_| CliError::Argument(format!("invalid device id: {id}")))?;
+            run_revoke(&data_dir, &device_id, &mut stdout)
+        }
+        "share" | "new-qr" => {
+            let options = parse_share_args(&args[1..])?;
+            run_share(&data_dir, &options, &mut stdout)
+        }
+        "add" => {
+            let options = parse_add_args(&args[1..])?;
+            run_add(&data_dir, &options, &mut stdout)
+        }
+        "" | "help" | "-h" | "--help" => {
+            print_usage();
+            Ok(())
+        }
+        other => Err(CliError::Argument(format!("unknown command: {other}"))),
+    }
+}
+
+/// Parse `share` / `new-qr` flags.
+fn parse_share_args(args: &[String]) -> Result<ShareOptions, CliError> {
+    let mut port = DEFAULT_PORT;
+    let mut name = local_hostname();
+    let mut words = false;
+    let mut timeout_secs = DEFAULT_TIMEOUT_SECS;
+    let mut index = 0;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--words" => words = true,
+            "--port" => {
+                port = flag_value(args, &mut index, "--port")?
+                    .parse()
+                    .map_err(|_| CliError::Argument(format!("invalid port: {}", args[index])))?;
+            }
+            "--name" => name = flag_value(args, &mut index, "--name")?,
+            "--timeout" => {
+                timeout_secs = flag_value(args, &mut index, "--timeout")?
+                    .parse()
+                    .map_err(|_| CliError::Argument("invalid timeout".into()))?;
+            }
+            other => return Err(CliError::Argument(format!("unknown share option: {other}"))),
+        }
+        index += 1;
+    }
+    Ok(ShareOptions {
+        port,
+        name,
+        words,
+        timeout_secs,
+    })
+}
+
+/// Parse `add` flags and the optional positional QR text.
+fn parse_add_args(args: &[String]) -> Result<AddOptions, CliError> {
+    let mut qr = None;
+    let mut words = None;
+    let mut host = None;
+    let mut name = local_hostname();
+    let mut index = 0;
+    while index < args.len() {
+        let arg = args[index].as_str();
+        if arg == "--words" {
+            words = Some(flag_value(args, &mut index, "--words")?);
+        } else if arg == "--host" {
+            let value = flag_value(args, &mut index, "--host")?;
+            host = Some(
+                value
+                    .parse()
+                    .map_err(|_| CliError::Argument(format!("invalid host address: {value}")))?,
+            );
+        } else if arg == "--name" {
+            name = flag_value(args, &mut index, "--name")?;
+        } else if arg.starts_with('-') {
+            return Err(CliError::Argument(format!("unknown add option: {arg}")));
+        } else {
+            qr = Some(arg.to_string());
+        }
+        index += 1;
+    }
+    Ok(AddOptions {
+        qr,
+        words,
+        host,
+        name,
+    })
+}
+
+/// Read the value that follows a flag, advancing the index past it.
+fn flag_value(args: &[String], index: &mut usize, flag: &str) -> Result<String, CliError> {
+    let value = args
+        .get(*index + 1)
+        .ok_or_else(|| CliError::Argument(format!("{flag} needs a value")))?
+        .clone();
+    *index += 1;
+    Ok(value)
+}
+
+fn print_usage() {
+    println!(
+        r#"rhydesk - pair two rhYdesk machines
+
+usage:
+  rhydesk init                                   create this install's identity
+  rhydesk share [--words] [--port N] [--name NAME] [--timeout SECS]
+  rhydesk new-qr                                 a fresh invitation, like share
+  rhydesk add <qr-text> [--host ip:port] [--name NAME]
+  rhydesk add --words "..." --host ip:port [--name NAME]
+  rhydesk list                                   show paired computers
+  rhydesk access                                 show inbound grants
+  rhydesk revoke <device-id>                     revoke a device's access now"#
+    );
+}
