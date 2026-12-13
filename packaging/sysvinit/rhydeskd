@@ -1,0 +1,77 @@
+#!/bin/sh
+### BEGIN INIT INFO
+# Provides:          rhydeskd
+# Required-Start:    $network $remote_fs $syslog
+# Required-Stop:     $network $remote_fs $syslog
+# Default-Start:     2 3 4 5
+# Default-Stop:      0 1 6
+# Short-Description: rhYdesk host daemon (consent, grants, live sessions)
+# Description:       Runs rhydeskd so this machine can be viewed and controlled
+#                    by an authorised peer over the rhYdesk transport. Headless
+#                    boot uses the stdio consent UI; the GTK4 prompt appears when
+#                    the daemon runs inside a desktop session.
+### END INIT INFO
+
+PATH=/sbin:/usr/sbin:/bin:/usr/bin
+DAEMON=/usr/bin/rhydeskd
+PIDFILE=${RHYDESKD_PIDFILE:-/run/rhydeskd.pid}
+LOCKFILE=${RHYDESKD_LOCK:-/run/lock/rhydeskd.lock}
+PORT=${RHYDESKD_PORT:-21001}
+USER=${RHYDESKD_USER:-root}
+DATA_DIR=${RHYDESKD_DATA_DIR:-/var/lib/rhydesk}
+
+[ -x "$DAEMON" ] || exit 0
+
+rhydeskd_running() {
+    if [ -s "$PIDFILE" ]; then
+        pid=$(cat "$PIDFILE" 2>/dev/null)
+        if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+            return 0
+        fi
+    fi
+    return 1
+}
+
+case "${1:-}" in
+    start)
+        # Serialise callers on a lock and skip when a daemon is already up, so
+        # two starts cannot race and leave two daemons on the port.
+        lock_dir=$(dirname "$LOCKFILE")
+        [ -d "$lock_dir" ] || mkdir -p "$lock_dir"
+        exec 8>"$LOCKFILE" || exit 1
+        flock -w 30 8 || exit 1
+        if rhydeskd_running; then
+            exit 0
+        fi
+        # The identity vault lives under DATA_DIR; make sure it exists and is
+        # owned by the account that runs the daemon.
+        mkdir -p "$DATA_DIR"
+        chown "$USER" "$DATA_DIR" 2>/dev/null || true
+        # 8>&- keeps the daemon from inheriting the lock descriptor, which
+        # would lock out every later start for the daemon's whole life.
+        start-stop-daemon --start --quiet --oknodo --background --make-pidfile \
+            --pidfile "$PIDFILE" --chuid "$USER" --exec "$DAEMON" \
+            -- --port "$PORT" --data-dir "$DATA_DIR" 8>&- || exit 1
+        ;;
+    stop)
+        start-stop-daemon --stop --quiet --oknodo --retry TERM/5/KILL/2 --pidfile "$PIDFILE" || exit 1
+        rm -f "$PIDFILE"
+        ;;
+    restart|force-reload)
+        "$0" stop
+        "$0" start
+        ;;
+    status)
+        if start-stop-daemon --status --pidfile "$PIDFILE"; then
+            echo "rhydeskd is running."
+        else
+            echo "rhydeskd is not running."
+            exit 3
+        fi
+        ;;
+    *)
+        echo "Usage: $0 {start|stop|restart|force-reload|status}" >&2
+        exit 2
+        ;;
+esac
+exit 0
