@@ -936,6 +936,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "rhydesk-session"
+version = "0.1.0"
+
+[[package]]
 name = "rhydesk-status"
 version = "0.1.0"
 
