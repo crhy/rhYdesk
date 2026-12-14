@@ -5,7 +5,8 @@
 # Two QEMU VMs boot the live ISO. They are joined only by a point-to-point LAN
 # (a QEMU socket netdev pair) and each keeps its WAN NAT NIC for SSH, but the
 # gate deletes the WAN default route so neither VM can phone home. In order:
-#   round 1  B shares by words, A pairs, A controls B (mouse + typing + frame);
+#   round 1  B shares a protected invitation (QR + 12 words), A pairs and
+#            controls B (mouse + typing + frame);
 #   round 2  A shares by QR,  B pairs, B controls A (mouse + typing + frame);
 #   S3       A views B with the terminal viewer: frames flow, input refused;
 #   S4       a live session ends when its grant is revoked, and the revoked
@@ -381,21 +382,23 @@ log "pcap capturing on VM B interface $LAN_IF_B"
 ssh_b 'rm -f /tmp/rd-share.log; printf "y\n" >/tmp/rd-share-answer' >/dev/null 2>&1
 ssh_b "setsid rhydesk share --words --name $B_NAME --timeout 120 </tmp/rd-share-answer >/tmp/rd-share.log 2>&1 &" >/dev/null 2>&1
 WORDS=""
+QR=""
 for _ in $(seq 1 60); do
     WORDS=$(ssh_b 'sed -n "s/^words: //p" /tmp/rd-share.log 2>/dev/null | head -1')
-    [ -n "$WORDS" ] && break
+    QR=$(ssh_b 'sed -n "s/^qr: //p" /tmp/rd-share.log 2>/dev/null | head -1')
+    [ -n "$WORDS" ] && [ -n "$QR" ] && break
     sleep 1
 done
-[ -n "$WORDS" ] || { ssh_b 'cat /tmp/rd-share.log' >>"$GATE_LOG" 2>&1; fail "VM B produced no share words"; }
-log "round 1: B sharing by words"
+[ -n "$WORDS" ] && [ -n "$QR" ] || { ssh_b 'cat /tmp/rd-share.log' >>"$GATE_LOG" 2>&1; fail "VM B produced no share QR and words"; }
+log "round 1: B sharing a protected invitation (QR + 12 words)"
 
-ssh_a "rhydesk add --words '$WORDS' --host $B_IP:$SHARE_PORT --name $A_NAME" \
+ssh_a "rhydesk add '$QR' --words '$WORDS' --host $B_IP:$SHARE_PORT --name $A_NAME" \
     >"$EVIDENCE/pair-round1-a.log" 2>&1 || { tail -4 "$EVIDENCE/pair-round1-a.log"; fail "round 1: A could not pair with B"; }
 grep -q "paired with" "$EVIDENCE/pair-round1-a.log" || fail "round 1: pairing not confirmed"
 ssh_b 'cat /tmp/rd-share.log' >"$EVIDENCE/pair-round1-b.log" 2>&1
 grep -q "approved" "$EVIDENCE/pair-round1-b.log" || fail "round 1: B did not approve A"
 ssh_b "pkill -x rhydesk 2>/dev/null; true" >/dev/null 2>&1
-log "round 1: A paired with B (words)"
+log "round 1: A paired with B (protected invitation)"
 
 # ---------------------------------------------------------------- S1: A controls B
 # Baseline window listing on A; the viewer is the new window sized to B's
@@ -732,7 +735,7 @@ log "pcap: $(head -1 "$EVIDENCE/pcap-check.log")"
     echo "date: $(date -Is)"
     echo "ISO: $ISO"
     echo "VM A: $A_IP (SSH :$A_SSH_PORT, ${A_W}x${A_H}), VM B: $B_IP (SSH :$B_SSH_PORT, ${B_W}x${B_H})"
-    echo "round 1: A paired with B by words and controlled B (mouse, typing, frame)"
+    echo "round 1: A paired with B by the protected invitation (QR + 12 words) and controlled B (mouse, typing, frame)"
     echo "round 2: B paired with A by QR and controlled A (mouse, typing, frame)"
     echo "S3: view-only session streamed frames and dropped every input event"
     echo "S4: revoke ended the live session; the revoked device was refused"
@@ -754,12 +757,14 @@ log "pcap: $(head -1 "$EVIDENCE/pcap-check.log")"
     echo ""
     echo "## What was proven"
     echo ""
-    echo "- Round 1: VM B shared by words, VM A paired, and A controlled B: the"
+    echo "- Round 1: VM B issued a protected invitation (QR plus the twelve"
+    echo "  words), VM A unlocked it, and A controlled B: the"
     echo "  pointer landed where A asked (within ${MOUSE_TOLERANCE}px), typed text"
     echo "  reached B's terminal, and the frame A received matched B's real screen"
     echo "  (SSIM >= $SSIM_MIN), as did the viewer window's pixels cropped from a"
     echo "  screenshot of A."
-    echo "- Round 2: mirrored - A shared by QR, B paired, and B controlled A."
+    echo "- Round 2: mirrored - A shared by a plain QR, B paired with it, and"
+    echo "  B controlled A."
     echo "- View only: a terminal viewer received frames, but every input event"
     echo "  was dropped (the session log counts them)."
     echo "- Stop sharing: revoking the grant ended the live session at once, and"
