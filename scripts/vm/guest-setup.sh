@@ -102,7 +102,9 @@ log "identity created"
 #    the FIFO, and a prompt nobody answers denies after the consent timeout.
 rm -f /tmp/rhydeskd.log /tmp/rd23-consent-in
 mkfifo /tmp/rd23-consent-in
-setsid tail -f /dev/null > /tmp/rd23-consent-in &
+# The writer's stderr goes to /dev/null: a process that inherits the SSH
+# stderr would hold the session's channel open and the gate would hang.
+setsid tail -f /dev/null > /tmp/rd23-consent-in 2>/dev/null &
 setsid rhydeskd < /tmp/rd23-consent-in > /tmp/rhydeskd.log 2>&1 &
 for _ in $(seq 1 60); do
     grep -q "listening on" /tmp/rhydeskd.log 2>/dev/null && break
