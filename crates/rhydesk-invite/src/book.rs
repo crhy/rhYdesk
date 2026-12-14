@@ -8,7 +8,7 @@ use thiserror::Error;
 use crate::clock::Clock;
 use crate::invitation::{
     Invitation, InvitationId, IssueSpec, ID_LEN, MAX_EXPIRY_SECS, MAX_HINTS, MAX_NAME_CHARS,
-    SECRET_LEN,
+    SECRET_LEN, STATIC_KEY_LEN,
 };
 
 /// Errors while issuing an invitation.
@@ -58,11 +58,14 @@ struct BookState {
 ///
 /// [`InvitationBook::consume`] is atomic: the expiry check and the mark-as-
 /// redeemed happen under one lock, so two simultaneous claims of the same ID
-/// yield exactly one success. A fresh book (a host restart, a new clock
-/// epoch) holds nothing: every outstanding invitation from a previous run is
-/// cancelled. [`InvitationBook::regenerate`] cancels every outstanding
-/// invitation at once and returns a fresh one; the "Are you sure?" dialog is
-/// the app's job, and this API takes effect immediately when called.
+/// yield exactly one success. [`InvitationBook::peek`] checks the same
+/// conditions without consuming, so the host can verify a claim before the
+/// handshake and consume only after local approval. A fresh book (a host
+/// restart, a new clock epoch) holds nothing: every outstanding invitation
+/// from a previous run is cancelled. [`InvitationBook::regenerate`] cancels
+/// every outstanding invitation at once and returns a fresh one; the "Are you
+/// sure?" dialog is the app's job, and this API takes effect immediately when
+/// called.
 pub struct InvitationBook {
     state: Mutex<BookState>,
 }
@@ -80,16 +83,19 @@ impl InvitationBook {
 
     /// Issue a fresh invitation: a random ID and pairing secret from the OS
     /// random source, stamped with the issue counter, recorded as live and
-    /// issued on the injected clock.
+    /// issued on the injected clock. `host_static_key` is the host's static
+    /// Noise X25519 public key, signed into the invitation so the client can
+    /// pin this host before connecting.
     pub fn issue(
         &self,
         identity: &Identity,
+        host_static_key: &[u8; STATIC_KEY_LEN],
         clock: &dyn Clock,
         spec: &IssueSpec,
     ) -> Result<Invitation, IssueError> {
         check_limits(spec)?;
         let mut state = self.lock();
-        issue_locked(&mut state, identity, clock, spec)
+        issue_locked(&mut state, identity, host_static_key, clock, spec)
     }
 
     /// Cancel every outstanding invitation at once and issue a fresh one
@@ -98,13 +104,25 @@ impl InvitationBook {
     pub fn regenerate(
         &self,
         identity: &Identity,
+        host_static_key: &[u8; STATIC_KEY_LEN],
         clock: &dyn Clock,
         spec: &IssueSpec,
     ) -> Result<Invitation, IssueError> {
         check_limits(spec)?;
         let mut state = self.lock();
         state.live.clear();
-        issue_locked(&mut state, identity, clock, spec)
+        issue_locked(&mut state, identity, host_static_key, clock, spec)
+    }
+
+    /// Check an invitation without consuming it: the ID must be live,
+    /// unredeemed and unexpired on the injected clock. The host peeks before
+    /// the handshake and consumes only after local approval, so a refused
+    /// claimant leaves the invitation usable until expiry.
+    pub fn peek(&self, id: &InvitationId, clock: &dyn Clock) -> Result<Invitation, RedeemError> {
+        let state = self.lock();
+        let entry = state.live.get(id).ok_or(RedeemError::Cancelled)?;
+        entry_error(entry, clock)?;
+        Ok(entry.invitation.clone())
     }
 
     /// Redeem an invitation atomically. Exactly one of two simultaneous
@@ -114,16 +132,7 @@ impl InvitationBook {
     pub fn consume(&self, id: &InvitationId, clock: &dyn Clock) -> Result<Invitation, RedeemError> {
         let mut state = self.lock();
         let entry = state.live.get_mut(id).ok_or(RedeemError::Cancelled)?;
-        if entry.redeemed {
-            return Err(RedeemError::AlreadyRedeemed);
-        }
-        let elapsed_secs = clock.now_secs().wrapping_sub(entry.issued_at_secs);
-        if elapsed_secs > u64::from(entry.invitation.expires_in_secs()) {
-            return Err(RedeemError::Expired {
-                elapsed_secs,
-                expires_in_secs: entry.invitation.expires_in_secs(),
-            });
-        }
+        entry_error(entry, clock)?;
         entry.redeemed = true;
         Ok(entry.invitation.clone())
     }
@@ -131,6 +140,23 @@ impl InvitationBook {
     fn lock(&self) -> std::sync::MutexGuard<'_, BookState> {
         self.state.lock().expect("invitation book lock poisoned")
     }
+}
+
+/// The shared liveness check behind [`InvitationBook::peek`] and
+/// [`InvitationBook::consume`]: unknown, redeemed and expired each map to
+/// one error.
+fn entry_error(entry: &LiveEntry, clock: &dyn Clock) -> Result<(), RedeemError> {
+    if entry.redeemed {
+        return Err(RedeemError::AlreadyRedeemed);
+    }
+    let elapsed_secs = clock.now_secs().wrapping_sub(entry.issued_at_secs);
+    if elapsed_secs > u64::from(entry.invitation.expires_in_secs()) {
+        return Err(RedeemError::Expired {
+            elapsed_secs,
+            expires_in_secs: entry.invitation.expires_in_secs(),
+        });
+    }
+    Ok(())
 }
 
 impl Default for InvitationBook {
@@ -156,6 +182,7 @@ fn check_limits(spec: &IssueSpec) -> Result<(), IssueError> {
 fn issue_locked(
     state: &mut BookState,
     identity: &Identity,
+    host_static_key: &[u8; STATIC_KEY_LEN],
     clock: &dyn Clock,
     spec: &IssueSpec,
 ) -> Result<Invitation, IssueError> {
@@ -170,6 +197,7 @@ fn issue_locked(
         InvitationId::from_bytes(id_bytes),
         secret,
         identity.public_key(),
+        *host_static_key,
     );
     state.live.insert(
         *invitation.id(),
@@ -191,7 +219,9 @@ mod tests {
 
     use super::*;
     use crate::clock::FakeClock;
-    use crate::invitation::{EndpointHint, Mode, Permissions};
+    use crate::invitation::{EndpointHint, Mode, Permissions, STATIC_KEY_LEN};
+
+    const HOST_STATIC_KEY: [u8; STATIC_KEY_LEN] = [7u8; STATIC_KEY_LEN];
 
     fn spec() -> IssueSpec {
         IssueSpec {
@@ -208,7 +238,9 @@ mod tests {
         let book = InvitationBook::new();
         let identity = Identity::generate();
         let clock = FakeClock::new(1000);
-        let issued = book.issue(&identity, &clock, &spec()).unwrap();
+        let issued = book
+            .issue(&identity, &HOST_STATIC_KEY, &clock, &spec())
+            .unwrap();
         let redeemed = book.consume(issued.id(), &clock).unwrap();
         assert_eq!(redeemed, issued);
         assert_eq!(redeemed.issue_counter(), 1);
@@ -221,8 +253,12 @@ mod tests {
         let book2 = InvitationBook::new();
         let identity = Identity::generate();
         let clock = FakeClock::new(0);
-        let issued = book.issue(&identity, &clock, &spec()).unwrap();
-        let issued2 = book2.issue(&identity, &clock, &spec()).unwrap();
+        let issued = book
+            .issue(&identity, &HOST_STATIC_KEY, &clock, &spec())
+            .unwrap();
+        let issued2 = book2
+            .issue(&identity, &HOST_STATIC_KEY, &clock, &spec())
+            .unwrap();
         // Exactly 300 s after issue is still valid.
         clock.set(300);
         assert!(book.consume(issued.id(), &clock).is_ok());
@@ -245,7 +281,7 @@ mod tests {
         let mut too_late = spec();
         too_late.expires_in_secs = 301;
         assert_eq!(
-            book.issue(&identity, &clock, &too_late),
+            book.issue(&identity, &HOST_STATIC_KEY, &clock, &too_late),
             Err(IssueError::ExpiryTooLong(301))
         );
     }
@@ -258,7 +294,7 @@ mod tests {
         let mut too_long = spec();
         too_long.display_name = "n".repeat(65);
         assert_eq!(
-            book.issue(&identity, &clock, &too_long),
+            book.issue(&identity, &HOST_STATIC_KEY, &clock, &too_long),
             Err(IssueError::NameTooLong(65))
         );
     }
@@ -273,7 +309,7 @@ mod tests {
             .map(|i| EndpointHint::new(IpAddr::from([10, 0, 0, u8::try_from(i).unwrap()]), 21000))
             .collect();
         assert_eq!(
-            book.issue(&identity, &clock, &crowded),
+            book.issue(&identity, &HOST_STATIC_KEY, &clock, &crowded),
             Err(IssueError::TooManyHints(9))
         );
     }
@@ -283,7 +319,9 @@ mod tests {
         let book = InvitationBook::new();
         let identity = Identity::generate();
         let clock = FakeClock::new(0);
-        let issued = book.issue(&identity, &clock, &spec()).unwrap();
+        let issued = book
+            .issue(&identity, &HOST_STATIC_KEY, &clock, &spec())
+            .unwrap();
         assert!(book.consume(issued.id(), &clock).is_ok());
         assert_eq!(
             book.consume(issued.id(), &clock),
@@ -304,9 +342,15 @@ mod tests {
         let book = InvitationBook::new();
         let identity = Identity::generate();
         let clock = FakeClock::new(0);
-        let first = book.issue(&identity, &clock, &spec()).unwrap();
-        let second = book.issue(&identity, &clock, &spec()).unwrap();
-        let fresh = book.regenerate(&identity, &clock, &spec()).unwrap();
+        let first = book
+            .issue(&identity, &HOST_STATIC_KEY, &clock, &spec())
+            .unwrap();
+        let second = book
+            .issue(&identity, &HOST_STATIC_KEY, &clock, &spec())
+            .unwrap();
+        let fresh = book
+            .regenerate(&identity, &HOST_STATIC_KEY, &clock, &spec())
+            .unwrap();
         assert_eq!(
             book.consume(first.id(), &clock),
             Err(RedeemError::Cancelled)
@@ -324,7 +368,9 @@ mod tests {
         let identity = Identity::generate();
         let clock = FakeClock::new(500);
         let before = InvitationBook::new();
-        let issued = before.issue(&identity, &clock, &spec()).unwrap();
+        let issued = before
+            .issue(&identity, &HOST_STATIC_KEY, &clock, &spec())
+            .unwrap();
         // A restart: a fresh book and a fresh clock epoch.
         let after = InvitationBook::new();
         assert_eq!(
@@ -340,7 +386,9 @@ mod tests {
         let book = Arc::new(InvitationBook::new());
         let identity = Identity::generate();
         let clock = Arc::new(FakeClock::new(0));
-        let issued = book.issue(&identity, &*clock, &spec()).unwrap();
+        let issued = book
+            .issue(&identity, &HOST_STATIC_KEY, &*clock, &spec())
+            .unwrap();
         let id = *issued.id();
         let mut handles = Vec::new();
         for _ in 0..2 {
@@ -362,9 +410,82 @@ mod tests {
         let book = InvitationBook::new();
         let identity = Identity::generate();
         let clock = FakeClock::new(0);
-        let first = book.issue(&identity, &clock, &spec()).unwrap();
-        let second = book.issue(&identity, &clock, &spec()).unwrap();
+        let first = book
+            .issue(&identity, &HOST_STATIC_KEY, &clock, &spec())
+            .unwrap();
+        let second = book
+            .issue(&identity, &HOST_STATIC_KEY, &clock, &spec())
+            .unwrap();
         assert_ne!(first.id(), second.id());
         assert_ne!(first.pairing_secret(), second.pairing_secret());
+    }
+
+    #[test]
+    fn peek_reports_the_invitation_without_consuming_it() {
+        let book = InvitationBook::new();
+        let identity = Identity::generate();
+        let clock = FakeClock::new(0);
+        let issued = book
+            .issue(&identity, &HOST_STATIC_KEY, &clock, &spec())
+            .unwrap();
+        // A peek returns the invitation and leaves it redeemable.
+        let peeked = book.peek(issued.id(), &clock).unwrap();
+        assert_eq!(peeked, issued);
+        assert_eq!(peeked.host_static_key(), &HOST_STATIC_KEY);
+        assert!(book.consume(issued.id(), &clock).is_ok());
+        // A peek after redemption reports it as already redeemed.
+        assert_eq!(
+            book.peek(issued.id(), &clock),
+            Err(RedeemError::AlreadyRedeemed)
+        );
+    }
+
+    #[test]
+    fn peek_of_an_unknown_id_is_cancelled_and_an_expired_one_fails() {
+        let book = InvitationBook::new();
+        let identity = Identity::generate();
+        let clock = FakeClock::new(0);
+        let issued = book
+            .issue(&identity, &HOST_STATIC_KEY, &clock, &spec())
+            .unwrap();
+        let stranger = InvitationId::from_bytes([9; ID_LEN]);
+        assert_eq!(book.peek(&stranger, &clock), Err(RedeemError::Cancelled));
+        clock.set(301);
+        assert_eq!(
+            book.peek(issued.id(), &clock),
+            Err(RedeemError::Expired {
+                elapsed_secs: 301,
+                expires_in_secs: 300,
+            })
+        );
+    }
+
+    #[test]
+    fn two_claimants_that_peek_then_consume_yield_exactly_one_success() {
+        // The host peeks before the handshake and consumes only after
+        // approval: both claimants may peek, but exactly one consume wins.
+        let book = Arc::new(InvitationBook::new());
+        let identity = Identity::generate();
+        let clock = Arc::new(FakeClock::new(0));
+        let issued = book
+            .issue(&identity, &HOST_STATIC_KEY, &*clock, &spec())
+            .unwrap();
+        let id = *issued.id();
+        let mut handles = Vec::new();
+        for _ in 0..2 {
+            let book = Arc::clone(&book);
+            let clock = Arc::clone(&clock);
+            handles.push(std::thread::spawn(move || {
+                if book.peek(&id, &*clock).is_err() {
+                    return false;
+                }
+                book.consume(&id, &*clock).is_ok()
+            }));
+        }
+        let results: Vec<bool> = handles
+            .into_iter()
+            .map(|handle| handle.join().unwrap())
+            .collect();
+        assert_eq!(results.iter().filter(|&&ok| ok).count(), 1);
     }
 }

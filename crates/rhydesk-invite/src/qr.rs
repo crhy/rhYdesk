@@ -1,9 +1,7 @@
 use base64ct::{Base64UrlUnpadded, Encoding};
-use rhydesk_identity::{Identity, Signature};
+use rhydesk_identity::Identity;
 
-use crate::invitation::{
-    parse_canonical, signed_bytes, DecodeError, Invitation, MAX_INPUT_BYTES, SIGNATURE_LEN,
-};
+use crate::invitation::{parse_signed, signed_bytes, DecodeError, Invitation, MAX_INPUT_BYTES};
 
 /// The prefix every invitation QR text carries. Anything else is rejected;
 /// scanned content is never interpreted as a URL or a command.
@@ -19,9 +17,9 @@ pub fn encode_qr(invitation: &Invitation, identity: &Identity) -> String {
 /// Decode untrusted QR text strictly.
 ///
 /// Order of checks: the 1 KiB size limit first (before any decoding), then
-/// the prefix, base64, payload length, canonical structure with every limit
-/// re-checked, and finally the host signature. Content is never interpreted
-/// as a URL or a command.
+/// the prefix, base64, and [`parse_signed`] for the payload length, canonical
+/// structure with every limit re-checked, and finally the host signature.
+/// Content is never interpreted as a URL or a command.
 pub fn decode_qr(text: &str) -> Result<Invitation, DecodeError> {
     if text.len() > MAX_INPUT_BYTES {
         return Err(DecodeError::InputTooLong(text.len()));
@@ -30,19 +28,7 @@ pub fn decode_qr(text: &str) -> Result<Invitation, DecodeError> {
         .strip_prefix(QR_PREFIX)
         .ok_or(DecodeError::UnknownPrefix)?;
     let payload = Base64UrlUnpadded::decode_vec(body).map_err(|_| DecodeError::InvalidBase64)?;
-    if payload.len() < SIGNATURE_LEN {
-        return Err(DecodeError::PayloadTooShort(payload.len()));
-    }
-    if payload.len() > MAX_INPUT_BYTES {
-        return Err(DecodeError::PayloadTooLong(payload.len()));
-    }
-    let (canonical, signature) = payload.split_at(payload.len() - SIGNATURE_LEN);
-    let signature = Signature::from_bytes(signature.try_into().expect("length checked above"));
-    let invitation = parse_canonical(canonical)?;
-    if !Identity::verify(invitation.host_public_key(), canonical, &signature) {
-        return Err(DecodeError::BadSignature);
-    }
-    Ok(invitation)
+    parse_signed(&payload)
 }
 
 #[cfg(test)]
@@ -55,8 +41,11 @@ mod tests {
     use crate::book::InvitationBook;
     use crate::clock::FakeClock;
     use crate::invitation::{
-        canonical_bytes, EndpointHint, IssueSpec, Mode, Permissions, ID_LEN, PUBLIC_KEY_LEN,
+        canonical_bytes, EndpointHint, IssueSpec, Mode, Permissions, ID_LEN, INVITE_VERSION,
+        PUBLIC_KEY_LEN, SIGNATURE_LEN, STATIC_KEY_LEN,
     };
+
+    const HOST_STATIC_KEY: [u8; STATIC_KEY_LEN] = [0x5a; STATIC_KEY_LEN];
 
     fn identity() -> Identity {
         Identity::generate()
@@ -76,7 +65,7 @@ mod tests {
         let id = identity();
         let book = InvitationBook::new();
         let clock = FakeClock::new(0);
-        let invitation = book.issue(&id, &clock, &spec()).unwrap();
+        let invitation = book.issue(&id, &HOST_STATIC_KEY, &clock, &spec()).unwrap();
         (id, invitation)
     }
 
@@ -91,10 +80,11 @@ mod tests {
         assert!(text.starts_with(QR_PREFIX));
         let decoded = decode_qr(&text).unwrap();
         assert_eq!(decoded, invitation);
-        assert_eq!(decoded.version(), 1);
+        assert_eq!(decoded.version(), INVITE_VERSION);
         assert_eq!(decoded.mode(), Mode::Quick);
         assert_eq!(decoded.id(), invitation.id());
         assert_eq!(decoded.host_public_key(), &id.public_key());
+        assert_eq!(decoded.host_static_key(), &HOST_STATIC_KEY);
         assert_eq!(decoded.display_name(), "Studio PC");
         assert_eq!(decoded.hints(), invitation.hints());
         assert_eq!(decoded.expires_in_secs(), 300);
@@ -133,10 +123,18 @@ mod tests {
     fn altered_endpoint_fails_signature() {
         let (id, invitation) = issued();
         let signed = signed_bytes(&invitation, &id);
-        // Offset of the first IPv4 hint's port: fixed fields, name, hint
-        // header, family byte and 4 address bytes.
-        let port_offset =
-            1 + 1 + ID_LEN + PUBLIC_KEY_LEN + 2 + invitation.display_name().len() + 1 + 1 + 4;
+        // Offset of the first IPv4 hint's port: fixed fields (including the
+        // static key), name, hint header, family byte and 4 address bytes.
+        let port_offset = 1
+            + 1
+            + ID_LEN
+            + PUBLIC_KEY_LEN
+            + STATIC_KEY_LEN
+            + 2
+            + invitation.display_name().len()
+            + 1
+            + 1
+            + 4;
         let mut tampered = signed.clone();
         tampered[port_offset] ^= 0x01;
         assert_eq!(
@@ -149,10 +147,13 @@ mod tests {
     fn wrong_version_is_rejected() {
         let (id, invitation) = issued();
         let mut tampered = signed_bytes(&invitation, &id);
-        tampered[0] = 2;
+        // One past the version this crate accepts.
+        tampered[0] = INVITE_VERSION.wrapping_add(1);
         assert_eq!(
             decode_qr(&qr_text(&tampered)),
-            Err(DecodeError::UnsupportedVersion(2))
+            Err(DecodeError::UnsupportedVersion(
+                INVITE_VERSION.wrapping_add(1)
+            ))
         );
     }
 
@@ -246,7 +247,7 @@ mod tests {
                 )
             })
             .collect();
-        let invitation = book.issue(&id, &clock, &worst).unwrap();
+        let invitation = book.issue(&id, &HOST_STATIC_KEY, &clock, &worst).unwrap();
         let text = encode_qr(&invitation, &id);
         assert!(text.len() <= MAX_INPUT_BYTES);
         let body = &text[QR_PREFIX.len()..];

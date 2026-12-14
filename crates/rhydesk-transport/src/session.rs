@@ -6,7 +6,7 @@ use rhydesk_invite::{InvitationId, ID_LEN};
 use snow::{params::NoiseParams, Builder, TransportState};
 
 use crate::error::TransportError;
-use crate::keys::StaticKeys;
+use crate::keys::{StaticKeys, STATIC_KEY_LEN};
 use crate::phrase::verification_phrase;
 
 /// Domain separator mixed into every handshake prologue.
@@ -16,10 +16,11 @@ const PROLOGUE: &[u8] = b"rhYdesk transport v1";
 /// prologue and the phrase domain.
 const ATTEST_DOMAIN: &[u8] = b"rhYdesk transport attestation v1";
 
-/// Noise handshake pattern. XX gives mutual authentication of both static
-/// keys; the reviewed `snow` implementation performs the handshake, never a
-/// hand-rolled one.
-const PATTERN: &str = "Noise_XX_25519_ChaChaPoly_SHA256";
+/// Noise handshake pattern. XK lets the initiator pin the responder's static
+/// key before connecting, so the handshake authenticates that exact host and a
+/// different host fails; the reviewed `snow` implementation performs the
+/// handshake, never a hand-rolled one.
+const PATTERN: &str = "Noise_XK_25519_ChaChaPoly_SHA256";
 
 /// Maximum size of a single framed message, in bytes.
 pub const MAX_FRAME_BYTES: usize = 65535;
@@ -61,6 +62,10 @@ pub struct SessionConfig {
     /// The Ed25519 verification key the peer must present. A mismatch closes
     /// the session with [`TransportError::IdentityMismatch`] before any data.
     pub pinned_peer_key: VerifyingKey,
+    /// The responder's static X25519 key the initiator pins before connecting.
+    /// Required for the initiator (the XK pattern authenticates the host by
+    /// this known key, so a different host fails); the responder ignores it.
+    pub remote_static_key: Option<[u8; STATIC_KEY_LEN]>,
     /// The invitation this session is bound to. `None` means already paired,
     /// which mixes sixteen zero bytes into the prologue instead.
     pub invitation_id: Option<InvitationId>,
@@ -70,26 +75,40 @@ pub struct SessionConfig {
 
 impl SessionConfig {
     /// A configuration that pins one peer key, with no invitation binding and
-    /// the default rekey threshold.
+    /// the default rekey threshold. The initiator must also set
+    /// [`SessionConfig::remote_static_key`].
     pub fn new(pinned_peer_key: VerifyingKey) -> Self {
         Self {
             pinned_peer_key,
+            remote_static_key: None,
             invitation_id: None,
             rekey_after: REKEY_AFTER,
         }
+    }
+
+    /// Pin the responder's static X25519 key (XK requires this on the
+    /// initiator). Returns the config so call sites stay readable.
+    pub fn with_remote_static_key(mut self, remote_static_key: &[u8; STATIC_KEY_LEN]) -> Self {
+        self.remote_static_key = Some(*remote_static_key);
+        self
     }
 }
 
 /// An established, mutually authenticated, encrypted session over a stream.
 ///
-/// The handshake ran Noise XX with the install's static X25519 key signed by
-/// its Ed25519 identity; the peer's identity was checked against the pinned
-/// key before any application data. [`Session::phrase`] returns the five-word
-/// verification phrase both ends derive from the handshake transcript.
+/// The handshake ran Noise XK with the install's static X25519 key signed by
+/// its Ed25519 identity; the initiator pinned the responder's static key from
+/// the invitation, so the handshake authenticates that exact host. The peer's
+/// identity was checked against the pinned key before any application data.
+/// [`Session::phrase`] returns the five-word verification phrase both ends
+/// derive from the handshake transcript; [`Session::handshake_hash`] exposes
+/// the transcript hash that the in-session invitation proof is bound to.
 pub struct Session<R: Read + Write> {
     stream: R,
     transport: TransportState,
     peer_device_id: DeviceId,
+    peer_static_key: [u8; STATIC_KEY_LEN],
+    handshake_hash: [u8; 32],
     phrase: String,
     sent_messages: u64,
     rekey_after: u64,
@@ -109,6 +128,19 @@ impl<R: Read + Write> Session<R> {
     /// The pinned device ID of the peer, from its identity-signed proof.
     pub fn peer_device_id(&self) -> &DeviceId {
         &self.peer_device_id
+    }
+
+    /// The peer's static X25519 key, as bound into the handshake. For the
+    /// initiator this is the responder key it pinned; for the responder it is
+    /// the initiator key received in the handshake.
+    pub fn peer_static_key(&self) -> &[u8; STATIC_KEY_LEN] {
+        &self.peer_static_key
+    }
+
+    /// The handshake transcript hash. Both ends derive the same value; the
+    /// in-session invitation possession proof is a MAC over it.
+    pub fn handshake_hash(&self) -> &[u8; 32] {
+        &self.handshake_hash
     }
 
     /// Send application data, chunking into frames no larger than
@@ -238,13 +270,23 @@ fn handshake<R: Read + Write>(
 ) -> Result<Session<R>, TransportError> {
     let params: NoiseParams = PATTERN.parse()?;
     let prologue = build_prologue(config.invitation_id);
-    let builder = Builder::new(params)
-        .local_private_key(keys.secret())?
-        .prologue(&prologue)?;
+    // XK: the initiator must pin the responder's static key before the first
+    // flight, so the handshake authenticates that exact host. The responder has
+    // nothing to pin and learns the initiator's key from the handshake.
     let mut handshake_state = if initiator {
-        builder.build_initiator()?
+        let remote_static_key = config
+            .remote_static_key
+            .ok_or(TransportError::MissingRemoteStaticKey)?;
+        Builder::new(params)
+            .local_private_key(keys.secret())?
+            .remote_public_key(&remote_static_key)?
+            .prologue(&prologue)?
+            .build_initiator()?
     } else {
-        builder.build_responder()?
+        Builder::new(params)
+            .local_private_key(keys.secret())?
+            .prologue(&prologue)?
+            .build_responder()?
     };
 
     let mut read_buf = vec![0u8; MAX_FRAME_BYTES];
@@ -264,10 +306,10 @@ fn handshake<R: Read + Write>(
         .get_handshake_hash()
         .try_into()
         .map_err(|_| TransportError::Protocol("unexpected handshake hash length"))?;
-    let remote_static = handshake_state
+    let remote_static_bytes: [u8; STATIC_KEY_LEN] = handshake_state
         .get_remote_static()
-        .ok_or(TransportError::Protocol("missing remote static key"))?
-        .to_vec();
+        .and_then(|key| key.try_into().ok())
+        .ok_or(TransportError::Protocol("missing remote static key"))?;
     let mut transport = handshake_state.into_transport_mode()?;
 
     let phrase = verification_phrase(&handshake_hash);
@@ -276,7 +318,7 @@ fn handshake<R: Read + Write>(
         keys,
         config,
         &handshake_hash,
-        &remote_static,
+        &remote_static_bytes,
         &mut stream,
         &mut transport,
         &mut read_buf,
@@ -287,6 +329,8 @@ fn handshake<R: Read + Write>(
         stream,
         transport,
         peer_device_id,
+        peer_static_key: remote_static_bytes,
+        handshake_hash,
         phrase,
         sent_messages: 0,
         rekey_after: config.rekey_after,
@@ -445,6 +489,7 @@ mod tests {
     fn config(pinned: VerifyingKey, invitation: Option<InvitationId>, rekey: u64) -> SessionConfig {
         SessionConfig {
             pinned_peer_key: pinned,
+            remote_static_key: None,
             invitation_id: invitation,
             rekey_after: rekey,
         }
@@ -477,12 +522,14 @@ mod tests {
         let a_device = *a_id.device_id();
         let b_device = *b_id.device_id();
         let id = invitation_id(0xAA);
+        let a_keys = StaticKeys::generate();
+        let b_keys = StaticKeys::generate();
         let (a_res, b_res) = run_pair(
             a_id,
-            StaticKeys::generate(),
-            config(b_public, Some(id), REKEY_AFTER),
+            a_keys,
+            config(b_public, Some(id), REKEY_AFTER).with_remote_static_key(b_keys.public()),
             b_id,
-            StaticKeys::generate(),
+            b_keys,
             config(a_public, Some(id), REKEY_AFTER),
         );
         let a = a_res.unwrap();
@@ -500,16 +547,48 @@ mod tests {
         let impostor = Identity::generate();
         let a_public = a_id.public_key();
         let impostor_public = impostor.public_key();
+        let a_keys = StaticKeys::generate();
+        let b_keys = StaticKeys::generate();
         let (a_res, b_res) = run_pair(
             a_id,
-            StaticKeys::generate(),
-            config(impostor_public, None, REKEY_AFTER),
+            a_keys,
+            config(impostor_public, None, REKEY_AFTER).with_remote_static_key(b_keys.public()),
             b_id,
-            StaticKeys::generate(),
+            b_keys,
             config(a_public, None, REKEY_AFTER),
         );
         assert!(matches!(a_res, Err(TransportError::IdentityMismatch)));
         assert!(b_res.is_ok());
+    }
+
+    #[test]
+    fn initiator_pinning_the_wrong_static_key_fails_the_handshake() {
+        let a_id = Identity::generate();
+        let b_id = Identity::generate();
+        let a_public = a_id.public_key();
+        let b_public = b_id.public_key();
+        // A static key the host does not hold; pinning it must fail the handshake.
+        let impostor_static = StaticKeys::generate();
+        let a_keys = StaticKeys::generate();
+        let b_keys = StaticKeys::generate();
+        let (client, server) = tcp_pair();
+        let handle = thread::spawn(move || {
+            accept(&b_id, &b_keys, &config(b_public, None, REKEY_AFTER), server)
+        });
+        let a_res = connect(
+            &a_id,
+            &a_keys,
+            &config(a_public, None, REKEY_AFTER).with_remote_static_key(impostor_static.public()),
+            client,
+        );
+        assert!(
+            a_res.is_err(),
+            "an initiator that pins a static key the host does not hold must fail"
+        );
+        assert!(
+            handle.join().unwrap().is_err(),
+            "the host must fail too: the handshake never completes"
+        );
     }
 
     #[test]
@@ -518,6 +597,7 @@ mod tests {
         let s_id = Identity::generate();
         let m_id = Identity::generate();
         let m_keys = StaticKeys::generate();
+        let m_static = *m_keys.public();
         let c_public = c_id.public_key();
         let s_public = s_id.public_key();
         let m_public = m_id.public_key();
@@ -547,13 +627,13 @@ mod tests {
         let c_res = connect(
             &c_id,
             &StaticKeys::generate(),
-            &config(m_public, None, REKEY_AFTER),
+            &config(m_public, None, REKEY_AFTER).with_remote_static_key(&m_static),
             c_stream,
         );
         let s_res = connect(
             &s_id,
             &StaticKeys::generate(),
-            &config(m_public, None, REKEY_AFTER),
+            &config(m_public, None, REKEY_AFTER).with_remote_static_key(&m_static),
             s_stream,
         );
 
@@ -576,12 +656,15 @@ mod tests {
         let b_id = Identity::generate();
         let a_public = a_id.public_key();
         let b_public = b_id.public_key();
+        let a_keys = StaticKeys::generate();
+        let b_keys = StaticKeys::generate();
         let (a_res, b_res) = run_pair(
             a_id,
-            StaticKeys::generate(),
-            config(b_public, Some(invitation_id(0x01)), REKEY_AFTER),
+            a_keys,
+            config(b_public, Some(invitation_id(0x01)), REKEY_AFTER)
+                .with_remote_static_key(b_keys.public()),
             b_id,
-            StaticKeys::generate(),
+            b_keys,
             config(a_public, Some(invitation_id(0x02)), REKEY_AFTER),
         );
         assert!(
@@ -625,12 +708,14 @@ mod tests {
         let b_id = Identity::generate();
         let a_public = a_id.public_key();
         let b_public = b_id.public_key();
+        let a_keys = StaticKeys::generate();
+        let b_keys = StaticKeys::generate();
         let (a_res, b_res) = run_pair(
             a_id,
-            StaticKeys::generate(),
-            config(b_public, None, REKEY_AFTER),
+            a_keys,
+            config(b_public, None, REKEY_AFTER).with_remote_static_key(b_keys.public()),
             b_id,
-            StaticKeys::generate(),
+            b_keys,
             config(a_public, None, REKEY_AFTER),
         );
         let mut a = a_res.unwrap();
@@ -663,12 +748,14 @@ mod tests {
         let b_id = Identity::generate();
         let a_public = a_id.public_key();
         let b_public = b_id.public_key();
+        let a_keys = StaticKeys::generate();
+        let b_keys = StaticKeys::generate();
         let (a_res, b_res) = run_pair(
             a_id,
-            StaticKeys::generate(),
-            config(b_public, None, 3),
+            a_keys,
+            config(b_public, None, 3).with_remote_static_key(b_keys.public()),
             b_id,
-            StaticKeys::generate(),
+            b_keys,
             config(a_public, None, 3),
         );
         let mut a = a_res.unwrap();
@@ -701,12 +788,14 @@ mod tests {
         let b_id = Identity::generate();
         let a_public = a_id.public_key();
         let b_public = b_id.public_key();
+        let a_keys = StaticKeys::generate();
+        let b_keys = StaticKeys::generate();
         let (a_res, b_res) = run_pair(
             a_id,
-            StaticKeys::generate(),
-            config(b_public, None, REKEY_AFTER),
+            a_keys,
+            config(b_public, None, REKEY_AFTER).with_remote_static_key(b_keys.public()),
             b_id,
-            StaticKeys::generate(),
+            b_keys,
             config(a_public, None, REKEY_AFTER),
         );
         let mut a = a_res.unwrap();
@@ -725,12 +814,14 @@ mod tests {
         let b_id = Identity::generate();
         let a_public = a_id.public_key();
         let b_public = b_id.public_key();
+        let a_keys = StaticKeys::generate();
+        let b_keys = StaticKeys::generate();
         let (a_res, _b_res) = run_pair(
             a_id,
-            StaticKeys::generate(),
-            config(b_public, None, REKEY_AFTER),
+            a_keys,
+            config(b_public, None, REKEY_AFTER).with_remote_static_key(b_keys.public()),
             b_id,
-            StaticKeys::generate(),
+            b_keys,
             config(a_public, None, REKEY_AFTER),
         );
         let a = a_res.unwrap();

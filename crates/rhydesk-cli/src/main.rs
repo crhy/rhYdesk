@@ -5,8 +5,9 @@ use std::io;
 use std::process::ExitCode;
 
 use rhydesk_cli::{
-    data_dir, local_hostname, run_access, run_add, run_init, run_list, run_revoke, run_share,
-    AddOptions, CliError, ShareOptions, DEFAULT_PORT, DEFAULT_TIMEOUT_SECS,
+    data_dir, local_hostname, run_access, run_add, run_init, run_list, run_receipt, run_revoke,
+    run_share, AddOptions, CliError, ReceiptOptions, ShareOptions, DEFAULT_PORT,
+    DEFAULT_TIMEOUT_SECS,
 };
 
 fn main() -> ExitCode {
@@ -44,6 +45,10 @@ fn run(args: &[String]) -> Result<(), CliError> {
         "add" => {
             let options = parse_add_args(&args[1..])?;
             run_add(&data_dir, &options, &mut stdout)
+        }
+        "receipt" => {
+            let options = parse_receipt_args(&args[1..])?;
+            run_receipt(&data_dir, &options, &mut stdout)
         }
         "" | "help" | "-h" | "--help" => {
             print_usage();
@@ -128,6 +133,40 @@ fn parse_add_args(args: &[String]) -> Result<AddOptions, CliError> {
     })
 }
 
+/// Parse `receipt` flags and the positional host device ID.
+fn parse_receipt_args(args: &[String]) -> Result<ReceiptOptions, CliError> {
+    let mut host_device_id = None;
+    let mut host = None;
+    let mut index = 0;
+    while index < args.len() {
+        let arg = args[index].as_str();
+        if arg == "--host" {
+            let value = flag_value(args, &mut index, "--host")?;
+            host = Some(
+                value
+                    .parse()
+                    .map_err(|_| CliError::Argument(format!("invalid host address: {value}")))?,
+            );
+        } else if arg.starts_with('-') {
+            return Err(CliError::Argument(format!("unknown receipt option: {arg}")));
+        } else if host_device_id.is_none() {
+            host_device_id = Some(
+                arg.parse()
+                    .map_err(|_| CliError::Argument(format!("invalid device id: {arg}")))?,
+            );
+        } else {
+            return Err(CliError::Argument(format!("unexpected argument: {arg}")));
+        }
+        index += 1;
+    }
+    let host_device_id = host_device_id
+        .ok_or_else(|| CliError::Argument("usage: rhydesk receipt <host-device-id>".into()))?;
+    Ok(ReceiptOptions {
+        host_device_id,
+        host,
+    })
+}
+
 /// Read the value that follows a flag, advancing the index past it.
 fn flag_value(args: &[String], index: &mut usize, flag: &str) -> Result<String, CliError> {
     let value = args
@@ -147,7 +186,9 @@ usage:
   rhydesk share [--words] [--advertise] [--port N] [--name NAME] [--timeout SECS]
   rhydesk new-qr                                 a fresh invitation, like share
   rhydesk add <qr-text> [--discover] [--host ip:port] [--name NAME]
-  rhydesk add --words "..." [--discover] [--host ip:port] [--name NAME]
+  rhydesk add <protected-qr> --words "..." [--discover] [--host ip:port] [--name NAME]
+  rhydesk receipt <host-device-id> [--host ip:port]
+                                                re-fetch a lost grant receipt
   rhydesk list                                   show paired computers
   rhydesk access                                 show inbound grants
   rhydesk revoke <device-id>                     revoke a device's access now"#

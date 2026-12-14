@@ -1,20 +1,22 @@
 //! The rhYdesk developer CLI (task rd08): pair two machines end to end.
 //!
 //! `rhydesk init` creates the install identity in `$XDG_DATA_HOME/rhydesk`;
-//! `rhydesk share` issues an invitation on the host, listens on a TCP port and
-//! prints the QR text (or the twelve words plus the public descriptor);
-//! `rhydesk add` redeems it on the client over the real [`rhydesk_transport`]
-//! session. Both ends print the same verification phrase; the host answers
+//! `rhydesk share` issues an invitation on the host (Quick QR, or a protected
+//! envelope with `--words`), listens on a TCP port and answers claims over the
+//! real [`rhydesk_transport`] session; `rhydesk add` redeems it on the client;
+//! `rhydesk receipt` re-fetches a lost grant receipt for an approved device.
+//! Both ends print the same verification phrase; the host answers
 //! `Allow <name> (phrase ...)? [y/N/view]` on stdin, issues the inbound grant
 //! through [`rhydesk_directory`], and both machines save each other.
 //!
-//! The pairing runs over the reviewed transport with one addition: the
-//! invitation carries only the host key, so the client introduces itself with
-//! a bounded plaintext preface (its identity public key plus the invitation ID
-//! or the words secret) before the Noise handshake. The host pins exactly the
-//! key the client claims, and the transport's identity attestation proves the
-//! client holds that key during the handshake, so a false claim fails
-//! cryptographically; the five-word phrase remains the human check.
+//! The pairing runs over the reviewed transport with one addition: the signed
+//! invitation carries the host's static X25519 key beside its Ed25519 key, so
+//! the client pins the host BEFORE connecting and the Noise XK handshake
+//! authenticates that exact host. The invitation secret never rides in the
+//! clear preface; inside the encrypted session the client proves possession of
+//! it with a MAC over the handshake hash, and the host consumes the
+//! invitation only after local approval — atomically, so a refused claimant
+//! leaves it usable.
 
 mod client;
 mod commands;
@@ -23,7 +25,7 @@ mod host;
 mod messages;
 mod preface;
 
-pub use client::{run_add, AddOptions};
+pub use client::{run_add, run_receipt, AddOptions, ReceiptOptions};
 pub use commands::{run_access, run_init, run_list, run_revoke};
 pub use discovery::{discovered_host, DISCOVER_TIMEOUT};
 pub use host::{run_share, ClaimOutcome, ShareOptions, DEFAULT_PORT, DEFAULT_TIMEOUT_SECS};
@@ -52,6 +54,8 @@ pub enum CliError {
     Invite(#[from] rhydesk_invite::DecodeError),
     #[error("words rejected: {0}")]
     Words(#[from] rhydesk_invite::WordsError),
+    #[error("envelope rejected: {0}")]
+    Envelope(#[from] rhydesk_invite::EnvelopeQrError),
     #[error("discovery failed: {0}")]
     Discovery(#[from] rhydesk_discovery::DiscoveryError),
     #[error(transparent)]

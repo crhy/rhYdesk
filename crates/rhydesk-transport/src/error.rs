@@ -19,6 +19,12 @@ pub enum TransportError {
     #[error("peer identity is not the pinned key")]
     IdentityMismatch,
 
+    /// The initiator tried to connect without pinning the responder's static
+    /// key. The XK pattern authenticates the host by that known key, so an
+    /// initiator that does not pin it cannot authenticate the host.
+    #[error("initiator must pin the responder's static key")]
+    MissingRemoteStaticKey,
+
     /// The peer's proof did not bind its static key to the handshake hash,
     /// or its signature did not verify.
     #[error("identity proof failed verification")]

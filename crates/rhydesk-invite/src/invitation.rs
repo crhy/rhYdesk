@@ -1,12 +1,15 @@
 use std::fmt;
 use std::net::IpAddr;
 
-use rhydesk_identity::{Identity, VerifyingKey};
+use rhydesk_identity::{Identity, Signature, VerifyingKey};
 use thiserror::Error;
 use zeroize::Zeroize;
 
-/// Invitation format version this crate writes and accepts.
-pub const INVITE_VERSION: u8 = 1;
+/// Invitation format version this crate writes and accepts. Version 2 adds
+/// the host's static X25519 key beside the Ed25519 public key, so the client
+/// can pin the host before connecting and the handshake authenticates that
+/// exact host.
+pub const INVITE_VERSION: u8 = 2;
 
 /// The invitation and its QR input are bounded to 1 KiB (design section 03).
 pub const MAX_INPUT_BYTES: usize = 1024;
@@ -28,6 +31,12 @@ pub const SECRET_LEN: usize = 16;
 
 /// Length of an Ed25519 public key.
 pub const PUBLIC_KEY_LEN: usize = 32;
+
+/// Length of the host's static Noise X25519 public key. The invitation
+/// carries it beside the Ed25519 key so the client pins the host before
+/// connecting: the XK handshake authenticates that exact static key, so a
+/// different host fails.
+pub const STATIC_KEY_LEN: usize = 32;
 
 /// Length of an Ed25519 signature appended after the canonical bytes.
 pub const SIGNATURE_LEN: usize = 64;
@@ -195,7 +204,7 @@ pub struct IssueSpec {
 /// One signed invitation (design section 03), bounded to 1 KiB.
 ///
 /// Invariants, enforced at construction and again by [`parse_canonical`]:
-/// version 1, a known mode, a display name of at most 64 characters, at most
+/// version 2, a known mode, a display name of at most 64 characters, at most
 /// 8 endpoint hints, an expiry of at most 300 seconds and known permission
 /// bits. The pairing secret comes from the OS random source, is zeroized on
 /// drop and is never printed by `Debug`.
@@ -205,6 +214,7 @@ pub struct Invitation {
     mode: Mode,
     id: InvitationId,
     host_public_key: VerifyingKey,
+    host_static_key: [u8; STATIC_KEY_LEN],
     display_name: String,
     hints: Vec<EndpointHint>,
     expires_in_secs: u16,
@@ -223,12 +233,14 @@ impl Invitation {
         id: InvitationId,
         pairing_secret: [u8; SECRET_LEN],
         host_public_key: VerifyingKey,
+        host_static_key: [u8; STATIC_KEY_LEN],
     ) -> Self {
         Self {
             version: INVITE_VERSION,
             mode: spec.mode,
             id,
             host_public_key,
+            host_static_key,
             display_name: spec.display_name.clone(),
             hints: spec.hints.clone(),
             expires_in_secs: spec.expires_in_secs,
@@ -238,7 +250,7 @@ impl Invitation {
         }
     }
 
-    /// The format version (always 1 here).
+    /// The format version (always 2 here).
     pub fn version(&self) -> u8 {
         self.version
     }
@@ -256,6 +268,13 @@ impl Invitation {
     /// The host's public verification key.
     pub fn host_public_key(&self) -> &VerifyingKey {
         &self.host_public_key
+    }
+
+    /// The host's static Noise X25519 public key. The client pins it before
+    /// connecting so the handshake authenticates that exact host. Public
+    /// value: safe to log and store.
+    pub fn host_static_key(&self) -> &[u8; STATIC_KEY_LEN] {
+        &self.host_static_key
     }
 
     /// The host display name the peer sees before approving.
@@ -302,6 +321,7 @@ impl fmt::Debug for Invitation {
             .field("mode", &self.mode)
             .field("id", &self.id)
             .field("host_key", &hex_encode(self.host_public_key.as_bytes()))
+            .field("host_static_key", &hex_encode(&self.host_static_key))
             .field("display_name", &self.display_name)
             .field("hints", &self.hints)
             .field("expires_in_secs", &self.expires_in_secs)
@@ -315,10 +335,11 @@ impl fmt::Debug for Invitation {
 /// The canonical byte encoding: big-endian, fixed field order.
 ///
 /// ```text
-/// u8        version (1)
+/// u8        version (2)
 /// u8        mode (1 Quick, 2 Protected)
 /// [u8; 16]  invitation ID
 /// [u8; 32]  host public key
+/// [u8; 32]  host static X25519 key
 /// u16       display name byte length + UTF-8 bytes (<= 64 chars)
 /// u8        hint count (<= 8)
 /// per hint: u8 family (4 or 6), address bytes (4 or 16), u16 port
@@ -331,11 +352,12 @@ impl fmt::Debug for Invitation {
 /// The host signs exactly these bytes.
 pub fn canonical_bytes(invitation: &Invitation) -> Vec<u8> {
     let name = invitation.display_name.as_bytes();
-    let mut out = Vec::with_capacity(64 + name.len() + invitation.hints.len() * 19);
+    let mut out = Vec::with_capacity(96 + name.len() + invitation.hints.len() * 19);
     out.push(invitation.version);
     out.push(invitation.mode.as_byte());
     out.extend_from_slice(invitation.id.as_bytes());
     out.extend_from_slice(invitation.host_public_key.as_bytes());
+    out.extend_from_slice(&invitation.host_static_key);
     out.extend_from_slice(&(name.len() as u16).to_be_bytes());
     out.extend_from_slice(name);
     out.push(invitation.hints.len() as u8);
@@ -370,6 +392,27 @@ pub fn signed_bytes(invitation: &Invitation, identity: &Identity) -> Vec<u8> {
     out
 }
 
+/// Parse signed invitation bytes: the canonical encoding plus the 64-byte
+/// Ed25519 signature over exactly those bytes. Size limits, structure and
+/// the host signature are all checked here, so every path that trusts a
+/// scanned QR or an envelope-decrypted payload funnels through this one
+/// function.
+pub fn parse_signed(bytes: &[u8]) -> Result<Invitation, DecodeError> {
+    if bytes.len() < SIGNATURE_LEN {
+        return Err(DecodeError::PayloadTooShort(bytes.len()));
+    }
+    if bytes.len() > MAX_INPUT_BYTES {
+        return Err(DecodeError::PayloadTooLong(bytes.len()));
+    }
+    let (canonical, signature) = bytes.split_at(bytes.len() - SIGNATURE_LEN);
+    let signature = Signature::from_bytes(signature.try_into().expect("length checked above"));
+    let invitation = parse_canonical(canonical)?;
+    if !Identity::verify(invitation.host_public_key(), canonical, &signature) {
+        return Err(DecodeError::BadSignature);
+    }
+    Ok(invitation)
+}
+
 /// Parse canonical bytes with every limit re-checked. Trailing bytes, unknown
 /// versions or modes, over-limit names, hints and expiries are errors.
 pub(crate) fn parse_canonical(bytes: &[u8]) -> Result<Invitation, DecodeError> {
@@ -383,6 +426,7 @@ pub(crate) fn parse_canonical(bytes: &[u8]) -> Result<Invitation, DecodeError> {
     let id = InvitationId::from_bytes(array_of(reader.take(ID_LEN)?));
     let host_public_key = VerifyingKey::from_bytes(&array_of(reader.take(PUBLIC_KEY_LEN)?))
         .map_err(|_| DecodeError::InvalidPublicKey)?;
+    let host_static_key = array_of(reader.take(STATIC_KEY_LEN)?);
     let name_len = usize::from(reader.u16()?);
     let display_name =
         String::from_utf8(reader.take(name_len)?.to_vec()).map_err(|_| DecodeError::InvalidName)?;
@@ -430,6 +474,7 @@ pub(crate) fn parse_canonical(bytes: &[u8]) -> Result<Invitation, DecodeError> {
         id,
         pairing_secret,
         host_public_key,
+        host_static_key,
     ))
 }
 
@@ -557,7 +602,14 @@ mod tests {
             expires_in_secs: 300,
             permissions: Permissions::VIEW | Permissions::CONTROL,
         };
-        Invitation::from_parts(&spec, 7, id, secret, Identity::generate().public_key())
+        Invitation::from_parts(
+            &spec,
+            7,
+            id,
+            secret,
+            Identity::generate().public_key(),
+            [0x22; STATIC_KEY_LEN],
+        )
     }
 
     #[test]
@@ -618,8 +670,54 @@ mod tests {
             InvitationId::from_bytes([2; ID_LEN]),
             [3; SECRET_LEN],
             Identity::generate().public_key(),
+            [4; STATIC_KEY_LEN],
         );
         assert!(canonical_bytes(&invitation).len() + SIGNATURE_LEN <= MAX_INPUT_BYTES);
+    }
+
+    #[test]
+    fn parse_signed_round_trips_and_rejects_forgery_and_truncation() {
+        let identity = Identity::generate();
+        let spec = IssueSpec {
+            mode: Mode::Quick,
+            display_name: "Studio".to_string(),
+            hints: Vec::new(),
+            expires_in_secs: 300,
+            permissions: Permissions::VIEW,
+        };
+        let invitation = Invitation::from_parts(
+            &spec,
+            1,
+            InvitationId::from_bytes([1; ID_LEN]),
+            [2; SECRET_LEN],
+            identity.public_key(),
+            [3; STATIC_KEY_LEN],
+        );
+        let signed = signed_bytes(&invitation, &identity);
+        let parsed = parse_signed(&signed).unwrap();
+        assert_eq!(parsed, invitation);
+        assert_eq!(parsed.host_static_key(), &[3; STATIC_KEY_LEN]);
+
+        // A forged signature fails.
+        let stranger = Identity::generate();
+        let forged = stranger.sign(&canonical_bytes(&invitation));
+        let mut payload = canonical_bytes(&invitation);
+        payload.extend_from_slice(&forged.to_bytes());
+        assert_eq!(parse_signed(&payload), Err(DecodeError::BadSignature));
+
+        // A truncated payload and an oversized one are rejected.
+        assert!(matches!(
+            parse_signed(&signed[..signed.len() - 1]),
+            Err(DecodeError::Truncated)
+        ));
+        assert!(matches!(
+            parse_signed(&[0u8; SIGNATURE_LEN - 1]),
+            Err(DecodeError::PayloadTooShort(_))
+        ));
+        assert!(matches!(
+            parse_signed(&vec![0u8; MAX_INPUT_BYTES + 1]),
+            Err(DecodeError::PayloadTooLong(_))
+        ));
     }
 
     #[test]

@@ -129,9 +129,14 @@ pub fn import(
         let existing = computers.get(entry.device_id()).cloned();
         match existing {
             None => {
+                // A wallet bundle carries the public card only (names and
+                // public fingerprints), so an imported desktop has no pinned
+                // static key yet: it must be paired by invitation before a
+                // session can pin its host.
                 computers.add(PeerRecord::new(
                     *entry.device_id(),
                     *entry.public_key(),
+                    [0u8; 32],
                     entry.display_name(),
                     entry.display_name(),
                     entry.platform(),
@@ -250,11 +255,14 @@ mod tests {
     use rhydesk_identity::Identity;
     use rhydesk_invite::{
         EndpointHint, FakeClock, Invitation, InvitationBook, IssueSpec, Mode, Permissions,
+        STATIC_KEY_LEN,
     };
 
     use super::*;
     use crate::bundle::{BundleError, Selection};
     use crate::wallet::Wallet;
+
+    const HOST_STATIC_KEY: [u8; STATIC_KEY_LEN] = [7u8; STATIC_KEY_LEN];
 
     fn temp_dir(name: &str) -> PathBuf {
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -287,7 +295,7 @@ mod tests {
             expires_in_secs: 300,
             permissions: Permissions::VIEW | Permissions::CONTROL,
         };
-        let invitation = book.issue(&host, &clock, &spec).unwrap();
+        let invitation = book.issue(&host, &HOST_STATIC_KEY, &clock, &spec).unwrap();
         (host, invitation)
     }
 
@@ -463,6 +471,7 @@ mod tests {
             .add(PeerRecord::new(
                 *host.device_id(),
                 *host.public_key().as_bytes(),
+                [9u8; 32],
                 "My Alias",
                 "old name",
                 Platform::Linux,
@@ -528,6 +537,7 @@ mod tests {
             .add(PeerRecord::new(
                 device_id,
                 *stored.public_key().as_bytes(),
+                [9u8; 32],
                 "Studio",
                 "Studio",
                 Platform::Linux,

@@ -1,8 +1,9 @@
 //! The plaintext preface exchanged before the Noise handshake, plus the
 //! bounded framing around it. Untrusted input is bounded before parsing
 //! (AGENTS.md); the preface carries only public values: the client's identity
-//! public key and the invitation ID (QR flow) or the words secret (words
-//! flow). Secrets inside the session stay encrypted.
+//! public key plus the invitation ID (pairing flow) or the receipt request
+//! (receipt recovery). The invitation secret is never in the clear: the
+//! client proves possession of it inside the encrypted session.
 
 use std::io::{Read, Write};
 
@@ -14,14 +15,17 @@ use crate::{hex_decode, CliError};
 /// Largest accepted preface frame, in bytes.
 pub const PREFACE_MAX_BYTES: usize = 512;
 
-/// Preface format version this CLI writes and accepts.
-pub const PREFACE_VERSION: u8 = 1;
+/// Preface format version this CLI writes and accepts. Version 2 dropped the
+/// words secret from the clear preface and added the receipt request; the
+/// pairing flow introduces only the invitation ID.
+pub const PREFACE_VERSION: u8 = 2;
 
-/// Length of the pairing secret and of the invitation ID, in bytes.
-const SECRET_LEN: usize = 16;
+/// Length of the invitation ID, in bytes (one hex pair per byte).
+const ID_LEN: usize = rhydesk_invite::ID_LEN;
 
-/// The client's introduction: its public key plus the invitation ID or the
-/// words secret. Exactly one of the two identifying fields is set.
+/// The client's introduction: its public key plus either the invitation ID
+/// (pairing flow) or the receipt flag (receipt recovery). Exactly one of the
+/// two identifying fields is set.
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ClientPreface {
@@ -30,18 +34,18 @@ pub struct ClientPreface {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub invitation: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub secret: Option<String>,
+    pub receipt: Option<bool>,
 }
 
-/// The host's answer: which invitation the session is bound to, the host key
-/// it pins, and the host display name the client stores as its alias.
+/// The host's answer: which invitation the session is bound to, or `None`
+/// for the receipt recovery flow. The client already knows the host key —
+/// from the signed invitation or its own stored record — so the host key is
+/// never repeated here.
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HostPreface {
     pub v: u8,
-    pub invitation: String,
-    pub public_key: String,
-    pub name: String,
+    pub invitation: Option<String>,
 }
 
 /// The host's refusal to start the handshake (one generic message, no oracle).
@@ -56,7 +60,7 @@ pub struct HostError {
 pub struct ClaimedIdentity {
     pub public_key: VerifyingKey,
     pub invitation_id: Option<rhydesk_invite::InvitationId>,
-    pub words_secret: Option<[u8; SECRET_LEN]>,
+    pub receipt: bool,
 }
 
 /// Parse and validate the client preface with every limit checked: version,
@@ -79,19 +83,16 @@ pub fn parse_client_preface(bytes: &[u8]) -> Result<ClaimedIdentity, CliError> {
         }
         None => None,
     };
-    let words_secret = match &preface.secret {
-        Some(text) => Some(hex_array(text, "words secret")?),
-        None => None,
-    };
-    match (&invitation_id, &words_secret) {
+    let receipt = preface.receipt.unwrap_or(false);
+    match (&invitation_id, preface.receipt) {
         (Some(_), Some(_)) => {
             return Err(CliError::Protocol(
-                "preface carries both an ID and a secret".into(),
+                "preface carries both an ID and a receipt request".into(),
             ));
         }
         (None, None) => {
             return Err(CliError::Protocol(
-                "preface carries neither an ID nor a secret".into(),
+                "preface carries neither an ID nor a receipt request".into(),
             ));
         }
         (Some(_), None) | (None, Some(_)) => {}
@@ -99,7 +100,7 @@ pub fn parse_client_preface(bytes: &[u8]) -> Result<ClaimedIdentity, CliError> {
     Ok(ClaimedIdentity {
         public_key,
         invitation_id,
-        words_secret,
+        receipt,
     })
 }
 
@@ -112,11 +113,13 @@ fn parse_key(text: &str, label: &str) -> Result<VerifyingKey, CliError> {
     VerifyingKey::from_bytes(&array).map_err(|_| CliError::Protocol(format!("{label} is invalid")))
 }
 
-fn hex_array(text: &str, label: &str) -> Result<[u8; SECRET_LEN], CliError> {
+fn hex_array(text: &str, label: &str) -> Result<[u8; ID_LEN], CliError> {
     let bytes =
         hex_decode(text).ok_or_else(|| CliError::Protocol(format!("{label} is not hex")))?;
-    let array: [u8; SECRET_LEN] = bytes.try_into().map_err(|_| {
-        CliError::Protocol(format!("{label} has the wrong length, expected 16 bytes"))
+    let array: [u8; ID_LEN] = bytes.try_into().map_err(|_| {
+        CliError::Protocol(format!(
+            "{label} has the wrong length, expected {ID_LEN} bytes"
+        ))
     })?;
     Ok(array)
 }
@@ -160,35 +163,35 @@ mod tests {
         crate::hex_encode(Identity::generate().public_key().as_bytes())
     }
 
-    fn preface_json(public_key: &str, invitation: Option<&str>, secret: Option<&str>) -> Vec<u8> {
-        let mut text = format!("{{\"v\":1,\"public_key\":\"{public_key}\"");
+    fn preface_json(public_key: &str, invitation: Option<&str>, receipt: Option<bool>) -> Vec<u8> {
+        let mut text = format!("{{\"v\":2,\"public_key\":\"{public_key}\"");
         if let Some(invitation) = invitation {
             text.push_str(&format!(",\"invitation\":\"{invitation}\""));
         }
-        if let Some(secret) = secret {
-            text.push_str(&format!(",\"secret\":\"{secret}\""));
+        if let Some(receipt) = receipt {
+            text.push_str(&format!(",\"receipt\":{receipt}"));
         }
         text.push('}');
         text.into_bytes()
     }
 
     #[test]
-    fn qr_preface_validates_to_an_invitation_id() {
-        let bytes = preface_json(&identity_key_hex(), Some(&"ab".repeat(SECRET_LEN)), None);
+    fn pairing_preface_validates_to_an_invitation_id() {
+        let bytes = preface_json(&identity_key_hex(), Some(&"ab".repeat(ID_LEN)), None);
         let claimed = parse_client_preface(&bytes).unwrap();
         assert_eq!(
             claimed.invitation_id,
-            Some(rhydesk_invite::InvitationId::from_bytes([0xab; SECRET_LEN]))
+            Some(rhydesk_invite::InvitationId::from_bytes([0xab; ID_LEN]))
         );
-        assert_eq!(claimed.words_secret, None);
+        assert!(!claimed.receipt);
     }
 
     #[test]
-    fn words_preface_validates_to_a_secret() {
-        let bytes = preface_json(&identity_key_hex(), None, Some(&"11".repeat(SECRET_LEN)));
+    fn receipt_preface_validates_to_a_receipt_request() {
+        let bytes = preface_json(&identity_key_hex(), None, Some(true));
         let claimed = parse_client_preface(&bytes).unwrap();
-        assert_eq!(claimed.words_secret, Some([0x11; SECRET_LEN]));
         assert!(claimed.invitation_id.is_none());
+        assert!(claimed.receipt);
     }
 
     #[test]
@@ -196,29 +199,35 @@ mod tests {
         let key = identity_key_hex();
         // Unknown field.
         assert!(
-            parse_client_preface(br#"{"v":1,"public_key":"aa","extra":1}"#.as_slice()).is_err()
+            parse_client_preface(br#"{"v":2,"public_key":"aa","extra":1}"#.as_slice()).is_err()
         );
-        // Wrong version.
-        let wrong_version = format!(
-            "{{\"v\":2,\"public_key\":\"{key}\",\"invitation\":\"{}\"}}",
-            "ab".repeat(SECRET_LEN)
+        // Wrong version: both the old v1 and a future v3 are refused.
+        let v1 = format!(
+            "{{\"v\":1,\"public_key\":\"{key}\",\"invitation\":\"{}\"}}",
+            "ab".repeat(ID_LEN)
         );
-        assert!(parse_client_preface(wrong_version.as_bytes()).is_err());
+        assert!(parse_client_preface(v1.as_bytes()).is_err());
+        let v3 = format!(
+            "{{\"v\":3,\"public_key\":\"{key}\",\"invitation\":\"{}\"}}",
+            "ab".repeat(ID_LEN)
+        );
+        assert!(parse_client_preface(v3.as_bytes()).is_err());
         // Neither field.
         assert!(parse_client_preface(&preface_json(&key, None, None)).is_err());
         // Both fields.
-        assert!(parse_client_preface(&preface_json(
-            &key,
-            Some(&"ab".repeat(SECRET_LEN)),
-            Some(&"cd".repeat(SECRET_LEN))
-        ))
-        .is_err());
+        assert!(
+            parse_client_preface(&preface_json(&key, Some(&"ab".repeat(ID_LEN)), Some(true)))
+                .is_err()
+        );
         // Wrong-length invitation id.
-        assert!(parse_client_preface(&preface_json(&key, Some(&"ab".repeat(15)), None)).is_err());
+        assert!(
+            parse_client_preface(&preface_json(&key, Some(&"ab".repeat(ID_LEN - 1)), None))
+                .is_err()
+        );
         // Invalid public key.
         assert!(parse_client_preface(&preface_json(
             &"zz".repeat(32),
-            Some(&"ab".repeat(SECRET_LEN)),
+            Some(&"ab".repeat(ID_LEN)),
             None
         ))
         .is_err());
@@ -236,9 +245,7 @@ mod tests {
     fn preface_round_trips_through_the_framing() {
         let message = HostPreface {
             v: PREFACE_VERSION,
-            invitation: "cd".repeat(SECRET_LEN),
-            public_key: identity_key_hex(),
-            name: "Studio PC".to_string(),
+            invitation: Some("cd".repeat(ID_LEN)),
         };
         let mut buffer = Vec::new();
         write_preface(&mut buffer, &message).unwrap();
@@ -246,7 +253,17 @@ mod tests {
         let bytes = read_preface(&mut reader).unwrap();
         let parsed: HostPreface = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(parsed.invitation, message.invitation);
-        assert_eq!(parsed.public_key, message.public_key);
-        assert_eq!(parsed.name, message.name);
+
+        // The receipt flow answers with no invitation binding.
+        let none = HostPreface {
+            v: PREFACE_VERSION,
+            invitation: None,
+        };
+        let mut buffer = Vec::new();
+        write_preface(&mut buffer, &none).unwrap();
+        let mut reader = buffer.as_slice();
+        let bytes = read_preface(&mut reader).unwrap();
+        let parsed: HostPreface = serde_json::from_slice(&bytes).unwrap();
+        assert!(parsed.invitation.is_none());
     }
 }

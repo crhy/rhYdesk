@@ -2,13 +2,14 @@
 //! TCP port and answers claims over the real transport.
 //!
 //! A claim introduces itself with a bounded plaintext preface (its identity
-//! public key plus the invitation ID or the words secret) before the Noise
-//! handshake. The host resolves the claim against its invitation book (single
-//! use), refuses a revoked device before anything else, pins exactly the key
-//! the client claims, and only then runs the handshake — whose identity
-//! attestation proves the client holds that key. After the handshake both ends
-//! derive the same five-word phrase; the host asks on stdin and, on approval,
-//! issues the inbound grant and saves the client.
+//! public key plus the invitation ID, or a receipt request) before the Noise
+//! handshake. The host peeks the claimed invitation without consuming it,
+//! refuses a revoked device before anything else, pins exactly the key the
+//! client claims, and only then runs the handshake. Inside the encrypted
+//! session the client proves possession of the invitation secret; the host
+//! asks on stdin and, only on approval, consumes the invitation atomically,
+//! issues the inbound grant and saves the client — so a refused or failed
+//! claimant leaves the invitation usable until expiry.
 
 use std::io::{BufRead, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -19,20 +20,19 @@ use rhydesk_directory::{
     validate_name, Access, Computers, ComputersError, PeerRecord, Platform, ScopeFlag, ScopeFlags,
 };
 use rhydesk_discovery::Announcer;
-use rhydesk_identity::{DeviceId, Identity};
+use rhydesk_identity::{DeviceId, Identity, VerifyingKey};
 use rhydesk_invite::{
-    encode_qr, EndpointHint, Invitation, InvitationBook, InvitationWords, IssueSpec, Mode,
+    encode_qr, open_proof, seal, EndpointHint, InvitationBook, InvitationWords, IssueSpec, Mode,
     MonotonicClock, Permissions, RedeemError, MAX_EXPIRY_SECS,
 };
 use rhydesk_transport::{accept, SessionConfig, StaticKeys};
-use subtle::ConstantTimeEq;
 use zeroize::Zeroize;
 
 use crate::messages::{SessionMessage, SessionOutcome};
 use crate::preface::{
     parse_client_preface, write_preface, HostError, HostPreface, PREFACE_VERSION,
 };
-use crate::{hex_encode, load_identity, CliError};
+use crate::{hex_decode, load_identity, CliError};
 
 /// Default TCP port `share` listens on when none is given.
 pub const DEFAULT_PORT: u16 = 21000;
@@ -49,7 +49,9 @@ pub struct ShareOptions {
     pub port: u16,
     /// The host display name shown in the invitation and the prompt.
     pub name: String,
-    /// Print the twelve words plus the public descriptor instead of the QR.
+    /// Issue a protected invitation: the QR carries the encrypted envelope
+    /// and the twelve words unlock it, printed separately (design section
+    /// 03). Without this flag the QR carries the secret directly.
     pub words: bool,
     /// Advertise the rotating invitation identifier over mDNS while the window
     /// is open, so a client can discover this host with `add --discover`.
@@ -84,9 +86,16 @@ pub fn run_share(
     let invitation = book
         .issue(
             &identity,
+            keys.public(),
             &clock,
             &IssueSpec {
-                mode: Mode::Quick,
+                // A protected invitation seals the signed invitation into an
+                // envelope; the QR carries the envelope, never the secret.
+                mode: if options.words {
+                    Mode::Protected
+                } else {
+                    Mode::Quick
+                },
                 display_name: options.name.clone(),
                 // The listen address, so a same-machine client can pair from
                 // the QR alone; --host still overrides it.
@@ -101,15 +110,12 @@ pub fn run_share(
     writeln!(out, "host: {}", identity.device_id())?;
     writeln!(out, "name: {}", options.name)?;
     if options.words {
-        let words = InvitationWords::from_entropy(*invitation.pairing_secret());
+        // Protected transfer (design section 03): the words are fresh and are
+        // not the pairing secret; they only unlock the envelope.
+        let words = InvitationWords::generate();
+        let envelope = seal(&invitation, &identity, &words);
+        writeln!(out, "qr: {}", envelope.qr_text())?;
         writeln!(out, "words: {}", words.to_words())?;
-        writeln!(
-            out,
-            "descriptor: invitation={} public-key={} expires-in={}s",
-            invitation.id().to_hex(),
-            hex_encode(identity.public_key().as_bytes()),
-            invitation.expires_in_secs()
-        )?;
     } else {
         writeln!(out, "qr: {}", encode_qr(&invitation, &identity))?;
     }
@@ -151,15 +157,7 @@ pub fn run_share(
         writeln!(out, "claim from {peer_addr}")?;
         out.flush()?;
         if let Err(error) = handle_claim(
-            stream,
-            peer_addr,
-            &identity,
-            &keys,
-            &invitation,
-            &book,
-            &clock,
-            data_dir,
-            out,
+            stream, peer_addr, &identity, &keys, &book, &clock, data_dir, out,
         ) {
             writeln!(out, "claim failed: {error}")?;
             out.flush()?;
@@ -179,7 +177,6 @@ fn handle_claim(
     peer_addr: SocketAddr,
     identity: &Identity,
     keys: &StaticKeys,
-    invitation: &Invitation,
     book: &InvitationBook,
     clock: &MonotonicClock,
     data_dir: &Path,
@@ -189,12 +186,24 @@ fn handle_claim(
     let bytes = crate::preface::read_preface(&mut stream)?;
     let claimed = parse_client_preface(&bytes)?;
     let device_id = DeviceId::from_public_key(claimed.public_key.as_bytes());
-    let invitation_id = claimed.invitation_id;
-    let words_secret = claimed.words_secret;
+
+    let mut access = Access::open(data_dir)?;
+
+    // The receipt recovery flow: an already-approved device re-fetches its
+    // grant without a new invitation and without a prompt.
+    if claimed.receipt {
+        return handle_receipt(
+            &mut stream,
+            identity,
+            keys,
+            &mut access,
+            claimed.public_key,
+            out,
+        );
+    }
 
     // A revoked device is refused before anything else, so it cannot pair
     // again even with a fresh invitation.
-    let mut access = Access::open(data_dir)?;
     if access
         .get(&device_id)
         .is_some_and(|grant| grant.is_revoked())
@@ -206,56 +215,50 @@ fn handle_claim(
         });
     }
 
-    // Resolve the claim against the invitation book; redemption is single use.
-    match (invitation_id, words_secret) {
-        (Some(id), None) => {
-            if let Err(error) = book.consume(&id, clock) {
-                let reason = redeem_reason(&error);
-                refuse(&mut stream, out, &reason)?;
-                return Ok(ClaimOutcome::Denied { reason });
-            }
-        }
-        (None, Some(secret)) => {
-            let matches: bool = secret.ct_eq(invitation.pairing_secret()).into();
-            if !matches {
-                let reason = "words do not match the issued invitation";
-                refuse(&mut stream, out, reason)?;
-                return Ok(ClaimOutcome::Denied {
-                    reason: reason.to_string(),
-                });
-            }
-            if let Err(error) = book.consume(invitation.id(), clock) {
-                let reason = redeem_reason(&error);
-                refuse(&mut stream, out, &reason)?;
-                return Ok(ClaimOutcome::Denied { reason });
-            }
-        }
-        // parse_client_preface guarantees exactly one identifying field.
-        _ => {
+    // parse_client_preface guarantees exactly one identifying field: a
+    // pairing claim always carries an invitation ID.
+    let invitation_id = match claimed.invitation_id {
+        Some(id) => id,
+        None => {
             let reason = "malformed claim";
             refuse(&mut stream, out, reason)?;
             return Ok(ClaimOutcome::Denied {
                 reason: reason.to_string(),
             });
         }
-    }
+    };
 
-    // Answer with the binding, then run the handshake pinning the claimed key;
-    // the attestation proves the client holds it.
+    // Peek the invitation without consuming it: the claimant must first prove
+    // possession of the secret inside the session and win local approval
+    // before the invitation is burned. A refused or failed claimant leaves it
+    // usable until expiry.
+    let peeked = match book.peek(&invitation_id, clock) {
+        Ok(invitation) => invitation,
+        Err(error) => {
+            let reason = redeem_reason(&error);
+            refuse(&mut stream, out, &reason)?;
+            return Ok(ClaimOutcome::Denied { reason });
+        }
+    };
+
+    // Answer with the binding, then run the handshake. The client pins the
+    // host static key from the signed invitation; the host pins the claimed
+    // client key, and the attestation proves the client holds it.
     let host_preface = HostPreface {
         v: PREFACE_VERSION,
-        invitation: invitation.id().to_hex(),
-        public_key: hex_encode(identity.public_key().as_bytes()),
-        name: invitation.display_name().to_string(),
+        invitation: Some(invitation_id.to_hex()),
     };
     write_preface(&mut stream, &host_preface)?;
 
-    let mut config = SessionConfig::new(claimed.public_key);
-    config.invitation_id = invitation_id;
+    let config = SessionConfig::new(claimed.public_key);
     let mut session = accept(identity, keys, &config, stream)?;
     writeln!(out, "verification phrase: {}", session.phrase())?;
     out.flush()?;
 
+    // The pair message carries the display name and the possession proof of
+    // the invitation secret, sealed over the handshake hash inside the
+    // session. A claimant that cannot prove it is refused and the invitation
+    // stays usable.
     let mut buffer = Vec::new();
     session.recv(&mut buffer)?;
     let message: SessionMessage = serde_json::from_slice(&buffer)
@@ -263,8 +266,26 @@ fn handle_claim(
     if message.r#type != "pair" {
         return Err(CliError::Protocol("expected a pair message".into()));
     }
-    let name =
-        validate_name(&message.name).map_err(|error| CliError::Argument(error.to_string()))?;
+    let name = match message.name.as_deref() {
+        Some(name) => validate_name(name).map_err(|error| CliError::Argument(error.to_string()))?,
+        None => return Err(CliError::Protocol("pair message carries no name".into())),
+    };
+    let proof = message
+        .proof
+        .as_deref()
+        .and_then(hex_decode)
+        .ok_or_else(|| CliError::Protocol("pair message carries no proof".into()))?;
+    if open_proof(peeked.pairing_secret(), session.handshake_hash(), &proof).is_err() {
+        let reason = "possession proof does not verify";
+        let outcome = SessionOutcome::denied(reason);
+        session.send(&serde_json::to_vec(&outcome)?)?;
+        writeln!(out, "claim refused: {reason}")?;
+        out.flush()?;
+        let _ = session.close();
+        return Ok(ClaimOutcome::Denied {
+            reason: reason.to_string(),
+        });
+    }
 
     writeln!(
         out,
@@ -281,6 +302,7 @@ fn handle_claim(
     };
 
     if scope.is_empty() {
+        // Not approved: the invitation stays usable for another claimant.
         let reason = "not approved";
         let outcome = SessionOutcome::denied(reason);
         session.send(&serde_json::to_vec(&outcome)?)?;
@@ -292,12 +314,26 @@ fn handle_claim(
         });
     }
 
-    // Approved: issue the grant and save the client.
+    // Approved: burn the invitation atomically now. A race lost here (another
+    // claimant approved first) denies this claim without a grant.
+    if let Err(error) = book.consume(&invitation_id, clock) {
+        let reason = redeem_reason(&error);
+        let outcome = SessionOutcome::denied(&reason);
+        session.send(&serde_json::to_vec(&outcome)?)?;
+        writeln!(out, "claim refused: {reason}")?;
+        out.flush()?;
+        let _ = session.close();
+        return Ok(ClaimOutcome::Denied { reason });
+    }
+
+    // Issue the grant and save the client, pinning the static key the
+    // handshake proved the client holds.
     access.issue(*identity.device_id(), device_id, &name, scope, None)?;
     let mut computers = Computers::open(data_dir)?;
     let record = PeerRecord::new(
         device_id,
         *claimed.public_key.as_bytes(),
+        *session.peer_static_key(),
         &name,
         &name,
         Platform::Linux,
@@ -321,6 +357,64 @@ fn handle_claim(
     Ok(ClaimOutcome::Approved {
         name,
         scope: scope_names,
+    })
+}
+
+/// The receipt recovery flow: an already-approved device re-fetches its grant
+/// receipt. No stdin prompt and no new invitation: the claimed key is the
+/// authorization subject, and the handshake proves the device holds it.
+fn handle_receipt(
+    stream: &mut TcpStream,
+    identity: &Identity,
+    keys: &StaticKeys,
+    access: &mut Access,
+    public_key: VerifyingKey,
+    out: &mut impl Write,
+) -> Result<ClaimOutcome, CliError> {
+    let device_id = DeviceId::from_public_key(public_key.as_bytes());
+
+    // The device must hold an active, unrevoked grant; refuse before the
+    // handshake otherwise, with one generic reason.
+    let scope = match access.authorize(&device_id) {
+        Ok(grant) => crate::scope_names(grant.scope()),
+        Err(_) => {
+            let reason = "no active grant for this device";
+            refuse(stream, out, reason)?;
+            return Ok(ClaimOutcome::Denied {
+                reason: reason.to_string(),
+            });
+        }
+    };
+
+    let host_preface = HostPreface {
+        v: PREFACE_VERSION,
+        invitation: None,
+    };
+    write_preface(stream, &host_preface)?;
+
+    // The receipt session is not bound to an invitation; the prologue mixes
+    // zero bytes instead (SessionConfig::invitation_id stays None).
+    let config = SessionConfig::new(public_key);
+    let mut session = accept(identity, keys, &config, stream)?;
+    writeln!(out, "verification phrase: {}", session.phrase())?;
+    out.flush()?;
+
+    let mut buffer = Vec::new();
+    session.recv(&mut buffer)?;
+    let message: SessionMessage = serde_json::from_slice(&buffer)
+        .map_err(|_| CliError::Protocol("malformed receipt message".into()))?;
+    if message.r#type != "receipt" {
+        return Err(CliError::Protocol("expected a receipt message".into()));
+    }
+
+    let outcome = SessionOutcome::receipt(&scope);
+    session.send(&serde_json::to_vec(&outcome)?)?;
+    writeln!(out, "receipt sent for {device_id}")?;
+    out.flush()?;
+    let _ = session.close();
+    Ok(ClaimOutcome::Approved {
+        name: device_id.to_string(),
+        scope,
     })
 }
 

@@ -333,7 +333,14 @@ mod tests {
     }
 
     fn record(seed: u8, alias: &str) -> PeerRecord {
-        PeerRecord::new(device_id(seed), [seed; 32], alias, alias, Platform::Linux)
+        PeerRecord::new(
+            device_id(seed),
+            [seed; 32],
+            [seed ^ 0x5a; 32],
+            alias,
+            alias,
+            Platform::Linux,
+        )
     }
 
     fn open(dir: &Path) -> Computers {
@@ -420,6 +427,7 @@ mod tests {
             .add(PeerRecord::new(
                 device_id(1),
                 [1u8; 32],
+                [11u8; 32],
                 "Studio PC",
                 "workshop",
                 Platform::Linux,
@@ -429,6 +437,7 @@ mod tests {
             .add(PeerRecord::new(
                 device_id(2),
                 [2u8; 32],
+                [22u8; 32],
                 "Road",
                 "laptop-x",
                 Platform::Windows,
@@ -632,6 +641,7 @@ mod tests {
             computers.add(PeerRecord::new(
                 device_id(2),
                 [2u8; 32],
+                [22u8; 32],
                 "",
                 "x",
                 Platform::Linux
@@ -642,6 +652,7 @@ mod tests {
             computers.add(PeerRecord::new(
                 device_id(3),
                 [3u8; 32],
+                [33u8; 32],
                 "a\u{7f}",
                 "x",
                 Platform::Linux
@@ -723,12 +734,12 @@ mod tests {
         let mut computers = open(&dir);
         computers.add(record(1, "Studio")).unwrap();
 
-        let corrupted = "{\"version\": 2, \"peers\": []}";
+        let corrupted = "{\"version\": 9, \"peers\": []}";
         std::fs::write(computers.path(), corrupted).unwrap();
         assert!(matches!(
             Computers::open(&dir),
             Err(ComputersError::Directory(
-                crate::store::StoreError::UnsupportedVersion(2)
+                crate::store::StoreError::UnsupportedVersion(9)
             ))
         ));
         assert_eq!(
