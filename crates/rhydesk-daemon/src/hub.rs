@@ -532,6 +532,43 @@ mod tests {
     }
 
     #[test]
+    fn a_mesh_peer_without_a_grant_is_refused_at_hello() {
+        // design 05: the managed mesh is transport only. A device that joined
+        // the owner PC's Headscale but holds no rhYdesk grant is refused at
+        // hello, before the handshake: a WireGuard path authorizes nothing.
+        let dir = testutil::temp_dir("mesh-no-grant");
+        let host = Identity::generate();
+        let host_keys = StaticKeys::generate();
+        let (tx, _rx) = mpsc::channel();
+        let sink = Arc::new(ChannelSink { tx });
+        let ui = Arc::new(FixedHostUi::new(ConsentDecision::approved(
+            view_and_control(),
+        )));
+        let (_hub, addr) = spawn_hub(&dir, host, &host_keys, ui, Arc::new(NullFrameSource), sink);
+
+        let mut stream = TcpStream::connect(addr).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(30)))
+            .unwrap();
+        let controller = Identity::generate();
+        let hello = Hello {
+            v: HELLO_VERSION,
+            public_key: hex_encode(controller.public_key().as_bytes()),
+        };
+        writehello(&mut stream, &hello).unwrap();
+        let ack = readack(&mut stream).unwrap();
+        assert!(
+            !ack.is_ok(),
+            "a mesh peer without a grant must be refused at hello"
+        );
+        let reason = ack.reason.unwrap_or_default();
+        assert!(
+            reason.contains("no access grant"),
+            "the refusal must name the missing grant, got {reason:?}"
+        );
+    }
+
+    #[test]
     fn the_host_offers_endpoint_hints_after_the_verified_handshake() {
         // design 04: the controller re-learns the host's addresses only after
         // an authenticated session; the hints are concrete routes at the

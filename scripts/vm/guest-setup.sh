@@ -4,7 +4,8 @@
 # Runs on the guest as root (the gate reaches it over SSH). Argument: the LAN
 # address to give this VM's second NIC. It stops avahi (so the capture sees no
 # mDNS), disables IPv6 (so no 0x86dd frames), gives the LAN NIC a static
-# address, drops the WAN default route (the VMs must not phone home), installs
+# address, removes the WAN default route and DHCP DNS (the VMs must not phone
+# home), installs
 # the rhYdesk binaries the gate copied to /tmp, creates this install's identity,
 # starts the daemon with its consent on a FIFO (the gate answers each prompt by
 # writing a line to /tmp/rd23-consent-in), and opens a maximized focused
@@ -65,16 +66,17 @@ ip link set "$LAN_IF" up
 ip addr add "$LAN_IP/24" dev "$LAN_IF"
 log "$LAN_IF addressed $LAN_IP/24"
 
-# 5. Drop the WAN default route: the VMs must not reach the internet.
-#    NetworkManager owns this connection and puts the route back, so first tell
-#    it the connection never wants a default route, then delete the live one.
+# 5. Cut the WAN's internet path: the VMs must not reach the internet or resolve
+#    names. NetworkManager owns this connection and puts the route and the DHCP
+#    DNS back, so tell it the connection never wants a default route, ignores the
+#    DHCP DNS, and leaves IPv6 alone, then delete the live route.
 if command -v nmcli >/dev/null 2>&1; then
     CONN=$(nmcli -t -f NAME,DEVICE connection show 2>/dev/null \
         | awk -F: -v dev="$WAN_IF" '$2 == dev {print $1; exit}')
     if [ -n "$CONN" ]; then
-        nmcli connection modify "$CONN" ipv4.never-default yes >/dev/null 2>&1 || true
+        nmcli connection modify "$CONN" ipv4.never-default yes ipv4.ignore-auto-dns yes ipv4.dns "" ipv6.method ignore >/dev/null 2>&1 || true
         nmcli connection up "$CONN" >/dev/null 2>&1 || true
-        log "NetworkManager connection '$CONN' set to never-default"
+        log "NetworkManager connection '$CONN' set to never-default, no DNS, IPv6 unmanaged"
     fi
 fi
 for _ in 1 2 3; do
@@ -84,6 +86,13 @@ ip -4 route show default 2>/dev/null | grep -q . && die "default route still pre
 sleep 5
 ip -4 route show default 2>/dev/null | grep -q . && die "default route came back"
 log "default route removed"
+#    Bringing the connection up re-enables IPv6 on it (the per-interface setting
+#    overrides net.ipv6.conf.all), so the disable runs now that it is up; the LAN
+#    interface is unmanaged but is disabled too so no 0x86dd frames appear.
+sysctl -w "net.ipv6.conf.${WAN_IF}.disable_ipv6=1" >/dev/null 2>&1 || true
+sysctl -w "net.ipv6.conf.${LAN_IF}.disable_ipv6=1" >/dev/null 2>&1 || true
+[ "$(sysctl -n "net.ipv6.conf.${WAN_IF}.disable_ipv6" 2>/dev/null)" = "1" ] || die "could not disable IPv6 on $WAN_IF"
+log "IPv6 disabled on $WAN_IF and $LAN_IF"
 
 # 6. Install the binaries (the gate copied them to /tmp).
 [ -x /tmp/rhydesk ] || die "/tmp/rhydesk missing (the gate must copy it first)"

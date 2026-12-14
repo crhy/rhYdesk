@@ -1770,6 +1770,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "rhydesk-mesh"
+version = "0.1.0"
+dependencies = [
+ "rhydesk-directory",
+ "rhydesk-identity",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "thiserror",
+]
+
+[[package]]
 name = "rhydesk-session"
 version = "0.1.0"
 

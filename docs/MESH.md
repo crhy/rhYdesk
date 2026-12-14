@@ -1,0 +1,125 @@
+# The optional managed mesh (task rd18)
+
+How to reach a computer that has no direct route today, without giving up the
+two rules rhYdesk never breaks: no server that authorizes anything, and no
+relay fallback ([DESIGN.md](DESIGN.md), [REMOTE.md](REMOTE.md)). The mesh is a
+coordination layer over a direct path — it helps two machines find each other
+and hold a WireGuard session between them. It is never a substitute for a
+direct path, and it never authorizes control.
+
+Off by default. Nothing in rhYdesk starts a mesh process by itself; the mesh
+exists only when a user runs the owner setup or enrolls a member
+(`crates/rhydesk-mesh`, settings record `mesh.json` with `enabled: false`
+until the owner is started).
+
+## The pieces
+
+- **Owner PC**: one machine runs a version-pinned Headscale binary
+  (`crates/rhydesk-mesh/headscale.pin`: v0.29.8, sha256 recorded in the repo;
+  BSD-3-Clause, licence shipped beside it in `LICENSE.headscale`).
+  `scripts/fetch-headscale.sh` downloads exactly that release and refuses any
+  binary whose sha256 differs; `rhydesk-meshd verify <binary>` re-checks the
+  hash at runtime, and the owner refuses to start a binary that is not the
+  pinned release (`service.rs`: a tampered binary is refused before the
+  process spawns).
+- **Members**: each runs a Tailscale client that enrolls against the owner PC.
+- **Policy**: a default-deny ACL generated from the rhYdesk directory, and
+  **no public DERP**: the generated configuration enables the embedded DERP
+  server on the owner PC only (loopback STUN, its key inside the data
+  directory, one local region) and lists no external DERP map, so the only
+  region a client ever sees is the owner's own.
+
+## Owner setup
+
+    bash scripts/fetch-headscale.sh            # download + verify the pinned binary
+    rhydesk-meshd verify target/headscale/headscale_0.29.8_linux_amd64
+    rhydesk-meshd owner \
+        --binary target/headscale/headscale_0.29.8_linux_amd64 \
+        --data-dir /var/lib/rhydesk-mesh \
+        --server-url https://owner.example:8443 \
+        --directory ~/.local/share/rhydesk
+
+`owner` verifies the binary, writes `config.yaml` (loopback listen, SQLite,
+policy and TLS paths inside the data directory, embedded DERP on the owner only
+with loopback STUN), `policy.hujson` (below) and `mesh.json`, then replaces
+itself with `headscale serve`, so signals reach the server directly. The owner
+needs TLS
+material in the data directory (`cert.pem`, `key.pem`, `noise.key`) — a
+certificate whose names cover the `server_url` — and members must trust its
+CA.
+
+When a grant changes, regenerate and reload:
+
+    rhydesk-meshd policy --directory ~/.local/share/rhydesk \
+        --out /var/lib/rhydesk-mesh/policy.hujson
+    kill -HUP "$(pgrep -x headscale)"
+
+Headscale reloads the policy on SIGHUP; no restart needed.
+
+## The policy: default-deny, generated from the directory
+
+Every **live** grant in `access.json` (not revoked, not expired — judged with
+the same check the daemon runs) becomes exactly one ACL rule: the granted
+controller may reach the granting host on the daemon's desk port, TCP only:
+
+    {"action": "accept", "proto": "tcp",
+     "src": ["dev-<subject device id>@"],
+     "dst": ["dev-<issuer device id>@:21001"]}
+
+A directory without live grants yields an empty rule set — the `"acls"`
+section is always present, and Headscale reads an empty one as deny-all. The
+policy can never fall back to allow-all through a missing section
+(`policy.rs`: default-deny by construction). Mesh usernames are
+`dev-` plus the device ID in lower-case base32, which always passes
+Headscale's username rules.
+
+## Enrollment
+
+The owner creates one user and one preauth key per member (the headscale CLI
+talks to the running server over its unix socket):
+
+    headscale -c /var/lib/rhydesk-mesh/config.yaml users create dev-<device-id>
+    headscale -c /var/lib/rhydesk-mesh/config.yaml preauthkeys create \
+        --user <user id> --expiration 24h
+
+On each member:
+
+    tailscale up --login-server https://owner.example:8443 --auth-key <key>
+
+The member's mesh address is then its tailnet IP; the rhYdesk route to the
+peer's desk port is a manual route like any other:
+
+    rhydesk route add studio 100.64.0.5:21001
+
+`connect` tries the remembered and manual routes in order, so the session runs
+over the mesh exactly when the mesh route is first and works — the connect
+line names the route it used.
+
+## The mesh never authorizes control
+
+Mesh membership is transport only. A device that joined the owner's Headscale
+and passes the policy still gets **refused at hello** by the host daemon
+without an rhYdesk grant — the WireGuard path proves nothing about
+authorization (`rhydesk-daemon` hub test `a_mesh_peer_without_a_grant_is_refused_at_hello`).
+Consent, grant, revocation and expiry behave exactly as on any network:
+revoking a grant ends the live session even though the mesh path stays up.
+
+## No public DERP: the owner's DERP helps, the path stays direct
+
+The only DERP region is the owner PC's own embedded server (loopback STUN, the
+owner's TLS and key) — never a third party. It exists to help two members
+negotiate a direct path, not to relay for them: rhYdesk never falls back to a
+relay silently ([DESIGN.md](DESIGN.md); [REMOTE.md](REMOTE.md), "Double
+NAT"). So the mesh needs a connectivity proof, not just a config assertion:
+`scripts/vm/mesh-gate.sh` boots two member VMs against the owner Headscale and
+proves
+
+- `tailscale ping` between the members reports a **direct** path (the peer's
+  LAN endpoint, no DERP),
+- the packet capture shows WireGuard UDP between the members and **no traffic
+  to any public DERP or third-party host** (no DNS, no IPv6, no non-peer IPs),
+- a rhYdesk session runs over the mesh route and streams frames,
+- the default-deny policy holds: the members' SSH port over the mesh is
+  refused while the desk port is allowed.
+
+Evidence lands in `build/mesh-gate/<date>/`.

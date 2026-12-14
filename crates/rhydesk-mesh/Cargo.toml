@@ -1,0 +1,23 @@
+[package]
+name = "rhydesk-mesh"
+description = "Optional managed mesh: a version-pinned Headscale on one owner PC with a default-deny policy from the rhYdesk directory"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "rhydesk-meshd"
+path = "src/bin/rhydesk-meshd.rs"
+
+[lib]
+name = "rhydesk_mesh"
+path = "src/lib.rs"
+
+[dependencies]
+rhydesk-directory = { path = "../rhydesk-directory" }
+rhydesk-identity = { path = "../rhydesk-identity" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+thiserror = "2"

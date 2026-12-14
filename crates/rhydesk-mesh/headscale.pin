@@ -1,0 +1,10 @@
+# The pinned Headscale release of the optional managed mesh (task rd18).
+#
+# scripts/fetch-headscale.sh downloads exactly this version and refuses any
+# binary whose sha256 differs; src/pin.rs verifies the same hash at runtime
+# before the owner PC ever runs the binary. Bumping the pin means editing
+# this file, the constants in src/pin.rs and re-running the VM gate.
+version = v0.29.8
+sha256 = 4f55dc066924bdc234a4b300c7330df4fbd89d42ba180176b6335d4a3c19759b
+asset = headscale_0.29.8_linux_amd64
+license = BSD-3-Clause (see LICENSE.headscale)
