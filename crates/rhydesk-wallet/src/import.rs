@@ -1,3 +1,4 @@
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
 use base64ct::{Base64UrlUnpadded, Encoding};
@@ -106,8 +107,9 @@ impl ImportSummary {
 /// The raw bytes are untrusted: the size limit is checked first, then the
 /// version, structure and entry limits, then the phone's signature, then the
 /// expiry on the injected clock, then the replay log. Every desktop is added
-/// to the directory as Pending - never approved, no grant - existing peers
-/// are left untouched, and a known device ID with a new key is reported as
+/// to the directory as Pending - never approved, no grant - a new peer's
+/// endpoint hints are stored as route candidates, existing peers are left
+/// untouched, and a known device ID with a new key is reported as
 /// IdentityChanged without being overwritten. The bundle ID is recorded so a
 /// replay of the same bundle is refused.
 pub fn import(
@@ -141,6 +143,13 @@ pub fn import(
                     entry.display_name(),
                     entry.platform(),
                 ))?;
+                // The bundle's endpoint hints become route candidates, in the
+                // order the bundle carries them: add_route prepends, so the
+                // hints go in reversed to keep hint[0] first.
+                for hint in entry.hints().iter().rev() {
+                    let route = SocketAddr::from((hint.addr(), hint.port())).to_string();
+                    computers.add_route(entry.device_id(), &route)?;
+                }
                 summary.added += 1;
             }
             Some(record) if record.public_key() == entry.public_key() => {
@@ -451,6 +460,60 @@ mod tests {
         let access = Access::open_with(&computers_dir, Arc::new(FixedClock::new(0))).unwrap();
         assert!(access.list().is_empty());
         assert!(access.authorize(host.device_id()).is_err());
+
+        cleanup(&dir);
+    }
+
+    #[test]
+    fn imported_hints_become_route_candidates_in_bundle_order() {
+        let dir = temp_dir("hint-routes");
+        let wallet_dir = dir.join("wallet");
+        std::fs::create_dir_all(&wallet_dir).unwrap();
+
+        // A host with two hints: IPv4 first, IPv6 second. The bundle must
+        // carry them in that order and the import must store them as routes
+        // in the same order (IPv6 wrapped in brackets).
+        let host = Identity::generate();
+        let hints = vec![
+            EndpointHint::new(IpAddr::from([192, 168, 1, 20]), 21000),
+            EndpointHint::new(IpAddr::from([0xfd00, 0, 0, 0, 0, 0, 0, 1]), 21000),
+        ];
+        let invitation = InvitationBook::new()
+            .issue(
+                &host,
+                &HOST_STATIC_KEY,
+                &FakeClock::new(0),
+                &IssueSpec {
+                    mode: Mode::Quick,
+                    display_name: "Studio PC".to_string(),
+                    hints,
+                    expires_in_secs: 300,
+                    permissions: Permissions::VIEW | Permissions::CONTROL,
+                },
+            )
+            .unwrap();
+        let mut wallet = Wallet::open(&wallet_dir).unwrap();
+        wallet.add_from_invitation(&invitation).unwrap();
+
+        let computers_dir = dir.join("computers");
+        std::fs::create_dir_all(&computers_dir).unwrap();
+        let mut computers =
+            Computers::open_with(&computers_dir, Arc::new(FixedClock::new(0))).unwrap();
+        let clock = Arc::new(FixedClock::new(0));
+        let bundle = wallet
+            .bundle(Selection::All, &Identity::generate(), &*clock)
+            .unwrap();
+
+        import(bundle.signed_bytes(), &mut computers, &*clock).unwrap();
+
+        let record = computers.get(host.device_id()).unwrap();
+        assert_eq!(
+            record.routes().to_vec(),
+            vec![
+                "192.168.1.20:21000".to_string(),
+                "[fd00::1]:21000".to_string()
+            ]
+        );
 
         cleanup(&dir);
     }
