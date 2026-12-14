@@ -1,0 +1,181 @@
+//! The local machine record: where this install keeps its identity and the
+//! choices first run and the bottom strip make (display name, incoming
+//! policy, theme). Stored beside the vault in the data directory as
+//! `machine.json`; nothing secret is ever written here.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+use serde::{Deserialize, Serialize};
+
+use std::os::unix::fs::DirBuilderExt;
+
+use crate::FfiError;
+
+/// The theme choice: follow the desktop, or a persistent manual override
+/// (design 01: "Follow the system theme, with a persistent manual override").
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ThemeChoice {
+    System,
+    Light,
+    Dark,
+}
+
+impl ThemeChoice {
+    /// Parse a theme word from the UI; unknown words are the system theme.
+    pub fn parse(word: &str) -> Self {
+        match word {
+            "light" => Self::Light,
+            "dark" => Self::Dark,
+            _ => Self::System,
+        }
+    }
+
+    /// The word the UI round-trips.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::System => "system",
+            Self::Light => "light",
+            Self::Dark => "dark",
+        }
+    }
+}
+
+/// The persisted machine record (`machine.json`).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct MachineConfig {
+    /// File format version; a different version refuses to load.
+    pub version: u32,
+    /// The display name asked at first run.
+    pub display_name: String,
+    /// Incoming connections start disabled (design 01, first run).
+    pub incoming_enabled: bool,
+    /// The theme choice.
+    pub theme: ThemeChoice,
+}
+
+impl MachineConfig {
+    /// The first-run record: a display name, incoming disabled, system theme.
+    pub fn first_run(display_name: &str) -> Self {
+        Self {
+            version: FORMAT_VERSION,
+            display_name: display_name.to_string(),
+            incoming_enabled: false,
+            theme: ThemeChoice::System,
+        }
+    }
+}
+
+/// The file format version of `machine.json`.
+pub const FORMAT_VERSION: u32 = 1;
+
+/// The file name of the machine record inside the data directory.
+pub const MACHINE_FILE: &str = "machine.json";
+
+static DATA_DIR_OVERRIDE: Mutex<Option<PathBuf>> = Mutex::new(None);
+
+/// Tests only: redirect the data directory to a throwaway path.
+pub(crate) fn set_data_dir_override(path: Option<PathBuf>) {
+    *DATA_DIR_OVERRIDE.lock().unwrap() = path;
+}
+
+/// The data directory: the test override, else the daemon's XDG location.
+pub(crate) fn data_dir() -> Result<PathBuf, FfiError> {
+    if let Some(path) = DATA_DIR_OVERRIDE.lock().unwrap().clone() {
+        return Ok(path);
+    }
+    rhydesk_daemon::data_dir().map_err(FfiError::new)
+}
+
+/// Read `machine.json`; `Ok(None)` when first run has not happened yet.
+pub(crate) fn load_config(directory: &Path) -> Result<Option<MachineConfig>, FfiError> {
+    let path = directory.join(MACHINE_FILE);
+    let contents = match fs::read(&path) {
+        Ok(contents) => contents,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(FfiError::new(error)),
+    };
+    let config: MachineConfig =
+        serde_json::from_slice(&contents).map_err(FfiError::new)?;
+    if config.version != FORMAT_VERSION {
+        return Err(FfiError::new(format!(
+            "machine.json version {} is not supported",
+            config.version
+        )));
+    }
+    Ok(Some(config))
+}
+
+/// Write `machine.json` atomically (temp file, then rename), 0600 like the
+/// directory crate's writes.
+pub(crate) fn save_config(directory: &Path, config: &MachineConfig) -> Result<(), FfiError> {
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(directory)
+        .map_err(FfiError::new)?;
+    let contents = serde_json::to_vec_pretty(config).map_err(FfiError::new)?;
+    let temp = directory.join(format!("{MACHINE_FILE}.tmp"));
+    fs::write(&temp, &contents).map_err(FfiError::new)?;
+    set_owner_only(&temp)?;
+    fs::rename(&temp, directory.join(MACHINE_FILE)).map_err(FfiError::new)?;
+    Ok(())
+}
+
+#[cfg(unix)]
+fn set_owner_only(path: &Path) -> Result<(), FfiError> {
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600)).map_err(FfiError::new)
+}
+
+#[cfg(not(unix))]
+fn set_owner_only(_path: &Path) -> Result<(), FfiError> {
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn machine_json_round_trips_and_is_owner_only() {
+        let dir = std::env::temp_dir().join(format!("rhydesk-ffi-machine-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let config = MachineConfig::first_run("Road laptop");
+        save_config(&dir, &config).unwrap();
+        let loaded = load_config(&dir).unwrap().unwrap();
+        assert_eq!(loaded.display_name, "Road laptop");
+        assert!(!loaded.incoming_enabled);
+        assert_eq!(loaded.theme, ThemeChoice::System);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(dir.join(MACHINE_FILE)).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_wrong_version_refuses_to_load() {
+        let dir = std::env::temp_dir().join(format!("rhydesk-ffi-machine-bad-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join(MACHINE_FILE),
+            br#"{"version":99,"display_name":"x","incoming_enabled":false,"theme":"system"}"#,
+        )
+        .unwrap();
+        assert!(load_config(&dir).is_err());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn theme_words_round_trip() {
+        assert_eq!(ThemeChoice::parse("light"), ThemeChoice::Light);
+        assert_eq!(ThemeChoice::parse("dark"), ThemeChoice::Dark);
+        assert_eq!(ThemeChoice::parse("nonsense"), ThemeChoice::System);
+        assert_eq!(ThemeChoice::Dark.as_str(), "dark");
+    }
+}

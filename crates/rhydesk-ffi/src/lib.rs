@@ -1,0 +1,28 @@
+//! The Flutter FFI bridge (task rd14): the desktop app talks to the same
+//! backend the CLI and the two-VM gate exercise — [`rhydesk_directory`],
+//! [`rhydesk_status`], [`rhydesk_invite`], [`rhydesk_identity`] and the
+//! `rhydesk`/`rhydeskd` binaries — with no logic in Dart.
+//!
+//! Every exported function is a synchronous [`flutter_rust_bridge`] call. The
+//! data directory defaults to the daemon's ([`rhydesk_daemon::data_dir`]);
+//! tests call the `_in` variants against throwaway directories, so no test
+//! touches the real install or sleeps.
+
+mod api;
+mod machine;
+mod spawn;
+
+pub use api::{
+    add_computer, complete_first_run, connect_computer, daemon_status, first_run_needed,
+    forget_computer, list_access, list_computers, machine_info, new_qr_code, rename_computer,
+    revoke_access, revoke_all_access, search_computers, set_incoming_enabled, set_pinned,
+    set_theme, share_computer, start_daemon, stop_daemon, AccessRow, ComputerRow, DaemonStatus,
+    FfiError, InvitationInfo, MachineInfo,
+};
+pub use machine::{MachineConfig, ThemeChoice};
+
+/// Tests only: point every data-directory call at a throwaway directory.
+#[doc(hidden)]
+pub fn set_data_dir_override(path: Option<std::path::PathBuf>) {
+    machine::set_data_dir_override(path);
+}
