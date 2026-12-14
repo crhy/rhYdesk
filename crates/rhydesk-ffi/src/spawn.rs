@@ -4,7 +4,7 @@
 //! then `<name>` on `PATH`.
 
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command};
+use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::Mutex;
 
 use crate::FfiError;
@@ -15,16 +15,40 @@ pub const BIN_DIR_VAR: &str = "RHYDESK_BIN_DIR";
 /// The shape of the process spawner, overridable in tests.
 pub type Spawner = dyn Fn(PathBuf, Vec<String>) -> std::io::Result<Child> + Send + Sync;
 
+/// A spawned program with its stdio piped to the app (task rd15): the app
+/// reads the flow's lines from stdout, writes the host's answer to stdin and
+/// kills the process to cancel every outstanding invitation at once.
+pub struct PipedChild {
+    /// The running process.
+    pub child: Child,
+    /// The program's stdin.
+    pub stdin: ChildStdin,
+    /// The program's stdout.
+    pub stdout: ChildStdout,
+    /// The program's stderr, where `error: <msg>` lands.
+    pub stderr: ChildStderr,
+}
+
+/// The shape of the piped spawner, overridable in tests.
+pub type PipedSpawner = dyn Fn(PathBuf, Vec<String>) -> std::io::Result<PipedChild> + Send + Sync;
+
 /// Serializes the tests that read or write the process environment.
 #[cfg(test)]
 pub static ENV_LOCK: Mutex<()> = Mutex::new(());
 
 static SPAWN_OVERRIDE: Mutex<Option<Box<Spawner>>> = Mutex::new(None);
+static PIPED_OVERRIDE: Mutex<Option<Box<PipedSpawner>>> = Mutex::new(None);
 
 /// Tests only: replace the real process spawn with a recorder.
 #[cfg(test)]
 pub fn set_spawn_override(override_fn: Option<Box<Spawner>>) {
     *SPAWN_OVERRIDE.lock().unwrap() = override_fn;
+}
+
+/// Tests only: replace the real piped spawn with a recorder.
+#[cfg(test)]
+pub fn set_piped_override(override_fn: Option<Box<PipedSpawner>>) {
+    *PIPED_OVERRIDE.lock().unwrap() = override_fn;
 }
 
 /// Resolve one binary: `$RHYDESK_BIN_DIR/<name>` first, then `PATH`.
@@ -78,6 +102,40 @@ pub(crate) fn spawn(program: PathBuf, args: Vec<String>) -> Result<Child, FfiErr
         .args(args)
         .spawn()
         .map_err(FfiError::new)
+}
+
+/// Spawn `program` with `args` and every stream piped, honouring the test
+/// override. The app drives the live flows through this: it reads the CLI's
+/// lines, answers the host prompt on stdin and kills the process to cancel.
+pub(crate) fn spawn_piped(program: PathBuf, args: Vec<String>) -> Result<PipedChild, FfiError> {
+    if let Some(custom) = PIPED_OVERRIDE.lock().unwrap().as_ref() {
+        return custom(program, args).map_err(FfiError::new);
+    }
+    let mut child = Command::new(program)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(FfiError::new)?;
+    let stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| FfiError::new("no stdin pipe"))?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| FfiError::new("no stdout pipe"))?;
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| FfiError::new("no stderr pipe"))?;
+    Ok(PipedChild {
+        child,
+        stdin,
+        stdout,
+        stderr,
+    })
 }
 
 #[cfg(test)]

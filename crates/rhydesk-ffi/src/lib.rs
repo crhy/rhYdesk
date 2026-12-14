@@ -9,6 +9,7 @@
 //! touches the real install or sleeps.
 
 mod api;
+mod flows;
 mod frb_generated; /* AUTO INJECTED BY flutter_rust_bridge. */
 mod machine;
 mod spawn;
@@ -19,6 +20,11 @@ pub use api::{
     revoke_access, revoke_all_access, search_computers, set_incoming_enabled, set_pinned,
     set_theme, share_computer, start_daemon, stop_daemon, AccessRow, ComputerRow, DaemonStatus,
     FfiError, InvitationInfo, MachineInfo,
+};
+pub use flows::{
+    answer_sharing, cancel_pairing, daemon_ui_answer, daemon_ui_state, daemon_ui_stop_sharing,
+    pair_status, share_status, start_pairing, start_sharing, ClaimInfo, ConsentPrompt, PairState,
+    ShareState, StripInfo, UiState,
 };
 pub use machine::{MachineConfig, ThemeChoice};
 

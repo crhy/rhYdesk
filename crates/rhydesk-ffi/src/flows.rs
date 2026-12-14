@@ -1,0 +1,947 @@
+//! The live flows the desktop app drives (task rd15): the share window, the
+//! pairing ("Add computer") flow and the daemon-driven consent prompt and
+//! host strip.
+//!
+//! Nothing here reimplements pairing. The app spawns the same `rhydesk`
+//! binary the CLI and the two-VM gate use, with its stdio piped, and reads the
+//! flow's lines back: the QR text and twelve words of the share window, the
+//! verification phrase of the pairing, and the daemon's consent and strip
+//! events over the loopback control channel. Killing the share process cancels
+//! every outstanding invitation at once, because the invitation book lives in
+//! that process (design 08, "Instant revoke and new QR").
+
+use std::io::{BufRead, Write};
+use std::net::{SocketAddr, TcpStream};
+use std::process::{Child, ChildStderr, ChildStdin, ChildStdout};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use flutter_rust_bridge::frb;
+
+use crate::api::FfiError;
+use crate::machine;
+use crate::spawn;
+
+/// The largest line the app reads from a spawned program or the control
+/// channel. Untrusted input is bounded before it is parsed (AGENTS.md).
+pub const MAX_LINE_BYTES: usize = 64 * 1024;
+
+/// How long the tests wait for a spawned program or reader thread, bounded.
+#[cfg(test)]
+const TEST_DEADLINE: Duration = Duration::from_secs(5);
+
+/// The share window is starting: the program is spawned, the QR is not yet.
+pub const PHASE_STARTING: &str = "starting";
+/// The share window is open and waiting for a claimant.
+pub const PHASE_WAITING: &str = "waiting";
+/// A claimant arrived; the handshake is running.
+pub const PHASE_CLAIM: &str = "claim";
+/// The host must answer the pairing prompt.
+pub const PHASE_CONSENT: &str = "consent";
+/// The pairing was approved.
+pub const PHASE_APPROVED: &str = "approved";
+/// The share window closed (expired, or stopped by the host).
+pub const PHASE_CLOSED: &str = "closed";
+/// The flow failed; `error` says why.
+pub const PHASE_FAILED: &str = "failed";
+
+/// The pairing ("Add computer") flow is starting.
+pub const PAIR_PHASE_STARTING: &str = "starting";
+/// The handshake ran; both sides show the same verification phrase.
+pub const PAIR_PHASE_PHRASE: &str = "phrase";
+/// The host approved and this machine saved it.
+pub const PAIR_PHASE_PAIRED: &str = "paired";
+
+/// One claim waiting for the host's answer (design 03 and 06).
+#[derive(Clone, Debug)]
+pub struct ClaimInfo {
+    /// The claiming computer's name.
+    pub name: String,
+    /// The verification phrase both endpoints show.
+    pub phrase: String,
+}
+
+/// The state of the share window (design 03).
+#[derive(Clone, Debug, Default)]
+pub struct ShareState {
+    /// One of the `PHASE_*` words.
+    pub phase: String,
+    /// The QR text to render (an invitation, or a protected envelope).
+    pub qr_text: Option<String>,
+    /// The twelve words, only for a protected invitation.
+    pub words: Option<String>,
+    /// This machine's device ID.
+    pub host_device_id: Option<String>,
+    /// The host display name the peer sees.
+    pub host_name: Option<String>,
+    /// Seconds the share window stays open.
+    pub timeout_secs: Option<u64>,
+    /// The claim waiting for the host's answer, when the prompt is open.
+    pub claim: Option<ClaimInfo>,
+    /// The last failure, when the flow failed.
+    pub error: Option<String>,
+}
+
+/// The state of the pairing flow (design 02).
+#[derive(Clone, Debug, Default)]
+pub struct PairState {
+    /// One of the `PAIR_PHASE_*` words, or [`PHASE_FAILED`].
+    pub phase: String,
+    /// The verification phrase both endpoints show.
+    pub phrase: Option<String>,
+    /// The alias this machine saved for the host.
+    pub alias: Option<String>,
+    /// The host's device ID.
+    pub device_id: Option<String>,
+    /// The granted scope names.
+    pub scope: Vec<String>,
+    /// The last failure, when the flow failed.
+    pub error: Option<String>,
+}
+
+/// One consent request from the daemon (design 06, "Host authority").
+#[derive(Clone, Debug)]
+pub struct ConsentPrompt {
+    /// The request id the answer must carry.
+    pub id: u64,
+    /// The device's name from the local inbound list.
+    pub name: String,
+    /// The short fingerprint of the device.
+    pub fingerprint: String,
+    /// The scope names the controller requested.
+    pub requested: Vec<String>,
+    /// The seconds the host may take before the prompt denies.
+    pub timeout_secs: u64,
+}
+
+/// The host strip: who is viewing this computer now (design 06).
+#[derive(Clone, Debug)]
+pub struct StripInfo {
+    /// The controller's name.
+    pub name: String,
+    /// The granted scope names.
+    pub scope: Vec<String>,
+}
+
+/// What the app has from the daemon right now.
+#[derive(Clone, Debug, Default)]
+pub struct UiState {
+    /// Whether the control channel is connected.
+    pub connected: bool,
+    /// The consent prompt waiting for an answer, if any.
+    pub consent: Option<ConsentPrompt>,
+    /// The host strip, when a session is running.
+    pub strip: Option<StripInfo>,
+}
+
+/// Read one newline-terminated line, bounded by [`MAX_LINE_BYTES`]; `None` at
+/// end of input or an overlong line. Untrusted input is bounded first.
+fn read_bounded_line<R: BufRead>(reader: &mut R) -> Option<String> {
+    let mut line: Vec<u8> = Vec::with_capacity(64);
+    let mut byte = [0u8; 1];
+    loop {
+        match reader.read(&mut byte) {
+            Ok(0) => return None,
+            Ok(_) => {
+                if byte[0] == b'\n' {
+                    return String::from_utf8(line).ok();
+                }
+                if line.len() >= MAX_LINE_BYTES {
+                    return None;
+                }
+                line.push(byte[0]);
+            }
+            Err(_) => return None,
+        }
+    }
+}
+
+/// True once the host's window for a consent prompt has passed: the daemon
+/// denies a request that is not answered within it (design 06).
+fn consent_expired(received: Instant, timeout_secs: u64) -> bool {
+    received.elapsed() >= Duration::from_secs(timeout_secs)
+}
+
+/// Parse `Allow <name> (phrase <p>)? [y/N/view]` into the name and phrase.
+fn parse_allow(line: &str) -> Option<(String, String)> {
+    let rest = line.strip_prefix("Allow ")?.trim_end();
+    let rest = rest.strip_suffix("? [y/N/view]")?;
+    split_trailing_parens(rest, " (phrase ")
+}
+
+/// Parse `paired with <alias> (<device-id>)` into the alias and device ID.
+fn parse_paired(line: &str) -> Option<(String, String)> {
+    split_trailing_parens(line.strip_prefix("paired with ")?, " (")
+}
+
+/// Parse `approved <name> (<device-id>)` into the name and device ID.
+fn parse_approved(line: &str) -> Option<(String, String)> {
+    split_trailing_parens(line.strip_prefix("approved ")?, " (")
+}
+
+/// Split `<head> (<tail>)` on the last separator and drop the closing paren.
+fn split_trailing_parens(rest: &str, separator: &str) -> Option<(String, String)> {
+    let (name, tail) = rest.rsplit_once(separator)?;
+    let tail = tail.strip_suffix(')')?;
+    if name.is_empty() || tail.is_empty() {
+        return None;
+    }
+    Some((name.to_string(), tail.to_string()))
+}
+
+/// Parse `waiting for a claimant (timeout <n>s)` into the window length.
+fn parse_window(line: &str) -> Option<u64> {
+    let rest = line.strip_prefix("waiting for a claimant (timeout ")?;
+    rest.strip_suffix(')')?.strip_suffix('s')?.parse().ok()
+}
+
+/// Apply one line of `rhydesk share`'s stdout to the share state.
+fn apply_share_line(state: &mut ShareState, line: &str) {
+    let line = line.trim_end();
+    if let Some(rest) = line.strip_prefix("host: ") {
+        state.host_device_id = Some(rest.to_string());
+    } else if let Some(rest) = line.strip_prefix("name: ") {
+        state.host_name = Some(rest.to_string());
+    } else if let Some(rest) = line.strip_prefix("qr: ") {
+        state.qr_text = Some(rest.to_string());
+    } else if let Some(rest) = line.strip_prefix("words: ") {
+        state.words = Some(rest.to_string());
+    } else if let Some(secs) = parse_window(line) {
+        state.timeout_secs = Some(secs);
+        if state.phase == PHASE_STARTING {
+            state.phase = PHASE_WAITING.to_string();
+        }
+    } else if line.starts_with("claim from ") {
+        state.phase = PHASE_CLAIM.to_string();
+        state.claim = None;
+    } else if let Some((name, phrase)) = parse_allow(line) {
+        state.claim = Some(ClaimInfo { name, phrase });
+        state.phase = PHASE_CONSENT.to_string();
+    } else if let Some((name, _id)) = parse_approved(line) {
+        state.claim = Some(ClaimInfo {
+            name,
+            phrase: String::new(),
+        });
+        state.phase = PHASE_APPROVED.to_string();
+        state.error = None;
+    } else if let Some(rest) = line
+        .strip_prefix("denied: ")
+        .or_else(|| line.strip_prefix("claim refused: "))
+    {
+        state.claim = None;
+        state.phase = PHASE_WAITING.to_string();
+        state.error = Some(rest.to_string());
+    } else if let Some(rest) = line.strip_prefix("claim failed: ") {
+        state.claim = None;
+        state.phase = PHASE_FAILED.to_string();
+        state.error = Some(rest.to_string());
+    } else if line == "share window closed" {
+        state.claim = None;
+        state.phase = PHASE_CLOSED.to_string();
+    }
+}
+
+/// Apply one line of `rhydesk add`'s stdout to the pairing state.
+fn apply_pair_line(state: &mut PairState, line: &str) {
+    let line = line.trim_end();
+    if let Some(rest) = line.strip_prefix("verification phrase: ") {
+        state.phrase = Some(rest.to_string());
+        if state.phase == PAIR_PHASE_STARTING {
+            state.phase = PAIR_PHASE_PHRASE.to_string();
+        }
+    } else if let Some((alias, id)) = parse_paired(line) {
+        state.alias = Some(alias);
+        state.device_id = Some(id);
+        state.phase = PAIR_PHASE_PAIRED.to_string();
+        state.error = None;
+    } else if let Some(rest) = line.strip_prefix("scope: ") {
+        state.scope = rest
+            .split(',')
+            .map(str::trim)
+            .filter(|word| !word.is_empty())
+            .map(str::to_string)
+            .collect();
+    }
+}
+
+/// A spawned share window: the process, its stdin and the state its lines fill.
+struct ShareRun {
+    child: Child,
+    stdin: ChildStdin,
+    state: Arc<Mutex<ShareState>>,
+    stderr: Arc<Mutex<String>>,
+}
+
+/// A spawned pairing run.
+struct PairRun {
+    child: Child,
+    state: Arc<Mutex<PairState>>,
+    stderr: Arc<Mutex<String>>,
+}
+
+static SHARE_RUN: Mutex<Option<ShareRun>> = Mutex::new(None);
+static PAIR_RUN: Mutex<Option<PairRun>> = Mutex::new(None);
+
+/// Drain a stream into a shared buffer, keeping the last line (`error: <msg>`).
+fn drain_stderr(stream: ChildStderr, sink: Arc<Mutex<String>>) {
+    std::thread::spawn(move || {
+        let mut reader = std::io::BufReader::new(stream);
+        let mut last = String::new();
+        while let Some(line) = read_bounded_line(&mut reader) {
+            last = line;
+        }
+        *sink.lock().unwrap() = last;
+    });
+}
+
+/// Read a program's stdout into its state until the program ends.
+fn spawn_reader<T: Send + 'static>(
+    stream: ChildStdout,
+    state: Arc<Mutex<T>>,
+    apply: fn(&mut T, &str),
+) {
+    std::thread::spawn(move || {
+        let mut reader = std::io::BufReader::new(stream);
+        while let Some(line) = read_bounded_line(&mut reader) {
+            apply(&mut state.lock().unwrap(), &line);
+        }
+    });
+}
+
+/// "Share this computer": spawn `rhydesk share`, the real host flow (design
+/// 03). `protected` seals the invitation into an envelope and shows the twelve
+/// words separately.
+#[frb(sync)]
+pub fn start_sharing(protected: bool) -> Result<ShareState, FfiError> {
+    stop_sharing()?;
+    let program = spawn::resolve_binary("rhydesk")?;
+    let name = machine::data_dir()
+        .ok()
+        .and_then(|dir| machine::load_config(&dir).ok().flatten())
+        .map(|config| config.display_name)
+        .unwrap_or_else(|| "this computer".to_string());
+    let mut args = vec!["share".to_string(), "--name".to_string(), name];
+    if protected {
+        args.push("--words".to_string());
+    }
+    let run = spawn::spawn_piped(program, args)?;
+    let state = Arc::new(Mutex::new(ShareState {
+        phase: PHASE_STARTING.to_string(),
+        ..Default::default()
+    }));
+    let stderr = Arc::new(Mutex::new(String::new()));
+    spawn_reader(run.stdout, Arc::clone(&state), apply_share_line);
+    drain_stderr(run.stderr, Arc::clone(&stderr));
+    let snapshot = state.lock().unwrap().clone();
+    *SHARE_RUN.lock().unwrap() = Some(ShareRun {
+        child: run.child,
+        stdin: run.stdin,
+        state,
+        stderr,
+    });
+    Ok(snapshot)
+}
+
+/// The share window's current state (the app polls this).
+#[frb(sync)]
+pub fn share_status() -> Result<ShareState, FfiError> {
+    let mut guard = SHARE_RUN.lock().unwrap();
+    let Some(run) = guard.as_mut() else {
+        return Ok(ShareState::default());
+    };
+    // The program ended: surface its stderr and close the window.
+    if let Ok(Some(_)) = run.child.try_wait() {
+        let stderr = run.stderr.lock().unwrap().clone();
+        let mut state = run.state.lock().unwrap();
+        if state.phase != PHASE_CLOSED && state.phase != PHASE_APPROVED {
+            state.phase = PHASE_FAILED.to_string();
+            state.error = Some(if stderr.is_empty() {
+                "the share window ended".to_string()
+            } else {
+                stderr
+            });
+        }
+        return Ok(state.clone());
+    }
+    let current = run.state.lock().unwrap().clone();
+    Ok(current)
+}
+
+/// Answer the open pairing prompt: "control", "view" or anything else denies.
+#[frb(sync)]
+pub fn answer_sharing(answer: &str) -> Result<(), FfiError> {
+    let mut guard = SHARE_RUN.lock().unwrap();
+    let Some(run) = guard.as_mut() else {
+        return Err(FfiError::new("no share window is open"));
+    };
+    run.stdin
+        .write_all(format!("{answer}\n").as_bytes())
+        .and_then(|()| run.stdin.flush())
+        .map_err(FfiError::new)?;
+    Ok(())
+}
+
+/// Close the share window now. Killing the program cancels every outstanding
+/// invitation at once, because the invitation book lives in that process
+/// (design 08, "Instant revoke and new QR").
+#[frb(sync)]
+pub fn stop_sharing() -> Result<(), FfiError> {
+    if let Some(mut run) = SHARE_RUN.lock().unwrap().take() {
+        let _ = run.child.kill();
+        let _ = run.child.wait();
+    }
+    Ok(())
+}
+
+/// "Add computer": spawn `rhydesk add`, the real pairing flow (design 02).
+#[frb(sync)]
+pub fn start_pairing(invitation: &str, words: Option<String>) -> Result<PairState, FfiError> {
+    cancel_pairing()?;
+    let program = spawn::resolve_binary("rhydesk")?;
+    let mut args = vec!["add".to_string(), invitation.to_string()];
+    if let Some(words) = words {
+        args.push("--words".to_string());
+        args.push(words);
+    }
+    let run = spawn::spawn_piped(program, args)?;
+    let state = Arc::new(Mutex::new(PairState {
+        phase: PAIR_PHASE_STARTING.to_string(),
+        ..Default::default()
+    }));
+    let stderr = Arc::new(Mutex::new(String::new()));
+    spawn_reader(run.stdout, Arc::clone(&state), apply_pair_line);
+    drain_stderr(run.stderr, Arc::clone(&stderr));
+    let snapshot = state.lock().unwrap().clone();
+    *PAIR_RUN.lock().unwrap() = Some(PairRun {
+        child: run.child,
+        state,
+        stderr,
+    });
+    Ok(snapshot)
+}
+
+/// The pairing flow's current state (the app polls this).
+#[frb(sync)]
+pub fn pair_status() -> Result<PairState, FfiError> {
+    let mut guard = PAIR_RUN.lock().unwrap();
+    let Some(run) = guard.as_mut() else {
+        return Ok(PairState::default());
+    };
+    if let Ok(Some(_)) = run.child.try_wait() {
+        let stderr = run.stderr.lock().unwrap().clone();
+        let mut state = run.state.lock().unwrap();
+        if state.phase != PAIR_PHASE_PAIRED {
+            state.phase = PHASE_FAILED.to_string();
+            state.error = Some(if stderr.is_empty() {
+                "pairing ended without a result".to_string()
+            } else {
+                stderr
+            });
+        }
+        return Ok(state.clone());
+    }
+    let current = run.state.lock().unwrap().clone();
+    Ok(current)
+}
+
+/// Cancel the pairing flow and forget its result.
+#[frb(sync)]
+pub fn cancel_pairing() -> Result<(), FfiError> {
+    if let Some(mut run) = PAIR_RUN.lock().unwrap().take() {
+        let _ = run.child.kill();
+        let _ = run.child.wait();
+    }
+    Ok(())
+}
+
+/// The connected desktop app on the daemon's control channel.
+struct UiConnection {
+    write: TcpStream,
+    state: Arc<Mutex<UiState>>,
+    /// When the open consent prompt arrived, to mirror the daemon's timeout.
+    consent_at: Arc<Mutex<Option<Instant>>>,
+}
+
+static UI_CONNECTION: Mutex<Option<UiConnection>> = Mutex::new(None);
+
+/// Connect to the daemon's control channel and read its events until it ends.
+fn connect_ui(addr: SocketAddr) -> Result<UiConnection, FfiError> {
+    let stream = TcpStream::connect(addr).map_err(FfiError::new)?;
+    let state = Arc::new(Mutex::new(UiState {
+        connected: true,
+        ..Default::default()
+    }));
+    let consent_at: Arc<Mutex<Option<Instant>>> = Arc::new(Mutex::new(None));
+    let mirror = stream.try_clone().map_err(FfiError::new)?;
+    let reader_state = Arc::clone(&state);
+    let reader_consent_at = Arc::clone(&consent_at);
+    std::thread::spawn(move || {
+        let mut reader = std::io::BufReader::new(mirror);
+        while let Some(line) = read_bounded_line(&mut reader) {
+            apply_ui_line(&reader_state, &reader_consent_at, &line);
+        }
+        reader_state.lock().unwrap().connected = false;
+    });
+    Ok(UiConnection {
+        write: stream,
+        state,
+        consent_at,
+    })
+}
+
+/// Apply one control-channel JSON line to the UI state. A strip event means a
+/// session started, so the open consent prompt is resolved and must go; the
+/// two locks are never held at once (the reader thread and the app calls use
+/// the same order).
+fn apply_ui_line(
+    state: &Arc<Mutex<UiState>>,
+    consent_at: &Arc<Mutex<Option<Instant>>>,
+    line: &str,
+) {
+    let Ok(event) = serde_json::from_str::<rhydesk_daemon::control::UiEvent>(line.trim()) else {
+        return;
+    };
+    match event {
+        rhydesk_daemon::control::UiEvent::Consent {
+            id,
+            name,
+            fingerprint,
+            requested,
+            timeout_secs,
+        } => {
+            *consent_at.lock().unwrap() = Some(Instant::now());
+            state.lock().unwrap().consent = Some(ConsentPrompt {
+                id,
+                name,
+                fingerprint,
+                requested,
+                timeout_secs,
+            });
+        }
+        rhydesk_daemon::control::UiEvent::Strip { name, scope } => {
+            *consent_at.lock().unwrap() = None;
+            let mut guard = state.lock().unwrap();
+            guard.consent = None;
+            guard.strip = Some(StripInfo { name, scope });
+        }
+        rhydesk_daemon::control::UiEvent::StripHide => {
+            state.lock().unwrap().strip = None;
+        }
+    }
+}
+
+/// What the daemon is asking and showing right now. The app polls this.
+#[frb(sync)]
+pub fn daemon_ui_state() -> Result<UiState, FfiError> {
+    let mut guard = UI_CONNECTION.lock().unwrap();
+    let stale = match guard.as_ref() {
+        Some(connection) => !connection.state.lock().unwrap().connected,
+        None => true,
+    };
+    if stale {
+        *guard = None;
+        let addr = SocketAddr::from(([127, 0, 0, 1], rhydesk_daemon::control::DEFAULT_UI_PORT));
+        match connect_ui(addr) {
+            Ok(connection) => *guard = Some(connection),
+            // The daemon is not running yet: not connected, not an error.
+            Err(_) => return Ok(UiState::default()),
+        }
+    }
+    // The daemon denies a prompt that is not answered within its window;
+    // mirror that rule so the app never keeps showing a denied prompt.
+    if let Some(connection) = guard.as_ref() {
+        let expired = match (
+            connection.consent_at.lock().unwrap().as_ref(),
+            connection.state.lock().unwrap().consent.as_ref(),
+        ) {
+            (Some(at), Some(consent)) => consent_expired(*at, consent.timeout_secs),
+            _ => false,
+        };
+        if expired {
+            connection.consent_at.lock().unwrap().take();
+            connection.state.lock().unwrap().consent = None;
+        }
+    }
+    let current = guard.as_ref().unwrap().state.lock().unwrap().clone();
+    Ok(current)
+}
+
+/// Answer the open consent prompt: "control", "view" or anything else denies.
+#[frb(sync)]
+pub fn daemon_ui_answer(id: u64, answer: &str) -> Result<(), FfiError> {
+    send_ui_command(&rhydesk_daemon::control::UiCommand::Answer {
+        id,
+        answer: answer.to_string(),
+    })?;
+    // The answer consumes the prompt: the daemon takes it out of its pending
+    // slot, and a denial brings no strip event, so the app must forget it here.
+    let guard = UI_CONNECTION.lock().unwrap();
+    if let Some(connection) = guard.as_ref() {
+        connection.consent_at.lock().unwrap().take();
+        connection.state.lock().unwrap().consent = None;
+    }
+    Ok(())
+}
+
+/// Press the host strip's "Stop sharing": close the active session now.
+#[frb(sync)]
+pub fn daemon_ui_stop_sharing() -> Result<(), FfiError> {
+    send_ui_command(&rhydesk_daemon::control::UiCommand::StopSharing)
+}
+
+/// Write one command to the connected app's control channel.
+fn send_ui_command(command: &rhydesk_daemon::control::UiCommand) -> Result<(), FfiError> {
+    let mut guard = UI_CONNECTION.lock().unwrap();
+    let Some(connection) = guard.as_mut() else {
+        return Err(FfiError::new("the daemon control channel is not connected"));
+    };
+    let mut line = serde_json::to_string(command).map_err(FfiError::new)?;
+    line.push('\n');
+    connection
+        .write
+        .write_all(line.as_bytes())
+        .and_then(|()| connection.write.flush())
+        .map_err(FfiError::new)?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "rhydesk-ffi-flows-{}-{}-{}",
+            name,
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn write_script(dir: &Path, name: &str, body: &str) {
+        let path = dir.join(name);
+        let mut file = std::fs::File::create(&path).unwrap();
+        writeln!(file, "#!/bin/sh\n{body}").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+
+    /// Spin until `check` holds, bounded by [`TEST_DEADLINE`]; never sleeps.
+    fn spin_until(label: &str, mut check: impl FnMut() -> bool) {
+        let deadline = Instant::now() + TEST_DEADLINE;
+        while !check() {
+            assert!(Instant::now() < deadline, "timed out waiting for {label}");
+            std::thread::yield_now();
+        }
+    }
+
+    #[test]
+    fn the_share_lines_fill_the_window_state() {
+        // The exact lines `rhydesk share` prints, in order.
+        let mut state = ShareState {
+            phase: PHASE_STARTING.to_string(),
+            ..Default::default()
+        };
+        apply_share_line(&mut state, "listening on 0.0.0.0:21000");
+        apply_share_line(&mut state, "host: abc123");
+        apply_share_line(&mut state, "name: Studio");
+        apply_share_line(&mut state, "qr: rhYdesk:payload");
+        apply_share_line(
+            &mut state,
+            "words: abandon abandon about crafty cash dog eagle easy fancy fall fetch field find",
+        );
+        apply_share_line(&mut state, "waiting for a claimant (timeout 300s)");
+        assert_eq!(state.phase, PHASE_WAITING);
+        assert_eq!(state.timeout_secs, Some(300));
+        assert_eq!(state.qr_text.as_deref(), Some("rhYdesk:payload"));
+        assert_eq!(state.host_device_id.as_deref(), Some("abc123"));
+        assert_eq!(state.host_name.as_deref(), Some("Studio"));
+        assert_eq!(
+            state.words.as_deref(),
+            Some("abandon abandon about crafty cash dog eagle easy fancy fall fetch field find")
+        );
+    }
+
+    #[test]
+    fn the_allow_line_opens_the_consent_prompt() {
+        let mut state = ShareState {
+            phase: PHASE_CLAIM.to_string(),
+            ..Default::default()
+        };
+        apply_share_line(&mut state, "Allow Studio PC (phrase 1234)? [y/N/view] ");
+        assert_eq!(state.phase, PHASE_CONSENT);
+        let claim = state.claim.expect("the prompt carries the claim");
+        assert_eq!(claim.name, "Studio PC");
+        assert_eq!(claim.phrase, "1234");
+    }
+
+    #[test]
+    fn approval_and_denial_close_the_prompt() {
+        let mut state = ShareState {
+            phase: PHASE_CONSENT.to_string(),
+            claim: Some(ClaimInfo {
+                name: "Studio".to_string(),
+                phrase: "1234".to_string(),
+            }),
+            ..Default::default()
+        };
+        apply_share_line(&mut state, "approved Studio (abc123)");
+        assert_eq!(state.phase, PHASE_APPROVED);
+        assert_eq!(state.claim.as_ref().unwrap().name, "Studio");
+
+        apply_share_line(&mut state, "denied: not approved");
+        assert_eq!(state.phase, PHASE_WAITING);
+        assert!(state.claim.is_none());
+        assert_eq!(state.error.as_deref(), Some("not approved"));
+
+        apply_share_line(&mut state, "claim refused: invitation expired");
+        assert_eq!(state.phase, PHASE_WAITING);
+        assert_eq!(state.error.as_deref(), Some("invitation expired"));
+
+        apply_share_line(&mut state, "claim failed: transport broke");
+        assert_eq!(state.phase, PHASE_FAILED);
+        assert_eq!(state.error.as_deref(), Some("transport broke"));
+    }
+
+    #[test]
+    fn the_window_close_line_ends_the_share() {
+        let mut state = ShareState {
+            phase: PHASE_WAITING.to_string(),
+            ..Default::default()
+        };
+        apply_share_line(&mut state, "share window closed");
+        assert_eq!(state.phase, PHASE_CLOSED);
+        assert!(state.claim.is_none());
+    }
+
+    #[test]
+    fn the_pairing_lines_fill_the_pair_state() {
+        let mut state = PairState {
+            phase: PAIR_PHASE_STARTING.to_string(),
+            ..Default::default()
+        };
+        apply_pair_line(&mut state, "verification phrase: 5678");
+        assert_eq!(state.phase, PAIR_PHASE_PHRASE);
+        assert_eq!(state.phrase.as_deref(), Some("5678"));
+        apply_pair_line(&mut state, "paired with Studio (abc123)");
+        assert_eq!(state.phase, PAIR_PHASE_PAIRED);
+        assert_eq!(state.alias.as_deref(), Some("Studio"));
+        assert_eq!(state.device_id.as_deref(), Some("abc123"));
+        apply_pair_line(&mut state, "scope: View, Control");
+        assert_eq!(state.scope, vec!["View".to_string(), "Control".to_string()]);
+    }
+
+    #[test]
+    fn an_unrecognised_line_is_ignored_not_fatal() {
+        let mut state = ShareState {
+            phase: PHASE_WAITING.to_string(),
+            ..Default::default()
+        };
+        apply_share_line(&mut state, "something the CLI did not print");
+        assert_eq!(state.phase, PHASE_WAITING);
+    }
+
+    #[test]
+    fn start_sharing_spawns_the_cli_with_the_words_flag() {
+        let _lock = spawn::ENV_LOCK.lock().unwrap();
+        let bin = temp_dir("share-bin");
+        write_script(&bin, "rhydesk", "exit 0");
+        std::env::set_var(spawn::BIN_DIR_VAR, &bin);
+
+        let recorded: Arc<Mutex<Vec<Vec<String>>>> = Arc::new(Mutex::new(Vec::new()));
+        let recorder = Arc::clone(&recorded);
+        spawn::set_piped_override(Some(Box::new(
+            move |_program: PathBuf, args: Vec<String>| {
+                recorder.lock().unwrap().push(args);
+                // A real child with piped stdio so the readers have something to read.
+                let mut child = std::process::Command::new("/bin/sh")
+                    .arg("-c")
+                    .arg("echo 'listening on 0.0.0.0:21000'; echo 'qr: rhYdesk:x'; sleep 30")
+                    .stdin(std::process::Stdio::piped())
+                    .stdout(std::process::Stdio::piped())
+                    .stderr(std::process::Stdio::piped())
+                    .spawn()
+                    .unwrap();
+                Ok(spawn::PipedChild {
+                    stdin: child.stdin.take().unwrap(),
+                    stdout: child.stdout.take().unwrap(),
+                    stderr: child.stderr.take().unwrap(),
+                    child,
+                })
+            },
+        )));
+
+        start_sharing(true).unwrap();
+        let args = recorded.lock().unwrap().clone();
+        assert_eq!(args.len(), 1);
+        assert_eq!(args[0][0], "share");
+        assert_eq!(args[0][1], "--name");
+        assert!(args[0].contains(&"--words".to_string()));
+        spawn::set_piped_override(None);
+        stop_sharing().unwrap();
+        std::env::remove_var(spawn::BIN_DIR_VAR);
+        std::fs::remove_dir_all(&bin).unwrap();
+    }
+
+    #[test]
+    fn the_share_status_reads_the_programs_lines() {
+        let _lock = spawn::ENV_LOCK.lock().unwrap();
+        let bin = temp_dir("share-lines-bin");
+        write_script(&bin, "rhydesk", "exit 0");
+        std::env::set_var(spawn::BIN_DIR_VAR, &bin);
+        spawn::set_piped_override(Some(Box::new(|_program: PathBuf, _args: Vec<String>| {
+            let mut child = std::process::Command::new("/bin/sh")
+                .arg("-c")
+                .arg(
+                    "echo 'listening on 0.0.0.0:21000'; \
+                     echo 'qr: rhYdesk:payload'; \
+                     echo 'waiting for a claimant (timeout 300s)'; \
+                     sleep 30",
+                )
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            Ok(spawn::PipedChild {
+                stdin: child.stdin.take().unwrap(),
+                stdout: child.stdout.take().unwrap(),
+                stderr: child.stderr.take().unwrap(),
+                child,
+            })
+        })));
+
+        start_sharing(false).unwrap();
+        spin_until("the share lines", || {
+            let current = share_status().unwrap();
+            current.phase == PHASE_WAITING && current.qr_text.is_some()
+        });
+        let state = share_status().unwrap();
+        assert_eq!(state.phase, PHASE_WAITING);
+        assert_eq!(state.qr_text.as_deref(), Some("rhYdesk:payload"));
+        assert_eq!(state.timeout_secs, Some(300));
+
+        spawn::set_piped_override(None);
+        stop_sharing().unwrap();
+        std::env::remove_var(spawn::BIN_DIR_VAR);
+        std::fs::remove_dir_all(&bin).unwrap();
+    }
+
+    #[test]
+    fn the_control_channel_events_reach_the_ui_state() {
+        // A fake daemon control channel: the app connects and reads its events.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut writer = stream.try_clone().unwrap();
+            let consent = serde_json::json!({
+                "kind": "consent",
+                "id": 7,
+                "name": "Road laptop",
+                "fingerprint": "aaaa",
+                "requested": ["view", "control"],
+                "timeout_secs": 30,
+            });
+            writeln!(writer, "{}", consent).unwrap();
+            writer.flush().unwrap();
+            // Drop the stream: the buffered line still arrives before EOF, so
+            // the test never sleeps on a timer.
+            drop(writer);
+        });
+
+        let connection = connect_ui(addr).unwrap();
+        spin_until("the consent event", || {
+            connection.state.lock().unwrap().consent.is_some()
+        });
+        let state = connection.state.lock().unwrap().clone();
+        let consent = state.consent.expect("the consent event arrived");
+        assert_eq!(consent.id, 7);
+        assert_eq!(consent.name, "Road laptop");
+        assert_eq!(consent.fingerprint, "aaaa");
+        assert_eq!(
+            consent.requested,
+            vec!["view".to_string(), "control".to_string()]
+        );
+        assert_eq!(consent.timeout_secs, 30);
+        let _ = server.join();
+    }
+
+    #[test]
+    fn a_strip_event_resolves_the_open_consent() {
+        // The daemon only sends a strip once a session started, so the prompt
+        // that led to it is resolved: a denial or timeout would bring none.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut writer = stream.try_clone().unwrap();
+            let consent = serde_json::json!({
+                "kind": "consent",
+                "id": 7,
+                "name": "Road laptop",
+                "fingerprint": "aaaa",
+                "requested": ["view"],
+                "timeout_secs": 30,
+            });
+            let strip = serde_json::json!({
+                "kind": "strip",
+                "name": "Road laptop",
+                "scope": ["view"],
+            });
+            writeln!(writer, "{}", consent).unwrap();
+            writeln!(writer, "{}", strip).unwrap();
+            writer.flush().unwrap();
+            drop(writer);
+        });
+
+        let connection = connect_ui(addr).unwrap();
+        spin_until("the strip event", || {
+            connection.state.lock().unwrap().strip.is_some()
+        });
+        let state = connection.state.lock().unwrap().clone();
+        assert!(state.consent.is_none(), "the strip resolves the consent");
+        let strip = state.strip.expect("the strip event arrived");
+        assert_eq!(strip.name, "Road laptop");
+        assert_eq!(strip.scope, vec!["view".to_string()]);
+        let _ = server.join();
+    }
+
+    #[test]
+    fn a_consent_the_daemon_has_denied_by_timeout_is_dropped() {
+        // Design 06: timeout after the window denies. The window is measured
+        // from the moment the prompt arrived.
+        let fresh = Instant::now();
+        assert!(!consent_expired(fresh, 30));
+        let old = Instant::now() - Duration::from_secs(31);
+        assert!(consent_expired(old, 30));
+        let exact = Instant::now() - Duration::from_secs(30);
+        assert!(consent_expired(exact, 30));
+    }
+
+    #[test]
+    fn a_strip_hide_clears_the_strip_and_bad_lines_are_ignored() {
+        let state = Arc::new(Mutex::new(UiState::default()));
+        let consent_at: Arc<Mutex<Option<Instant>>> = Arc::new(Mutex::new(None));
+        apply_ui_line(&state, &consent_at, "not json at all");
+        assert!(state.lock().unwrap().consent.is_none());
+        apply_ui_line(
+            &state,
+            &consent_at,
+            r#"{"kind":"strip","name":"Road","scope":["view"]}"#,
+        );
+        assert_eq!(state.lock().unwrap().strip.as_ref().unwrap().name, "Road");
+        apply_ui_line(&state, &consent_at, r#"{"kind":"strip_hide"}"#);
+        assert!(state.lock().unwrap().strip.is_none());
+    }
+}

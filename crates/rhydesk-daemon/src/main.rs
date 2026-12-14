@@ -1,9 +1,9 @@
 //! The `rhydeskd` binary: the rhYdesk host daemon (task rd12).
 //!
 //! Listens on a TCP port, answers one controller at a time over the reviewed
-//! transport, and asks the host for consent on every new session. With the
-//! `gtk4` feature and a desktop session, the prompt and strip are GTK4
-//! windows; otherwise the stdin/stdout UI takes over (the sysvinit path). The
+//! transport, and asks the host for consent on every new session. The desktop
+//! app answers the prompts on the loopback control port ([`control`]); the GTK4
+//! windows (with the feature) or the stdin/stdout UI stay as the fallback. The
 //! real desktop backends ([`desktop`]) capture the logged-in user's display and
 //! inject input through XTEST; when the display cannot be opened, the null
 //! [`FrameSource`] and [`InputSink`] keep the session loop honest.
@@ -13,6 +13,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use rhydesk_daemon::{
+    control::{spawn, AppHostUi, DEFAULT_UI_PORT},
     data_dir,
     desktop::{DesktopFrameSource, DesktopInputSink, VIDEO_BITRATE_KBPS, VIDEO_INTERVAL},
     hub::{DaemonHub, DEFAULT_PORT},
@@ -40,6 +41,7 @@ fn run(args: &[String]) -> Result<(), DaemonError> {
     rhydesk_session::init_x_threads();
 
     let mut port = DEFAULT_PORT;
+    let mut ui_port = DEFAULT_UI_PORT;
     let mut data_dir_arg: Option<PathBuf> = None;
     let mut index = 0;
     while index < args.len() {
@@ -49,6 +51,12 @@ fn run(args: &[String]) -> Result<(), DaemonError> {
                 port = value
                     .parse()
                     .map_err(|_| DaemonError::Argument(format!("invalid port: {value}")))?;
+            }
+            "--ui-port" => {
+                let value = flag_value(args, &mut index, "--ui-port")?;
+                ui_port = value
+                    .parse()
+                    .map_err(|_| DaemonError::Argument(format!("invalid ui port: {value}")))?;
             }
             "--data-dir" => {
                 data_dir_arg = Some(PathBuf::from(flag_value(args, &mut index, "--data-dir")?));
@@ -70,6 +78,17 @@ fn run(args: &[String]) -> Result<(), DaemonError> {
     let keys = StaticKeys::from_secret_bytes(static_secret);
     let hub = DaemonHub::new(identity, keys, dir);
     let listener = DaemonHub::bind(port)?;
+
+    // The control channel (task rd15): the desktop app connects here to answer
+    // consent prompts and press Stop sharing. When the port cannot be bound the
+    // daemon still serves sessions through the local UI alone.
+    let control = match spawn(ui_port, hub.clone()) {
+        Ok(server) => Some(server),
+        Err(error) => {
+            eprintln!("cannot open the app control port {ui_port} ({error}); using the local UI");
+            None
+        }
+    };
 
     // The real desktop backends (task rd22): X11 capture with VP8/VP9 encoding
     // and XTEST input injection. When the display cannot be opened, the null
@@ -99,7 +118,7 @@ fn run(args: &[String]) -> Result<(), DaemonError> {
 
     #[cfg(feature = "gtk4")]
     {
-        let ui: Arc<dyn HostUi> = match gtk4::init() {
+        let fallback: Arc<dyn HostUi> = match gtk4::init() {
             Ok(()) => {
                 let stop = {
                     let hub = hub.clone();
@@ -111,6 +130,12 @@ fn run(args: &[String]) -> Result<(), DaemonError> {
                 eprintln!("no desktop session ({error}); using the stdio UI");
                 Arc::new(StdioHostUi::new())
             }
+        };
+        // The connected app drives the prompts and the strip (task rd15); the
+        // fallback above stays in charge while no app is connected.
+        let ui: Arc<dyn HostUi> = match control {
+            Some(server) => Arc::new(AppHostUi::new(server.channel, fallback)),
+            None => fallback,
         };
         // GTK owns the main thread; the hub runs on a worker.
         let worker = {
@@ -128,7 +153,11 @@ fn run(args: &[String]) -> Result<(), DaemonError> {
     }
     #[cfg(not(feature = "gtk4"))]
     {
-        let ui: Arc<dyn HostUi> = Arc::new(StdioHostUi::new());
+        let fallback: Arc<dyn HostUi> = Arc::new(StdioHostUi::new());
+        let ui: Arc<dyn HostUi> = match control {
+            Some(server) => Arc::new(AppHostUi::new(server.channel, fallback)),
+            None => fallback,
+        };
         hub.run(listener, ui, source, sink)
     }
 }
@@ -148,9 +177,11 @@ fn print_usage() {
         r#"rhydeskd - the rhYdesk host daemon
 
 usage:
-  rhydeskd [--port N] [--data-dir DIR]
+  rhydeskd [--port N] [--ui-port N] [--data-dir DIR]
 
 Listens for one controller at a time; every new session asks for consent
-(Deny / View only / Allow control, no answer within 30 s denies)."#
+(Deny / View only / Allow control, no answer within 30 s denies). The desktop
+app answers the prompts on the control port (default 21002); without an app
+the local UI takes over."#
     );
 }

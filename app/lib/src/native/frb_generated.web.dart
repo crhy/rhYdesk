@@ -11,6 +11,7 @@ import 'api.dart';
 import 'dart:async';
 import 'dart:convert';
 
+import 'flows.dart';
 import 'frb_generated.dart';
 
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated_web.dart';
@@ -33,13 +34,31 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   bool dco_decode_bool(dynamic raw);
 
   @protected
+  ClaimInfo dco_decode_box_autoadd_claim_info(dynamic raw);
+
+  @protected
+  ConsentPrompt dco_decode_box_autoadd_consent_prompt(dynamic raw);
+
+  @protected
   MachineInfo dco_decode_box_autoadd_machine_info(dynamic raw);
+
+  @protected
+  StripInfo dco_decode_box_autoadd_strip_info(dynamic raw);
 
   @protected
   int dco_decode_box_autoadd_u_32(dynamic raw);
 
   @protected
+  BigInt dco_decode_box_autoadd_u_64(dynamic raw);
+
+  @protected
+  ClaimInfo dco_decode_claim_info(dynamic raw);
+
+  @protected
   ComputerRow dco_decode_computer_row(dynamic raw);
+
+  @protected
+  ConsentPrompt dco_decode_consent_prompt(dynamic raw);
 
   @protected
   DaemonStatus dco_decode_daemon_status(dynamic raw);
@@ -69,10 +88,31 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   String? dco_decode_opt_String(dynamic raw);
 
   @protected
+  ClaimInfo? dco_decode_opt_box_autoadd_claim_info(dynamic raw);
+
+  @protected
+  ConsentPrompt? dco_decode_opt_box_autoadd_consent_prompt(dynamic raw);
+
+  @protected
   MachineInfo? dco_decode_opt_box_autoadd_machine_info(dynamic raw);
 
   @protected
+  StripInfo? dco_decode_opt_box_autoadd_strip_info(dynamic raw);
+
+  @protected
   int? dco_decode_opt_box_autoadd_u_32(dynamic raw);
+
+  @protected
+  BigInt? dco_decode_opt_box_autoadd_u_64(dynamic raw);
+
+  @protected
+  PairState dco_decode_pair_state(dynamic raw);
+
+  @protected
+  ShareState dco_decode_share_state(dynamic raw);
+
+  @protected
+  StripInfo dco_decode_strip_info(dynamic raw);
 
   @protected
   int dco_decode_u_16(dynamic raw);
@@ -81,7 +121,13 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   int dco_decode_u_32(dynamic raw);
 
   @protected
+  BigInt dco_decode_u_64(dynamic raw);
+
+  @protected
   int dco_decode_u_8(dynamic raw);
+
+  @protected
+  UiState dco_decode_ui_state(dynamic raw);
 
   @protected
   void dco_decode_unit(dynamic raw);
@@ -96,13 +142,33 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   bool sse_decode_bool(SseDeserializer deserializer);
 
   @protected
+  ClaimInfo sse_decode_box_autoadd_claim_info(SseDeserializer deserializer);
+
+  @protected
+  ConsentPrompt sse_decode_box_autoadd_consent_prompt(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   MachineInfo sse_decode_box_autoadd_machine_info(SseDeserializer deserializer);
+
+  @protected
+  StripInfo sse_decode_box_autoadd_strip_info(SseDeserializer deserializer);
 
   @protected
   int sse_decode_box_autoadd_u_32(SseDeserializer deserializer);
 
   @protected
+  BigInt sse_decode_box_autoadd_u_64(SseDeserializer deserializer);
+
+  @protected
+  ClaimInfo sse_decode_claim_info(SseDeserializer deserializer);
+
+  @protected
   ComputerRow sse_decode_computer_row(SseDeserializer deserializer);
+
+  @protected
+  ConsentPrompt sse_decode_consent_prompt(SseDeserializer deserializer);
 
   @protected
   DaemonStatus sse_decode_daemon_status(SseDeserializer deserializer);
@@ -132,12 +198,39 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   String? sse_decode_opt_String(SseDeserializer deserializer);
 
   @protected
+  ClaimInfo? sse_decode_opt_box_autoadd_claim_info(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  ConsentPrompt? sse_decode_opt_box_autoadd_consent_prompt(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   MachineInfo? sse_decode_opt_box_autoadd_machine_info(
     SseDeserializer deserializer,
   );
 
   @protected
+  StripInfo? sse_decode_opt_box_autoadd_strip_info(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   int? sse_decode_opt_box_autoadd_u_32(SseDeserializer deserializer);
+
+  @protected
+  BigInt? sse_decode_opt_box_autoadd_u_64(SseDeserializer deserializer);
+
+  @protected
+  PairState sse_decode_pair_state(SseDeserializer deserializer);
+
+  @protected
+  ShareState sse_decode_share_state(SseDeserializer deserializer);
+
+  @protected
+  StripInfo sse_decode_strip_info(SseDeserializer deserializer);
 
   @protected
   int sse_decode_u_16(SseDeserializer deserializer);
@@ -146,7 +239,13 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   int sse_decode_u_32(SseDeserializer deserializer);
 
   @protected
+  BigInt sse_decode_u_64(SseDeserializer deserializer);
+
+  @protected
   int sse_decode_u_8(SseDeserializer deserializer);
+
+  @protected
+  UiState sse_decode_ui_state(SseDeserializer deserializer);
 
   @protected
   void sse_decode_unit(SseDeserializer deserializer);
@@ -164,8 +263,26 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   void sse_encode_bool(bool self, SseSerializer serializer);
 
   @protected
+  void sse_encode_box_autoadd_claim_info(
+    ClaimInfo self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_box_autoadd_consent_prompt(
+    ConsentPrompt self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_box_autoadd_machine_info(
     MachineInfo self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_box_autoadd_strip_info(
+    StripInfo self,
     SseSerializer serializer,
   );
 
@@ -173,7 +290,16 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   void sse_encode_box_autoadd_u_32(int self, SseSerializer serializer);
 
   @protected
+  void sse_encode_box_autoadd_u_64(BigInt self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_claim_info(ClaimInfo self, SseSerializer serializer);
+
+  @protected
   void sse_encode_computer_row(ComputerRow self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_consent_prompt(ConsentPrompt self, SseSerializer serializer);
 
   @protected
   void sse_encode_daemon_status(DaemonStatus self, SseSerializer serializer);
@@ -215,13 +341,43 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   void sse_encode_opt_String(String? self, SseSerializer serializer);
 
   @protected
+  void sse_encode_opt_box_autoadd_claim_info(
+    ClaimInfo? self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_opt_box_autoadd_consent_prompt(
+    ConsentPrompt? self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_opt_box_autoadd_machine_info(
     MachineInfo? self,
     SseSerializer serializer,
   );
 
   @protected
+  void sse_encode_opt_box_autoadd_strip_info(
+    StripInfo? self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_opt_box_autoadd_u_32(int? self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_opt_box_autoadd_u_64(BigInt? self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_pair_state(PairState self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_share_state(ShareState self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_strip_info(StripInfo self, SseSerializer serializer);
 
   @protected
   void sse_encode_u_16(int self, SseSerializer serializer);
@@ -230,7 +386,13 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   void sse_encode_u_32(int self, SseSerializer serializer);
 
   @protected
+  void sse_encode_u_64(BigInt self, SseSerializer serializer);
+
+  @protected
   void sse_encode_u_8(int self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_ui_state(UiState self, SseSerializer serializer);
 
   @protected
   void sse_encode_unit(void self, SseSerializer serializer);

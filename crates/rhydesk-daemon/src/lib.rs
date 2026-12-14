@@ -23,6 +23,7 @@
 //! [`source::NoopInputSink`] keep the loop honest.
 
 pub mod consent;
+pub mod control;
 pub mod desktop;
 pub mod hub;
 pub mod protocol;
