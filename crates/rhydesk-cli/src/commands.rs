@@ -1,10 +1,11 @@
-//! The local commands: `init`, `list`, `access` and `revoke`. These never touch
-//! the network; they read and write the directory files under the data dir.
+//! The local commands: `init`, `list`, `access`, `revoke` and `route`. These
+//! never touch the network; they read and write the directory files under the
+//! data dir.
 
 use std::io::Write;
 use std::path::Path;
 
-use rhydesk_directory::{Access, Computers, GrantStore};
+use rhydesk_directory::{parse_route, Access, Computers, GrantStore};
 use rhydesk_identity::{DeviceId, Identity, Vault, VaultError};
 use rhydesk_transport::StaticKeys;
 
@@ -124,10 +125,81 @@ pub fn run_revoke(
     Ok(())
 }
 
+/// Run `rhydesk route add <name> <endpoint>`: store a manual route for a
+/// paired computer (design 04: "user-supplied reachable addresses", task rd17).
+/// The route is validated and stored as its normalized form; the next connect
+/// tries it after the remembered routes. Adding one the computer already holds
+/// is idempotent: the stored form is reported, nothing changes.
+pub fn run_route_add(
+    data_dir: &Path,
+    name: &str,
+    endpoint: &str,
+    out: &mut impl Write,
+) -> Result<(), CliError> {
+    let mut computers = Computers::open(data_dir)?;
+    let record = crate::connect::select_peer(&computers, name)?;
+    let stored = computers.add_manual_route(&record.device_id(), endpoint)?;
+    writeln!(
+        out,
+        "route added for {}: {stored}",
+        computers.display_name(&record)
+    )?;
+    out.flush()?;
+    Ok(())
+}
+
+/// Run `rhydesk route remove <name> <endpoint>`: forget a manual route. The
+/// endpoint is validated, so a typo is refused; a route the computer does not
+/// hold is an error naming it, never a silent success.
+pub fn run_route_remove(
+    data_dir: &Path,
+    name: &str,
+    endpoint: &str,
+    out: &mut impl Write,
+) -> Result<(), CliError> {
+    let stored = parse_route(endpoint)
+        .map_err(|error| CliError::Argument(error.to_string()))?
+        .as_stored();
+    let mut computers = Computers::open(data_dir)?;
+    let record = crate::connect::select_peer(&computers, name)?;
+    if !computers.remove_manual_route(&record.device_id(), endpoint)? {
+        return Err(CliError::Argument(format!(
+            "no such route for {}: {stored}",
+            computers.display_name(&record)
+        )));
+    }
+    writeln!(
+        out,
+        "route removed for {}: {stored}",
+        computers.display_name(&record)
+    )?;
+    out.flush()?;
+    Ok(())
+}
+
+/// Run `rhydesk route list <name>`: show the computer's manual routes, in the
+/// order they are tried.
+pub fn run_route_list(data_dir: &Path, name: &str, out: &mut impl Write) -> Result<(), CliError> {
+    let computers = Computers::open(data_dir)?;
+    let record = crate::connect::select_peer(&computers, name)?;
+    let display = computers.display_name(&record);
+    let routes = record.manual_routes();
+    if routes.is_empty() {
+        writeln!(out, "no manual routes for {display}")?;
+    } else {
+        for route in routes {
+            writeln!(out, "{display}: {route}")?;
+        }
+    }
+    out.flush()?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::load_identity;
+    use rhydesk_directory::{PeerRecord, Platform};
 
     #[test]
     fn init_creates_then_recognises_the_identity() {
@@ -177,6 +249,63 @@ mod tests {
         assert!(String::from_utf8(access)
             .unwrap()
             .contains("no inbound grants"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn route_add_list_and_remove_work_on_a_paired_computer() {
+        // task rd17: manual routes are stored normalized, listed in order and
+        // removed; removing one the computer does not hold is an error.
+        let dir = std::env::temp_dir().join(format!(
+            "rhydesk-cli-route-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let key = [6u8; 32];
+        let mut computers = Computers::open(&dir).unwrap();
+        computers
+            .add(PeerRecord::new(
+                DeviceId::from_public_key(&key),
+                key,
+                [8u8; 32],
+                "Road",
+                "Road",
+                Platform::Linux,
+            ))
+            .unwrap();
+
+        let mut out = Vec::new();
+        run_route_add(&dir, "Road", "10.5.0.1:21001", &mut out).unwrap();
+        assert!(String::from_utf8(out)
+            .unwrap()
+            .contains("route added for Road: 10.5.0.1:21001"));
+
+        // An IPv6 route stores in brackets, normalized to lower case.
+        let mut out = Vec::new();
+        run_route_add(&dir, "Road", "[FD00::1]:21001", &mut out).unwrap();
+        assert!(String::from_utf8(out).unwrap().contains("[fd00::1]:21001"));
+
+        let mut out = Vec::new();
+        run_route_list(&dir, "Road", &mut out).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("Road: 10.5.0.1:21001"), "{text}");
+        assert!(text.contains("Road: [fd00::1]:21001"), "{text}");
+
+        let mut out = Vec::new();
+        run_route_remove(&dir, "Road", "10.5.0.1:21001", &mut out).unwrap();
+        assert!(String::from_utf8(out)
+            .unwrap()
+            .contains("route removed for Road: 10.5.0.1:21001"));
+
+        // Removing a route the computer does not hold is an error.
+        assert!(matches!(
+            run_route_remove(&dir, "Road", "10.5.0.9:21001", &mut Vec::new()),
+            Err(CliError::Argument(_))
+        ));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

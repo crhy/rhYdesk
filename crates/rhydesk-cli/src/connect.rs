@@ -23,9 +23,9 @@ use std::time::{Duration, Instant};
 
 use rhydesk_daemon::consent::CONSENT_TIMEOUT_SECS;
 use rhydesk_daemon::protocol::{
-    message_kind, read_bounded, write_bounded, ConsentResult, Frame, Hello, HelloAck, InputEvent,
-    SessionRequest, HELLO_MAX_BYTES, HELLO_VERSION, KIND_CONSENT, KIND_FRAME, KIND_INPUT,
-    KIND_REQUEST,
+    message_kind, read_bounded, write_bounded, ConsentResult, EndpointList, Frame, Hello, HelloAck,
+    InputEvent, SessionRequest, ENDPOINTS_MAX_BYTES, HELLO_MAX_BYTES, HELLO_VERSION, KIND_CONSENT,
+    KIND_ENDPOINTS, KIND_FRAME, KIND_INPUT, KIND_REQUEST,
 };
 use rhydesk_daemon::{hub::DEFAULT_PORT, DaemonError};
 use rhydesk_directory::{Computers, PeerRecord};
@@ -33,7 +33,9 @@ use rhydesk_identity::{DeviceId, Identity, VerifyingKey};
 use rhydesk_transport::{connect, Session, SessionConfig, StaticKeys, TransportError};
 use zeroize::Zeroize;
 
-use crate::routes::{connect_bounded, RouteResolver, CONNECT_TIMEOUT_SECS};
+use crate::routes::{
+    connect_bounded, manual_route_candidates, RouteResolver, CONNECT_TIMEOUT_SECS,
+};
 use crate::viewer;
 use crate::{hex_encode, load_identity, CliError};
 
@@ -110,11 +112,21 @@ pub fn run_connect(
 
     // The host's consent decision; the host may prompt a human for up to
     // CONSENT_TIMEOUT_SECS, so wait past one stream poll rather than giving up.
+    // The host may first offer its endpoint hints (design 04): a bounded list
+    // of its reachable addresses, re-learned only inside this verified session.
     let mut buffer = Vec::new();
+    let mut hints: Vec<SocketAddr> = Vec::new();
     let deadline = Instant::now() + Duration::from_secs(CONSENT_TIMEOUT_SECS + CONSENT_GRACE_SECS);
     loop {
         match session.recv(&mut buffer) {
-            Ok(()) => break,
+            Ok(()) => {
+                let kind = message_kind(&buffer).map_err(session_error)?;
+                if kind == KIND_ENDPOINTS {
+                    collect_endpoint_hints(&buffer, &mut hints)?;
+                    continue;
+                }
+                break;
+            }
             Err(TransportError::Io(error)) if error.kind() == std::io::ErrorKind::WouldBlock => {
                 if Instant::now() >= deadline {
                     return Err(CliError::Protocol(
@@ -128,6 +140,14 @@ pub fn run_connect(
             Err(error) => return Err(error.into()),
         }
     }
+
+    // design 04: an address change is re-learned on the next authenticated
+    // contact — the host's hints become remembered routes for the next connect,
+    // newest first, after the route this session dialled.
+    for hint in &hints {
+        computers.add_route(&record.device_id(), &hint.to_string())?;
+    }
+
     if message_kind(&buffer).map_err(session_error)? != KIND_CONSENT {
         return Err(CliError::Protocol("expected a consent result".into()));
     }
@@ -140,10 +160,11 @@ pub fn run_connect(
 
     writeln!(
         out,
-        "connected to {} ({}), scope: {}",
+        "connected to {} ({}), scope: {}, route: {}",
         record.alias(),
         record.device_id(),
-        result.granted.join(", ")
+        result.granted.join(", "),
+        addr
     )?;
 
     // Prefer the window viewer; fall back to the terminal viewer when no X
@@ -266,6 +287,26 @@ pub(crate) fn select_peer(computers: &Computers, name: &str) -> Result<PeerRecor
     }
 }
 
+/// Collect the host's endpoint hints from one KIND_ENDPOINTS message (design
+/// 04): every entry a concrete dialable address; malformed entries are
+/// skipped, and an over-long message is a protocol error (AGENTS.md: bounded
+/// parse of untrusted input). Wildcards are never hints.
+fn collect_endpoint_hints(buffer: &[u8], hints: &mut Vec<SocketAddr>) -> Result<(), CliError> {
+    if buffer.len() > ENDPOINTS_MAX_BYTES {
+        return Err(CliError::Protocol("endpoint hints are too long".into()));
+    }
+    let list: EndpointList = serde_json::from_slice(&buffer[1..])
+        .map_err(|_| CliError::Protocol("malformed endpoint hints".into()))?;
+    for endpoint in &list.endpoints {
+        if let Ok(addr) = endpoint.parse::<SocketAddr>() {
+            if !addr.ip().is_unspecified() && !hints.contains(&addr) {
+                hints.push(addr);
+            }
+        }
+    }
+    Ok(())
+}
+
 /// The candidate routes `connect` races, in resolver order: the remembered last
 /// working routes (tried first, exactly as stored), then the same IPs and the
 /// manual `--host` endpoint at the service port. Empty — no route and no host —
@@ -283,6 +324,9 @@ fn connect_candidates(
     if let Some(host) = options.host {
         resolver.manual(host);
     }
+    // The peer's manual routes (task rd17): user-supplied reachable addresses,
+    // resolved here — a DNS name with a bounded DNS wait (design 04).
+    resolver.user_routes(&manual_route_candidates(record));
     let candidates = resolver.service_candidates(port);
     if candidates.is_empty() {
         return Err(CliError::Argument(format!(
@@ -478,6 +522,87 @@ mod tests {
             vec![addr("10.0.0.5:21000"), addr("10.0.0.5:21001")]
         );
         cleanup(&dir);
+    }
+
+    #[test]
+    fn manual_routes_join_the_race_after_the_remembered_routes() {
+        // task rd17 / design 04: the peer's manual routes are raced after the
+        // remembered routes and the manual --host endpoint — as stored, then
+        // their IPs at the service port.
+        let key = [5u8; 32];
+        let device_id = DeviceId::from_public_key(&key);
+        let dir = temp_dir("manual-routes");
+        let mut computers = Computers::open(&dir).unwrap();
+        computers
+            .add(PeerRecord::new(
+                device_id,
+                key,
+                [8u8; 32],
+                "Road",
+                "Road",
+                Platform::Linux,
+            ))
+            .unwrap();
+        computers.add_route(&device_id, "10.0.0.5:21001").unwrap();
+        computers
+            .add_manual_route(&device_id, "10.5.0.1:21001")
+            .unwrap();
+        let record = computers.get(&device_id).unwrap().clone();
+
+        let options = ConnectOptions {
+            name: "Road".into(),
+            host: None,
+            port: None,
+            save_frame: None,
+        };
+        assert_eq!(
+            connect_candidates(&record, &options).unwrap(),
+            vec![addr("10.0.0.5:21001"), addr("10.5.0.1:21001")]
+        );
+
+        // With --host the endpoint races before the manual routes.
+        let options = ConnectOptions {
+            name: "Road".into(),
+            host: Some(addr("10.9.0.1:22000")),
+            port: None,
+            save_frame: None,
+        };
+        assert_eq!(
+            connect_candidates(&record, &options).unwrap(),
+            vec![
+                addr("10.0.0.5:21001"), // remembered route, exactly as stored
+                addr("10.0.0.5:22000"), // route IP at the service port
+                addr("10.9.0.1:22000"), // manual endpoint at the service port
+                addr("10.5.0.1:21001"), // manual route, exactly as stored
+                addr("10.5.0.1:22000"), // manual route IP at the service port
+            ]
+        );
+        cleanup(&dir);
+    }
+
+    #[test]
+    fn endpoint_hints_are_collected_and_wildcards_skipped() {
+        // design 04: hints are concrete routes; a wildcard and a malformed
+        // entry are never hints, and an over-long message is refused (the
+        // bounded parse of untrusted input).
+        let mut hints = Vec::new();
+        let mut message = vec![KIND_ENDPOINTS];
+        message.extend_from_slice(
+            &serde_json::to_vec(&EndpointList {
+                endpoints: vec![
+                    "10.0.0.5:21001".to_string(),
+                    "0.0.0.0:21001".to_string(),
+                    "not-a-route".to_string(),
+                ],
+            })
+            .unwrap(),
+        );
+        collect_endpoint_hints(&message, &mut hints).unwrap();
+        assert_eq!(hints, vec![addr("10.0.0.5:21001")]);
+
+        let mut overlong = vec![KIND_ENDPOINTS];
+        overlong.extend_from_slice(&vec![b'x'; ENDPOINTS_MAX_BYTES + 1]);
+        assert!(collect_endpoint_hints(&overlong, &mut hints).is_err());
     }
 
     #[test]

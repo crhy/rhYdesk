@@ -9,6 +9,7 @@ use crate::clock::{Clock, SystemClock};
 use crate::export::{AddressBook, AddressBookEntry};
 use crate::peer::PeerRecord;
 use crate::rename::{validate_name, RenameError};
+use crate::route::{parse_route, RouteError};
 use crate::store::{read_json, write_json, StoreError, FORMAT_VERSION};
 
 /// File name of the outgoing list inside the directory folder.
@@ -16,6 +17,10 @@ const COMPUTERS_FILE: &str = "computers.json";
 
 /// Design section 01: at most eight last good routes are kept per peer.
 const MAX_ROUTES: usize = 8;
+
+/// At most eight manual routes are kept per peer (design 04: "user-supplied
+/// reachable addresses"; the same bound as the last good routes).
+const MAX_MANUAL_ROUTES: usize = 8;
 
 /// Why a computer-list operation failed.
 #[derive(Debug, Error)]
@@ -32,6 +37,10 @@ pub enum ComputersError {
     Rename(#[from] RenameError),
     #[error("route must not be empty")]
     EmptyRoute,
+    #[error(transparent)]
+    Route(#[from] RouteError),
+    #[error("a computer holds at most eight manual routes; remove one first")]
+    ManualRoutesFull,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -187,6 +196,48 @@ impl Computers {
         record.routes.insert(0, route.to_string());
         record.routes.truncate(MAX_ROUTES);
         self.persist()
+    }
+
+    /// Remember a manual route for `device_id`: a reachable address the user
+    /// supplied for use beyond the LAN (design 04: "user-supplied reachable
+    /// addresses"). The shape is validated when stored; a DNS name is resolved
+    /// only when a session dials it. Adding a route the computer already holds
+    /// changes nothing. Returns the stored form.
+    pub fn add_manual_route(
+        &mut self,
+        device_id: &DeviceId,
+        route: &str,
+    ) -> Result<String, ComputersError> {
+        let stored = parse_route(route)?.as_stored();
+        let record = self.find_mut(device_id)?;
+        if record.manual_routes.contains(&stored) {
+            return Ok(stored);
+        }
+        if record.manual_routes.len() >= MAX_MANUAL_ROUTES {
+            return Err(ComputersError::ManualRoutesFull);
+        }
+        record.manual_routes.push(stored.clone());
+        self.persist()?;
+        Ok(stored)
+    }
+
+    /// Forget a manual route: `true` when the computer held it, `false` when
+    /// it did not. The shape is validated, so a typo is refused rather than
+    /// silently "removing" nothing.
+    pub fn remove_manual_route(
+        &mut self,
+        device_id: &DeviceId,
+        route: &str,
+    ) -> Result<bool, ComputersError> {
+        let stored = parse_route(route)?.as_stored();
+        let record = self.find_mut(device_id)?;
+        let before = record.manual_routes.len();
+        record.manual_routes.retain(|existing| *existing != stored);
+        if record.manual_routes.len() == before {
+            return Ok(false);
+        }
+        self.persist()?;
+        Ok(true)
     }
 
     /// Note that the peer authenticated successfully, stamped with the
@@ -597,6 +648,144 @@ mod tests {
 
         let reloaded = open(&dir);
         assert_eq!(reloaded.get(&studio).unwrap().routes().to_vec(), routes);
+        testutil::cleanup(&dir);
+    }
+
+    #[test]
+    fn manual_routes_are_validated_deduplicated_and_capped() {
+        let dir = testutil::temp_dir("manual-routes");
+        let mut computers = open(&dir);
+        let studio = device_id(1);
+        computers.add(record(1, "Studio")).unwrap();
+
+        // The stored form is normalized; whitespace is trimmed.
+        assert_eq!(
+            computers
+                .add_manual_route(&studio, " 10.0.0.5:21001 ")
+                .unwrap(),
+            "10.0.0.5:21001"
+        );
+        // Adding a route the computer already holds changes nothing.
+        assert_eq!(
+            computers
+                .add_manual_route(&studio, "10.0.0.5:21001")
+                .unwrap(),
+            "10.0.0.5:21001"
+        );
+        assert_eq!(computers.get(&studio).unwrap().manual_routes().len(), 1);
+
+        computers
+            .add_manual_route(&studio, "[fd00::1]:21001")
+            .unwrap();
+        computers
+            .add_manual_route(&studio, "studio.example:21001")
+            .unwrap();
+        assert_eq!(
+            computers.get(&studio).unwrap().manual_routes(),
+            ["10.0.0.5:21001", "[fd00::1]:21001", "studio.example:21001"]
+        );
+
+        // A bad shape is refused and stored nowhere.
+        assert!(matches!(
+            computers.add_manual_route(&studio, "fd00::1:21001"),
+            Err(ComputersError::Route(_))
+        ));
+        assert_eq!(computers.get(&studio).unwrap().manual_routes().len(), 3);
+
+        let reloaded = open(&dir);
+        assert_eq!(
+            reloaded.get(&studio).unwrap().manual_routes().to_vec(),
+            vec![
+                "10.0.0.5:21001".to_string(),
+                "[fd00::1]:21001".to_string(),
+                "studio.example:21001".to_string()
+            ]
+        );
+        testutil::cleanup(&dir);
+
+        // At most eight manual routes, in the order added.
+        let dir = testutil::temp_dir("manual-routes-cap");
+        let mut computers = open(&dir);
+        let road = device_id(2);
+        computers.add(record(2, "Road")).unwrap();
+        for index in 1..=8 {
+            computers
+                .add_manual_route(&road, &format!("10.1.0.{index}:21001"))
+                .unwrap();
+        }
+        assert!(matches!(
+            computers.add_manual_route(&road, "10.1.0.9:21001"),
+            Err(ComputersError::ManualRoutesFull)
+        ));
+        let routes = computers.get(&road).unwrap().manual_routes().to_vec();
+        assert_eq!(routes.len(), 8);
+        assert_eq!(routes[0], "10.1.0.1:21001");
+        assert_eq!(routes[7], "10.1.0.8:21001");
+        testutil::cleanup(&dir);
+    }
+
+    #[test]
+    fn remove_manual_route_takes_effect_and_persists() {
+        let dir = testutil::temp_dir("manual-route-remove");
+        let mut computers = open(&dir);
+        let studio = device_id(1);
+        computers.add(record(1, "Studio")).unwrap();
+        computers
+            .add_manual_route(&studio, "10.0.0.5:21001")
+            .unwrap();
+        computers
+            .add_manual_route(&studio, "studio.example:21001")
+            .unwrap();
+
+        assert!(computers
+            .remove_manual_route(&studio, "10.0.0.5:21001")
+            .unwrap());
+        assert_eq!(
+            computers.get(&studio).unwrap().manual_routes(),
+            ["studio.example:21001"]
+        );
+        // Removing a route the computer does not hold changes nothing.
+        assert!(!computers
+            .remove_manual_route(&studio, "10.0.0.5:21001")
+            .unwrap());
+        // A typo is refused, not silently ignored.
+        assert!(matches!(
+            computers.remove_manual_route(&studio, "fd00::1:21001"),
+            Err(ComputersError::Route(_))
+        ));
+
+        let reloaded = open(&dir);
+        assert_eq!(
+            reloaded.get(&studio).unwrap().manual_routes().to_vec(),
+            vec!["studio.example:21001".to_string()]
+        );
+        testutil::cleanup(&dir);
+    }
+
+    #[test]
+    fn a_computer_file_written_before_manual_routes_loads_empty() {
+        // The manual_routes field is additive: a version-2 file without it
+        // loads with no manual routes, so old directories keep working.
+        let dir = testutil::temp_dir("manual-routes-legacy");
+        let mut computers = open(&dir);
+        let studio = device_id(1);
+        computers.add(record(1, "Studio")).unwrap();
+        computers.add_route(&studio, "10.0.0.5:21001").unwrap();
+
+        // Strip the field a pre-rd17 file never had.
+        let mut json: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(computers.path()).unwrap()).unwrap();
+        json["peers"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("manual_routes");
+        std::fs::write(computers.path(), serde_json::to_string(&json).unwrap()).unwrap();
+
+        let reloaded = open(&dir);
+        let record = reloaded.get(&studio).unwrap();
+        assert!(record.manual_routes().is_empty());
+        assert_eq!(record.routes(), ["10.0.0.5:21001"]);
+        assert_eq!(record.alias(), "Studio");
         testutil::cleanup(&dir);
     }
 

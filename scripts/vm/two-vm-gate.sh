@@ -9,6 +9,8 @@
 #            controls B (mouse + typing + frame);
 #   round 2  A shares by QR,  B pairs, B controls A (mouse + typing + frame);
 #   S3       A views B with the terminal viewer: frames flow, input refused;
+#   S7       a manual route carries a session when discovery is blocked and
+#            the remembered routes are gone (task rd17);
 #   S4       a live session ends when its grant is revoked, and the revoked
 #            device is refused on the next connect;
 #   S5       a viewer killed mid-keypress leaves no stuck modifier on the host;
@@ -646,6 +648,53 @@ ssh_b '[ ! -f /tmp/rd23-view-probe ]' >/dev/null 2>&1 \
     || fail "S3: view-only input reached B anyway"
 log "S3: view-only session: $SESS"
 
+# ---------------------------------------------------------------- S7: manual routes when discovery is blocked
+# guest-setup stopped avahi, so no mDNS can locate B here: the only route
+# sources are the remembered ones and the user's manual routes (task rd17).
+# To prove a manual route really carries a session, B's remembered routes are
+# cleared from A's store first - the state a host that moved network leaves
+# behind - so connect must dial the manual route alone and name it. The
+# successful session re-remembers the working address, so the rounds after S4
+# keep their routes.
+ssh_a "rhydesk route add $B_NAME $B_IP:$DESKD_PORT" >"$EVIDENCE/route-add.log" 2>&1 \
+    || { cat "$EVIDENCE/route-add.log"; fail "S7: route add failed"; }
+grep -q "route added for $B_NAME: $B_IP:$DESKD_PORT" "$EVIDENCE/route-add.log" \
+    || { cat "$EVIDENCE/route-add.log"; fail "S7: route add did not store the route"; }
+ssh_a "rhydesk route list $B_NAME" >"$EVIDENCE/route-list.log" 2>&1 \
+    || { cat "$EVIDENCE/route-list.log"; fail "S7: route list failed"; }
+grep -q "^$B_NAME: $B_IP:$DESKD_PORT$" "$EVIDENCE/route-list.log" \
+    || { cat "$EVIDENCE/route-list.log"; fail "S7: route list did not show the route"; }
+ssh_a "rhydesk route remove $B_NAME $B_IP:$DESKD_PORT" >"$EVIDENCE/route-remove.log" 2>&1 \
+    || { cat "$EVIDENCE/route-remove.log"; fail "S7: route remove failed"; }
+grep -q "route removed for $B_NAME: $B_IP:$DESKD_PORT" "$EVIDENCE/route-remove.log" \
+    || { cat "$EVIDENCE/route-remove.log"; fail "S7: route remove did not take effect"; }
+ssh_a "rhydesk route add $B_NAME $B_IP:$DESKD_PORT" >/dev/null 2>&1 \
+    || fail "S7: the manual route could not be re-added"
+# Clear B's remembered routes from A's store: without them the manual route is
+# the only candidate, so the connect below proves it carries the session.
+ssh_a "python3 -c 'import json; p=\"/root/.local/share/rhydesk/computers.json\"; d=json.load(open(p)); hit=[q for q in d[\"peers\"] if q[\"alias\"]==\"$B_NAME\"]; assert len(hit)==1, \"peer not found\"; n=len(hit[0][\"routes\"]); hit[0][\"routes\"]=[]; json.dump(d, open(p,\"w\")); print(\"cleared\", n)'" \
+    >"$EVIDENCE/route-clear.log" 2>&1 \
+    || { cat "$EVIDENCE/route-clear.log"; fail "S7: could not clear the remembered routes"; }
+grep -q "^cleared [1-9]" "$EVIDENCE/route-clear.log" \
+    || { cat "$EVIDENCE/route-clear.log"; fail "S7: no remembered routes were cleared"; }
+ssh_a 'rm -f /tmp/rd23-s7.log /tmp/rd23-s7.pid' >/dev/null 2>&1
+ssh_a "setsid sh -c 'echo \$\$ >/tmp/rd23-s7.pid; $XENV; exec rhydesk connect $B_NAME' </dev/null >/tmp/rd23-s7.log 2>&1 &" \
+    >/dev/null 2>&1
+B_OFF=$(daemon_offset ssh_b)
+wait_daemon_log ssh_b "$B_OFF" "Allow $A_NAME" 60 \
+    || { daemon_since ssh_b "$B_OFF" >>"$GATE_LOG" 2>&1; fail "S7: no consent prompt on B"; }
+answer_consent ssh_b y
+wait_guest_log ssh_a /tmp/rd23-s7.log "connected to" 80 \
+    || { ssh_a 'cat /tmp/rd23-s7.log' >>"$GATE_LOG" 2>&1; fail "S7: A did not connect over the manual route"; }
+grep -qF "route: $B_IP:$DESKD_PORT" <<<"$GUEST_LOG" \
+    || { cat <<<"$GUEST_LOG"; fail "S7: the session did not name the manual route"; }
+log "S7: manual route carried the session: $(grep -F 'route: ' <<<"$GUEST_LOG" | head -1)"
+ssh_a 'kill -9 "$(cat /tmp/rd23-s7.pid)"' >/dev/null 2>&1
+wait_daemon_log ssh_b "$B_OFF" "session with $A_NAME" 30 \
+    || { daemon_since ssh_b "$B_OFF" >>"$GATE_LOG" 2>&1; fail "S7: B's session did not end"; }
+ssh_a "rhydesk route remove $B_NAME $B_IP:$DESKD_PORT" >/dev/null 2>&1 \
+    || fail "S7: the manual route could not be removed"
+
 # ---------------------------------------------------------------- S4: stop sharing
 # A live session ends the moment its grant is revoked, and the revoked device
 # is refused on the next connect.
@@ -758,6 +807,7 @@ log "pcap: $(head -1 "$EVIDENCE/pcap-check.log")"
     echo "round 1: A paired with B by the protected invitation (QR + 12 words) and controlled B (mouse, typing, frame)"
     echo "round 2: B paired with A by QR and controlled A (mouse, typing, frame)"
     echo "S3: view-only session streamed frames and dropped every input event"
+    echo "S7: with discovery blocked and the remembered routes cleared, a manual route carried the session"
     echo "S4: revoke ended the live session; the revoked device was refused"
     echo "S5: a viewer killed mid-keypress left no held modifier on the host"
     echo "S6: a revoke during the consent prompt was refused"
@@ -787,6 +837,9 @@ log "pcap: $(head -1 "$EVIDENCE/pcap-check.log")"
     echo "  B controlled A."
     echo "- View only: a terminal viewer received frames, but every input event"
     echo "  was dropped (the session log counts them)."
+    echo "- Manual routes (rd17): with mDNS blocked and the remembered routes"
+    echo "  cleared, a stored manual route was the only candidate and carried"
+    echo "  the session; the connect named it, and route add/list/remove worked."
     echo "- Stop sharing: revoking the grant ended the live session at once, and"
     echo "  the revoked device was refused on the next connect (access revoked)."
     echo "- No stuck key: a viewer killed mid-keypress left no modifier held on"
@@ -807,6 +860,9 @@ log "pcap: $(head -1 "$EVIDENCE/pcap-check.log")"
     echo "  key names are X keysym names (Shift_L), not xdotool aliases."
     echo "- The viewer window is located by diffing scripts/vm/xwin-list.py"
     echo "  listings; its pixels are cropped with scripts/vm/crop-ppm.py."
+    echo "- The manual-route pass stages a lost remembered address by clearing"
+    echo "  the routes array of A's store; the successful connect re-remembers"
+    echo "  the working address, so the later rounds keep their routes."
     echo "- VM disks live under /media/rhy/data because the root filesystem is"
     echo "  full."
     echo ""

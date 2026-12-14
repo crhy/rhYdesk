@@ -7,8 +7,9 @@ use std::process::ExitCode;
 
 use rhydesk_cli::{
     data_dir, local_hostname, run_access, run_add, run_connect, run_init, run_list, run_receipt,
-    run_revoke, run_share, run_status, AddOptions, CliError, ConnectOptions, ReceiptOptions,
-    ShareOptions, StatusOptions, DEFAULT_PORT, DEFAULT_TIMEOUT_SECS,
+    run_revoke, run_route_add, run_route_list, run_route_remove, run_share, run_status, AddOptions,
+    CliError, ConnectOptions, ReceiptOptions, ShareOptions, StatusOptions, DEFAULT_PORT,
+    DEFAULT_TIMEOUT_SECS,
 };
 
 fn main() -> ExitCode {
@@ -59,6 +60,15 @@ fn run(args: &[String]) -> Result<(), CliError> {
             let options = parse_status_args(&args[1..])?;
             run_status(&data_dir, &options, &mut stdout)
         }
+        "route" => match parse_route_args(&args[1..])? {
+            RouteCommand::Add(name, endpoint) => {
+                run_route_add(&data_dir, &name, &endpoint, &mut stdout)
+            }
+            RouteCommand::Remove(name, endpoint) => {
+                run_route_remove(&data_dir, &name, &endpoint, &mut stdout)
+            }
+            RouteCommand::List(name) => run_route_list(&data_dir, &name, &mut stdout),
+        },
         "" | "help" | "-h" | "--help" => {
             print_usage();
             Ok(())
@@ -253,6 +263,37 @@ fn parse_status_args(args: &[String]) -> Result<StatusOptions, CliError> {
     Ok(StatusOptions { name, host, port })
 }
 
+/// The `route` verb's subaction with its arguments.
+enum RouteCommand {
+    Add(String, String),
+    Remove(String, String),
+    List(String),
+}
+
+/// Parse `route add|remove <name> <endpoint>` and `route list <name>`.
+fn parse_route_args(args: &[String]) -> Result<RouteCommand, CliError> {
+    match args.first().map(String::as_str) {
+        Some("add") if args.len() == 3 => Ok(RouteCommand::Add(args[1].clone(), args[2].clone())),
+        Some("remove") if args.len() == 3 => {
+            Ok(RouteCommand::Remove(args[1].clone(), args[2].clone()))
+        }
+        Some("list") if args.len() == 2 => Ok(RouteCommand::List(args[1].clone())),
+        Some("add") => Err(CliError::Argument(
+            "usage: rhydesk route add <name> <endpoint>".into(),
+        )),
+        Some("remove") => Err(CliError::Argument(
+            "usage: rhydesk route remove <name> <endpoint>".into(),
+        )),
+        Some("list") => Err(CliError::Argument(
+            "usage: rhydesk route list <name>".into(),
+        )),
+        Some(other) => Err(CliError::Argument(format!("unknown route action: {other}"))),
+        None => Err(CliError::Argument(
+            "usage: rhydesk route add|remove <name> <endpoint> | route list <name>".into(),
+        )),
+    }
+}
+
 /// Read the value that follows a flag, advancing the index past it.
 fn flag_value(args: &[String], index: &mut usize, flag: &str) -> Result<String, CliError> {
     let value = args
@@ -275,6 +316,9 @@ usage:
   rhydesk add <protected-qr> --words "..." [--discover] [--host ip:port] [--name NAME]
   rhydesk connect <name> [--host ip:port] [--port N] [--save-frame PATH]
                                                 open a session with a paired computer
+  rhydesk route add <name> <endpoint>            add a manual route: ip:port, [ipv6]:port or a DNS name
+  rhydesk route remove <name> <endpoint>         remove one manual route
+  rhydesk route list <name>                      show a computer's manual routes in tried order
   rhydesk receipt <host-device-id> [--host ip:port]
                                                 re-fetch a lost grant receipt
   rhydesk status [name] [--host ip:port] [--port N]

@@ -332,9 +332,9 @@ mod tests {
 
     use crate::consent::{ConsentDecision, ConsentRequest};
     use crate::protocol::{
-        hex_encode, ConsentResult, Frame, FrameAssembler, Hello, HelloAck, InputEvent, MouseButton,
-        SessionRequest, CODEC_VP9, HELLO_MAX_BYTES, HELLO_VERSION, KIND_CONSENT, KIND_INPUT,
-        KIND_REQUEST, MAX_CHUNK_BODY,
+        hex_encode, ConsentResult, EndpointList, Frame, FrameAssembler, Hello, HelloAck,
+        InputEvent, MouseButton, SessionRequest, CODEC_VP9, HELLO_MAX_BYTES, HELLO_VERSION,
+        KIND_CONSENT, KIND_ENDPOINTS, KIND_INPUT, KIND_REQUEST, MAX_CHUNK_BODY, MAX_ENDPOINTS,
     };
     use crate::source::{FrameQueue, FrameSource, InputSink, NullFrameSource, RecordingSink};
     use crate::testutil;
@@ -479,11 +479,17 @@ mod tests {
 
     fn recv_consent(session: &mut Session<TcpStream>) -> Result<ConsentResult, String> {
         let mut buffer = Vec::new();
-        session
-            .recv(&mut buffer)
-            .map_err(|error| error.to_string())?;
-        if buffer.first().copied() != Some(KIND_CONSENT) {
-            return Err("expected a consent result".to_string());
+        loop {
+            session
+                .recv(&mut buffer)
+                .map_err(|error| error.to_string())?;
+            match buffer.first().copied() {
+                // The host may offer endpoint hints right after the handshake
+                // (design 04); they are not the consent result.
+                Some(KIND_ENDPOINTS) => continue,
+                Some(KIND_CONSENT) => break,
+                _ => return Err("expected a consent result".to_string()),
+            }
         }
         serde_json::from_slice(&buffer[1..]).map_err(|e| e.to_string())
     }
@@ -496,6 +502,113 @@ mod tests {
 
     fn view_and_control() -> ScopeFlags {
         ScopeFlags::from_flags([ScopeFlag::View, ScopeFlag::Control])
+    }
+
+    #[test]
+    fn a_hello_carrying_address_claims_is_refused_before_the_handshake() {
+        // design 04: address hints count only inside a verified session. A
+        // hello cannot smuggle address claims: unknown fields make it
+        // malformed, and the daemon closes without an ack.
+        let dir = testutil::temp_dir("hello-claims");
+        let host = Identity::generate();
+        let host_keys = StaticKeys::generate();
+        let (tx, _rx) = mpsc::channel();
+        let sink = Arc::new(ChannelSink { tx });
+        let ui = Arc::new(FixedHostUi::new(ConsentDecision::approved(
+            view_and_control(),
+        )));
+        let (_hub, addr) = spawn_hub(&dir, host, &host_keys, ui, Arc::new(NullFrameSource), sink);
+
+        let mut stream = TcpStream::connect(addr).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(30)))
+            .unwrap();
+        let claiming = br#"{"v":1,"public_key":"0000000000000000000000000000000000000000000000000000000000000000","endpoints":["10.0.0.5:21001"]}"#;
+        crate::protocol::write_bounded(&mut stream, claiming, HELLO_MAX_BYTES).unwrap();
+        assert!(
+            readack(&mut stream).is_err(),
+            "a hello with address claims must not be acked"
+        );
+    }
+
+    #[test]
+    fn the_host_offers_endpoint_hints_after_the_verified_handshake() {
+        // design 04: the controller re-learns the host's addresses only after
+        // an authenticated session; the hints are concrete routes at the
+        // daemon's port, never wildcards.
+        let dir = testutil::temp_dir("endpoint-hints");
+        let host = Identity::generate();
+        let host_key = host.public_key();
+        let host_keys = StaticKeys::generate();
+        let controller = Identity::generate();
+        GrantStore::open(&dir)
+            .unwrap()
+            .issue(
+                *host.device_id(),
+                *controller.device_id(),
+                "Road laptop",
+                view_and_control(),
+                None,
+            )
+            .unwrap();
+
+        let (tx, _rx) = mpsc::channel();
+        let sink = Arc::new(ChannelSink { tx });
+        let ui = Arc::new(FixedHostUi::new(ConsentDecision::approved(
+            view_and_control(),
+        )));
+        let (_hub, addr) = spawn_hub(&dir, host, &host_keys, ui, Arc::new(NullFrameSource), sink);
+
+        let mut stream = TcpStream::connect(addr).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(30)))
+            .unwrap();
+        writehello(
+            &mut stream,
+            &Hello {
+                v: HELLO_VERSION,
+                public_key: hex_encode(controller.public_key().as_bytes()),
+            },
+        )
+        .unwrap();
+        assert!(readack(&mut stream).unwrap().is_ok());
+        let mut session = connect(
+            &controller,
+            &StaticKeys::generate(),
+            &SessionConfig::new(host_key).with_remote_static_key(host_keys.public()),
+            stream,
+        )
+        .unwrap();
+
+        // As in establish(): the request goes out right after the handshake.
+        // The daemon's hints (if any) were queued before it reads the request,
+        // so the first recv below sees the hints, then the consent.
+        let request = SessionRequest::new(&["view".to_string(), "control".to_string()]);
+        let mut message = vec![KIND_REQUEST];
+        message.extend_from_slice(&serde_json::to_vec(&request).unwrap());
+        session.send(&message).unwrap();
+
+        // The host offers its hints right after the handshake when it has a
+        // usable interface; a host without one offers nothing, so the test
+        // accepts either the hints or the consent result.
+        let mut buffer = Vec::new();
+        session.recv(&mut buffer).unwrap();
+        if buffer.first().copied() == Some(KIND_ENDPOINTS) {
+            let list: EndpointList = serde_json::from_slice(&buffer[1..]).unwrap();
+            assert!(!list.endpoints.is_empty());
+            assert!(list.endpoints.len() <= MAX_ENDPOINTS);
+            for endpoint in &list.endpoints {
+                let parsed: SocketAddr = endpoint.parse().unwrap();
+                assert!(!parsed.ip().is_unspecified());
+                assert_eq!(parsed.port(), addr.port());
+            }
+            session.recv(&mut buffer).unwrap();
+        }
+        assert_eq!(
+            buffer.first().copied(),
+            Some(KIND_CONSENT),
+            "the consent result follows the hints"
+        );
     }
 
     #[test]

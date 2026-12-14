@@ -30,7 +30,9 @@ mod status;
 mod viewer;
 
 pub use client::{run_add, run_receipt, AddOptions, ReceiptOptions};
-pub use commands::{run_access, run_init, run_list, run_revoke};
+pub use commands::{
+    run_access, run_init, run_list, run_revoke, run_route_add, run_route_list, run_route_remove,
+};
 pub use connect::{run_connect, ConnectOptions};
 pub use discovery::{discovered_host, DISCOVER_TIMEOUT};
 pub use host::{run_share, ClaimOutcome, ShareOptions, DEFAULT_PORT, DEFAULT_TIMEOUT_SECS};

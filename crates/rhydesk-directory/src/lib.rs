@@ -34,6 +34,7 @@ mod hex;
 mod peer;
 mod plan;
 mod rename;
+mod route;
 pub mod store;
 
 pub use access::{Access, AccessError};
@@ -45,6 +46,7 @@ pub use grant_store::{GrantStore, GrantStoreError};
 pub use peer::{PeerRecord, Platform};
 pub use plan::{PlannedClient, RevokePlan};
 pub use rename::{validate_name, RenameError};
+pub use route::{parse_route, ManualRoute, RouteError, MAX_ROUTE_LEN};
 
 /// The directory format version written into every persisted file.
 pub const FORMAT_VERSION: u32 = store::FORMAT_VERSION;

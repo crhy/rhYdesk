@@ -842,7 +842,7 @@ mod tests {
     use rhydesk_daemon::hub::DaemonHub;
     use rhydesk_daemon::protocol::{
         hex_encode, read_bounded, write_bounded, ConsentResult, Frame, Hello, HelloAck,
-        SessionRequest, HELLO_MAX_BYTES, HELLO_VERSION, KIND_CONSENT, KIND_REQUEST,
+        SessionRequest, HELLO_MAX_BYTES, HELLO_VERSION, KIND_CONSENT, KIND_ENDPOINTS, KIND_REQUEST,
     };
     use rhydesk_daemon::ui::HostUi;
     use rhydesk_directory::{GrantStore, ScopeFlag, ScopeFlags};
@@ -1511,7 +1511,14 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
             match session.recv(&mut buffer) {
-                Ok(()) => break,
+                Ok(()) => {
+                    // The host may offer endpoint hints right after the
+                    // handshake (design 04); they are not the consent result.
+                    if message_kind(&buffer).expect("the kind byte") == KIND_ENDPOINTS {
+                        continue;
+                    }
+                    break;
+                }
                 Err(TransportError::Io(error))
                     if error.kind() == std::io::ErrorKind::WouldBlock =>
                 {

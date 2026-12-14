@@ -28,7 +28,9 @@ use zeroize::Zeroize;
 
 use crate::connect::select_peer;
 use crate::hex_encode;
-use crate::routes::{connect_bounded, RouteResolver, CONNECT_TIMEOUT_SECS};
+use crate::routes::{
+    connect_bounded, manual_route_candidates, RouteResolver, CONNECT_TIMEOUT_SECS,
+};
 use crate::{load_identity, CliError};
 
 /// How long the probe waits for the hello answer and the handshake. Design 04
@@ -182,9 +184,14 @@ fn probe_record(
     if record.is_identity_changed() {
         return Status::IdentityChanged;
     }
+    // The record's last authenticated contact, carried into every status this
+    // probe can return (design 04: "Show last contact"). The record stores
+    // Unix seconds while the clock measures elapsed time; the value is only
+    // ever carried, never subtracted, so the domains never mix.
+    let last_contact = record.last_authenticated().map(Duration::from_secs);
     let pinned_key = match VerifyingKey::from_bytes(record.public_key()) {
         Ok(key) => key,
-        Err(_) => return Status::Unreachable { last_contact: None },
+        Err(_) => return Status::Unreachable { last_contact },
     };
     let port = options
         .port
@@ -195,14 +202,17 @@ fn probe_record(
     if let Some(host) = options.host {
         resolver.manual(host);
     }
+    // The peer's manual routes (task rd17): user-supplied reachable addresses,
+    // resolved here — a DNS name with a bounded DNS wait (design 04).
+    resolver.user_routes(&manual_route_candidates(record));
     let candidates = resolver.service_candidates(port);
     if candidates.is_empty() {
         // No route from here: exactly what Unreachable explains.
-        return Status::Unreachable { last_contact: None };
+        return Status::Unreachable { last_contact };
     }
 
     let clock = SystemClock::new();
-    let mut peer = PeerStatus::new();
+    let mut peer = PeerStatus::with_last_authenticated(last_contact);
     for addr in &candidates {
         let outcome = probe_route(
             *addr,

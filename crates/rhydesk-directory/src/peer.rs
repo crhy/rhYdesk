@@ -54,6 +54,8 @@ pub struct PeerRecord {
     pub(crate) platform: Platform,
     pub(crate) pinned: bool,
     pub(crate) routes: Vec<String>,
+    #[serde(default)]
+    pub(crate) manual_routes: Vec<String>,
     pub(crate) last_authenticated: Option<u64>,
     pub(crate) grant_ref: Option<DeviceId>,
     pub(crate) identity_changed: bool,
@@ -82,6 +84,7 @@ impl PeerRecord {
             platform,
             pinned: false,
             routes: Vec::new(),
+            manual_routes: Vec::new(),
             last_authenticated: None,
             grant_ref: None,
             identity_changed: false,
@@ -127,6 +130,14 @@ impl PeerRecord {
     /// The last good routes, most recent first, at most eight.
     pub fn routes(&self) -> &[String] {
         &self.routes
+    }
+
+    /// The manual routes the user supplied for this peer, in the order added
+    /// (design 04: "user-supplied reachable addresses"). Every entry has the
+    /// validated shape `ip:port`, `[ipv6]:port` or `name:port`; a DNS name is
+    /// resolved only when a session dials it.
+    pub fn manual_routes(&self) -> &[String] {
+        &self.manual_routes
     }
 
     /// When the peer last authenticated successfully, in Unix seconds.

@@ -9,7 +9,10 @@
 //! 1. the remembered last working routes (tried first),
 //! 2. the manual `--host` endpoint,
 //! 3. the invitation's concrete endpoint hints,
-//! 4. LAN discovery results.
+//! 4. the peer's manual routes — user-supplied reachable addresses (task rd17),
+//!    tried as stored after the remembered routes, then their IPs at the
+//!    service port; a DNS name is resolved with a bounded wait before the race,
+//! 5. LAN discovery results.
 //!
 //! The share QR carries every non-loopback interface address of the host —
 //! never the 0.0.0.0/:: wildcard the old QR used to carry — and a hint or
@@ -19,16 +22,74 @@
 //! its own port survives too.
 
 use std::io;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};
+use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
 use std::sync::mpsc;
 use std::time::Duration;
 
+use rhydesk_directory::{parse_route, ManualRoute, PeerRecord};
 use rhydesk_invite::EndpointHint;
+
+// The interface enumeration lives with the daemon, which offers the same
+// addresses as post-handshake endpoint hints; the CLI re-exports them for the
+// share QR and its own resolver.
+pub use rhydesk_daemon::iface::{
+    interface_addresses, usable_interface_addresses, InterfaceAddress,
+};
 
 /// How long one candidate's TCP connect may take before the resolver moves on
 /// to the next candidate. A candidate that does not answer in time is not a
 /// route from here; the design races viable paths and cancels losers.
 pub const CONNECT_TIMEOUT_SECS: u64 = 5;
+
+/// How long one manual route's DNS resolution may take before it is skipped
+/// (design 04: "User-entered hostnames require explicit DNS resolution"). The
+/// std resolver is unbounded, so a name that does not answer in time
+/// contributes nothing and the race moves on; nothing is held.
+pub const DNS_TIMEOUT_SECS: u64 = 5;
+
+/// Resolve `host` with a bounded wait: the lookup runs on a helper thread and
+/// is abandoned when the timeout lands. A name that cannot resolve, or does
+/// not in time, yields no addresses.
+pub fn resolve_bounded(host: &str, timeout: Duration) -> Vec<IpAddr> {
+    let owned = host.to_string();
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let resolved = (owned.as_str(), 0u16)
+            .to_socket_addrs()
+            .ok()
+            .map(|addrs| addrs.map(|addr| addr.ip()).collect());
+        let _ = tx.send(resolved);
+    });
+    match rx.recv_timeout(timeout) {
+        Ok(Some(addrs)) => addrs,
+        _ => Vec::new(),
+    }
+}
+
+/// The peer's manual routes as dialable addresses, in stored order: literal
+/// routes as stored, DNS names resolved with a bounded wait (design 04). A
+/// route that no longer parses — a corrupt store entry — contributes nothing.
+pub(crate) fn manual_route_candidates(record: &PeerRecord) -> Vec<SocketAddr> {
+    let mut out = Vec::new();
+    for stored in record.manual_routes() {
+        let Ok(route) = parse_route(stored) else {
+            continue;
+        };
+        match route {
+            ManualRoute::Name(name, port) => {
+                for ip in resolve_bounded(&name, Duration::from_secs(DNS_TIMEOUT_SECS)) {
+                    push_candidate(&mut out, SocketAddr::from((ip, port)));
+                }
+            }
+            other => {
+                if let Some(addr) = other.literal() {
+                    push_candidate(&mut out, addr);
+                }
+            }
+        }
+    }
+    out
+}
 
 /// Connect to `addr` with a bounded wait: the std connect is unbounded, so a
 /// dead candidate would hold the whole resolve. The connect runs on a helper
@@ -57,6 +118,8 @@ pub struct RouteResolver {
     manual: Vec<SocketAddr>,
     /// The invitation's endpoint hints; each carries its own port.
     hints: Vec<EndpointHint>,
+    /// The peer's manual routes, already resolved (task rd17).
+    user_supplied: Vec<SocketAddr>,
     /// LAN discovery results.
     discovered: Vec<SocketAddr>,
 }
@@ -87,15 +150,21 @@ impl RouteResolver {
         self.hints.extend_from_slice(hints);
     }
 
+    /// Add the peer's manual routes — user-supplied reachable addresses (task
+    /// rd17) — already resolved by the caller, in stored order.
+    pub fn user_routes(&mut self, addrs: &[SocketAddr]) {
+        self.user_supplied.extend_from_slice(addrs);
+    }
+
     /// Add LAN discovery results.
     pub fn discovered(&mut self, addrs: &[SocketAddr]) {
         self.discovered.extend_from_slice(addrs);
     }
 
     /// The ordered candidate list: last working routes first, then the manual
-    /// endpoint, then the QR hints, then discovery. Duplicates are dropped and
-    /// no unspecified address (0.0.0.0/::) is ever a candidate — it is not a
-    /// route a peer can answer on.
+    /// endpoint, then the QR hints, then the user-supplied manual routes, then
+    /// discovery. Duplicates are dropped and no unspecified address (0.0.0.0/::)
+    /// is ever a candidate — it is not a route a peer can answer on.
     pub fn build(&self) -> Vec<SocketAddr> {
         let mut out: Vec<SocketAddr> = Vec::new();
         for addr in self
@@ -104,6 +173,7 @@ impl RouteResolver {
             .copied()
             .chain(self.manual.iter().copied())
             .chain(self.hints.iter().map(hint_endpoint))
+            .chain(self.user_supplied.iter().copied())
             .chain(self.discovered.iter().copied())
         {
             push_candidate(&mut out, addr);
@@ -115,13 +185,20 @@ impl RouteResolver {
     /// the daemon's port. Remembered routes are tried exactly as stored (a
     /// remembered custom daemon port survives), then the same IPs at `port`
     /// (pairing-era routes remember the share port, not the daemon port), then
-    /// the manual endpoint at `port`. Duplicates and wildcards are dropped.
+    /// the manual endpoint at `port`, then the user-supplied manual routes as
+    /// stored and their IPs at `port`. Duplicates and wildcards are dropped.
     pub fn service_candidates(&self, port: u16) -> Vec<SocketAddr> {
         let mut out: Vec<SocketAddr> = Vec::new();
         for addr in &self.last_working {
             push_candidate(&mut out, *addr);
         }
         for addr in self.last_working.iter().chain(self.manual.iter()) {
+            push_candidate(&mut out, SocketAddr::from((addr.ip(), port)));
+        }
+        for addr in &self.user_supplied {
+            push_candidate(&mut out, *addr);
+        }
+        for addr in &self.user_supplied {
             push_candidate(&mut out, SocketAddr::from((addr.ip(), port)));
         }
         out
@@ -140,117 +217,10 @@ fn push_candidate(out: &mut Vec<SocketAddr>, addr: SocketAddr) {
     out.push(addr);
 }
 
-/// One interface address as the system reports it.
-#[derive(Debug, PartialEq, Eq)]
-pub struct InterfaceAddress {
-    /// The interface name (e.g. `eth0`).
-    pub name: String,
-    /// The address on that interface.
-    pub addr: IpAddr,
-    /// Whether the interface is up.
-    pub up: bool,
-    /// Whether the interface is the loopback.
-    pub loopback: bool,
-}
-
-/// The addresses a QR hint may carry: up, not loopback, not unspecified, and
-/// routable. A link-local IPv6 address has no scope inside a [`SocketAddr`],
-/// so it is skipped: it is not a concrete address another PC can dial.
-pub fn usable_interface_addresses(addresses: &[InterfaceAddress]) -> Vec<IpAddr> {
-    addresses
-        .iter()
-        .filter(|iface| iface.up && !iface.loopback)
-        .map(|iface| iface.addr)
-        .filter(|addr| {
-            !addr.is_unspecified()
-                && match addr {
-                    IpAddr::V4(v4) => !v4.is_link_local(),
-                    IpAddr::V6(v6) => !v6.is_unicast_link_local(),
-                }
-        })
-        .collect()
-}
-
-/// Every usable interface address of this host, for the share QR hints.
-pub fn interface_addresses() -> Vec<IpAddr> {
-    usable_interface_addresses(&raw_interface_addresses())
-}
-
-/// The interface addresses as the system reports them, before filtering.
-#[cfg(target_os = "linux")]
-fn raw_interface_addresses() -> Vec<InterfaceAddress> {
-    let mut head: *mut libc::ifaddrs = std::ptr::null_mut();
-    // SAFETY: getifaddrs writes the list head through the pointer; the list is
-    // released with freeifaddrs below.
-    if unsafe { libc::getifaddrs(&mut head) } != 0 {
-        return Vec::new();
-    }
-    let mut out = Vec::new();
-    let mut node = head;
-    while !node.is_null() {
-        // SAFETY: every node of the list lives until freeifaddrs below.
-        let entry = unsafe { &*node };
-        if let Some(addr) = sockaddr_to_ip(entry.ifa_addr) {
-            out.push(InterfaceAddress {
-                name: interface_name(entry.ifa_name),
-                addr,
-                up: entry.ifa_flags & (libc::IFF_UP as libc::c_uint) != 0,
-                loopback: entry.ifa_flags & (libc::IFF_LOOPBACK as libc::c_uint) != 0,
-            });
-        }
-        node = entry.ifa_next;
-    }
-    // SAFETY: head is the list getifaddrs filled; it is freed exactly once.
-    unsafe { libc::freeifaddrs(head) };
-    out
-}
-
-/// The interface addresses as the system reports them. Only Linux is a target;
-/// elsewhere there are no hints and the caller falls back to explicit
-/// addresses.
-#[cfg(not(target_os = "linux"))]
-fn raw_interface_addresses() -> Vec<InterfaceAddress> {
-    Vec::new()
-}
-
-#[cfg(target_os = "linux")]
-fn sockaddr_to_ip(addr: *mut libc::sockaddr) -> Option<IpAddr> {
-    if addr.is_null() {
-        return None;
-    }
-    // SAFETY: addr points at a sockaddr whose sa_family matches its payload.
-    let family = unsafe { (*addr).sa_family as libc::c_int };
-    match family {
-        libc::AF_INET => {
-            // SAFETY: an AF_INET sockaddr is a sockaddr_in.
-            let sin = unsafe { &*(addr.cast::<libc::sockaddr_in>()) };
-            Some(Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr)).into())
-        }
-        libc::AF_INET6 => {
-            // SAFETY: an AF_INET6 sockaddr is a sockaddr_in6.
-            let sin6 = unsafe { &*(addr.cast::<libc::sockaddr_in6>()) };
-            Some(Ipv6Addr::from(sin6.sin6_addr.s6_addr).into())
-        }
-        _ => None,
-    }
-}
-
-#[cfg(target_os = "linux")]
-fn interface_name(name: *mut libc::c_char) -> String {
-    if name.is_null() {
-        return String::new();
-    }
-    // SAFETY: ifa_name is a NUL-terminated C string that lives until
-    // freeifaddrs releases the list.
-    unsafe { std::ffi::CStr::from_ptr(name) }
-        .to_string_lossy()
-        .into_owned()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::net::{Ipv4Addr, Ipv6Addr, TcpListener};
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, TcpListener};
 
     fn addr(ip: [u8; 4], port: u16) -> SocketAddr {
         SocketAddr::from((Ipv4Addr::from(ip), port))
@@ -348,53 +318,58 @@ mod tests {
     }
 
     #[test]
-    fn usable_interface_addresses_drop_loopback_wildcards_and_link_local() {
-        // "list every non-loopback address of the host"; a link-local address
-        // has no scope in a SocketAddr, so it is not a concrete hint either.
-        let ifaces = vec![
-            InterfaceAddress {
-                name: "lo".into(),
-                addr: Ipv4Addr::LOCALHOST.into(),
-                up: true,
-                loopback: true,
-            },
-            InterfaceAddress {
-                name: "eth0".into(),
-                addr: Ipv4Addr::new(10, 0, 0, 5).into(),
-                up: true,
-                loopback: false,
-            },
-            InterfaceAddress {
-                name: "eth0".into(),
-                addr: IpAddr::from(Ipv6Addr::UNSPECIFIED),
-                up: true,
-                loopback: false,
-            },
-            InterfaceAddress {
-                name: "eth0".into(),
-                addr: Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1).into(),
-                up: true,
-                loopback: false,
-            },
-            InterfaceAddress {
-                name: "eth1".into(),
-                addr: Ipv4Addr::new(10, 0, 1, 5).into(),
-                up: false,
-                loopback: false,
-            },
-            InterfaceAddress {
-                name: "wlan0".into(),
-                addr: Ipv4Addr::new(192, 168, 1, 5).into(),
-                up: true,
-                loopback: false,
-            },
-        ];
+    fn manual_routes_are_tried_as_stored_after_the_remembered_routes() {
+        // design 04: "Try the last authenticated address, fresh invitation
+        // hints and user-supplied reachable addresses": remembered routes
+        // first (as stored, then at the service port), then the manual
+        // endpoint, then the user-supplied manual routes as stored and their
+        // IPs at the service port.
+        let mut resolver = RouteResolver::new();
+        resolver.remember(&["10.0.0.5:21001".to_string()]);
+        resolver.manual(addr([10, 9, 0, 1], 21001));
+        resolver.user_routes(&[addr([10, 5, 0, 1], 22000), addr([10, 5, 0, 2], 21001)]);
+
         assert_eq!(
-            usable_interface_addresses(&ifaces),
+            resolver.service_candidates(21001),
             vec![
-                IpAddr::from(Ipv4Addr::new(10, 0, 0, 5)),
-                IpAddr::from(Ipv4Addr::new(192, 168, 1, 5)),
+                addr([10, 0, 0, 5], 21001),
+                addr([10, 9, 0, 1], 21001),
+                addr([10, 5, 0, 1], 22000),
+                addr([10, 5, 0, 2], 21001),
+                addr([10, 5, 0, 1], 21001),
             ]
+        );
+    }
+
+    #[test]
+    fn loopback_manual_routes_are_concrete_dialable_candidates() {
+        // The task's loopback pass: 127.0.0.1 and ::1 manual routes are
+        // concrete dialable candidates, and a live listener on the loopback
+        // answers within the bound.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let peer = listener.local_addr().unwrap();
+        let mut resolver = RouteResolver::new();
+        resolver.user_routes(&[peer, SocketAddr::from((Ipv6Addr::LOCALHOST, 21001))]);
+
+        let candidates = resolver.service_candidates(peer.port());
+        assert!(candidates.contains(&peer));
+        assert!(candidates.contains(&SocketAddr::from((Ipv6Addr::LOCALHOST, 21001))));
+        assert!(connect_bounded(peer, Duration::from_secs(CONNECT_TIMEOUT_SECS)).is_ok());
+    }
+
+    #[test]
+    fn a_dns_name_resolves_with_a_bounded_wait() {
+        // design 04: "User-entered hostnames require explicit DNS
+        // resolution": localhost resolves to a loopback address; a name that
+        // cannot resolve contributes nothing within the wait, never held.
+        let local = resolve_bounded("localhost", Duration::from_secs(DNS_TIMEOUT_SECS));
+        assert!(
+            local.contains(&IpAddr::from(Ipv4Addr::LOCALHOST))
+                || local.contains(&IpAddr::from(Ipv6Addr::LOCALHOST)),
+            "localhost resolves to a loopback address: {local:?}"
+        );
+        assert!(
+            resolve_bounded("rhYdesk.invalid", Duration::from_secs(DNS_TIMEOUT_SECS)).is_empty()
         );
     }
 

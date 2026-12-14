@@ -9,7 +9,9 @@
 //! * [`KIND_REQUEST`] — the controller's [`SessionRequest`] (requested scope),
 //! * [`KIND_CONSENT`] — the host's [`ConsentResult`] decision,
 //! * [`KIND_FRAME`] — a [`Frame`] video packet streamed to the controller,
-//! * [`KIND_INPUT`] — an [`InputEvent`] from the controller.
+//! * [`KIND_INPUT`] — an [`InputEvent`] from the controller,
+//! * [`KIND_ENDPOINTS`] — the host's [`EndpointList`] of reachable addresses,
+//!   offered once right after the handshake (design 04).
 //!
 //! Untrusted input is bounded before parsing (AGENTS.md): the hello exchange is
 //! capped at [`HELLO_MAX_BYTES`], frame chunks at [`MAX_CHUNK_BODY`], reassembled
@@ -47,6 +49,18 @@ pub const KIND_FRAME: u8 = 0x03;
 
 /// Kind byte: a controller input event.
 pub const KIND_INPUT: u8 = 0x04;
+
+/// Kind byte: the host's endpoint hints, offered once right after the
+/// handshake so the controller re-learns the host's reachable addresses
+/// (design 04). The controller never trusts an address it has not seen inside
+/// a verified session.
+pub const KIND_ENDPOINTS: u8 = 0x05;
+
+/// Largest endpoint-hint message the controller accepts, in bytes.
+pub const ENDPOINTS_MAX_BYTES: usize = 1024;
+
+/// Most endpoint hints one session offers (design 04: a bounded list).
+pub const MAX_ENDPOINTS: usize = 8;
 
 /// Codec byte: the frame was encoded with VP8.
 pub const CODEC_VP8: u8 = 1;
@@ -171,6 +185,28 @@ impl ConsentResult {
     pub fn is_approved(&self) -> bool {
         !self.granted.is_empty()
     }
+}
+
+/// The host's reachable addresses, offered once right after the handshake
+/// (design 04): concrete dialable `host:port` strings at the daemon's port,
+/// never a wildcard. The controller learns a changed address only through a
+/// session it has verified.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct EndpointList {
+    pub endpoints: Vec<String>,
+}
+
+/// The endpoint hints for `port`: every address in `addresses` as a concrete
+/// `host:port` string, capped at [`MAX_ENDPOINTS`]. An unspecified address is
+/// never a hint — it is not a route a peer can answer on.
+pub fn endpoint_hints(addresses: &[std::net::IpAddr], port: u16) -> Vec<String> {
+    addresses
+        .iter()
+        .filter(|addr| !addr.is_unspecified())
+        .take(MAX_ENDPOINTS)
+        .map(|addr| std::net::SocketAddr::from((*addr, port)).to_string())
+        .collect()
 }
 
 /// One streamed video frame: a seq, a presentation timestamp in milliseconds,
@@ -578,6 +614,37 @@ mod tests {
 
         let unknown = br#"{"v":1,"status":"ok","extra":1}"#;
         assert!(serde_json::from_slice::<HelloAck>(unknown).is_err());
+    }
+
+    #[test]
+    fn endpoint_hints_are_concrete_routes_and_never_a_wildcard() {
+        // design 04: hints are concrete dialable addresses at the service
+        // port; an unspecified address is not a route. IPv6 carries brackets.
+        let addresses = vec![
+            std::net::IpAddr::from(std::net::Ipv4Addr::new(10, 0, 0, 5)),
+            std::net::IpAddr::from(std::net::Ipv4Addr::UNSPECIFIED),
+            std::net::IpAddr::from(std::net::Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, 1)),
+        ];
+        assert_eq!(
+            endpoint_hints(&addresses, 21001),
+            vec!["10.0.0.5:21001".to_string(), "[fd00::1]:21001".to_string()],
+        );
+    }
+
+    #[test]
+    fn endpoint_lists_are_bounded() {
+        // At most MAX_ENDPOINTS hints, and the encoded form stays within
+        // ENDPOINTS_MAX_BYTES; unknown fields are refused.
+        let addresses: Vec<std::net::IpAddr> = (0..20)
+            .map(|i| std::net::IpAddr::from(std::net::Ipv4Addr::new(10, 0, i, 1)))
+            .collect();
+        let hints = endpoint_hints(&addresses, 21001);
+        assert_eq!(hints.len(), MAX_ENDPOINTS);
+        let encoded = serde_json::to_vec(&EndpointList { endpoints: hints }).unwrap();
+        assert!(encoded.len() <= ENDPOINTS_MAX_BYTES);
+
+        let unknown = br#"{"endpoints":[],"extra":1}"#;
+        assert!(serde_json::from_slice::<EndpointList>(unknown).is_err());
     }
 
     #[test]

@@ -26,6 +26,7 @@ pub mod consent;
 pub mod control;
 pub mod desktop;
 pub mod hub;
+pub mod iface;
 pub mod protocol;
 pub mod session;
 pub mod source;

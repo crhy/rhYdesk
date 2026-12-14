@@ -30,9 +30,10 @@ use rhydesk_transport::{accept, Session, SessionConfig, TransportError};
 use crate::consent::{parse_scope_names, scope_names, ConsentRequest};
 use crate::hub::DaemonHub;
 use crate::protocol::{
-    hex_decode, message_kind, read_bounded, write_bounded, ConsentResult, Hello, HelloAck,
-    InputEvent, SessionRequest, HELLO_MAX_BYTES, HELLO_VERSION, KIND_CONSENT, KIND_FRAME,
-    KIND_INPUT, KIND_REQUEST,
+    endpoint_hints, hex_decode, message_kind, read_bounded, write_bounded, ConsentResult,
+    EndpointList, Hello, HelloAck, InputEvent, SessionRequest, ENDPOINTS_MAX_BYTES,
+    HELLO_MAX_BYTES, HELLO_VERSION, KIND_CONSENT, KIND_ENDPOINTS, KIND_FRAME, KIND_INPUT,
+    KIND_REQUEST,
 };
 use crate::source::{FrameSource, InputSink};
 use crate::ui::HostUi;
@@ -100,6 +101,9 @@ pub fn handle_connection(
     // once, so a stop, a revoke or an expiry lands in well under 300 ms even
     // while the pump is blocked on a send over a slow link (task rd22).
     let control = stream.try_clone()?;
+    // The daemon's own port, captured before accept consumes the stream: the
+    // endpoint hints name concrete addresses at this port.
+    let service_port = stream.local_addr()?.port();
     write_bounded(
         &mut stream,
         &serde_json::to_vec(&HelloAck::ok())?,
@@ -111,6 +115,12 @@ pub fn handle_connection(
         &SessionConfig::new(verifying_key),
         stream,
     )?;
+
+    // Offer the host's reachable addresses once, right after the handshake
+    // (design 04): a controller re-learns a changed address only through a
+    // session it verified. Best effort — a host with no usable interface
+    // offers nothing, and a failed send never fails the session.
+    offer_endpoint_hints(&mut session, service_port);
 
     // The controller's request, then the host's consent decision.
     let mut buffer = Vec::new();
@@ -171,6 +181,25 @@ pub fn handle_connection(
     }
     let _ = session.close();
     Ok(())
+}
+
+/// Send the host's endpoint hints, best effort (design 04). A host with no
+/// usable interface, an over-long list or a broken stream simply offers
+/// nothing; the session continues either way.
+fn offer_endpoint_hints(session: &mut Session<TcpStream>, service_port: u16) {
+    let hints = endpoint_hints(&crate::iface::interface_addresses(), service_port);
+    if hints.is_empty() {
+        return;
+    }
+    let Ok(encoded) = serde_json::to_vec(&EndpointList { endpoints: hints }) else {
+        return;
+    };
+    if encoded.len() > ENDPOINTS_MAX_BYTES {
+        return;
+    }
+    let mut message = vec![KIND_ENDPOINTS];
+    message.extend_from_slice(&encoded);
+    let _ = session.send(&message);
 }
 
 /// What one session may do, re-evaluated against the live grant on every

@@ -31,6 +31,16 @@ impl PeerStatus {
         }
     }
 
+    /// A peer record that answered before: Pending, but carrying its last
+    /// authenticated contact, so a timeout that follows keeps "Show last
+    /// contact" (design 04) instead of losing what is already known.
+    pub fn with_last_authenticated(last_authenticated: Option<Duration>) -> Self {
+        Self {
+            status: Status::Pending,
+            last_authenticated,
+        }
+    }
+
     /// The status word as last set by an event, without resolving staleness.
     pub fn status(&self) -> Status {
         self.status
@@ -165,6 +175,26 @@ mod tests {
                 last_contact: Some(secs(10))
             }
         );
+    }
+
+    #[test]
+    fn a_seeded_last_contact_survives_a_timeout_and_is_never_offline() {
+        // design 04: "Show last contact" and "Never infer power state from
+        // silence". A peer that answered before but cannot be reached now is
+        // Unreachable with its last contact kept, never Offline.
+        let mut peer = PeerStatus::with_last_authenticated(Some(secs(100)));
+        assert_eq!(peer.last_authenticated(), Some(secs(100)));
+        peer.apply(Event::ProbeTimeout, secs(700));
+        assert_eq!(
+            peer.status(),
+            Status::Unreachable {
+                last_contact: Some(secs(100))
+            }
+        );
+        // A peer with no known contact still shows no last contact.
+        let mut fresh = PeerStatus::with_last_authenticated(None);
+        fresh.apply(Event::ProbeTimeout, secs(1));
+        assert_eq!(fresh.status(), Status::Unreachable { last_contact: None });
     }
 
     #[test]
