@@ -98,3 +98,6 @@ as is rhYdesk. Before copying anything, retain copyright and license notices,
 record the source path and pinned commit, and inspect the selected code's
 transitive dependencies and licenses. Keep any reuse small enough to maintain
 locally.
+
+Implementation follow-up, including the full assessment and acceptance checks:
+[rhYdesk issue #2](https://github.com/crhy/rhYdesk/issues/2).
