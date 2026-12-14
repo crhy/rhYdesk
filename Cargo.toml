@@ -7,3 +7,9 @@ version = "0.1.0"
 edition = "2021"
 license = "AGPL-3.0-or-later"
 repository = "https://github.com/crhy/rhYdesk"
+
+# Throughput tests (the 1080p encode gate in rhydesk-session) measure the real
+# pipeline end to end; the test profile is optimized so unoptimized harness
+# arithmetic does not dominate the measurement. Production builds use release.
+[profile.test]
+opt-level = 2

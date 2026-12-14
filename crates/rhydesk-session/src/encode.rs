@@ -1,0 +1,667 @@
+//! VP8/VP9 video encoding and decoding over libvpx.
+//!
+//! Adapted from RustDesk's `libs/scrap/src/common/vpxcodec.rs` @
+//! c8fcee54fa301850cbe22190e0c2dc38ba4f67bf (AGPL-3.0), trimmed to what
+//! rhYdesk needs: no protobuf frames, no quality/two-pass controls, no
+//! hardware codecs. The live-encoding settings follow RustDesk: CBR, realtime
+//! deadline, dropped-frame threshold 25, undershoot 95, error resilience on,
+//! keyframes disabled to save bandwidth (the first frame is still a keyframe),
+//! and the codec speed controls (VP9: cpu-used 7 with row multi-threading and
+//! 4 tile columns; VP8: cpu-used 12). RustDesk's `STRIDE_ALIGN` (64, from
+//! `libs/scrap/src/common/mod.rs`) aligns the I420 plane strides.
+//!
+//! RustDesk converts BGRA captures to I420 with libyuv
+//! (`libs/scrap/src/convert.rs`); rhYdesk has no libyuv dependency, so the
+//! BGRA <-> I420 conversion below is new code using the BT.601 limited-range
+//! matrices in both directions.
+
+use crate::vpx;
+use crate::{Result, SessionError};
+use std::os::raw;
+use std::ptr;
+use std::slice;
+
+/// I420 plane stride alignment, as RustDesk uses it (vpx_img_alloc callers).
+const STRIDE_ALIGN: raw::c_uint = 64;
+
+/// Which libvpx algorithm a codec handles.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VideoCodec {
+    Vp8,
+    Vp9,
+}
+
+/// One encoded video frame, owned by the caller.
+#[derive(Clone, Debug)]
+pub struct Packet {
+    pub data: Vec<u8>,
+    /// True when the frame starts a GOP (decoder can resync here).
+    pub key: bool,
+    /// Presentation timestamp in timebase units (milliseconds here).
+    pub pts: i64,
+}
+
+/// One decoded frame: packed I420 (plane strides equal the width).
+#[derive(Clone, Debug)]
+pub struct DecodedFrame {
+    pub width: u32,
+    pub height: u32,
+    /// Y plane (`width * height` bytes), then U, then V
+    /// (`ceil(width/2) * ceil(height/2)` bytes each).
+    pub yuv: Vec<u8>,
+}
+
+impl DecodedFrame {
+    /// Convert to packed BGRA (alpha 0xFF), the inverse of the encoder's
+    /// input format, BT.601 limited range.
+    pub fn to_bgra(&self) -> Vec<u8> {
+        let mut out = vec![0u8; self.width as usize * self.height as usize * 4];
+        i420_to_bgra(
+            &self.yuv,
+            self.width as usize,
+            self.height as usize,
+            &mut out,
+        );
+        out
+    }
+}
+
+/// Worker threads for a codec, capped at `limit` (RustDesk's
+/// `codec_thread_num`, without its num_cpus/sysinfo dependencies).
+fn codec_threads(limit: usize) -> raw::c_uint {
+    let n = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .min(limit);
+    n as raw::c_uint
+}
+
+fn check(err: vpx::Err, what: &str) -> Result<()> {
+    if err == vpx::VPX_CODEC_OK {
+        Ok(())
+    } else {
+        Err(SessionError::Backend(format!(
+            "{what} failed: libvpx error {err}"
+        )))
+    }
+}
+
+/// I420 plane layout (strides and plane offsets) as libvpx lays it out for
+/// the encoder's dimensions and `STRIDE_ALIGN`.
+#[derive(Clone, Copy)]
+struct I420Layout {
+    y_stride: usize,
+    u_offset: usize,
+    v_offset: usize,
+    uv_stride: usize,
+}
+
+/// Encodes BGRA frames to VP8 or VP9 packets.
+pub struct Encoder {
+    ctx: vpx::vpx_codec_ctx_t,
+    width: u32,
+    height: u32,
+    // Reused per frame: the I420 buffer, its layout and wrapped image.
+    yuv: Vec<u8>,
+    layout: I420Layout,
+    image: vpx::vpx_image_t,
+}
+
+impl Encoder {
+    pub fn vp8(width: u32, height: u32, bitrate_kbps: u32) -> Result<Encoder> {
+        Encoder::new(VideoCodec::Vp8, width, height, bitrate_kbps)
+    }
+
+    pub fn vp9(width: u32, height: u32, bitrate_kbps: u32) -> Result<Encoder> {
+        Encoder::new(VideoCodec::Vp9, width, height, bitrate_kbps)
+    }
+
+    fn new(codec: VideoCodec, width: u32, height: u32, bitrate_kbps: u32) -> Result<Encoder> {
+        if width == 0 || height == 0 {
+            return Err(SessionError::Backend("zero-sized video dimensions".into()));
+        }
+        let iface: *const vpx::vpx_codec_iface_t = unsafe {
+            match codec {
+                VideoCodec::Vp8 => &vpx::vpx_codec_vp8_cx_algo,
+                VideoCodec::Vp9 => &vpx::vpx_codec_vp9_cx_algo,
+            }
+        };
+        let mut cfg = vpx::vpx_codec_enc_cfg_t::default();
+        check(
+            unsafe { vpx::vpx_codec_enc_config_default(iface, &mut cfg, 0) },
+            "vpx_codec_enc_config_default",
+        )?;
+
+        cfg.g_w = width;
+        cfg.g_h = height;
+        cfg.g_timebase = vpx::vpx_rational_t { num: 1, den: 1000 };
+        cfg.rc_undershoot_pct = 95;
+        cfg.rc_dropframe_thresh = 25;
+        cfg.g_threads = codec_threads(64);
+        cfg.g_error_resilient = vpx::VPX_ERROR_RESILIENT_DEFAULT;
+        cfg.rc_end_usage = vpx::VPX_CBR;
+        cfg.kf_mode = vpx::VPX_KF_DISABLED;
+        cfg.kf_min_dist = 0;
+        cfg.kf_max_dist = 0;
+        cfg.rc_target_bitrate = bitrate_kbps;
+
+        let mut ctx = vpx::vpx_codec_ctx_t::default();
+        check(
+            unsafe {
+                vpx::vpx_codec_enc_init_ver(&mut ctx, iface, &cfg, 0, vpx::VPX_ENCODER_ABI_VERSION)
+            },
+            "vpx_codec_enc_init_ver",
+        )?;
+
+        match codec {
+            VideoCodec::Vp9 => {
+                // Live-encoding speed and multi-threading (RustDesk).
+                check(
+                    unsafe { vpx::vpx_codec_control_(&mut ctx, vpx::VP8E_SET_CPUUSED, 7) },
+                    "VP8E_SET_CPUUSED",
+                )?;
+                check(
+                    unsafe { vpx::vpx_codec_control_(&mut ctx, vpx::VP9E_SET_ROW_MT, 1u32) },
+                    "VP9E_SET_ROW_MT",
+                )?;
+                check(
+                    unsafe { vpx::vpx_codec_control_(&mut ctx, vpx::VP9E_SET_TILE_COLUMNS, 4) },
+                    "VP9E_SET_TILE_COLUMNS",
+                )?;
+            }
+            VideoCodec::Vp8 => {
+                check(
+                    unsafe { vpx::vpx_codec_control_(&mut ctx, vpx::VP8E_SET_CPUUSED, 12) },
+                    "VP8E_SET_CPUUSED",
+                )?;
+            }
+        }
+
+        // Probe the I420 layout once (RustDesk's get_yuvfmt): strides and
+        // plane offsets depend only on the dimensions, the format and
+        // STRIDE_ALIGN. Wrapping a sentinel pointer is the documented way
+        // to read them without a buffer (vpx_image.h).
+        let mut probe = vpx::vpx_image_t::default();
+        unsafe {
+            vpx::vpx_img_wrap(
+                &mut probe,
+                vpx::VPX_IMG_FMT_I420,
+                width,
+                height,
+                STRIDE_ALIGN,
+                std::ptr::dangling_mut::<raw::c_uchar>(),
+            );
+        }
+        let y_stride = probe.stride[0] as usize;
+        let uv_stride = probe.stride[1] as usize;
+        let u_offset = (probe.planes[1] as isize - probe.planes[0] as isize) as usize;
+        let v_offset = (probe.planes[2] as isize - probe.planes[0] as isize) as usize;
+        let chroma_rows = (height as usize).div_ceil(2);
+        let yuv_len = v_offset + uv_stride * chroma_rows;
+
+        Ok(Encoder {
+            ctx,
+            width,
+            height,
+            yuv: vec![0u8; yuv_len],
+            layout: I420Layout {
+                y_stride,
+                u_offset,
+                v_offset,
+                uv_stride,
+            },
+            image: vpx::vpx_image_t::default(),
+        })
+    }
+
+    /// Encode one BGRA frame (4 bytes per pixel, byte order B, G, R, A) and
+    /// return every packet the encoder emitted.
+    pub fn encode(&mut self, pts_ms: i64, bgra: &[u8]) -> Result<Vec<Packet>> {
+        let need = self.width as usize * self.height as usize * 4;
+        if bgra.len() < need {
+            return Err(SessionError::Backend(format!(
+                "frame is {} bytes, expected at least {need}",
+                bgra.len()
+            )));
+        }
+        bgra_to_i420(
+            bgra,
+            self.width as usize,
+            self.height as usize,
+            &self.layout,
+            &mut self.yuv,
+        );
+        unsafe {
+            vpx::vpx_img_wrap(
+                &mut self.image,
+                vpx::VPX_IMG_FMT_I420,
+                self.width,
+                self.height,
+                STRIDE_ALIGN,
+                self.yuv.as_ptr() as *mut raw::c_uchar,
+            );
+        }
+        check(
+            unsafe {
+                vpx::vpx_codec_encode(
+                    &mut self.ctx,
+                    &self.image,
+                    pts_ms,
+                    1,
+                    0,
+                    vpx::VPX_DL_REALTIME,
+                )
+            },
+            "vpx_codec_encode",
+        )?;
+        collect_packets(&mut self.ctx)
+    }
+
+    /// Drain the encoder's pending packets (call after the last frame).
+    pub fn flush(&mut self) -> Result<Vec<Packet>> {
+        check(
+            unsafe {
+                vpx::vpx_codec_encode(&mut self.ctx, ptr::null(), -1, 1, 0, vpx::VPX_DL_REALTIME)
+            },
+            "vpx_codec_encode (flush)",
+        )?;
+        collect_packets(&mut self.ctx)
+    }
+}
+
+impl Drop for Encoder {
+    fn drop(&mut self) {
+        unsafe {
+            let result = vpx::vpx_codec_destroy(&mut self.ctx);
+            if result != vpx::VPX_CODEC_OK {
+                panic!("failed to destroy vpx codec");
+            }
+        }
+    }
+}
+
+/// Decodes VP8 or VP9 packets back into frames.
+pub struct Decoder {
+    ctx: vpx::vpx_codec_ctx_t,
+}
+
+impl Decoder {
+    pub fn vp8() -> Result<Decoder> {
+        Decoder::new(VideoCodec::Vp8)
+    }
+
+    pub fn vp9() -> Result<Decoder> {
+        Decoder::new(VideoCodec::Vp9)
+    }
+
+    fn new(codec: VideoCodec) -> Result<Decoder> {
+        let iface: *const vpx::vpx_codec_iface_t = unsafe {
+            match codec {
+                VideoCodec::Vp8 => &vpx::vpx_codec_vp8_dx_algo,
+                VideoCodec::Vp9 => &vpx::vpx_codec_vp9_dx_algo,
+            }
+        };
+        let mut ctx = vpx::vpx_codec_ctx_t::default();
+        let cfg = vpx::vpx_codec_dec_cfg_t {
+            threads: codec_threads(64),
+            w: 0,
+            h: 0,
+        };
+        check(
+            unsafe {
+                vpx::vpx_codec_dec_init_ver(&mut ctx, iface, &cfg, 0, vpx::VPX_DECODER_ABI_VERSION)
+            },
+            "vpx_codec_dec_init_ver",
+        )?;
+        Ok(Decoder { ctx })
+    }
+
+    /// Feed one encoded packet and return every frame it completed.
+    pub fn decode(&mut self, packet: &[u8]) -> Result<Vec<DecodedFrame>> {
+        check(
+            unsafe {
+                vpx::vpx_codec_decode(
+                    &mut self.ctx,
+                    packet.as_ptr(),
+                    packet.len() as raw::c_uint,
+                    ptr::null_mut(),
+                    0,
+                )
+            },
+            "vpx_codec_decode",
+        )?;
+        collect_frames(&mut self.ctx)
+    }
+
+    /// Drain the decoder's pending frames (call after the last packet).
+    pub fn flush(&mut self) -> Result<Vec<DecodedFrame>> {
+        check(
+            unsafe { vpx::vpx_codec_decode(&mut self.ctx, ptr::null(), 0, ptr::null_mut(), 0) },
+            "vpx_codec_decode (flush)",
+        )?;
+        collect_frames(&mut self.ctx)
+    }
+}
+
+impl Drop for Decoder {
+    fn drop(&mut self) {
+        unsafe {
+            let result = vpx::vpx_codec_destroy(&mut self.ctx);
+            if result != vpx::VPX_CODEC_OK {
+                panic!("failed to destroy vpx codec");
+            }
+        }
+    }
+}
+
+fn collect_packets(ctx: *mut vpx::vpx_codec_ctx_t) -> Result<Vec<Packet>> {
+    let mut out = Vec::new();
+    let mut iter: *const raw::c_void = ptr::null();
+    loop {
+        let pkt = unsafe { vpx::vpx_codec_get_cx_data(ctx, &mut iter) };
+        if pkt.is_null() {
+            return Ok(out);
+        }
+        unsafe {
+            if (*pkt).kind == vpx::VPX_CODEC_CX_FRAME_PKT {
+                out.push(Packet {
+                    data: slice::from_raw_parts((*pkt).frame_buf, (*pkt).frame_sz as usize)
+                        .to_vec(),
+                    key: ((*pkt).frame_flags & vpx::VPX_FRAME_IS_KEY) != 0,
+                    pts: (*pkt).frame_pts,
+                });
+            }
+            // Other packet kinds (stats) are ignored, as RustDesk does.
+        }
+    }
+}
+
+fn collect_frames(ctx: *mut vpx::vpx_codec_ctx_t) -> Result<Vec<DecodedFrame>> {
+    let mut out = Vec::new();
+    let mut iter: *const raw::c_void = ptr::null();
+    loop {
+        let img = unsafe { vpx::vpx_codec_get_frame(ctx, &mut iter) };
+        if img.is_null() {
+            return Ok(out);
+        }
+        unsafe {
+            let width = (*img).d_w as u32;
+            let height = (*img).d_h as u32;
+            let cw = (width as usize).div_ceil(2);
+            let ch = (height as usize).div_ceil(2);
+            // The frame points into decoder state and is only valid until
+            // the next call, so copy the planes into packed I420.
+            let mut packed = vec![0u8; width as usize * height as usize + 2 * cw * ch];
+            let y_stride = (*img).stride[0] as usize;
+            let uv_stride = (*img).stride[1] as usize;
+            let y = slice::from_raw_parts((*img).planes[0], y_stride * height as usize);
+            let u = slice::from_raw_parts((*img).planes[1], uv_stride * ch);
+            let v = slice::from_raw_parts((*img).planes[2], uv_stride * ch);
+            for row in 0..height as usize {
+                let dst = &mut packed[row * width as usize..(row + 1) * width as usize];
+                dst.copy_from_slice(&y[row * y_stride..row * y_stride + width as usize]);
+            }
+            let u_start = width as usize * height as usize;
+            for row in 0..ch {
+                let dst = &mut packed[u_start + row * cw..u_start + (row + 1) * cw];
+                dst.copy_from_slice(&u[row * uv_stride..row * uv_stride + cw]);
+            }
+            let v_start = u_start + cw * ch;
+            for row in 0..ch {
+                let dst = &mut packed[v_start + row * cw..v_start + (row + 1) * cw];
+                dst.copy_from_slice(&v[row * uv_stride..row * uv_stride + cw]);
+            }
+            out.push(DecodedFrame {
+                width,
+                height,
+                yuv: packed,
+            });
+        }
+    }
+}
+
+/// BT.601 limited-range BGRA -> I420, honoring the probed plane strides.
+/// Chroma is the 2x2 block average (clamped at the right/bottom edges).
+fn bgra_to_i420(bgra: &[u8], width: usize, height: usize, layout: &I420Layout, out: &mut [u8]) {
+    let I420Layout {
+        y_stride,
+        u_offset,
+        v_offset,
+        uv_stride,
+    } = *layout;
+    for y in 0..height {
+        let row = y * width;
+        let out_row = y * y_stride;
+        for x in 0..width {
+            let i = (row + x) * 4;
+            let b = bgra[i] as i32;
+            let g = bgra[i + 1] as i32;
+            let r = bgra[i + 2] as i32;
+            // The luma term is never negative, so >> 8 is floor division.
+            out[out_row + x] = (16 + ((66 * r + 129 * g + 25 * b + 128) >> 8)) as u8;
+        }
+    }
+    let cw = width.div_ceil(2);
+    let ch = height.div_ceil(2);
+    let even = width.is_multiple_of(2) && height.is_multiple_of(2);
+    for cy in 0..ch {
+        let u_row = u_offset + cy * uv_stride;
+        let v_row = v_offset + cy * uv_stride;
+        let py = cy * 2;
+        for cx in 0..cw {
+            let px = cx * 2;
+            let (mut r, mut g, mut b, mut n) = (0i32, 0i32, 0i32, 0i32);
+            for dy in 0..2 {
+                for dx in 0..2 {
+                    if even || (px + dx < width && py + dy < height) {
+                        let i = ((py + dy) * width + px + dx) * 4;
+                        b += bgra[i] as i32;
+                        g += bgra[i + 1] as i32;
+                        r += bgra[i + 2] as i32;
+                        n += 1;
+                    }
+                }
+            }
+            // The channel sums are non-negative, so >> 2 is floor division.
+            let (r, g, b) = if n == 4 {
+                (r >> 2, g >> 2, b >> 2)
+            } else {
+                (r / n, g / n, b / n)
+            };
+            // >> 8 is floor division by 256 for signed ints; the chroma terms can be negative.
+            out[u_row + cx] = (128 + ((-38 * r - 74 * g + 112 * b + 128) >> 8)) as u8;
+            out[v_row + cx] = (128 + ((112 * r - 94 * g - 18 * b + 128) >> 8)) as u8;
+        }
+    }
+}
+
+/// The inverse of [`bgra_to_i420`], for packed I420 (strides equal the
+/// width). Alpha comes out 0xFF.
+fn i420_to_bgra(yuv: &[u8], width: usize, height: usize, out: &mut [u8]) {
+    let cw = width.div_ceil(2);
+    let ch = height.div_ceil(2);
+    let u_start = width * height;
+    let v_start = u_start + cw * ch;
+    for y in 0..height {
+        for x in 0..width {
+            let luma = yuv[y * width + x] as f32 - 16.0;
+            let cb = yuv[u_start + (y / 2) * cw + x / 2] as f32 - 128.0;
+            let cr = yuv[v_start + (y / 2) * cw + x / 2] as f32 - 128.0;
+            let r = (1.164_383 * luma + 1.596_027 * cr).clamp(0.0, 255.0);
+            let g = (1.164_383 * luma - 0.812_968 * cr - 0.391_762 * cb).clamp(0.0, 255.0);
+            let b = (1.164_383 * luma + 2.017_232 * cb).clamp(0.0, 255.0);
+            let i = (y * width + x) * 4;
+            out[i] = b as u8;
+            out[i + 1] = g as u8;
+            out[i + 2] = r as u8;
+            out[i + 3] = 0xFF;
+        }
+    }
+}
+
+/// Peak signal-to-noise ratio in dB between two packed BGRA buffers of the
+/// same length, over the R, G and B channels (alpha is skipped: captured
+/// frames carry alpha 0 on 24-bit servers). Infinite when identical.
+pub fn psnr_bgra(reference: &[u8], decoded: &[u8]) -> f64 {
+    debug_assert_eq!(reference.len(), decoded.len());
+    let mut sum_sq = 0f64;
+    let mut samples = 0usize;
+    let n = reference.len().min(decoded.len());
+    let mut i = 0;
+    while i + 3 < n {
+        for c in 0..3 {
+            let d = reference[i + c] as f64 - decoded[i + c] as f64;
+            sum_sq += d * d;
+        }
+        samples += 3;
+        i += 4;
+    }
+    if samples == 0 {
+        return f64::INFINITY;
+    }
+    let mse = sum_sq / samples as f64;
+    if mse == 0.0 {
+        return f64::INFINITY;
+    }
+    10.0 * (255.0f64 * 255.0 / mse).log10()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A synthetic screen: gradients plus a white block that moves with
+    /// `phase`, so consecutive frames differ like real content.
+    fn synthetic_bgra(width: usize, height: usize, phase: usize) -> Vec<u8> {
+        let mut v = gradient_bgra(width, height);
+        paint_block(&mut v, width, height, phase);
+        v
+    }
+
+    /// The static gradient part of [`synthetic_bgra`], without the moving block.
+    fn gradient_bgra(width: usize, height: usize) -> Vec<u8> {
+        let mut v = vec![0u8; width * height * 4];
+        for y in 0..height {
+            for x in 0..width {
+                let i = (y * width + x) * 4;
+                v[i] = (x * 255 / width.max(1)) as u8;
+                v[i + 1] = (y * 255 / height.max(1)) as u8;
+                v[i + 2] = ((x + y) * 255 / (width + height).max(1)) as u8;
+                v[i + 3] = 0xFF;
+            }
+        }
+        v
+    }
+
+    /// Paints the 64x64 white block of [`synthetic_bgra`] at its `phase`
+    /// position.
+    fn paint_block(v: &mut [u8], width: usize, height: usize, phase: usize) {
+        let block = 64;
+        let rx = (phase * block / 4) % width.saturating_sub(block);
+        let ry = rx.min(height.saturating_sub(block));
+        for y in ry..ry + block {
+            for x in rx..rx + block {
+                let i = (y * width + x) * 4;
+                v[i] = 0xFF;
+                v[i + 1] = 0xFF;
+                v[i + 2] = 0xFF;
+            }
+        }
+    }
+
+    fn round_trip(codec: VideoCodec, bitrate_kbps: u32) -> f64 {
+        let (width, height) = (640u32, 480u32);
+        let frames: Vec<Vec<u8>> = (0..4)
+            .map(|p| synthetic_bgra(width as usize, height as usize, p))
+            .collect();
+        let mut encoder = match codec {
+            VideoCodec::Vp8 => Encoder::vp8(width, height, bitrate_kbps).expect("encoder"),
+            VideoCodec::Vp9 => Encoder::vp9(width, height, bitrate_kbps).expect("encoder"),
+        };
+        let mut packets = Vec::new();
+        for (i, frame) in frames.iter().enumerate() {
+            packets.extend(encoder.encode(i as i64 * 33, frame).expect("encode"));
+        }
+        packets.extend(encoder.flush().expect("flush"));
+        assert!(!packets.is_empty(), "no packets encoded");
+
+        let mut decoder = match codec {
+            VideoCodec::Vp8 => Decoder::vp8().expect("decoder"),
+            VideoCodec::Vp9 => Decoder::vp9().expect("decoder"),
+        };
+        let mut decoded = Vec::new();
+        for packet in &packets {
+            decoded.extend(decoder.decode(&packet.data).expect("decode"));
+        }
+        decoded.extend(decoder.flush().expect("flush"));
+        assert_eq!(
+            decoded.len(),
+            frames.len(),
+            "decoded {} frames, encoded {} frames",
+            decoded.len(),
+            frames.len()
+        );
+
+        let mut worst = f64::INFINITY;
+        for (frame, out) in frames.iter().zip(&decoded) {
+            let bgra = out.to_bgra();
+            assert_eq!(bgra.len(), frame.len());
+            worst = worst.min(psnr_bgra(frame, &bgra));
+        }
+        worst
+    }
+
+    #[test]
+    fn vp8_round_trip_keeps_the_pattern_above_30db() {
+        let psnr = round_trip(VideoCodec::Vp8, 2000);
+        eprintln!("VP8 640x480 round trip: {psnr:.1} dB");
+        assert!(psnr > 30.0, "VP8 PSNR {psnr:.1} dB is at or below 30 dB");
+    }
+
+    #[test]
+    fn vp9_round_trip_keeps_the_pattern_above_30db() {
+        let psnr = round_trip(VideoCodec::Vp9, 2000);
+        eprintln!("VP9 640x480 round trip: {psnr:.1} dB");
+        assert!(psnr > 30.0, "VP9 PSNR {psnr:.1} dB is at or below 30 dB");
+    }
+
+    #[test]
+    fn the_encoder_refuses_frames_of_the_wrong_size() {
+        let mut encoder = Encoder::vp8(64, 48, 500).expect("encoder");
+        assert!(matches!(
+            encoder.encode(0, &vec![0u8; 64 * 48 * 4 - 4]),
+            Err(SessionError::Backend(_))
+        ));
+    }
+
+    #[test]
+    fn encode_1080p_reaches_20_frames_per_second() {
+        let (width, height): (u32, u32) = (1920, 1080);
+        let frame_count = 45;
+        let mut encoder = Encoder::vp9(width, height, 4000).expect("encoder");
+        // Build the gradient once; per frame only the moving block is
+        // repainted, so the loop measures encoding, not fixture generation.
+        let base = gradient_bgra(width as usize, height as usize);
+        let mut frame = base.clone();
+        let start = std::time::Instant::now();
+        let mut packets = 0;
+        for i in 0..frame_count {
+            frame.copy_from_slice(&base);
+            paint_block(&mut frame, width as usize, height as usize, i);
+            packets += encoder.encode(i as i64 * 33, &frame).expect("encode").len();
+        }
+        packets += encoder.flush().expect("flush").len();
+        let elapsed = start.elapsed().as_secs_f64();
+        assert!(
+            packets >= frame_count,
+            "only {packets} packets for {frame_count} frames"
+        );
+        let fps = frame_count as f64 / elapsed;
+        // Recorded for the task notes; the gate only needs >= 20 fps.
+        eprintln!("1080p VP9 encode: {fps:.1} fps ({elapsed:.2}s for {frame_count} frames)");
+        assert!(
+            fps >= 20.0,
+            "1080p encode ran at {fps:.1} fps, below 20 fps"
+        );
+    }
+}

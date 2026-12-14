@@ -103,6 +103,41 @@ extern "C" {
         keysym_return: *mut ffi::KeySym,
         status_in_out: *mut raw::c_void,
     ) -> raw::c_int;
+    // Drawing for the capture tests' known pattern (Xlib.h).
+    fn XCreateGC(
+        dpy: *mut ffi::Display,
+        d: ffi::Window,
+        mask: raw::c_ulong,
+        values: *mut raw::c_void,
+    ) -> *mut raw::c_void;
+    fn XSetForeground(
+        dpy: *mut ffi::Display,
+        gc: *mut raw::c_void,
+        foreground: raw::c_ulong,
+    ) -> raw::c_int;
+    fn XFillRectangle(
+        dpy: *mut ffi::Display,
+        d: ffi::Window,
+        gc: *mut raw::c_void,
+        x: raw::c_int,
+        y: raw::c_int,
+        width: raw::c_uint,
+        height: raw::c_uint,
+    ) -> raw::c_int;
+    fn XFreeGC(dpy: *mut ffi::Display, gc: *mut raw::c_void) -> raw::c_int;
+}
+
+/// Fill a rectangle on the root window with an X color (0xRRGGBB) and make
+/// it visible; the capture tests draw their known pattern with this.
+pub fn fill_rect(conn: &TestConn, x: i32, y: i32, width: u32, height: u32, rgb: u32) {
+    unsafe {
+        let root = ffi::XDefaultRootWindow(conn.dpy);
+        let gc = XCreateGC(conn.dpy, root, 0, std::ptr::null_mut());
+        XSetForeground(conn.dpy, gc, rgb as raw::c_ulong);
+        XFillRectangle(conn.dpy, root, gc, x, y, width, height);
+        XFreeGC(conn.dpy, gc);
+        XSync(conn.dpy, 0);
+    }
 }
 
 /// How long `start` waits for Xvfb to announce its display. The announcement

@@ -13,6 +13,8 @@ use std::os::raw;
 
 pub type Display = raw::c_void;
 pub type Window = u64;
+/// Opaque X11 visual (Xlib.h); only ever passed through to the SHM calls.
+pub type Visual = raw::c_void;
 pub type Atom = u64;
 pub type KeySym = u64;
 pub type Time = u64;
@@ -21,6 +23,19 @@ pub type KeyCode = u8;
 // Selection event types (X.h).
 pub const SELECTION_REQUEST: i32 = 30;
 pub const SELECTION_NOTIFY: i32 = 31;
+
+// ZPixmap image format (Xlib.h), the format MIT-SHM capture uses.
+pub const ZPIXMAP: raw::c_int = 2;
+// AllPlanes (Xlib.h): every plane of the drawable.
+pub const ALL_PLANES: raw::c_ulong = !0;
+
+// MIT-SHM lifecycle (sys/shm.h): a private segment, created and removed.
+pub const IPC_PRIVATE: raw::c_int = 0;
+pub const IPC_CREAT: raw::c_int = 0o400;
+pub const IPC_RMID: raw::c_int = 0;
+// Map the segment read-only for the client; the server keeps its own write
+// mapping (as RustDesk's capturer does).
+pub const SHM_RDONLY: raw::c_int = 0o10000;
 
 // Special values.
 pub const CURRENT_TIME: Time = 0;
@@ -92,6 +107,17 @@ pub struct PollFd {
     pub fd: raw::c_int,
     pub events: raw::c_short,
     pub revents: raw::c_short,
+}
+
+/// `XShmSegmentInfo` (X11/extensions/XShm.h, libxext-dev): the MIT-SHM
+/// attachment. `shmseg` is the resource id X assigns in `XShmAttach`; the
+/// kernel id, mapping and read-only flag are filled by the client.
+#[repr(C)]
+pub struct ShmSegmentInfo {
+    pub shmseg: raw::c_ulong,
+    pub shmid: raw::c_int,
+    pub shmaddr: *mut raw::c_char,
+    pub read_only: raw::c_int,
 }
 
 #[link(name = "X11")]
@@ -180,6 +206,62 @@ extern "C" {
         event_send: *mut raw::c_void,
     ) -> raw::c_int;
     pub fn XFree(data: *mut raw::c_void) -> raw::c_int;
+    pub fn XDefaultVisual(dpy: *mut Display, screen: raw::c_int) -> *mut Visual;
+    #[allow(clippy::too_many_arguments)]
+    pub fn XGetGeometry(
+        dpy: *mut Display,
+        d: Window,
+        root_return: *mut Window,
+        x_return: *mut raw::c_int,
+        y_return: *mut raw::c_int,
+        width_return: *mut raw::c_uint,
+        height_return: *mut raw::c_uint,
+        border_width_return: *mut raw::c_int,
+        depth_return: *mut raw::c_uint,
+    ) -> raw::c_int;
+    pub fn XDestroyImage(image: *mut raw::c_void);
+}
+
+// MIT-SHM capture (X11/extensions/XShm.h, libxext-dev): the XShm path the
+// session's capturer uses. Verified against Xvfb: attach assigns shmseg,
+// XShmCreateImage points the XImage at the segment, XShmGetImage fills it
+// before returning, and XDestroyImage leaves the mapping to the client.
+#[link(name = "Xext")]
+extern "C" {
+    pub fn XShmQueryExtension(dpy: *mut Display) -> raw::c_int;
+    pub fn XShmAttach(dpy: *mut Display, shminfo: *mut ShmSegmentInfo) -> raw::c_int;
+    pub fn XShmDetach(dpy: *mut Display, shminfo: *mut ShmSegmentInfo) -> raw::c_int;
+    #[allow(clippy::too_many_arguments)]
+    pub fn XShmCreateImage(
+        dpy: *mut Display,
+        visual: *const Visual,
+        depth: raw::c_uint,
+        format: raw::c_int,
+        data: *mut raw::c_char,
+        shminfo: *mut ShmSegmentInfo,
+        width: raw::c_uint,
+        height: raw::c_uint,
+    ) -> *mut raw::c_void;
+    pub fn XShmGetImage(
+        dpy: *mut Display,
+        d: Window,
+        image: *mut raw::c_void,
+        x: raw::c_int,
+        y: raw::c_int,
+        plane_mask: raw::c_ulong,
+    ) -> raw::c_int;
+}
+
+// System V shared memory (sys/shm.h): the segment behind the XShm attach.
+extern "C" {
+    pub fn shmget(key: raw::c_int, size: usize, shmflg: raw::c_int) -> raw::c_int;
+    pub fn shmat(
+        shmid: raw::c_int,
+        shmaddr: *const raw::c_void,
+        shmflg: raw::c_int,
+    ) -> *mut raw::c_void;
+    pub fn shmdt(shmaddr: *mut raw::c_void) -> raw::c_int;
+    pub fn shmctl(shmid: raw::c_int, cmd: raw::c_int, buf: *mut raw::c_void) -> raw::c_int;
 }
 
 #[link(name = "Xtst")]

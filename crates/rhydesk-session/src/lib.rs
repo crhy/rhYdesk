@@ -10,19 +10,29 @@
 //! - [`clipboard`]: the text clipboard for one session. It is off unless the
 //!   host granted clipboard for the session and session-scoped: ownership of
 //!   the CLIPBOARD selection is released when the session ends.
+//! - [`capture`]: screen capture over X11 MIT-SHM, BGRA frames with injected
+//!   timestamps (the RustDesk scrap side).
+//! - [`encode`]: VP8/VP9 video encoding and decoding over libvpx, plus the
+//!   BGRA <-> I420 conversion and a PSNR helper.
 //!
-//! Screen capture and video encoding live in the same crate on the RustDesk
-//! side; this module is the input and clipboard half (design ARCHITECTURE).
+//! Screen capture and video encoding live in the same crate as input and
+//! clipboard on the RustDesk side; all four share this module (design
+//! ARCHITECTURE).
 
+pub mod capture;
 pub mod clipboard;
+pub mod encode;
 pub mod input;
 
 #[cfg(test)]
 mod xvfb;
 
 mod ffi;
+mod vpx;
 
+pub use capture::{Capturer, Frame, SystemTimestamp, TimestampSource};
 pub use clipboard::{ClipboardGrant, SessionClipboard};
+pub use encode::{psnr_bgra, DecodedFrame, Decoder, Encoder, Packet, VideoCodec};
 pub use input::{Backend, InputController, Key, MouseButton, X11Backend};
 
 /// Upper bound on clipboard text, applied before any X11 call and before any

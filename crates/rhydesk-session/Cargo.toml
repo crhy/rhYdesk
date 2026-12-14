@@ -1,6 +1,6 @@
 [package]
 name = "rhydesk-session"
-description = "Input injection and clipboard for rhYdesk sessions (X11)"
+description = "Screen capture, video encoding, input injection and clipboard for rhYdesk sessions (X11)"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
