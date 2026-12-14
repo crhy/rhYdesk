@@ -56,6 +56,8 @@ B_QEMU_PID=""
 WIN_ID=""
 WIN_X=""
 WIN_Y=""
+WIN_W=""
+WIN_H=""
 LAST_LOG=""
 GUEST_LOG=""
 
@@ -146,21 +148,33 @@ answer_consent() {  # sshfn word
     "$1" "timeout 10 sh -c 'echo $2 > /tmp/rd23-consent-in'" >>"$GATE_LOG" 2>&1
 }
 
-# Print "winid x y" for the window that appeared after the baseline listing and
-# has exactly the wanted "WxH" size (the viewer starts 1x1 and resizes to the
-# frame on its first blit), or nothing when no such window exists yet.
-find_viewer() {  # sshfn baseline_file want_size
-    "$1" 'python3 /tmp/xwin-list.py 2>/dev/null' 2>/dev/null | awk -v want="$3" '
+# Print "winid x y w h" for the viewer window: the new window titled "rhYdesk"
+# (the viewer sets that title with XStoreName) once its first frame has resized
+# it to the remote screen (>= 640x480; the viewer starts 1x1). The title is the
+# only reliable handle: window managers decorate, place and reparent viewers
+# differently - some never reparent them at all - so a geometry or parent rule
+# picks the wrong window. The ssh call needs $XENV: a non-interactive ssh shell
+# has no DISPLAY, so without it the listing is empty and no window is found.
+find_viewer() {  # sshfn baseline_file
+    "$1" "$XENV; python3 /tmp/xwin-list.py 2>/dev/null" 2>/dev/null | awk -F '\t' '
         NR == FNR { seen[$1] = 1; next }
-        !($1 in seen) && $4 == want { print $1, $2, $3; exit }' "$2" -
+        !($1 in seen) {
+            split($4, wh, "x")
+            if ($6 ~ /rhYdesk/ && wh[1] >= 640 && wh[2] >= 480) {
+                print $1, $2, $3, wh[1], wh[2]
+                exit
+            }
+        }' "$2" -
 }
-wait_viewer() {  # sshfn baseline_file want_size; sets WIN_ID WIN_X WIN_Y
+wait_viewer() {  # sshfn baseline_file; sets WIN_ID WIN_X WIN_Y WIN_W WIN_H
     local out _
     for _ in $(seq 1 40); do
-        out=$(find_viewer "$1" "$2" "$3")
-        [ -n "$out" ] && { read -r WIN_ID WIN_X WIN_Y <<<"$out"; return 0; }
+        out=$(find_viewer "$1" "$2")
+        [ -n "$out" ] && { read -r WIN_ID WIN_X WIN_Y WIN_W WIN_H <<<"$out"; return 0; }
         sleep 0.5
     done
+    log "wait_viewer: no viewer window; window listing now:"
+    "$1" "$XENV; python3 /tmp/xwin-list.py" 2>/dev/null | tee -a "$GATE_LOG"
     return 1
 }
 
@@ -419,20 +433,20 @@ wait_guest_log ssh_a /tmp/rd23-connect-a.log "connected to" 80 \
     || { ssh_a 'cat /tmp/rd23-connect-a.log' >>"$GATE_LOG" 2>&1; fail "S1: A did not connect to B"; }
 log "S1: $(grep 'connected to' <<<"$GUEST_LOG" | head -1)"
 
-wait_viewer ssh_a "$WORKDIR/wins-a-before" "${B_W}x${B_H}" \
+wait_viewer ssh_a "$WORKDIR/wins-a-before" \
     || fail "S1: the viewer window never appeared on A"
 ssh_a "$XENV; xdotool windowmove $WIN_ID 0 0 >/dev/null 2>&1 || true" >/dev/null 2>&1
 sleep 1
-read -r WIN_X WIN_Y _ <<<"$(ssh_a "$XENV; python3 /tmp/xwin-list.py 2>/dev/null" | awk -v id="$WIN_ID" '$1 == id {print $2, $3, $4; exit}')"
+read -r WIN_X WIN_Y WIN_W WIN_H <<<"$(ssh_a "$XENV; python3 /tmp/xwin-list.py 2>/dev/null" | awk -v id="$WIN_ID" '$1 == id {split($4, wh, "x"); print $2, $3, wh[1], wh[2]; exit}')"
 [ -n "$WIN_X" ] || fail "S1: viewer geometry unreadable after move"
 
 # The host moves its real cursor to the root coordinates the viewer reported,
 # so the target must sit inside both screens: the intersection of the viewer
 # rectangle and B's screen rectangle.
 IX0=$WIN_X; [ "$IX0" -lt 0 ] && IX0=0
-IX1=$(( WIN_X + B_W )); [ "$IX1" -gt "$B_W" ] && IX1=$B_W
+IX1=$(( WIN_X + WIN_W )); [ "$IX1" -gt "$B_W" ] && IX1=$B_W
 IY0=$WIN_Y; [ "$IY0" -lt 0 ] && IY0=0
-IY1=$(( WIN_Y + B_H )); [ "$IY1" -gt "$B_H" ] && IY1=$B_H
+IY1=$(( WIN_Y + WIN_H )); [ "$IY1" -gt "$B_H" ] && IY1=$B_H
 [ "$IX1" -gt "$IX0" ] && [ "$IY1" -gt "$IY0" ] || fail "S1: viewer does not overlap B's screen"
 TX=$(( (IX0 + IX1) / 2 )); TY=$(( (IY0 + IY1) / 2 ))
 ssh_a "$XENV; xdotool mousemove $TX $TY" >/dev/null 2>&1
@@ -464,8 +478,8 @@ python3 "$VM_SCRIPTS/qmp-screendump.py" "$WORKDIR/qmp-a.sock" "$EVIDENCE/desktop
     >>"$GATE_LOG" 2>&1 || fail "S1: QMP screendump of A failed"
 CX0=$WIN_X; [ "$CX0" -lt 0 ] && CX0=0
 CY0=$WIN_Y; [ "$CY0" -lt 0 ] && CY0=0
-CX1=$(( WIN_X + B_W )); [ "$CX1" -gt "$A_W" ] && CX1=$A_W
-CY1=$(( WIN_Y + B_H )); [ "$CY1" -gt "$A_H" ] && CY1=$A_H
+CX1=$(( WIN_X + WIN_W )); [ "$CX1" -gt "$A_W" ] && CX1=$A_W
+CY1=$(( WIN_Y + WIN_H )); [ "$CY1" -gt "$A_H" ] && CY1=$A_H
 CW=$(( CX1 - CX0 )); CH=$(( CY1 - CY0 ))
 [ "$CW" -gt 0 ] && [ "$CH" -gt 0 ] || fail "S1: the viewer is not visible on A's screen"
 BX0=$(( CX0 - WIN_X )); BY0=$(( CY0 - WIN_Y ))
@@ -478,7 +492,7 @@ ssh_a 'kill -9 "$(cat /tmp/rd23-connect-a.pid)"' >/dev/null 2>&1
 wait_daemon_log ssh_b "$B_OFF" "session with $A_NAME" 30 \
     || { daemon_since ssh_b "$B_OFF" >>"$GATE_LOG" 2>&1; fail "S1: B's session did not end"; }
 SESS=$(grep "session with $A_NAME" <<<"$LAST_LOG" | tail -1)
-FRAMES=$(sed 's/.*: \([0-9]*\) frames streamed.*/\1/' <<<"$SESS")
+FRAMES=$(grep -oE '[0-9]+ frames streamed' <<<"$SESS" | head -1 | awk '{print $1}')
 [ "${FRAMES:-0}" -ge 1 ] || fail "S1: no frames streamed ($SESS)"
 log "S1: $SESS"
 
@@ -534,17 +548,17 @@ wait_guest_log ssh_b /tmp/rd23-connect-b.log "connected to" 80 \
     || { ssh_b 'cat /tmp/rd23-connect-b.log' >>"$GATE_LOG" 2>&1; fail "S2: B did not connect to A"; }
 log "S2: $(grep 'connected to' <<<"$GUEST_LOG" | head -1)"
 
-wait_viewer ssh_b "$WORKDIR/wins-b-before" "${A_W}x${A_H}" \
+wait_viewer ssh_b "$WORKDIR/wins-b-before" \
     || fail "S2: the viewer window never appeared on B"
 ssh_b "$XENV; xdotool windowmove $WIN_ID 0 0 >/dev/null 2>&1 || true" >/dev/null 2>&1
 sleep 1
-read -r WIN_X WIN_Y _ <<<"$(ssh_b "$XENV; python3 /tmp/xwin-list.py 2>/dev/null" | awk -v id="$WIN_ID" '$1 == id {print $2, $3, $4; exit}')"
+read -r WIN_X WIN_Y WIN_W WIN_H <<<"$(ssh_b "$XENV; python3 /tmp/xwin-list.py 2>/dev/null" | awk -v id="$WIN_ID" '$1 == id {split($4, wh, "x"); print $2, $3, wh[1], wh[2]; exit}')"
 [ -n "$WIN_X" ] || fail "S2: viewer geometry unreadable after move"
 
 IX0=$WIN_X; [ "$IX0" -lt 0 ] && IX0=0
-IX1=$(( WIN_X + A_W )); [ "$IX1" -gt "$A_W" ] && IX1=$A_W
+IX1=$(( WIN_X + WIN_W )); [ "$IX1" -gt "$A_W" ] && IX1=$A_W
 IY0=$WIN_Y; [ "$IY0" -lt 0 ] && IY0=0
-IY1=$(( WIN_Y + A_H )); [ "$IY1" -gt "$A_H" ] && IY1=$A_H
+IY1=$(( WIN_Y + WIN_H )); [ "$IY1" -gt "$A_H" ] && IY1=$A_H
 [ "$IX1" -gt "$IX0" ] && [ "$IY1" -gt "$IY0" ] || fail "S2: viewer does not overlap A's screen"
 TX=$(( (IX0 + IX1) / 2 )); TY=$(( (IY0 + IY1) / 2 ))
 ssh_b "$XENV; xdotool mousemove $TX $TY" >/dev/null 2>&1
@@ -570,8 +584,8 @@ python3 "$VM_SCRIPTS/qmp-screendump.py" "$WORKDIR/qmp-b.sock" "$EVIDENCE/desktop
     >>"$GATE_LOG" 2>&1 || fail "S2: QMP screendump of B failed"
 CX0=$WIN_X; [ "$CX0" -lt 0 ] && CX0=0
 CY0=$WIN_Y; [ "$CY0" -lt 0 ] && CY0=0
-CX1=$(( WIN_X + A_W )); [ "$CX1" -gt "$B_W" ] && CX1=$B_W
-CY1=$(( WIN_Y + A_H )); [ "$CY1" -gt "$B_H" ] && CY1=$B_H
+CX1=$(( WIN_X + WIN_W )); [ "$CX1" -gt "$B_W" ] && CX1=$B_W
+CY1=$(( WIN_Y + WIN_H )); [ "$CY1" -gt "$B_H" ] && CY1=$B_H
 CW=$(( CX1 - CX0 )); CH=$(( CY1 - CY0 ))
 [ "$CW" -gt 0 ] && [ "$CH" -gt 0 ] || fail "S2: the viewer is not visible on B's screen"
 BX0=$(( CX0 - WIN_X )); BY0=$(( CY0 - WIN_Y ))
@@ -584,7 +598,7 @@ ssh_b 'kill -9 "$(cat /tmp/rd23-connect-b.pid)"' >/dev/null 2>&1
 wait_daemon_log ssh_a "$A_OFF" "session with $B_NAME" 30 \
     || { daemon_since ssh_a "$A_OFF" >>"$GATE_LOG" 2>&1; fail "S2: A's session did not end"; }
 SESS=$(grep "session with $B_NAME" <<<"$LAST_LOG" | tail -1)
-FRAMES=$(sed 's/.*: \([0-9]*\) frames streamed.*/\1/' <<<"$SESS")
+FRAMES=$(grep -oE '[0-9]+ frames streamed' <<<"$SESS" | head -1 | awk '{print $1}')
 [ "${FRAMES:-0}" -ge 1 ] || fail "S2: no frames streamed ($SESS)"
 log "S2: $SESS"
 
@@ -599,12 +613,15 @@ python3 "$VM_SCRIPTS/ssim.py" "$EVIDENCE/viewer-b-on-a.ppm" "$EVIDENCE/desktop-a
 log "S2: viewer shows A's desktop ($(cat "$EVIDENCE/ssim-viewer2.log"))"
 
 # ---------------------------------------------------------------- S3: view only
-# A views B with the terminal viewer (DISPLAY=:99 answers nothing, so the
-# window viewer cannot open): frames must flow and every input event must be
-# refused by the host.
+# A views B with the terminal viewer. The display must answer nothing and fail
+# fast: 127.0.0.1:1 is refused instantly, while a bare :99 leaves the guest Xlib
+# blocked in a TCP connect for minutes (seen in /proc/<pid>/syscall). Frames must
+# flow and every input event must be refused by the host.
 ssh_a 'printf "touch /tmp/rd23-view-probe\n" > /tmp/rd23-view-stdin' >/dev/null 2>&1
 ssh_a 'rm -f /tmp/rd23-view.log /tmp/rd23-view.pid' >/dev/null 2>&1
-ssh_a "setsid sh -c 'echo \$\$ >/tmp/rd23-view.pid; export DISPLAY=:99; exec rhydesk connect $B_NAME' </tmp/rd23-view-stdin >/tmp/rd23-view.log 2>&1 &" \
+XD=$(ssh_a "export DISPLAY=127.0.0.1:1; timeout 5 python3 -c 'import ctypes; x=ctypes.CDLL(\"libX11.so.6\"); x.XInitThreads(); x.XOpenDisplay.restype=ctypes.c_void_p; d=x.XOpenDisplay(None); print(\"NULL\" if not d else \"OK\")' 2>&1; echo rc=\$?" 2>&1 | tr '\n' ' ')
+log "S3: ctypes XOpenDisplay on 127.0.0.1:1 from a shell: ${XD:-no output}"
+ssh_a "setsid sh -c 'echo \$\$ >/tmp/rd23-view.pid; export DISPLAY=127.0.0.1:1; exec rhydesk connect $B_NAME' </tmp/rd23-view-stdin >/tmp/rd23-view.log 2>&1 &" \
     >/dev/null 2>&1
 B_OFF=$(daemon_offset ssh_b)
 wait_daemon_log ssh_b "$B_OFF" "Allow $A_NAME" 60 \
@@ -612,16 +629,19 @@ wait_daemon_log ssh_b "$B_OFF" "Allow $A_NAME" 60 \
 answer_consent ssh_b v
 wait_guest_log ssh_a /tmp/rd23-view.log "connected to" 80 \
     || { ssh_a 'cat /tmp/rd23-view.log' >>"$GATE_LOG" 2>&1; fail "S3: A did not connect to B"; }
-grep -q "scope: view" <<<"$GUEST_LOG" \
+grep -qE "scope: view([^,]|$)" <<<"$GUEST_LOG" \
     || { cat <<<"$GUEST_LOG"; fail "S3: the session is not view-only"; }
-sleep 3
+sleep 5
 ssh_a 'kill -9 "$(cat /tmp/rd23-view.pid)"' >/dev/null 2>&1
 wait_daemon_log ssh_b "$B_OFF" "session with $A_NAME" 30 \
     || { daemon_since ssh_b "$B_OFF" >>"$GATE_LOG" 2>&1; fail "S3: B's session did not end"; }
+{ echo "--- S3: A viewer log ---"; ssh_a 'cat /tmp/rd23-view.log' 2>&1;
+  echo "--- S3: stdin file bytes ---"; ssh_a 'wc -c /tmp/rd23-view-stdin' 2>&1; } >>"$GATE_LOG" 2>&1 || true
 SESS=$(grep "session with $A_NAME" <<<"$LAST_LOG" | tail -1)
-read -r FRAMES DROPPED <<<"$(sed 's/.*: \([0-9]*\) frames streamed, \([0-9]*\) input events dropped/\1 \2/' <<<"$SESS")"
+FRAMES=$(grep -oE '[0-9]+ frames streamed' <<<"$SESS" | head -1 | awk '{print $1}')
+DROPPED=$(grep -oE '[0-9]+ input events dropped' <<<"$SESS" | head -1 | awk '{print $1}')
 [ "${FRAMES:-0}" -ge 1 ] || fail "S3: no frames streamed in view scope ($SESS)"
-[ "${DROPPED:-0}" -ge 1 ] || fail "S3: input was not refused ($SESS)"
+[ "${DROPPED:-0}" -ge 1 ] || { ssh_b '[ -f /tmp/rd23-view-probe ] && echo "S3: probe exists on B" || echo "S3: probe absent on B"' >>"$GATE_LOG" 2>&1; fail "S3: input was not refused ($SESS)"; }
 ssh_b '[ ! -f /tmp/rd23-view-probe ]' >/dev/null 2>&1 \
     || fail "S3: view-only input reached B anyway"
 log "S3: view-only session: $SESS"
@@ -647,7 +667,7 @@ grep -q "revoked $A_DEV" "$EVIDENCE/revoke-a-on-b.log" \
 wait_guest_log ssh_a /tmp/rd23-stop.log "session ended" 20 \
     || { ssh_a 'cat /tmp/rd23-stop.log' >>"$GATE_LOG" 2>&1; fail "S4: the session did not end after revoke"; }
 log "S4: session ended on revoke: $(grep 'session ended' <<<"$GUEST_LOG" | head -1)"
-ssh_a 'rhydesk connect rd23-b >/tmp/rd23-reconnect.log 2>&1; echo "rc=$?"' \
+ssh_a 'rhydesk connect rd23-b 2>&1; echo "rc=$?"' \
     >"$EVIDENCE/reconnect-after-revoke.log" 2>&1
 grep -q "host refused: access revoked" "$EVIDENCE/reconnect-after-revoke.log" \
     || { cat "$EVIDENCE/reconnect-after-revoke.log"; fail "S4: reconnect was not refused"; }
@@ -669,7 +689,7 @@ wait_daemon_log ssh_a "$A_OFF" "Allow $B_NAME" 60 \
 answer_consent ssh_a y
 wait_guest_log ssh_b /tmp/rd23-key.log "connected to" 80 \
     || { ssh_b 'cat /tmp/rd23-key.log' >>"$GATE_LOG" 2>&1; fail "S5: B did not connect to A"; }
-wait_viewer ssh_b "$WORKDIR/wins-b-before-key" "${A_W}x${A_H}" \
+wait_viewer ssh_b "$WORKDIR/wins-b-before-key" \
     || fail "S5: the viewer window never appeared on B"
 ssh_b "$XENV; xdotool windowactivate --sync $WIN_ID 2>/dev/null || true" >/dev/null 2>&1
 ssh_b "$XENV; xdotool keydown Shift_L" >/dev/null 2>&1

@@ -4,11 +4,13 @@
     xwin-list.py
 
 Prints one tab-separated line per window: ID, absolute X, absolute Y, width,
-height, window name (empty when unset). Coordinates are relative to the root
-window, so a caller can crop a screenshot around a window the window manager
-decorated or moved. The caller diffs two listings taken before and after
-launching a program to find the window that program opened. Exit 0 on
-success, 2 when no display answers.
+height, parent window ID, window name (empty when unset). Coordinates are
+relative to the root window, so a caller can crop a screenshot around a window
+the window manager decorated or moved. The caller diffs two listings taken
+before and after launching a program to find the window that program opened;
+the parent ID lets it tell a reparented client (parent is a new window manager
+frame) from the frame itself (parent is the old root). Exit 0 on success,
+2 when no display answers.
 """
 import ctypes
 import ctypes.util
@@ -51,6 +53,7 @@ def main():
         return 2
     root = lib.XDefaultRootWindow(display)
 
+    parent = {root: 0}
     stack = [root]
     while stack:
         window = stack.pop()
@@ -75,7 +78,7 @@ def main():
             lib.XFetchName(display, window, ctypes.byref(name))
             title = name.value.decode("utf-8", "replace") if name.value else ""
             print(f"{window}\t{abs_x.value}\t{abs_y.value}\t"
-                  f"{width.value}x{height.value}\t{title}")
+                  f"{width.value}x{height.value}\t{parent.get(window, 0)}\t{title}")
         # This Xlib dereferences root_return and parent_return unconditionally,
         # so both out-parameters get real storage even though only children
         # and count are read.
@@ -85,6 +88,8 @@ def main():
         if lib.XQueryTree(display, window, ctypes.byref(out_root),
                           ctypes.byref(out_parent), ctypes.pointer(children),
                           ctypes.byref(count)):
+            for i in range(count.value):
+                parent[children[i]] = window
             stack.extend(children[i] for i in range(count.value))
     return 0
 
