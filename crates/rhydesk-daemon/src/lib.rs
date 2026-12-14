@@ -12,11 +12,15 @@
 //! watches `access.json`, so revoking (or re-issuing) access closes live
 //! sessions at once.
 //!
-//! The capture and input backends (rd10, rd11) are not available yet, so the
-//! daemon ships behind the [`source::FrameSource`] and [`source::InputSink`]
-//! seams: [`source::NullFrameSource`] and [`source::NoopInputSink`] keep the
-//! loop honest until those crates land.
+//! The capture, encode and input backends (rd10, rd11) plug into the
+//! [`source::FrameSource`] and [`source::InputSink`] seams through
+//! [`backends::X11FrameSource`] and [`backends::X11InputSink`] (task rd13);
+//! without a usable display, [`source::NullFrameSource`] and
+//! [`source::NoopInputSink`] keep the loop honest. The two-VM gate drives the
+//! daemon with `--auto-consent` ([`ui::AutoHostUi`]), a fixed decision that
+//! skips the human prompt and is announced on stderr.
 
+pub mod backends;
 pub mod consent;
 pub mod hub;
 pub mod protocol;

@@ -126,6 +126,7 @@ pub fn handle_connection(
     );
 
     let mut dropped_input = 0u64;
+    let mut applied_input = 0u64;
     let mut frames_streamed = 0u64;
     let outcome = pump(
         &mut session,
@@ -134,6 +135,7 @@ pub fn handle_connection(
         sink.as_ref(),
         &stop_rx,
         &mut dropped_input,
+        &mut applied_input,
         &mut frames_streamed,
     );
     hub.unregister(&device);
@@ -143,7 +145,7 @@ pub fn handle_connection(
     ui.hide_strip();
     match outcome {
         Ok(()) => println!(
-            "session with {name} ({device}) ended: {frames_streamed} frames streamed, {dropped_input} input events dropped"
+            "session with {name} ({device}) ended: {frames_streamed} frames streamed, {applied_input} input events applied, {dropped_input} input events dropped"
         ),
         Err(error) => println!("session with {name} ({device}) failed: {error}"),
     }
@@ -234,6 +236,7 @@ fn pump(
     sink: &dyn InputSink,
     stop_rx: &mpsc::Receiver<()>,
     dropped_input: &mut u64,
+    applied_input: &mut u64,
     frames_streamed: &mut u64,
 ) -> Result<(), DaemonError> {
     loop {
@@ -254,6 +257,7 @@ fn pump(
                         if scope.has(ScopeFlag::Control) {
                             let event = InputEvent::decode(&message[1..])?;
                             sink.apply(&event);
+                            *applied_input += 1;
                         } else {
                             // View only drops input: never accept input from
                             // a remote session that was not granted Control.

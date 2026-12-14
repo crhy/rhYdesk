@@ -11,13 +11,22 @@ use super::Backend;
 use crate::ffi;
 use crate::{Result, SessionError};
 
-/// Injects into one X11 display. Single-threaded: Xlib connections are not
-/// thread-safe, and the session thread owns the controller.
+/// Injects into one X11 display. Xlib connections are not thread-safe: never
+/// call this backend from two threads at once. The daemon's input sink puts
+/// the controller behind a mutex and runs one session at a time, so the
+/// backend moves between session threads one call at a time (task rd13).
 pub struct X11Backend {
     dpy: *mut ffi::Display,
     screen: raw::c_int,
     root: ffi::Window,
 }
+
+// SAFETY: an Xlib connection has no thread affinity - it is ordinary memory
+// plus a socket. Two threads never call this backend at once: the daemon's
+// input sink serialises every call behind a mutex, and sessions run one at a
+// time. Moving it between session threads is therefore sound; each call is
+// ordered by the mutex, and Drop closes the connection wherever it lands.
+unsafe impl Send for X11Backend {}
 
 impl X11Backend {
     /// Open a display: `None` uses `$DISPLAY`, `Some(name)` opens that display

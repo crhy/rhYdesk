@@ -21,6 +21,7 @@ rhydesk-directory = { path = "../rhydesk-directory" }
 rhydesk-discovery = { path = "../rhydesk-discovery" }
 rhydesk-transport = { path = "../rhydesk-transport" }
 rhydesk-daemon = { path = "../rhydesk-daemon" }
+rhydesk-session = { path = "../rhydesk-session" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 subtle = "2.6"

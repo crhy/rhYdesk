@@ -6,18 +6,18 @@
 //! the stdio one when the feature is built; the Flutter UI comes later (rd15).
 
 use std::io::{BufRead, Write};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::sync::Arc;
 use std::time::Duration;
 
-#[cfg(test)]
-use std::sync::atomic::{AtomicUsize, Ordering};
 #[cfg(test)]
 use std::sync::Mutex;
 
 use crate::consent::{
     resolve_consent, ConsentAnswer, ConsentDecision, ConsentRequest, CONSENT_TIMEOUT_SECS,
 };
+use crate::DaemonError;
 
 /// What the daemon asks of the host UI for one session.
 pub trait HostUi: Send + Sync {
@@ -123,6 +123,113 @@ impl HostUi for StdioHostUi {
     }
 }
 
+/// The fixed decision [`AutoHostUi`] gives every session (task rd13).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AutoConsent {
+    /// Approve view and control without asking.
+    Control,
+    /// Approve view only without asking.
+    View,
+    /// Deny every session without asking.
+    Deny,
+}
+
+impl AutoConsent {
+    /// Parse the `--auto-consent` flag value; anything else is an argument error.
+    pub fn parse(name: &str) -> Result<Self, DaemonError> {
+        match name.trim().to_lowercase().as_str() {
+            "control" => Ok(Self::Control),
+            "view" => Ok(Self::View),
+            "deny" => Ok(Self::Deny),
+            other => Err(DaemonError::Argument(format!(
+                "unknown --auto-consent mode: {other} (control, view or deny)"
+            ))),
+        }
+    }
+
+    /// The mode name, for logs and the usage text.
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Control => "control",
+            Self::View => "view",
+            Self::Deny => "deny",
+        }
+    }
+}
+
+/// A UI with a fixed decision, for the two-VM gate (task rd13): the daemon
+/// only reaches it behind `--auto-consent`, and says so on stderr, so a human
+/// session never gets it by accident. The strip still prints, so the gate can
+/// watch "Being viewed by" and "sharing stopped" on the daemon's stdout.
+pub struct AutoHostUi {
+    /// The decision every session gets.
+    pub mode: AutoConsent,
+    /// How many consent decisions were made.
+    pub asked: AtomicUsize,
+    /// How many strips were shown.
+    pub shown: AtomicUsize,
+    /// How many strips were hidden.
+    pub hidden: AtomicUsize,
+}
+
+impl AutoHostUi {
+    /// The fixed-decision UI for mode `mode`.
+    pub fn new(mode: AutoConsent) -> Self {
+        Self {
+            mode,
+            asked: AtomicUsize::new(0),
+            shown: AtomicUsize::new(0),
+            hidden: AtomicUsize::new(0),
+        }
+    }
+}
+
+impl HostUi for AutoHostUi {
+    fn ask_consent(&self, request: &ConsentRequest) -> ConsentDecision {
+        let decision = match self.mode {
+            AutoConsent::Control => resolve_consent(Some(ConsentAnswer::AllowControl)),
+            AutoConsent::View => resolve_consent(Some(ConsentAnswer::ViewOnly)),
+            AutoConsent::Deny => resolve_consent(Some(ConsentAnswer::Denied {
+                reason: "auto-consent: no human approved this session".to_string(),
+            })),
+        };
+        self.asked.fetch_add(1, Ordering::Relaxed);
+        let granted = if decision.is_denied() {
+            "nothing".to_string()
+        } else {
+            decision.granted.join(", ")
+        };
+        let mut out = std::io::stdout();
+        let _ = writeln!(
+            out,
+            "auto-consent {} for {} ({}) - granted: {granted}",
+            self.mode.label(),
+            request.name,
+            request.fingerprint,
+        );
+        let _ = out.flush();
+        decision
+    }
+
+    fn show_strip(&self, name: &str, scope: &[String]) {
+        self.shown.fetch_add(1, Ordering::Relaxed);
+        let mut out = std::io::stdout();
+        let _ = writeln!(
+            out,
+            "Being viewed by {name} ({}) - Stop sharing: revoke this device or stop the daemon",
+            scope.join(", "),
+        );
+        let _ = out.flush();
+    }
+
+    fn hide_strip(&self) {
+        self.hidden.fetch_add(1, Ordering::Relaxed);
+        let mut out = std::io::stdout();
+        let _ = writeln!(out, "sharing stopped");
+        let _ = out.flush();
+    }
+}
+
 /// A UI with a fixed decision and a recorded strip, for the hub and session
 /// tests (task rd12: consent timeout denies, view-only drops input, revoke
 /// mid-session closes it).
@@ -165,6 +272,7 @@ impl HostUi for FixedHostUi {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rhydesk_directory::ScopeFlag;
     use std::time::Duration;
 
     fn request() -> ConsentRequest {
@@ -214,5 +322,58 @@ mod tests {
     fn end_of_input_denies_like_a_timeout() {
         let ui = StdioHostUi::with_reader(Arc::new(|| None), Duration::from_secs(5));
         assert!(ui.ask_consent(&request()).is_denied());
+    }
+
+    #[test]
+    fn the_auto_consent_modes_parse_from_their_names() {
+        assert_eq!(AutoConsent::parse("control").unwrap(), AutoConsent::Control);
+        assert_eq!(AutoConsent::parse("VIEW").unwrap(), AutoConsent::View);
+        assert_eq!(AutoConsent::parse("deny").unwrap(), AutoConsent::Deny);
+        assert!(matches!(
+            AutoConsent::parse("teleport"),
+            Err(DaemonError::Argument(_))
+        ));
+        assert_eq!(AutoConsent::Control.label(), "control");
+        assert_eq!(AutoConsent::View.label(), "view");
+        assert_eq!(AutoConsent::Deny.label(), "deny");
+    }
+
+    #[test]
+    fn auto_consent_control_approves_view_and_control() {
+        let ui = AutoHostUi::new(AutoConsent::Control);
+        let decision = ui.ask_consent(&request());
+        assert!(!decision.is_denied());
+        assert!(decision.scope.has(ScopeFlag::View));
+        assert!(decision.scope.has(ScopeFlag::Control));
+        assert_eq!(ui.asked.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn auto_consent_view_grants_view_only() {
+        let ui = AutoHostUi::new(AutoConsent::View);
+        let decision = ui.ask_consent(&request());
+        assert!(!decision.is_denied());
+        assert!(decision.scope.has(ScopeFlag::View));
+        assert!(!decision.scope.has(ScopeFlag::Control));
+    }
+
+    #[test]
+    fn auto_consent_denied_refuses_every_session_with_a_reason() {
+        let ui = AutoHostUi::new(AutoConsent::Deny);
+        let decision = ui.ask_consent(&request());
+        assert!(decision.is_denied());
+        assert_eq!(
+            decision.reason.as_deref(),
+            Some("auto-consent: no human approved this session")
+        );
+    }
+
+    #[test]
+    fn the_auto_ui_counts_the_strips_it_shows_and_hides() {
+        let ui = AutoHostUi::new(AutoConsent::Control);
+        ui.show_strip("Road laptop", &["view".to_string(), "control".to_string()]);
+        ui.hide_strip();
+        assert_eq!(ui.shown.load(Ordering::Relaxed), 1);
+        assert_eq!(ui.hidden.load(Ordering::Relaxed), 1);
     }
 }

@@ -3,21 +3,24 @@
 //! Listens on a TCP port, answers one controller at a time over the reviewed
 //! transport, and asks the host for consent on every new session. With the
 //! `gtk4` feature and a desktop session, the prompt and strip are GTK4
-//! windows; otherwise the stdin/stdout UI takes over (the sysvinit path). The
-//! capture and input backends (rd10, rd11) are not available yet, so the
-//! daemon runs behind the null [`FrameSource`] and [`InputSink`] until they
-//! land.
+//! windows; otherwise the stdin/stdout UI takes over (the sysvinit path).
+//! The capture, encode and input backends (rd10, rd11) are wired through
+//! [`backends::X11FrameSource`] and [`backends::X11InputSink`]; without a
+//! usable display the null seams keep the session loop honest. The
+//! two-VM gate (rd13) drives the daemon with `--auto-consent`, which gives
+//! every session a fixed decision without a human and says so on stderr.
 
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
 
 use rhydesk_daemon::{
+    backends::{X11FrameSource, X11InputSink, DEFAULT_BITRATE_KBPS, DEFAULT_FPS},
     data_dir,
     hub::{DaemonHub, DEFAULT_PORT},
     load_identity,
     source::{FrameSource, InputSink, NoopInputSink, NullFrameSource},
-    ui::{HostUi, StdioHostUi},
+    ui::{AutoConsent, AutoHostUi, HostUi, StdioHostUi},
     DaemonError,
 };
 
@@ -35,6 +38,9 @@ fn main() -> ExitCode {
 fn run(args: &[String]) -> Result<(), DaemonError> {
     let mut port = DEFAULT_PORT;
     let mut data_dir_arg: Option<PathBuf> = None;
+    let mut auto_consent: Option<AutoConsent> = None;
+    let mut bitrate_kbps = DEFAULT_BITRATE_KBPS;
+    let mut fps = DEFAULT_FPS;
     let mut index = 0;
     while index < args.len() {
         match args[index].as_str() {
@@ -46,6 +52,22 @@ fn run(args: &[String]) -> Result<(), DaemonError> {
             }
             "--data-dir" => {
                 data_dir_arg = Some(PathBuf::from(flag_value(args, &mut index, "--data-dir")?));
+            }
+            "--auto-consent" => {
+                let value = flag_value(args, &mut index, "--auto-consent")?;
+                auto_consent = Some(AutoConsent::parse(&value)?);
+            }
+            "--bitrate" => {
+                let value = flag_value(args, &mut index, "--bitrate")?;
+                bitrate_kbps = value
+                    .parse()
+                    .map_err(|_| DaemonError::Argument(format!("invalid bitrate: {value}")))?;
+            }
+            "--fps" => {
+                let value = flag_value(args, &mut index, "--fps")?;
+                fps = value
+                    .parse()
+                    .map_err(|_| DaemonError::Argument(format!("invalid fps: {value}")))?;
             }
             "-h" | "--help" => {
                 print_usage();
@@ -62,26 +84,38 @@ fn run(args: &[String]) -> Result<(), DaemonError> {
     let hub = DaemonHub::new(identity, dir);
     let listener = DaemonHub::bind(port)?;
 
-    // The rd10 encoder and rd11 input backend are not available yet; the null
-    // seams keep the session loop honest until they land.
-    let source: Arc<dyn FrameSource> = Arc::new(NullFrameSource);
-    let sink: Arc<dyn InputSink> = Arc::new(NoopInputSink);
+    // The real capture, encode and input backends (task rd13): capture and
+    // encode run on a worker thread behind the frame queue; input owns one
+    // X11 controller on the session thread. Without a usable display the null
+    // seams keep the loop honest and say why on stderr.
+    let source: Arc<dyn FrameSource> = match X11FrameSource::start(None, bitrate_kbps, fps) {
+        Ok(real) => {
+            println!(
+                "capturing {}x{} at {} fps, {} kbps",
+                real.width(),
+                real.height(),
+                fps,
+                bitrate_kbps
+            );
+            Arc::new(real)
+        }
+        Err(error) => {
+            eprintln!("cannot capture this display ({error}); frames will not stream");
+            Arc::new(NullFrameSource)
+        }
+    };
+    let sink: Arc<dyn InputSink> = match X11InputSink::open(None) {
+        Ok(real) => Arc::new(real),
+        Err(error) => {
+            eprintln!("cannot inject input ({error}); input will not be applied");
+            Arc::new(NoopInputSink)
+        }
+    };
+
+    let ui = build_ui(&hub, auto_consent);
 
     #[cfg(feature = "gtk4")]
     {
-        let ui: Arc<dyn HostUi> = match gtk4::init() {
-            Ok(()) => {
-                let stop = {
-                    let hub = hub.clone();
-                    Arc::new(move || hub.stop_active())
-                };
-                Arc::new(rhydesk_daemon::gtk_ui::GtkHostUi::new(stop))
-            }
-            Err(error) => {
-                eprintln!("no desktop session ({error}); using the stdio UI");
-                Arc::new(StdioHostUi::new())
-            }
-        };
         // GTK owns the main thread; the hub runs on a worker.
         let worker = {
             let hub = hub.clone();
@@ -98,8 +132,41 @@ fn run(args: &[String]) -> Result<(), DaemonError> {
     }
     #[cfg(not(feature = "gtk4"))]
     {
-        let ui: Arc<dyn HostUi> = Arc::new(StdioHostUi::new());
         hub.run(listener, ui, source, sink)
+    }
+}
+
+/// The host UI: the fixed `--auto-consent` decision when given (the two-VM
+/// gate), otherwise GTK4 with a desktop session or the stdio UI.
+fn build_ui(hub: &DaemonHub, auto_consent: Option<AutoConsent>) -> Arc<dyn HostUi> {
+    if let Some(mode) = auto_consent {
+        eprintln!(
+            "auto-consent {}: every session gets this decision without a human (test flag)",
+            mode.label()
+        );
+        return Arc::new(AutoHostUi::new(mode));
+    }
+
+    #[cfg(feature = "gtk4")]
+    {
+        match gtk4::init() {
+            Ok(()) => {
+                let stop = {
+                    let hub = hub.clone();
+                    Arc::new(move || hub.stop_active())
+                };
+                Arc::new(rhydesk_daemon::gtk_ui::GtkHostUi::new(stop))
+            }
+            Err(error) => {
+                eprintln!("no desktop session ({error}); using the stdio UI");
+                Arc::new(StdioHostUi::new())
+            }
+        }
+    }
+    #[cfg(not(feature = "gtk4"))]
+    {
+        let _ = hub;
+        Arc::new(StdioHostUi::new())
     }
 }
 
@@ -118,9 +185,13 @@ fn print_usage() {
         r#"rhydeskd - the rhYdesk host daemon
 
 usage:
-  rhydeskd [--port N] [--data-dir DIR]
+  rhydeskd [--port N] [--data-dir DIR] [--bitrate KBPS] [--fps N]
+           [--auto-consent control|view|deny]
 
 Listens for one controller at a time; every new session asks for consent
-(Deny / View only / Allow control, no answer within 30 s denies)."#
+(Deny / View only / Allow control, no answer within 30 s denies).
+
+--auto-consent is the two-VM gate flag (task rd13): every session gets the
+fixed decision without asking a human, and the daemon says so on stderr."#
     );
 }

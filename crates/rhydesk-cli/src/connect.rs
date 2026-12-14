@@ -6,25 +6,28 @@
 //! and waits for the host's consent decision. Once approved it streams the
 //! frames the host sends and forwards typed text as input events.
 //!
-//! The capture and input backends (rd10, rd11) are not available yet, so this is
-//! the stopgap terminal viewer: it reports frame statistics rather than drawing
-//! pixels, and the host drops input until the real backends land.
+//! Task rd13 adds what the two-VM gate drives from the terminal: `--save-frame
+//! PATH` decodes every frame and writes the latest one as a PPM image
+//! (atomically), and stdin directives `:move`, `:button`, `:scroll`, `:send`
+//! and `:quit` inject pointer, button, scroll and text events. Plain lines
+//! stay text, so the existing typing behaviour is unchanged.
 
 use std::io::{BufRead, Write};
 use std::net::{SocketAddr, TcpStream};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use rhydesk_daemon::consent::CONSENT_TIMEOUT_SECS;
 use rhydesk_daemon::protocol::{
     message_kind, read_bounded, write_bounded, ConsentResult, Frame, Hello, HelloAck, InputEvent,
-    SessionRequest, HELLO_MAX_BYTES, HELLO_VERSION, KIND_CONSENT, KIND_FRAME, KIND_INPUT,
-    KIND_REQUEST,
+    MouseButton, SessionRequest, HELLO_MAX_BYTES, HELLO_VERSION, KIND_CONSENT, KIND_FRAME,
+    KIND_INPUT, KIND_REQUEST,
 };
 use rhydesk_daemon::{hub::DEFAULT_PORT, DaemonError};
 use rhydesk_directory::{Computers, PeerRecord};
 use rhydesk_identity::{DeviceId, VerifyingKey};
+use rhydesk_session::{Decoder, SessionError};
 use rhydesk_transport::{connect, SessionConfig, StaticKeys, TransportError};
 
 use crate::{hex_encode, load_identity, CliError};
@@ -45,6 +48,138 @@ pub struct ConnectOptions {
     pub host: Option<SocketAddr>,
     /// Daemon port override; otherwise the daemon's default.
     pub port: Option<u16>,
+    /// Write every decoded frame as a PPM image here (task rd13, the
+    /// two-VM gate's frame evidence); `None` keeps the terminal viewer.
+    pub save_frame: Option<PathBuf>,
+}
+
+/// One stdin line mapped to what the session sends. Plain lines are text (the
+/// rd12 behaviour); `:` lines are the gate's input directives.
+enum Directive {
+    /// `:quit` ends the session.
+    Quit,
+    /// A directive's input event.
+    Event(InputEvent),
+    /// A plain line, sent as text.
+    Text(String),
+    /// A malformed `:` directive: reported on stdout, never sent.
+    Unknown(String),
+}
+
+/// Map one stdin line to a directive. `:send <line>` appends the newline a
+/// terminal expects; anything unparseable is `Unknown`, never an event.
+fn parse_directive(line: &str) -> Directive {
+    let Some(rest) = line.trim_end().strip_prefix(':') else {
+        return Directive::Text(line.to_string());
+    };
+    let mut words = rest.split_whitespace();
+    let Some(word) = words.next() else {
+        return Directive::Unknown(rest.trim().to_string());
+    };
+    match word {
+        "quit" => Directive::Quit,
+        "move" => match (words.next(), words.next()) {
+            (Some(x), Some(y)) => match (x.parse::<u16>(), y.parse::<u16>()) {
+                (Ok(x), Ok(y)) => Directive::Event(InputEvent::PointerMove { x, y }),
+                _ => Directive::Unknown(rest.trim().to_string()),
+            },
+            _ => Directive::Unknown(rest.trim().to_string()),
+        },
+        "button" => match (words.next(), words.next()) {
+            (Some(button), Some(direction)) => {
+                let button = match button {
+                    "left" => MouseButton::Left,
+                    "right" => MouseButton::Right,
+                    "middle" => MouseButton::Middle,
+                    _ => return Directive::Unknown(rest.trim().to_string()),
+                };
+                let down = match direction {
+                    "down" => true,
+                    "up" => false,
+                    _ => return Directive::Unknown(rest.trim().to_string()),
+                };
+                Directive::Event(InputEvent::Button { button, down })
+            }
+            _ => Directive::Unknown(rest.trim().to_string()),
+        },
+        "scroll" => match words.next().and_then(|value| value.parse::<i32>().ok()) {
+            Some(delta) => Directive::Event(InputEvent::Scroll { delta }),
+            None => Directive::Unknown(rest.trim().to_string()),
+        },
+        "send" => {
+            let tail = rest[word.len()..].trim_start();
+            Directive::Event(InputEvent::Text {
+                text: format!("{tail}\n"),
+            })
+        }
+        _ => Directive::Unknown(rest.trim().to_string()),
+    }
+}
+
+/// Decodes the session's frames and writes the latest one as a PPM image,
+/// atomically (temporary file, then rename), so a saved frame is never
+/// half-written (task rd13, the two-VM gate's screenshot evidence).
+struct FrameWriter {
+    decoder: Decoder,
+    path: PathBuf,
+    written: u64,
+}
+
+impl FrameWriter {
+    fn new(path: PathBuf) -> Result<Self, CliError> {
+        let decoder = Decoder::vp9().map_err(session_decode_error)?;
+        Ok(Self {
+            decoder,
+            path,
+            written: 0,
+        })
+    }
+
+    /// Decode one frame's packets and write every completed frame as the
+    /// image at this writer's path.
+    fn write(&mut self, frame: &Frame) -> Result<(), CliError> {
+        let frames = self
+            .decoder
+            .decode(&frame.bytes)
+            .map_err(session_decode_error)?;
+        for decoded in frames {
+            let bgra = decoded.to_bgra();
+            let rgb = bgra_to_rgb(&bgra, decoded.width as usize, decoded.height as usize);
+            write_ppm(&self.path, decoded.width, decoded.height, &rgb)?;
+            self.written += 1;
+        }
+        Ok(())
+    }
+}
+
+/// Packed BGRA (byte order B, G, R, A) to packed RGB, dropping the alpha.
+fn bgra_to_rgb(bgra: &[u8], width: usize, height: usize) -> Vec<u8> {
+    let mut rgb = Vec::with_capacity(width * height * 3);
+    for pixel in bgra.as_chunks::<4>().0.iter().take(width * height) {
+        rgb.push(pixel[2]);
+        rgb.push(pixel[1]);
+        rgb.push(pixel[0]);
+    }
+    rgb
+}
+
+/// Write one binary PPM (P6, maxval 255) atomically: the temporary file is
+/// written and flushed, then renamed over the target.
+fn write_ppm(path: &Path, width: u32, height: u32, rgb: &[u8]) -> Result<(), CliError> {
+    let mut temporary = path.as_os_str().to_os_string();
+    temporary.push(".tmp");
+    let mut file = std::fs::File::create(PathBuf::from(&temporary))?;
+    write!(file, "P6\n{width} {height}\n255\n")?;
+    file.write_all(rgb)?;
+    file.flush()?;
+    drop(file);
+    std::fs::rename(&temporary, path)?;
+    Ok(())
+}
+
+/// Map a session-crate error into a CLI error.
+fn session_decode_error(error: SessionError) -> CliError {
+    CliError::Protocol(error.to_string())
 }
 
 /// Run `rhydesk connect`: resolve the peer, handshake, request, and pump.
@@ -136,7 +271,9 @@ pub fn run_connect(
     )?;
     writeln!(
         out,
-        "type text and press Enter to send it; the session ends when the host stops or you press Ctrl-D"
+        "type text and press Enter to send it; :move X Y, :button left|right|middle down|up, \
+         :scroll N, :send LINE and :quit drive the session; the session ends when the host \
+         stops or you press Ctrl-D"
     )?;
     out.flush()?;
 
@@ -154,15 +291,45 @@ pub fn run_connect(
         }
     });
 
+    // The frame writer, when asked for: created once, fed every frame.
+    let mut writer: Option<FrameWriter> = match &options.save_frame {
+        Some(path) => Some(FrameWriter::new(path.clone())?),
+        None => None,
+    };
+
     let mut frames = 0u64;
+    let mut quit = false;
     loop {
         while let Ok(line) = rx.try_recv() {
             if line.is_empty() {
                 continue;
             }
-            let mut message = vec![KIND_INPUT];
-            message.extend_from_slice(&serde_json::to_vec(&InputEvent::Text { text: line })?);
-            session.send(&message)?;
+            match parse_directive(&line) {
+                Directive::Quit => {
+                    quit = true;
+                    break;
+                }
+                Directive::Event(event) => {
+                    let mut message = vec![KIND_INPUT];
+                    message.extend_from_slice(&serde_json::to_vec(&event)?);
+                    session.send(&message)?;
+                }
+                Directive::Text(text) => {
+                    let mut message = vec![KIND_INPUT];
+                    message.extend_from_slice(&serde_json::to_vec(&InputEvent::Text { text })?);
+                    session.send(&message)?;
+                }
+                Directive::Unknown(word) => {
+                    writeln!(
+                        out,
+                        "unknown directive {word:?}: use :move, :button, :scroll, :send or :quit"
+                    )?;
+                    out.flush()?;
+                }
+            }
+        }
+        if quit {
+            break;
         }
 
         let mut message = Vec::new();
@@ -181,6 +348,9 @@ pub fn run_connect(
                         frame.bytes.len()
                     )?;
                     out.flush()?;
+                    if let Some(active) = writer.as_mut() {
+                        active.write(&frame)?;
+                    }
                 }
             }
             Err(TransportError::Io(error)) if error.kind() == std::io::ErrorKind::WouldBlock => {
@@ -191,6 +361,15 @@ pub fn run_connect(
         }
     }
 
+    if let Some(active) = writer.as_mut() {
+        writeln!(
+            out,
+            "saved {} frames as PPM to {}",
+            active.written,
+            active.path.display()
+        )?;
+        out.flush()?;
+    }
     writeln!(out, "session ended: {frames} frames received")?;
     out.flush()?;
     let _ = session.close();
@@ -262,6 +441,7 @@ fn session_error(error: DaemonError) -> CliError {
 mod tests {
     use super::*;
     use rhydesk_directory::Platform;
+    use rhydesk_session::Encoder;
     use std::fs;
 
     fn temp_dir(name: &str) -> std::path::PathBuf {
@@ -344,6 +524,7 @@ mod tests {
             name: "Road".into(),
             host: Some("10.9.0.1:22000".parse().unwrap()),
             port: None,
+            save_frame: None,
         };
         let addr = resolve_addr(&record, &options).unwrap();
         assert_eq!(addr.ip().to_string(), "10.9.0.1");
@@ -354,6 +535,7 @@ mod tests {
             name: "Road".into(),
             host: Some("10.9.0.1:22000".parse().unwrap()),
             port: Some(3000),
+            save_frame: None,
         };
         assert_eq!(resolve_addr(&record, &options).unwrap().port(), 3000);
 
@@ -362,6 +544,7 @@ mod tests {
             name: "Road".into(),
             host: None,
             port: None,
+            save_frame: None,
         };
         let addr = resolve_addr(&record, &options).unwrap();
         assert_eq!(addr.ip().to_string(), "10.0.0.5");
@@ -378,10 +561,130 @@ mod tests {
             name: "Road".into(),
             host: None,
             port: None,
+            save_frame: None,
         };
         assert!(matches!(
             resolve_addr(&record, &options),
             Err(CliError::Argument(_))
         ));
+    }
+
+    #[test]
+    fn plain_lines_stay_text_and_directives_map_to_events() {
+        assert!(matches!(
+            parse_directive("hello"),
+            Directive::Text(text) if text == "hello"
+        ));
+        assert!(matches!(
+            parse_directive(":move 640 480"),
+            Directive::Event(InputEvent::PointerMove { x: 640, y: 480 })
+        ));
+        assert!(matches!(
+            parse_directive(":button left down"),
+            Directive::Event(InputEvent::Button {
+                button: MouseButton::Left,
+                down: true,
+            })
+        ));
+        assert!(matches!(
+            parse_directive(":button right up"),
+            Directive::Event(InputEvent::Button {
+                button: MouseButton::Right,
+                down: false,
+            })
+        ));
+        assert!(matches!(
+            parse_directive(":scroll -2"),
+            Directive::Event(InputEvent::Scroll { delta: -2 })
+        ));
+        assert!(matches!(
+            parse_directive(":send hi there"),
+            Directive::Event(InputEvent::Text { text }) if text == "hi there\n"
+        ));
+        assert!(matches!(parse_directive(":quit"), Directive::Quit));
+    }
+
+    #[test]
+    fn malformed_directives_are_reported_not_sent() {
+        assert!(matches!(
+            parse_directive(":move abc"),
+            Directive::Unknown(_)
+        ));
+        assert!(matches!(parse_directive(":move 1"), Directive::Unknown(_)));
+        assert!(matches!(
+            parse_directive(":button up down"),
+            Directive::Unknown(_)
+        ));
+        assert!(matches!(
+            parse_directive(":scroll left"),
+            Directive::Unknown(_)
+        ));
+        assert!(matches!(
+            parse_directive(":teleport"),
+            Directive::Unknown(_)
+        ));
+        assert!(matches!(parse_directive(":"), Directive::Unknown(_)));
+    }
+
+    #[test]
+    fn bgra_to_rgb_orders_channels_and_drops_alpha() {
+        // One pixel in packed BGRA: B=0x11, G=0x22, R=0x33, A=0xFF.
+        let bgra = [0x11, 0x22, 0x33, 0xFF];
+        assert_eq!(bgra_to_rgb(&bgra, 1, 1), vec![0x33, 0x22, 0x11]);
+    }
+
+    #[test]
+    fn the_ppm_writer_replaces_the_previous_image_atomically() {
+        let dir = temp_dir("ppm");
+        let path = dir.join("shot.ppm");
+        let blue = bgra_to_rgb(&[0xFF, 0x00, 0x00, 0x00], 1, 1);
+        let red = bgra_to_rgb(&[0x00, 0x00, 0xFF, 0x00], 1, 1);
+        write_ppm(&path, 1, 1, &blue).unwrap();
+        write_ppm(&path, 1, 1, &red).unwrap();
+
+        let bytes = fs::read(&path).unwrap();
+        assert_eq!(&bytes[..11], b"P6\n1 1\n255\n");
+        assert_eq!(&bytes[11..], &[0xFF, 0x00, 0x00]);
+        let temporary = {
+            let mut name = path.as_os_str().to_os_string();
+            name.push(".tmp");
+            PathBuf::from(name)
+        };
+        assert!(
+            !temporary.exists(),
+            "the temporary file must be renamed away"
+        );
+        cleanup(&dir);
+    }
+
+    #[test]
+    fn a_saved_frame_decodes_to_the_pixels_that_were_sent() {
+        let dir = temp_dir("frame-writer");
+        let path = dir.join("shot.ppm");
+        let (width, height) = (64u32, 48u32);
+        let mut bgra = Vec::new();
+        for _ in 0..(width as usize) * (height as usize) {
+            bgra.extend_from_slice(&[0x33, 0x66, 0x99, 0x00]);
+        }
+        let mut encoder = Encoder::vp9(width, height, 500).expect("encoder");
+        let mut packets = encoder.encode(0, &bgra).expect("encode");
+        packets.extend(encoder.flush().expect("flush"));
+        assert!(!packets.is_empty(), "no packets encoded");
+
+        let frame = Frame::new(0, 0, width, height, packets[0].data.clone());
+        let mut writer = FrameWriter::new(path.clone()).expect("writer");
+        writer.write(&frame).expect("write");
+
+        let bytes = fs::read(&path).unwrap();
+        let header = format!("P6\n{width} {height}\n255\n");
+        assert_eq!(&bytes[..header.len()], header.as_bytes());
+        let rgb = &bytes[header.len()..];
+        assert_eq!(rgb.len(), (width as usize) * (height as usize) * 3);
+        // A solid colour survives VP9 closely; the centre pixel is checked.
+        let centre = &rgb[((height as usize) / 2 * (width as usize) + (width as usize) / 2) * 3..];
+        assert!((i32::from(centre[0]) - 0x99).abs() <= 2, "red channel");
+        assert!((i32::from(centre[1]) - 0x66).abs() <= 2, "green channel");
+        assert!((i32::from(centre[2]) - 0x33).abs() <= 2, "blue channel");
+        cleanup(&dir);
     }
 }

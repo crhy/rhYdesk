@@ -2,6 +2,7 @@
 //! No third-party CLI framework; the verbs are few and the flags are fixed.
 
 use std::io;
+use std::path::PathBuf;
 use std::process::ExitCode;
 
 use rhydesk_cli::{
@@ -138,6 +139,7 @@ fn parse_connect_args(args: &[String]) -> Result<ConnectOptions, CliError> {
     let mut name = None;
     let mut host = None;
     let mut port = None;
+    let mut save_frame = None;
     let mut index = 0;
     while index < args.len() {
         let arg = args[index].as_str();
@@ -154,6 +156,8 @@ fn parse_connect_args(args: &[String]) -> Result<ConnectOptions, CliError> {
                     .parse()
                     .map_err(|_| CliError::Argument("invalid port".into()))?,
             );
+        } else if arg == "--save-frame" {
+            save_frame = Some(PathBuf::from(flag_value(args, &mut index, "--save-frame")?));
         } else if arg.starts_with('-') {
             return Err(CliError::Argument(format!("unknown connect option: {arg}")));
         } else if name.is_none() {
@@ -164,7 +168,12 @@ fn parse_connect_args(args: &[String]) -> Result<ConnectOptions, CliError> {
         index += 1;
     }
     let name = name.ok_or_else(|| CliError::Argument("usage: rhydesk connect <name>".into()))?;
-    Ok(ConnectOptions { name, host, port })
+    Ok(ConnectOptions {
+        name,
+        host,
+        port,
+        save_frame,
+    })
 }
 
 /// Read the value that follows a flag, advancing the index past it.
@@ -187,7 +196,9 @@ usage:
   rhydesk new-qr                                 a fresh invitation, like share
   rhydesk add <qr-text> [--discover] [--host ip:port] [--name NAME]
   rhydesk add --words "..." [--discover] [--host ip:port] [--name NAME]
-  rhydesk connect <name> [--host ip:port] [--port N]  open a session with a paired computer
+  rhydesk connect <name> [--host ip:port] [--port N] [--save-frame PATH]
+                                               open a session with a paired computer;
+                                               --save-frame writes each frame as a PPM image
   rhydesk list                                   show paired computers
   rhydesk access                                 show inbound grants
   rhydesk revoke <device-id>                     revoke a device's access now"#
