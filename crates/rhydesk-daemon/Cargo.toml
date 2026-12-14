@@ -1,0 +1,29 @@
+[package]
+name = "rhydesk-daemon"
+description = "rhYdesk host daemon: consent, grants and live sessions over the transport"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "rhydeskd"
+path = "src/main.rs"
+
+[lib]
+name = "rhydesk_daemon"
+path = "src/lib.rs"
+
+[features]
+# The GTK4 consent prompt and host strip (task rd12 stopgap; the Flutter UI
+# replaces it in rd15). Off by default: building it needs libgtk-4-dev.
+gtk4 = ["dep:gtk4"]
+
+[dependencies]
+rhydesk-identity = { path = "../rhydesk-identity" }
+rhydesk-directory = { path = "../rhydesk-directory" }
+rhydesk-transport = { path = "../rhydesk-transport" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+gtk4 = { version = "0.11", optional = true }

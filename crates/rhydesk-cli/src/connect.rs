@@ -1,0 +1,387 @@
+//! Client side of a live session: `rhydesk connect <name>` (task rd12).
+//!
+//! Resolves the peer from the outgoing computer list (refusing a record whose
+//! identity changed), introduces itself with the bounded plaintext hello the
+//! daemon expects, handshakes pinning the stored host key, requests the scopes,
+//! and waits for the host's consent decision. Once approved it streams the
+//! frames the host sends and forwards typed text as input events.
+//!
+//! The capture and input backends (rd10, rd11) are not available yet, so this is
+//! the stopgap terminal viewer: it reports frame statistics rather than drawing
+//! pixels, and the host drops input until the real backends land.
+
+use std::io::{BufRead, Write};
+use std::net::{SocketAddr, TcpStream};
+use std::path::Path;
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+
+use rhydesk_daemon::consent::CONSENT_TIMEOUT_SECS;
+use rhydesk_daemon::protocol::{
+    message_kind, read_bounded, write_bounded, ConsentResult, Frame, Hello, HelloAck, InputEvent,
+    SessionRequest, HELLO_MAX_BYTES, HELLO_VERSION, KIND_CONSENT, KIND_FRAME, KIND_INPUT,
+    KIND_REQUEST,
+};
+use rhydesk_daemon::{hub::DEFAULT_PORT, DaemonError};
+use rhydesk_directory::{Computers, PeerRecord};
+use rhydesk_identity::{DeviceId, VerifyingKey};
+use rhydesk_transport::{connect, SessionConfig, StaticKeys, TransportError};
+
+use crate::{hex_encode, load_identity, CliError};
+
+/// How long one stream wait blocks before the loop checks for input or a close.
+/// The same budget the daemon gives one stream wait, so a stalled peer is
+/// dropped rather than held.
+const POLL: Duration = Duration::from_millis(500);
+
+/// Grace past the host's consent window before giving up on a decision.
+const CONSENT_GRACE_SECS: u64 = 5;
+
+/// What `connect` was asked to do.
+pub struct ConnectOptions {
+    /// The peer's alias or device ID.
+    pub name: String,
+    /// Host address override; otherwise the peer's first stored route.
+    pub host: Option<SocketAddr>,
+    /// Daemon port override; otherwise the daemon's default.
+    pub port: Option<u16>,
+}
+
+/// Run `rhydesk connect`: resolve the peer, handshake, request, and pump.
+pub fn run_connect(
+    data_dir: &Path,
+    options: &ConnectOptions,
+    out: &mut impl Write,
+) -> Result<(), CliError> {
+    let identity = load_identity(data_dir)?;
+    let record = select_peer(data_dir, &options.name)?;
+    if record.is_identity_changed() {
+        return Err(CliError::Argument(format!(
+            "{} has a changed identity and is blocked until it is explicitly replaced",
+            record.device_id()
+        )));
+    }
+    let addr = resolve_addr(&record, options)?;
+    let pinned_key = VerifyingKey::from_bytes(record.public_key())
+        .map_err(|_| CliError::Protocol("stored public key is invalid".into()))?;
+
+    let mut stream = TcpStream::connect(addr)?;
+    stream.set_read_timeout(Some(POLL))?;
+
+    // The bounded plaintext hello: claim this machine's identity key.
+    let hello = Hello {
+        v: HELLO_VERSION,
+        public_key: hex_encode(identity.public_key().as_bytes()),
+    };
+    write_bounded(&mut stream, &serde_json::to_vec(&hello)?, HELLO_MAX_BYTES)
+        .map_err(session_error)?;
+    let ack_bytes = read_bounded(&mut stream, HELLO_MAX_BYTES).map_err(session_error)?;
+    let ack: HelloAck = serde_json::from_slice(&ack_bytes)
+        .map_err(|_| CliError::Protocol("malformed hello ack".into()))?;
+    if !ack.is_ok() {
+        let reason = ack.reason.unwrap_or_else(|| "refused".to_string());
+        return Err(CliError::Protocol(format!("host refused: {reason}")));
+    }
+
+    // Handshake pinning exactly the stored host key.
+    let mut session = connect(
+        &identity,
+        &StaticKeys::generate(),
+        &SessionConfig::new(pinned_key),
+        stream,
+    )?;
+
+    // Request view and control inside the session.
+    let scope = vec!["view".to_string(), "control".to_string()];
+    let mut request = vec![KIND_REQUEST];
+    request.extend_from_slice(&serde_json::to_vec(&SessionRequest::new(&scope))?);
+    session.send(&request)?;
+
+    // The host's consent decision; the host may prompt a human for up to
+    // CONSENT_TIMEOUT_SECS, so wait past one stream poll rather than giving up.
+    let mut buffer = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(CONSENT_TIMEOUT_SECS + CONSENT_GRACE_SECS);
+    loop {
+        match session.recv(&mut buffer) {
+            Ok(()) => break,
+            Err(TransportError::Io(error)) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                if Instant::now() >= deadline {
+                    return Err(CliError::Protocol(
+                        "no consent decision from the host".into(),
+                    ));
+                }
+            }
+            Err(TransportError::Closed) => {
+                return Err(CliError::Protocol("host closed before consenting".into()));
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+    if message_kind(&buffer).map_err(session_error)? != KIND_CONSENT {
+        return Err(CliError::Protocol("expected a consent result".into()));
+    }
+    let result: ConsentResult = serde_json::from_slice(&buffer[1..])
+        .map_err(|_| CliError::Protocol("malformed consent result".into()))?;
+    if !result.is_approved() {
+        let reason = result.reason.unwrap_or_else(|| "denied".to_string());
+        return Err(CliError::Protocol(format!("host denied: {reason}")));
+    }
+
+    writeln!(
+        out,
+        "connected to {} ({}), scope: {}",
+        record.alias(),
+        record.device_id(),
+        result.granted.join(", ")
+    )?;
+    writeln!(
+        out,
+        "type text and press Enter to send it; the session ends when the host stops or you press Ctrl-D"
+    )?;
+    out.flush()?;
+
+    // A reader thread turns stdin lines into input events without blocking the
+    // frame loop; the loop forwards them and prints frame statistics.
+    let (tx, rx) = mpsc::channel::<String>();
+    std::thread::spawn(move || {
+        let stdin = std::io::stdin();
+        let lock = stdin.lock();
+        let mut lines = lock.lines();
+        while let Some(Ok(line)) = lines.next() {
+            if tx.send(line).is_err() {
+                break;
+            }
+        }
+    });
+
+    let mut frames = 0u64;
+    loop {
+        while let Ok(line) = rx.try_recv() {
+            if line.is_empty() {
+                continue;
+            }
+            let mut message = vec![KIND_INPUT];
+            message.extend_from_slice(&serde_json::to_vec(&InputEvent::Text { text: line })?);
+            session.send(&message)?;
+        }
+
+        let mut message = Vec::new();
+        match session.recv(&mut message) {
+            Ok(()) => {
+                let kind = message_kind(&message).map_err(session_error)?;
+                if kind == KIND_FRAME {
+                    let frame = Frame::decode(&message).map_err(session_error)?;
+                    frames += 1;
+                    writeln!(
+                        out,
+                        "frame {} ({}x{}, {} bytes)",
+                        frame.seq,
+                        frame.width,
+                        frame.height,
+                        frame.bytes.len()
+                    )?;
+                    out.flush()?;
+                }
+            }
+            Err(TransportError::Io(error)) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                continue;
+            }
+            Err(TransportError::Closed) => break,
+            Err(error) => return Err(error.into()),
+        }
+    }
+
+    writeln!(out, "session ended: {frames} frames received")?;
+    out.flush()?;
+    let _ = session.close();
+    Ok(())
+}
+
+/// The peer record for `name`: a device ID, else a unique alias match.
+fn select_peer(data_dir: &Path, name: &str) -> Result<PeerRecord, CliError> {
+    let computers = Computers::open(data_dir)?;
+    if let Ok(device_id) = name.parse::<DeviceId>() {
+        return computers
+            .get(&device_id)
+            .cloned()
+            .ok_or_else(|| CliError::Argument(format!("no computer {device_id}: pair it first")));
+    }
+    let needle = name.trim().to_lowercase();
+    let matches: Vec<PeerRecord> = computers
+        .list()
+        .into_iter()
+        .filter(|record| record.alias().to_lowercase() == needle)
+        .collect();
+    match matches.len() {
+        0 => Err(CliError::Argument(format!(
+            "no computer named {name}: pair it first (rhydesk list)"
+        ))),
+        1 => Ok(matches.into_iter().next().expect("one match")),
+        _ => Err(CliError::Argument(format!(
+            "several computers match {name}; use the device id"
+        ))),
+    }
+}
+
+/// The daemon address for a peer: `--host` (or `--port`) wins; otherwise the
+/// first stored route's address with the daemon port.
+fn resolve_addr(record: &PeerRecord, options: &ConnectOptions) -> Result<SocketAddr, CliError> {
+    let port = options
+        .port
+        .or_else(|| options.host.map(|host| host.port()))
+        .unwrap_or(DEFAULT_PORT);
+    let ip = match options.host {
+        Some(host) => host.ip(),
+        None => {
+            let route = record.routes().first().ok_or_else(|| {
+                CliError::Argument(format!(
+                    "no route for {}: pair it first or pass --host",
+                    record.alias()
+                ))
+            })?;
+            route
+                .parse::<SocketAddr>()
+                .map_err(|_| {
+                    CliError::Argument(format!("stored route is not an address: {route}"))
+                })?
+                .ip()
+        }
+    };
+    Ok(SocketAddr::from((ip, port)))
+}
+
+/// Map a daemon protocol error into a CLI error.
+fn session_error(error: DaemonError) -> CliError {
+    match error {
+        DaemonError::Io(io) => CliError::Io(io),
+        other => CliError::Protocol(other.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rhydesk_directory::Platform;
+    use std::fs;
+
+    fn temp_dir(name: &str) -> std::path::PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("rhydesk-cli-connect-{name}-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn cleanup(dir: &Path) {
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn select_peer_matches_a_unique_alias_case_insensitively() {
+        let dir = temp_dir("alias");
+        let mut computers = Computers::open(&dir).unwrap();
+        let key = [7u8; 32];
+        computers
+            .add(PeerRecord::new(
+                DeviceId::from_public_key(&key),
+                key,
+                "Studio PC",
+                "Studio PC",
+                Platform::Linux,
+            ))
+            .unwrap();
+
+        let found = select_peer(&dir, "studio pc").unwrap();
+        assert_eq!(found.alias(), "Studio PC");
+        cleanup(&dir);
+    }
+
+    #[test]
+    fn select_peer_resolves_a_device_id() {
+        let dir = temp_dir("device-id");
+        let key = [9u8; 32];
+        let device_id = DeviceId::from_public_key(&key);
+        let mut computers = Computers::open(&dir).unwrap();
+        computers
+            .add(PeerRecord::new(
+                device_id,
+                key,
+                "Road",
+                "Road",
+                Platform::Linux,
+            ))
+            .unwrap();
+
+        let found = select_peer(&dir, &device_id.to_string()).unwrap();
+        assert_eq!(found.device_id(), device_id);
+        cleanup(&dir);
+    }
+
+    #[test]
+    fn select_peer_reports_an_unknown_name() {
+        let dir = temp_dir("unknown");
+        Computers::open(&dir).unwrap();
+        assert!(matches!(
+            select_peer(&dir, "ghost"),
+            Err(CliError::Argument(_))
+        ));
+        cleanup(&dir);
+    }
+
+    #[test]
+    fn resolve_addr_prefers_host_then_route_then_default_port() {
+        let key = [3u8; 32];
+        let device_id = DeviceId::from_public_key(&key);
+        let mut record = PeerRecord::new(device_id, key, "Road", "Road", Platform::Linux);
+        // Seed a route through the store so the private field is set the real way.
+        let dir = temp_dir("route");
+        let mut computers = Computers::open(&dir).unwrap();
+        computers.add(record.clone()).unwrap();
+        computers.add_route(&device_id, "10.0.0.5:21000").unwrap();
+        record = computers.get(&device_id).unwrap().clone();
+
+        // --host is an explicit endpoint: its port is respected.
+        let options = ConnectOptions {
+            name: "Road".into(),
+            host: Some("10.9.0.1:22000".parse().unwrap()),
+            port: None,
+        };
+        let addr = resolve_addr(&record, &options).unwrap();
+        assert_eq!(addr.ip().to_string(), "10.9.0.1");
+        assert_eq!(addr.port(), 22000);
+
+        // --port overrides the host's port.
+        let options = ConnectOptions {
+            name: "Road".into(),
+            host: Some("10.9.0.1:22000".parse().unwrap()),
+            port: Some(3000),
+        };
+        assert_eq!(resolve_addr(&record, &options).unwrap().port(), 3000);
+
+        // No host: the stored route's address with the daemon port.
+        let options = ConnectOptions {
+            name: "Road".into(),
+            host: None,
+            port: None,
+        };
+        let addr = resolve_addr(&record, &options).unwrap();
+        assert_eq!(addr.ip().to_string(), "10.0.0.5");
+        assert_eq!(addr.port(), DEFAULT_PORT);
+        cleanup(&dir);
+    }
+
+    #[test]
+    fn resolve_addr_needs_a_route_or_a_host() {
+        let key = [4u8; 32];
+        let device_id = DeviceId::from_public_key(&key);
+        let record = PeerRecord::new(device_id, key, "Road", "Road", Platform::Linux);
+        let options = ConnectOptions {
+            name: "Road".into(),
+            host: None,
+            port: None,
+        };
+        assert!(matches!(
+            resolve_addr(&record, &options),
+            Err(CliError::Argument(_))
+        ));
+    }
+}
