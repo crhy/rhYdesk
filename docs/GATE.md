@@ -17,6 +17,9 @@ written on PASS; evidence lands in build/two-vm-gate/<date>/).
   B controlled A.
 - View only: a terminal viewer received frames, but every input event
   was dropped (the session log counts them).
+- Manual routes (rd17): with mDNS blocked and the remembered routes
+  cleared, a stored manual route was the only candidate and carried
+  the session; the connect named it, and route add/list/remove worked.
 - Stop sharing: revoking the grant ended the live session at once, and
   the revoked device was refused on the next connect (access revoked).
 - No stuck key: a viewer killed mid-keypress left no modifier held on
@@ -37,6 +40,9 @@ written on PASS; evidence lands in build/two-vm-gate/<date>/).
   key names are X keysym names (Shift_L), not xdotool aliases.
 - The viewer window is located by diffing scripts/vm/xwin-list.py
   listings; its pixels are cropped with scripts/vm/crop-ppm.py.
+- The manual-route pass stages a lost remembered address by clearing
+  the routes array of A's store; the successful connect re-remembers
+  the working address, so the later rounds keep their routes.
 - VM disks live under /media/rhy/data because the root filesystem is
   full.
 
