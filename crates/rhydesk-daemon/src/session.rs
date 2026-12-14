@@ -165,7 +165,9 @@ pub fn handle_connection(
         Ok(()) => println!(
             "session with {name} ({device}) ended: {frames_streamed} frames streamed, {dropped_input} input events dropped"
         ),
-        Err(error) => println!("session with {name} ({device}) failed: {error}"),
+        Err(error) => println!(
+            "session with {name} ({device}) failed: {error}, {frames_streamed} frames streamed, {dropped_input} input events dropped"
+        ),
     }
     let _ = session.close();
     Ok(())
