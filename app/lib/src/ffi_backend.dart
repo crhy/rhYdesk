@@ -2,6 +2,9 @@ import 'backend.dart';
 import 'native/api.dart' as api;
 import 'native/api.dart'
     show AccessRow, ComputerRow, DaemonStatus, InvitationInfo, MachineInfo;
+import 'native/flows.dart' as flows;
+import 'native/flows.dart'
+    show PairState, ShareState, UiState;
 import 'native/frb_generated.dart';
 
 /// The real bridge: loads `librhydesk_ffi.so` and calls the generated code.
@@ -81,4 +84,38 @@ class FfiBackend implements Backend {
 
   @override
   void stopDaemon() => api.stopDaemon();
+
+  @override
+  ShareState startSharing({required bool protected}) =>
+      flows.startSharing(protected: protected);
+
+  @override
+  ShareState shareStatus() => flows.shareStatus();
+
+  @override
+  void answerSharing({required String answer}) =>
+      flows.answerSharing(answer: answer);
+
+  @override
+  void stopSharing() => flows.stopSharing();
+
+  @override
+  PairState startPairing({required String invitation, String? words}) =>
+      flows.startPairing(invitation: invitation, words: words);
+
+  @override
+  PairState pairStatus() => flows.pairStatus();
+
+  @override
+  void cancelPairing() => flows.cancelPairing();
+
+  @override
+  UiState daemonUiState() => flows.daemonUiState();
+
+  @override
+  void daemonUiAnswer({required BigInt id, required String answer}) =>
+      flows.daemonUiAnswer(id: id, answer: answer);
+
+  @override
+  void daemonUiStopSharing() => flows.daemonUiStopSharing();
 }

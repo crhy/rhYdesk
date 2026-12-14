@@ -1,4 +1,5 @@
 import 'native/api.dart';
+import 'native/flows.dart';
 
 /// The bridge the UI talks to. The real implementation loads the Rust library
 /// ([FfiBackend]); widget tests and screenshots use the in-memory [FakeBackend].
@@ -64,4 +65,38 @@ abstract class Backend {
 
   /// Stop the host daemon.
   void stopDaemon();
+
+  /// "Share this computer": spawn the real host flow (design 03). `protected`
+  /// seals the invitation into an envelope and shows the twelve words.
+  ShareState startSharing({required bool protected});
+
+  /// The share window's current state (the app polls this).
+  ShareState shareStatus();
+
+  /// Answer the open pairing prompt: "y" allows control, "view" is view only,
+  /// anything else denies.
+  void answerSharing({required String answer});
+
+  /// Close the share window now; killing the program cancels every outstanding
+  /// invitation at once (design 08, "Instant revoke and new QR").
+  void stopSharing();
+
+  /// "Add computer": spawn the real pairing flow (design 02).
+  PairState startPairing({required String invitation, String? words});
+
+  /// The pairing flow's current state (the app polls this).
+  PairState pairStatus();
+
+  /// Cancel the pairing flow and forget its result.
+  void cancelPairing();
+
+  /// What the daemon is asking and showing right now (the app polls this).
+  UiState daemonUiState();
+
+  /// Answer the daemon's consent prompt: "control", "view" or anything else
+  /// denies.
+  void daemonUiAnswer({required BigInt id, required String answer});
+
+  /// Press the host strip's "Stop sharing": close the active session now.
+  void daemonUiStopSharing();
 }

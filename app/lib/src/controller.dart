@@ -1,7 +1,49 @@
+import 'dart:async';
+
 import 'package:flutter/foundation.dart';
 
 import 'backend.dart';
 import 'native/api.dart';
+import 'native/flows.dart';
+
+/// The share window phases the Rust FFI reports (flows.rs `PHASE_*` words).
+abstract final class SharePhase {
+  /// The program is spawned, the QR is not yet.
+  static const String starting = 'starting';
+
+  /// The window is open and waiting for a claimant.
+  static const String waiting = 'waiting';
+
+  /// A claimant arrived; the handshake is running.
+  static const String claim = 'claim';
+
+  /// The host must answer the pairing prompt.
+  static const String consent = 'consent';
+
+  /// The pairing was approved; the invitation is spent.
+  static const String approved = 'approved';
+
+  /// The window closed (expired, or stopped by the host).
+  static const String closed = 'closed';
+
+  /// The flow failed; `error` says why.
+  static const String failed = 'failed';
+}
+
+/// The pairing ("Add computer") phases (flows.rs `PAIR_PHASE_*` words).
+abstract final class PairPhase {
+  /// The program is spawned.
+  static const String starting = 'starting';
+
+  /// The handshake ran; both sides show the same verification phrase.
+  static const String phrase = 'phrase';
+
+  /// The host approved and this machine saved it.
+  static const String paired = 'paired';
+
+  /// The flow failed; `error` says why.
+  static const String failed = 'failed';
+}
 
 /// The state the screens read and the calls they make. Every operation goes
 /// through the [Backend] into the same crates the CLI and the gate use; no
@@ -20,13 +62,26 @@ class Controller extends ChangeNotifier {
   List<ComputerRow> _computers = const [];
   List<AccessRow> _access = const [];
   DaemonStatus? _daemon;
-  InvitationInfo? _invitation;
   String _query = '';
   String? _error;
   String? _renaming;
   String? _selected;
   bool _accessTab = false;
   bool _firstRun = true;
+
+  // The rd15 flows: the share window, the pairing flow and the daemon UI.
+  // The backend is the source of truth; the app polls it once a second while
+  // a flow is live, and notifies only when something a screen reads changed
+  // (state or a countdown's whole second), so pumpAndSettle settles.
+  ShareState? _share;
+  PairState? _pair;
+  UiState? _daemonUi;
+  Timer? _pollTimer;
+  DateTime? _shareDeadline;
+  DateTime? _consentShownAt;
+  BigInt? _lastConsentId;
+  int? _lastShareRemaining;
+  int? _lastConsentRemaining;
 
   /// This machine, null before first run.
   MachineInfo? get machine => _machine;
@@ -58,8 +113,33 @@ class Controller extends ChangeNotifier {
   /// True until first run has created the identity.
   bool get firstRunNeeded => _firstRun;
 
-  /// The outstanding invitation the share dialog shows.
-  InvitationInfo? get invitation => _invitation;
+  /// The share window's state, null before it has been opened (design 03).
+  ShareState? get share => _share;
+
+  /// The pairing flow's state, null before it has been started (design 02).
+  PairState? get pair => _pair;
+
+  /// What the daemon is asking and showing right now (design 06).
+  UiState? get daemonUi => _daemonUi;
+
+  /// "Expires in …" for the open share window; null when not applicable.
+  String? get shareCountdown {
+    final phase = _share?.phase ?? '';
+    if (phase != SharePhase.waiting && phase != SharePhase.claim) return null;
+    final remaining = _shareRemainingSecs();
+    if (remaining == null) return null;
+    if (remaining <= 0) return 'Expired';
+    if (remaining < 60) return 'Expires in $remaining s';
+    return 'Expires in ${remaining ~/ 60} m ${remaining % 60} s';
+  }
+
+  /// "Denies in N s" for the open consent prompt; hidden once it reaches
+  /// zero, because the daemon has denied by then (design 06).
+  String? get consentCountdown {
+    final remaining = _consentRemainingSecs();
+    if (remaining == null || remaining <= 0) return null;
+    return 'Denies in $remaining s';
+  }
 
   /// Reload every screen from the backend.
   void refresh() => _apply(() {});
@@ -148,30 +228,64 @@ class Controller extends ChangeNotifier {
     backend.revokeAllAccess();
   });
 
-  /// "Share this computer": issue a fresh invitation (design 03).
-  void shareComputer({required bool protected}) => _apply(() {
-    _invitation = backend.shareComputer(protected: protected);
+  /// "Share this computer" / "Show QR code" (design 03): open the share
+  /// window, restarting it only when none is open or the last one is spent
+  /// (closed, failed or approved). Closing the dialog does not stop the
+  /// window; it expires on its own.
+  void openShareWindow({required bool protected}) => _apply(() {
+    final phase = _share?.phase ?? '';
+    final spent = phase.isEmpty ||
+        phase == SharePhase.closed ||
+        phase == SharePhase.failed ||
+        phase == SharePhase.approved;
+    if (spent) {
+      _share = backend.startSharing(protected: protected);
+      _shareDeadline = null;
+    }
   });
 
-  /// "New QR code": cancel outstanding invitations, issue a fresh one.
-  void newQrCode() => _apply(() {
-    _invitation = backend.newQrCode();
+  /// "Revoke and new QR" (design 08): start_sharing kills the old process,
+  /// which cancels every outstanding invitation at once, and opens a fresh
+  /// window. Used by the dialog's protected toggle too.
+  void reissueShare({required bool protected}) => _apply(() {
+    _share = backend.startSharing(protected: protected);
+    _shareDeadline = null;
   });
 
-  /// Close the share dialog's invitation.
-  void clearInvitation() {
-    _invitation = null;
-    notifyListeners();
-  }
+  /// Answer the share window's pairing prompt (design 03): "y" allows
+  /// control, "view" is view only, anything else denies and the window keeps
+  /// waiting.
+  void answerShare({required String answer}) => _apply(() {
+    backend.answerSharing(answer: answer);
+  });
+
+  /// "Add computer" (design 02): start the pairing flow with `rhydesk add`.
+  void startPairing({required String invitation, String? words}) => _apply(() {
+    _pair = backend.startPairing(invitation: invitation, words: words);
+  });
+
+  /// Cancel the pairing flow and forget its result (the dialog's Cancel and
+  /// the paired "Done").
+  void cancelPairing() => _apply(() {
+    backend.cancelPairing();
+  });
+
+  /// Answer the daemon's consent prompt (design 06): "control", "view" or
+  /// anything else denies.
+  void answerDaemonConsent({required BigInt id, required String answer}) =>
+      _apply(() {
+        backend.daemonUiAnswer(id: id, answer: answer);
+      });
+
+  /// The host strip's "Stop sharing" (design 06): close the active session
+  /// now.
+  void stopDaemonSession() => _apply(() {
+    backend.daemonUiStopSharing();
+  });
 
   /// Double-click: start `rhydesk connect <name>` (existing code, rd12/rd24).
   void connectComputer(String name) => _apply(() {
     backend.connectComputer(name);
-  });
-
-  /// "Add computer": redeem a pasted invitation with `rhydesk add`.
-  void addComputer(String invitation, String? words) => _apply(() {
-    backend.addComputer(invitation, words);
   });
 
   /// Start the host daemon this app supervises.
@@ -238,6 +352,7 @@ class Controller extends ChangeNotifier {
     } on FfiError catch (error) {
       _error = error.message;
     }
+    _ensurePolling();
     notifyListeners();
   }
 
@@ -249,5 +364,117 @@ class Controller extends ChangeNotifier {
         : backend.searchComputers(_query);
     _access = backend.listAccess();
     _daemon = backend.daemonStatus();
+    _share = backend.shareStatus();
+    _pair = backend.pairStatus();
+    _daemonUi = backend.daemonUiState();
+    _trackShareDeadline();
+    _trackConsent();
+  }
+
+  // Poll once a second while a flow is live: the share window, the pairing
+  // flow, an open consent prompt, or a running daemon (which may push one).
+  // The timer stops the moment nothing is live, so tests leave no pending
+  // timer behind.
+  void _ensurePolling() {
+    if (!_flowActive()) {
+      _pollTimer?.cancel();
+      _pollTimer = null;
+      return;
+    }
+    _pollTimer ??= Timer.periodic(const Duration(seconds: 1), (_) => _poll());
+  }
+
+  bool _flowActive() {
+    final share = _share?.phase ?? '';
+    final pair = _pair?.phase ?? '';
+    final shareLive = share.isNotEmpty &&
+        share != SharePhase.closed &&
+        share != SharePhase.failed &&
+        share != SharePhase.approved;
+    final pairLive = pair.isNotEmpty &&
+        pair != PairPhase.paired &&
+        pair != PairPhase.failed;
+    return shareLive ||
+        pairLive ||
+        _daemonUi?.consent != null ||
+        (_daemon?.running ?? false);
+  }
+
+  void _poll() {
+    final share = backend.shareStatus();
+    final pair = backend.pairStatus();
+    final ui = backend.daemonUiState();
+    final changed = _share != share || _pair != pair || _daemonUi != ui;
+    _share = share;
+    _pair = pair;
+    _daemonUi = ui;
+    _trackShareDeadline();
+    _trackConsent();
+    final shareRemaining = _shareRemainingSecs();
+    final consentRemaining = _consentRemainingSecs();
+    final countdownChanged = shareRemaining != _lastShareRemaining ||
+        consentRemaining != _lastConsentRemaining;
+    _lastShareRemaining = shareRemaining;
+    _lastConsentRemaining = consentRemaining;
+    if (changed || countdownChanged) notifyListeners();
+    if (!_flowActive()) {
+      _pollTimer?.cancel();
+      _pollTimer = null;
+    }
+  }
+
+  // The share window's deadline is fixed when it first reports its timeout,
+  // so the countdown stays deterministic under the injected clock. It is
+  // dropped when the window is spent or restarted.
+  void _trackShareDeadline() {
+    final phase = _share?.phase ?? '';
+    if (phase.isEmpty ||
+        phase == SharePhase.closed ||
+        phase == SharePhase.failed ||
+        phase == SharePhase.approved) {
+      _shareDeadline = null;
+      return;
+    }
+    final secs = _share?.timeoutSecs?.toInt();
+    if (phase == SharePhase.waiting && secs != null && _shareDeadline == null) {
+      _shareDeadline = _clock().add(Duration(seconds: secs));
+    }
+  }
+
+  // Remember when the current consent prompt arrived to mirror the daemon's
+  // 30-second timeout (design 06); a new id restarts the window.
+  void _trackConsent() {
+    final consent = _daemonUi?.consent;
+    if (consent == null) {
+      _consentShownAt = null;
+      _lastConsentId = null;
+      return;
+    }
+    if (_lastConsentId != consent.id) {
+      _lastConsentId = consent.id;
+      _consentShownAt = _clock();
+    }
+  }
+
+  int? _shareRemainingSecs() {
+    final deadline = _shareDeadline;
+    if (deadline == null) return null;
+    final secs = deadline.difference(_clock()).inSeconds;
+    return secs < 0 ? 0 : secs;
+  }
+
+  int? _consentRemainingSecs() {
+    final consent = _daemonUi?.consent;
+    final shownAt = _consentShownAt;
+    if (consent == null || shownAt == null) return null;
+    final secs =
+        consent.timeoutSecs.toInt() - shownAt.difference(_clock()).inSeconds;
+    return secs < 0 ? 0 : secs;
+  }
+
+  @override
+  void dispose() {
+    _pollTimer?.cancel();
+    super.dispose();
   }
 }

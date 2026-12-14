@@ -59,9 +59,18 @@ class _RootPageState extends State<RootPage> {
         const SingleActivator(LogicalKeyboardKey.keyN, control: true):
             () => showAddDialog(context, controller),
       },
-      child: Scaffold(
-        bottomNavigationBar: _BottomStrip(controller: controller),
-        body: LayoutBuilder(
+      child: Stack(
+        children: [
+          Scaffold(
+            bottomNavigationBar: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                if (controller.daemonUi?.strip != null)
+                  _HostStrip(controller: controller),
+                _BottomStrip(controller: controller),
+              ],
+            ),
+            body: LayoutBuilder(
           builder: (context, constraints) {
             final width = constraints.maxWidth;
             if (width >= 900) {
@@ -110,7 +119,11 @@ class _RootPageState extends State<RootPage> {
               ],
             );
           },
-        ),
+            ),
+          ),
+          if (controller.daemonUi?.consent != null)
+            _ConsentOverlay(controller: controller),
+        ],
       ),
     );
   }
@@ -118,6 +131,122 @@ class _RootPageState extends State<RootPage> {
   Widget _content(Controller controller) => controller.accessTab
       ? AccessTab(controller: controller)
       : ComputersTab(controller: controller);
+}
+
+/// The daemon's consent prompt over the whole window (design 06): the
+/// requesting computer's name, identity suffix and requested actions, the
+/// 30-second countdown, and Deny / View only / Allow control. Asking every
+/// time is the default; no answer within the window denies the request.
+class _ConsentOverlay extends StatelessWidget {
+  const _ConsentOverlay({required this.controller});
+
+  final Controller controller;
+
+  @override
+  Widget build(BuildContext context) {
+    final consent = controller.daemonUi?.consent;
+    if (consent == null) return const SizedBox.shrink();
+    final countdown = controller.consentCountdown;
+    return ColoredBox(
+      color: Colors.black54,
+      child: Center(
+        child: Card(
+          margin: const EdgeInsets.all(24),
+          child: Padding(
+            padding: const EdgeInsets.all(24),
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 420),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    'Allow ${consent.name} to connect?',
+                    style: const TextStyle(
+                        fontSize: 20, fontWeight: FontWeight.w600),
+                  ),
+                  const SizedBox(height: 8),
+                  Text('Fingerprint ${consent.fingerprint}'),
+                  Text('Requested: ${consent.requested.join(', ')}'),
+                  if (countdown != null) ...[
+                    const SizedBox(height: 8),
+                    Text(countdown,
+                        style: Theme.of(context).textTheme.bodySmall),
+                  ],
+                  const SizedBox(height: 8),
+                  Text(
+                    'Asking every time is the default. No answer within the '
+                    'window denies the request.',
+                    style: Theme.of(context).textTheme.bodySmall,
+                  ),
+                  const SizedBox(height: 16),
+                  // The three answers wrap instead of overflowing the card on
+                  // narrow windows (design 06 keeps the labels).
+                  Wrap(
+                    spacing: 8,
+                    runSpacing: 8,
+                    crossAxisAlignment: WrapCrossAlignment.center,
+                    children: [
+                      OutlinedButton(
+                        onPressed: () => controller.answerDaemonConsent(
+                            id: consent.id, answer: 'deny'),
+                        child: const Text('Deny'),
+                      ),
+                      OutlinedButton(
+                        onPressed: () => controller.answerDaemonConsent(
+                            id: consent.id, answer: 'view'),
+                        child: const Text('View only'),
+                      ),
+                      FilledButton(
+                        onPressed: () => controller.answerDaemonConsent(
+                            id: consent.id, answer: 'control'),
+                        child: const Text('Allow control'),
+                      ),
+                    ],
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// The persistent host strip (design 06): who is viewing this computer now,
+/// and "Stop sharing" to close the session at once.
+class _HostStrip extends StatelessWidget {
+  const _HostStrip({required this.controller});
+
+  final Controller controller;
+
+  @override
+  Widget build(BuildContext context) {
+    final strip = controller.daemonUi?.strip;
+    if (strip == null) return const SizedBox.shrink();
+    return Container(
+      color: kPrimary.withValues(alpha: 0.12),
+      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 6),
+      child: Row(
+        children: [
+          const Icon(Icons.visibility, size: 16),
+          const SizedBox(width: 8),
+          Expanded(
+            child: Text(
+              'Being viewed by ${strip.name} (${strip.scope.join(', ')})',
+              overflow: TextOverflow.ellipsis,
+            ),
+          ),
+          const SizedBox(width: 8),
+          OutlinedButton(
+            onPressed: controller.stopDaemonSession,
+            child: const Text('Stop sharing'),
+          ),
+        ],
+      ),
+    );
+  }
 }
 
 /// The bottom strip: this machine, its incoming policy and Show QR code

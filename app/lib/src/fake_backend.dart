@@ -1,5 +1,6 @@
 import 'backend.dart';
 import 'native/api.dart';
+import 'native/flows.dart';
 
 /// The in-memory backend widget tests and screenshots run against: the same
 /// shapes the Rust bridge returns, seeded by the test, and it records every
@@ -11,8 +12,13 @@ class FakeBackend implements Backend {
     List<ComputerRow> computers = const [],
     List<AccessRow> access = const [],
     this.daemonRunning = false,
+    this.share = const ShareState(phase: ''),
+    this.pair = const PairState(phase: '', scope: []),
+    this.daemonUi = const UiState(connected: false),
+    DateTime Function()? clock,
   })  : _computers = List.of(computers),
-        _access = List.of(access);
+        _access = List.of(access),
+        _clock = clock ?? DateTime.now;
 
   /// This machine's record, null before first run.
   MachineInfo? machine;
@@ -22,8 +28,15 @@ class FakeBackend implements Backend {
   /// Whether the supervised daemon is running.
   bool daemonRunning;
 
-  /// Every program call the UI asked for, in order: connect, add.
+  /// Every program call the UI asked for, in order: connect, add, share,
+  /// pair, answer, stop.
   final List<List<String>> spawned = [];
+
+  ShareState share;
+  PairState pair;
+  UiState daemonUi;
+  final DateTime Function() _clock;
+  DateTime? _consentShownAt;
 
   @override
   bool firstRunNeeded() => machine == null;
@@ -195,6 +208,102 @@ class FakeBackend implements Backend {
 
   @override
   void stopDaemon() => daemonRunning = false;
+
+  @override
+  ShareState startSharing({required bool protected}) {
+    spawned.add(['share', protected ? '--words' : 'quick']);
+    share = const ShareState(phase: 'starting');
+    return share;
+  }
+
+  @override
+  ShareState shareStatus() => share;
+
+  @override
+  void answerSharing({required String answer}) {
+    spawned.add(['answer', answer]);
+    if (share.phase != 'consent') return;
+    // The CLI consumes the invitation and approves on "y" or "view"; anything
+    // else denies and the window keeps waiting for the next claimant.
+    final approved = answer == 'y' || answer == 'view';
+    share = ShareState(
+      phase: approved ? 'approved' : 'waiting',
+      qrText: share.qrText,
+      words: share.words,
+      hostDeviceId: share.hostDeviceId,
+      hostName: share.hostName,
+      timeoutSecs: share.timeoutSecs,
+      claim: approved ? share.claim : null,
+      error: approved ? null : 'the request was denied',
+    );
+  }
+
+  @override
+  void stopSharing() {
+    spawned.add(['stop-share']);
+    share = const ShareState(phase: '');
+  }
+
+  @override
+  PairState startPairing({required String invitation, String? words}) {
+    spawned.add(
+        words == null ? ['pair', invitation] : ['pair', invitation, '--words', words]);
+    if (pair.phase.isEmpty) {
+      pair = const PairState(phase: 'starting', scope: []);
+    }
+    return pair;
+  }
+
+  @override
+  PairState pairStatus() => pair;
+
+  @override
+  void cancelPairing() {
+    spawned.add(['cancel-pair']);
+    pair = const PairState(phase: '', scope: []);
+  }
+
+  @override
+  UiState daemonUiState() {
+    // The daemon denies a prompt that is not answered within its window
+    // (design 06): once the window passes, the prompt is gone.
+    final consent = daemonUi.consent;
+    if (consent != null) {
+      _consentShownAt ??= _clock();
+      final elapsed = _clock().difference(_consentShownAt!).inSeconds;
+      if (elapsed >= consent.timeoutSecs.toInt()) {
+        spawned.add(['consent-timeout']);
+        daemonUi = UiState(connected: daemonUi.connected);
+      }
+    }
+    return daemonUi;
+  }
+
+  @override
+  void daemonUiAnswer({required BigInt id, required String answer}) {
+    spawned.add(['daemon-answer', id.toString(), answer]);
+    final consent = daemonUi.consent;
+    if (consent == null || consent.id != id) return;
+    // The daemon maps "control" to View+Control, "view" to View only and
+    // denies anything else; a denial brings no strip event.
+    final scopes = switch (answer) {
+      'control' => ['view', 'control'],
+      'view' => ['view'],
+      _ => null,
+    };
+    daemonUi = scopes == null
+        ? UiState(connected: daemonUi.connected)
+        : UiState(
+            connected: daemonUi.connected,
+            strip: StripInfo(name: consent.name, scope: scopes),
+          );
+  }
+
+  @override
+  void daemonUiStopSharing() {
+    spawned.add(['daemon-stop-sharing']);
+    daemonUi = UiState(connected: daemonUi.connected);
+  }
 }
 
 /// A Computers row for tests: everything the UI shows, with defaults.

@@ -1,5 +1,5 @@
 import 'package:flutter_test/flutter_test.dart';
-import 'package:material_ui/material_ui.dart' show FilledButton;
+import 'package:material_ui/material_ui.dart' show FilledButton, AlertDialog;
 import 'package:rhydesk/src/app.dart';
 import 'package:rhydesk/src/controller.dart';
 import 'package:rhydesk/src/fake_backend.dart';
@@ -28,6 +28,16 @@ Future<Controller> openAccess(
   await tester.tap(find.text('Access'));
   await tester.pumpAndSettle();
   return controller;
+}
+
+/// Design 08 asks "Are you sure?" before every revoke; confirm presses the
+/// dialog's own action button, not the row behind it.
+Future<void> confirm(WidgetTester tester, String action) async {
+  await tester.tap(find.descendant(
+    of: find.byType(AlertDialog),
+    matching: find.widgetWithText(FilledButton, action),
+  ));
+  await tester.pumpAndSettle();
 }
 
 void main() {
@@ -60,6 +70,13 @@ void main() {
 
     await tester.tap(find.text('Revoke').first);
     await tester.pumpAndSettle();
+    // Design 08: revoke asks first, naming exactly what changes.
+    expect(find.text('Are you sure?'), findsOneWidget);
+    expect(
+      find.text('Studio PC will be disconnected and can no longer connect.'),
+      findsOneWidget,
+    );
+    await confirm(tester, 'Revoke');
     expect(controller.access.first.revoked, isTrue);
     expect(find.textContaining('Revoked'), findsOneWidget);
     // The revoked row's button is disabled.
@@ -68,6 +85,23 @@ void main() {
           .onPressed,
       isNull,
     );
+  });
+
+  testWidgets('revoking asks first; Cancel changes nothing', (tester) async {
+    final backend = FakeBackend(
+      machine: machine(),
+      access: [testGrant(subject: 'studio', subjectName: 'Studio PC')],
+    );
+    final controller = await openAccess(backend, tester);
+
+    await tester.tap(find.text('Revoke'));
+    await tester.pumpAndSettle();
+    expect(find.text('Are you sure?'), findsOneWidget);
+
+    await tester.tap(find.text('Cancel'));
+    await tester.pumpAndSettle();
+    expect(controller.access.first.revoked, isFalse);
+    expect(find.text('Are you sure?'), findsNothing);
   });
 
   testWidgets('Revoke all closes every open grant', (tester) async {
@@ -82,6 +116,8 @@ void main() {
 
     await tester.tap(find.text('Revoke all'));
     await tester.pumpAndSettle();
+    expect(find.text('Are you sure?'), findsOneWidget);
+    await confirm(tester, 'Revoke all');
     expect(controller.access.every((row) => row.revoked), isTrue);
     expect(find.text('Revoke all'), findsNothing);
   });

@@ -6,6 +6,11 @@ import 'package:material_ui/material_ui.dart';
 /// platform brightness; the manual override persists through the backend.
 const Color kPrimary = Color(0xFF075DA6);
 
+/// The dark theme's surface and text, reused for the inverted share QR (rhY:
+/// in dark mode the QR is light modules on the dark surface).
+const Color kDarkSurface = Color(0xFF0D1721);
+const Color kDarkText = Color(0xFFEDF5FC);
+
 /// The theme words the backend stores (design 01: persistent override).
 abstract final class ThemeWords {
   /// Follow the system theme.

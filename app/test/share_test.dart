@@ -1,0 +1,280 @@
+import 'dart:typed_data';
+import 'dart:ui' as ui;
+
+import 'package:flutter/rendering.dart' show RenderRepaintBoundary;
+import 'package:flutter_test/flutter_test.dart';
+import 'package:material_ui/material_ui.dart';
+import 'package:rhydesk/src/app.dart';
+import 'package:rhydesk/src/controller.dart';
+import 'package:rhydesk/src/fake_backend.dart';
+import 'package:rhydesk/src/native/api.dart';
+import 'package:rhydesk/src/native/flows.dart';
+
+/// Design 03: the share window — QR (inverted in dark mode as rhY asked), the
+/// twelve words of a protected invitation, the expiry countdown, the host's
+/// pairing prompt and "Revoke and new QR" behind an "Are you sure?".
+const int nowSecs = 1700000000;
+
+MachineInfo machine(String theme) => MachineInfo(
+      deviceId: 'fake-machine-device-id',
+      fingerprint: 'FAKE01',
+      displayName: 'Road laptop',
+      incomingEnabled: false,
+      theme: theme,
+    );
+
+ShareState waiting({
+  String qrText = 'rhYdesk:test-payload-for-qr',
+  String? words,
+  int timeoutSecs = 300,
+}) =>
+    ShareState(
+      phase: 'waiting',
+      qrText: qrText,
+      words: words,
+      hostDeviceId: 'host-device-id',
+      hostName: 'Road laptop',
+      timeoutSecs: BigInt.from(timeoutSecs),
+    );
+
+/// Open the share dialog from the bottom strip and settle.
+Future<Controller> openShare(
+  WidgetTester tester,
+  FakeBackend backend, {
+  DateTime Function()? clock,
+}) async {
+  final controller = Controller(backend: backend, clock: clock)..refresh();
+  addTearDown(controller.dispose);
+  await tester.pumpWidget(RhYdeskApp(controller: controller));
+  await tester.pumpAndSettle();
+  await tester.tap(find.text('Show QR code'));
+  await tester.pumpAndSettle();
+  return controller;
+}
+
+/// The luminance of one pixel of a rendered image, 0 (black) to 255 (white).
+int luminanceAt(ui.Image image, ByteData data, int x, int y) {
+  final offset = (y * image.width + x) * 4;
+  final r = data.getUint8(offset);
+  final g = data.getUint8(offset + 1);
+  final b = data.getUint8(offset + 2);
+  return (r * 299 + g * 587 + b * 114) ~/ 1000;
+}
+
+int countPixels(ui.Image image, ByteData data, bool Function(int) predicate) {
+  var count = 0;
+  for (var y = 0; y < image.height; y++) {
+    for (var x = 0; x < image.width; x++) {
+      if (predicate(luminanceAt(image, data, x, y))) count++;
+    }
+  }
+  return count;
+}
+
+/// Render the share QR and return its corner luminance, dark-pixel count and
+/// light-pixel count.
+Future<(int corner, int dark, int light)> renderQr(WidgetTester tester) async {
+  final boundary = tester.renderObject<RenderRepaintBoundary>(
+    find.byKey(const ValueKey<String>('shareQrBoundary')),
+  );
+  final image = await tester.runAsync(() => boundary.toImage());
+  if (image == null) fail('the QR boundary did not render');
+  final data = await tester.runAsync(
+    () => image.toByteData(format: ui.ImageByteFormat.rawRgba),
+  );
+  if (data == null) fail('the QR pixel data is missing');
+  final corner = luminanceAt(image, data, 0, 0);
+  return (
+    corner,
+    countPixels(image, data, (l) => l < 100),
+    countPixels(image, data, (l) => l > 200),
+  );
+}
+
+void main() {
+  testWidgets('the share window shows the QR, host and countdown',
+      (tester) async {
+    // A fixed clock: the deadline is tracked at refresh time, so a real clock
+    // would have drifted by render time and shown "4 m 59 s".
+    final now = DateTime.fromMillisecondsSinceEpoch(nowSecs * 1000, isUtc: true);
+    final backend = FakeBackend(machine: machine('light'), share: waiting());
+    await openShare(tester, backend, clock: () => now);
+
+    expect(find.text('Host: Road laptop'), findsOneWidget);
+    expect(find.text('Device ID: host-device-id'), findsOneWidget);
+    expect(find.text('Expires in 5 m 0 s'), findsOneWidget);
+    // Opening an already-open window does not spawn a second program.
+    expect(backend.spawned, isEmpty);
+  });
+
+  testWidgets('the QR is dark modules on white in the light theme',
+      (tester) async {
+    final backend = FakeBackend(machine: machine('light'), share: waiting());
+    await openShare(tester, backend);
+
+    final (corner, dark, light) = await renderQr(tester);
+    // The padded corner is the white background; the modules are dark.
+    expect(corner, greaterThan(200));
+    expect(dark, greaterThan(100));
+  });
+
+  testWidgets('the QR is inverted: light modules on the dark surface',
+      (tester) async {
+    final backend = FakeBackend(machine: machine('dark'), share: waiting());
+    await openShare(tester, backend);
+
+    final (corner, dark, light) = await renderQr(tester);
+    // The corner is the dark surface (#0D1721); the modules are light (#EDF5FC).
+    expect(corner, lessThan(60));
+    expect(light, greaterThan(100));
+  });
+
+  testWidgets('a protected invitation shows the twelve words',
+      (tester) async {
+    const words = 'alpha bravo charlie delta echo foxtrot golf hotel india '
+        'juliet kilo';
+    final backend = FakeBackend(
+      machine: machine('light'),
+      share: waiting(words: words),
+    );
+    await openShare(tester, backend);
+
+    expect(find.text('Twelve words (protected):'), findsOneWidget);
+    expect(find.textContaining('alpha bravo charlie'), findsOneWidget);
+  });
+
+  testWidgets('the countdown expires', (tester) async {
+    var now = DateTime.fromMillisecondsSinceEpoch(nowSecs * 1000, isUtc: true);
+    final backend = FakeBackend(machine: machine('light'), share: waiting());
+    final controller = await openShare(tester, backend, clock: () => now);
+
+    expect(find.text('Expires in 5 m 0 s'), findsOneWidget);
+    now = now.add(const Duration(seconds: 301));
+    // The injected clock moved past the deadline; the window is expired.
+    controller.refresh();
+    await tester.pumpAndSettle();
+    expect(find.text('Expired'), findsOneWidget);
+  });
+
+  testWidgets('Allow control approves and spends the invitation',
+      (tester) async {
+    final backend = FakeBackend(
+      machine: machine('light'),
+      share: ShareState(
+        phase: 'consent',
+        qrText: 'rhYdesk:test-payload-for-qr',
+        hostDeviceId: 'host-device-id',
+        hostName: 'Road laptop',
+        timeoutSecs: BigInt.from(300),
+        claim: const ClaimInfo(name: 'Studio PC', phrase: '1234-5678'),
+      ),
+    );
+    final controller = await openShare(tester, backend);
+
+    expect(find.text('Allow Studio PC to connect?'), findsOneWidget);
+    expect(find.text('1234-5678'), findsOneWidget);
+    await tester.tap(find.text('Allow control'));
+    await tester.pumpAndSettle();
+
+    expect(backend.spawned, [
+      ['answer', 'y'],
+    ]);
+    expect(controller.share?.phase, 'approved');
+    expect(find.text('Approved Studio PC.'), findsOneWidget);
+  });
+
+  testWidgets('Deny returns the window to waiting', (tester) async {
+    final backend = FakeBackend(
+      machine: machine('light'),
+      share: ShareState(
+        phase: 'consent',
+        qrText: 'rhYdesk:test-payload-for-qr',
+        hostDeviceId: 'host-device-id',
+        hostName: 'Road laptop',
+        timeoutSecs: BigInt.from(300),
+        claim: const ClaimInfo(name: 'Studio PC', phrase: '1234-5678'),
+      ),
+    );
+    final controller = await openShare(tester, backend);
+
+    await tester.tap(find.text('Deny'));
+    await tester.pumpAndSettle();
+
+    expect(backend.spawned, [
+      ['answer', 'n'],
+    ]);
+    expect(controller.share?.phase, 'waiting');
+    expect(find.text('the request was denied'), findsOneWidget);
+  });
+
+  testWidgets('"Revoke and new QR" asks first; Cancel changes nothing',
+      (tester) async {
+    final backend = FakeBackend(machine: machine('light'), share: waiting());
+    await openShare(tester, backend);
+
+    await tester.tap(find.text('Revoke and new QR'));
+    await tester.pumpAndSettle();
+    expect(find.text('Are you sure?'), findsOneWidget);
+    expect(
+      find.text('Every outstanding QR code and 12-word invitation stops working.'),
+      findsOneWidget,
+    );
+
+    await tester.tap(find.text('Cancel'));
+    await tester.pumpAndSettle();
+    expect(backend.spawned, isEmpty);
+    expect(find.text('Are you sure?'), findsNothing);
+  });
+
+  testWidgets('"Revoke and new QR" re-issues a fresh window on Yes',
+      (tester) async {
+    final backend = FakeBackend(machine: machine('light'), share: waiting());
+    final controller = await openShare(tester, backend);
+
+    await tester.tap(find.text('Revoke and new QR'));
+    await tester.pumpAndSettle();
+    await tester.tap(
+      find.widgetWithText(FilledButton, 'Revoke and new QR'),
+    );
+    // Re-issuing lands on the "starting" phase, whose spinner animates forever,
+    // so pump one frame instead of settling; the state is set by the tap.
+    await tester.pump();
+
+    expect(backend.spawned, [
+      ['share', 'quick'],
+    ]);
+    expect(controller.share?.phase, 'starting');
+  });
+
+  testWidgets('Done closes the dialog but the window keeps running',
+      (tester) async {
+    final backend = FakeBackend(machine: machine('light'), share: waiting());
+    final controller = await openShare(tester, backend);
+
+    await tester.tap(find.text('Done'));
+    await tester.pumpAndSettle();
+
+    // Closing does not stop the window: nothing was killed, it expires itself.
+    expect(backend.spawned, isEmpty);
+    expect(controller.share?.phase, 'waiting');
+    expect(find.text('Done'), findsNothing);
+  });
+
+  testWidgets('opening the window from scratch spawns rhydesk share',
+      (tester) async {
+    final backend = FakeBackend(machine: machine('light'));
+    final controller = Controller(backend: backend)..refresh();
+    addTearDown(controller.dispose);
+    await tester.pumpWidget(RhYdeskApp(controller: controller));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Show QR code'));
+    // openShareWindow ran in the tap handler; the dialog now shows the
+    // "starting" spinner, so pump one frame instead of settling.
+    await tester.pump();
+
+    expect(backend.spawned, [
+      ['share', 'quick'],
+    ]);
+    expect(controller.share?.phase, 'starting');
+  });
+}

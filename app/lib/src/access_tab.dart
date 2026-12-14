@@ -31,7 +31,13 @@ class AccessTab extends StatelessWidget {
               if (hasOpen) ...[
                 const SizedBox(width: 16),
                 OutlinedButton(
-                  onPressed: controller.revokeAllAccess,
+                  onPressed: () => _confirm(
+                    context,
+                    message: 'Every approved client will be disconnected and '
+                        'can no longer connect.',
+                    action: 'Revoke all',
+                    onConfirm: controller.revokeAllAccess,
+                  ),
                   child: const Text('Revoke all'),
                 ),
               ],
@@ -128,8 +134,46 @@ class AccessTab extends StatelessWidget {
             ),
           ),
           FilledButton(
-            onPressed: row.revoked ? null : () => controller.revokeAccess(row.subject),
+            onPressed: row.revoked
+                ? null
+                : () => _confirm(
+                      context,
+                      message: '${row.subjectName} will be disconnected and '
+                          'can no longer connect.',
+                      action: 'Revoke',
+                      onConfirm: () => controller.revokeAccess(row.subject),
+                    ),
             child: const Text('Revoke'),
+          ),
+        ],
+      ),
+    );
+  }
+
+  // Design 08: every revoke and new QR asks "Are you sure?" first, naming
+  // exactly what changes. Cancel changes nothing.
+  void _confirm(
+    BuildContext context, {
+    required String message,
+    required String action,
+    required VoidCallback onConfirm,
+  }) {
+    showDialog<void>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('Are you sure?'),
+        content: Text(message),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(context).pop(),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            onPressed: () {
+              Navigator.of(context).pop();
+              onConfirm();
+            },
+            child: Text(action),
           ),
         ],
       ),
