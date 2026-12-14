@@ -1,0 +1,424 @@
+//! Private Xvfb displays and the X11 bindings the tests need.
+//!
+//! Every test that needs X spawns its own Xvfb and connects by explicit name;
+//! `$DISPLAY` is never read, so rhY's desktop is never touched. The server is
+//! started with `-displayfd`: Xvfb picks a free display number itself (its own
+//! lock check is atomic, so parallel tests and other X servers can never collide)
+//! and writes the number to the pipe only once it is ready to accept
+//! connections. The test waits on that write instead of polling for a socket
+//! file, so a server is never used while it is still starting. Tests skip
+//! (return early) when Xvfb is not installed or never announces a display.
+//!
+//! These bindings exist only for tests: reading events back and focusing a
+//! window is something production never does, so they stay out of
+//! [`crate::ffi`] and out of the shipped crate.
+
+use std::io::Read;
+use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::raw;
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+use crate::ffi;
+
+pub const KEY_PRESS: raw::c_int = 2;
+pub const KEY_RELEASE: raw::c_int = 3;
+pub const BUTTON_PRESS: raw::c_int = 4;
+pub const BUTTON_RELEASE: raw::c_int = 5;
+
+pub const KEY_PRESS_MASK: raw::c_long = 1;
+pub const KEY_RELEASE_MASK: raw::c_long = 2;
+pub const BUTTON_PRESS_MASK: raw::c_long = 4;
+pub const BUTTON_RELEASE_MASK: raw::c_long = 8;
+
+pub const REVERT_TO_PARENT: raw::c_int = 2;
+
+/// Key event layout (Xlib.h); the fields the tests read.
+#[repr(C)]
+pub struct KeyEvent {
+    pub event_type: raw::c_int,
+    _pad0: raw::c_int,
+    pub serial: u64,
+    pub send_event: raw::c_int,
+    _pad1: raw::c_int,
+    pub display: *mut ffi::Display,
+    pub window: ffi::Window,
+    pub root: ffi::Window,
+    pub subwindow: ffi::Window,
+    pub time: ffi::Time,
+    pub x: raw::c_int,
+    pub y: raw::c_int,
+    pub x_root: raw::c_int,
+    pub y_root: raw::c_int,
+    pub state: raw::c_uint,
+    pub keycode: raw::c_uchar,
+    pub same_screen: raw::c_int,
+}
+
+/// Button event layout (Xlib.h); the fields the tests read.
+#[repr(C)]
+pub struct ButtonEvent {
+    pub event_type: raw::c_int,
+    _pad0: raw::c_int,
+    pub serial: u64,
+    pub send_event: raw::c_int,
+    _pad1: raw::c_int,
+    pub display: *mut ffi::Display,
+    pub window: ffi::Window,
+    pub root: ffi::Window,
+    pub subwindow: ffi::Window,
+    pub time: ffi::Time,
+    pub x: raw::c_int,
+    pub y: raw::c_int,
+    pub x_root: raw::c_int,
+    pub y_root: raw::c_int,
+    pub state: raw::c_uint,
+    pub button: raw::c_uint,
+    pub same_screen: raw::c_int,
+}
+
+#[link(name = "X11")]
+extern "C" {
+    pub fn XInitThreads() -> raw::c_int;
+    pub fn XSync(dpy: *mut ffi::Display, discard: raw::c_int);
+    pub fn XSelectInput(
+        dpy: *mut ffi::Display,
+        w: ffi::Window,
+        event_mask: raw::c_long,
+    ) -> raw::c_int;
+    pub fn XMapWindow(dpy: *mut ffi::Display, w: ffi::Window) -> raw::c_int;
+    pub fn XSetInputFocus(
+        dpy: *mut ffi::Display,
+        w: ffi::Window,
+        revert_to: raw::c_int,
+        time: ffi::Time,
+    ) -> raw::c_int;
+    // XLookupString is exported by libX11 but absent from this system's
+    // Xlib.h; the signature is the stable public one. `status` may be a
+    // zeroed buffer (XComposeStatus is opaque).
+    pub fn XLookupString(
+        event: *mut raw::c_void,
+        buffer_return: *mut raw::c_char,
+        bytes_buffer: raw::c_int,
+        keysym_return: *mut ffi::KeySym,
+        status_in_out: *mut raw::c_void,
+    ) -> raw::c_int;
+    // Drawing for the capture tests' known pattern (Xlib.h).
+    fn XCreateGC(
+        dpy: *mut ffi::Display,
+        d: ffi::Window,
+        mask: raw::c_ulong,
+        values: *mut raw::c_void,
+    ) -> *mut raw::c_void;
+    fn XSetForeground(
+        dpy: *mut ffi::Display,
+        gc: *mut raw::c_void,
+        foreground: raw::c_ulong,
+    ) -> raw::c_int;
+    fn XFillRectangle(
+        dpy: *mut ffi::Display,
+        d: ffi::Window,
+        gc: *mut raw::c_void,
+        x: raw::c_int,
+        y: raw::c_int,
+        width: raw::c_uint,
+        height: raw::c_uint,
+    ) -> raw::c_int;
+    fn XFreeGC(dpy: *mut ffi::Display, gc: *mut raw::c_void) -> raw::c_int;
+}
+
+/// Fill a rectangle on the root window with an X color (0xRRGGBB) and make
+/// it visible; the capture tests draw their known pattern with this.
+pub fn fill_rect(conn: &TestConn, x: i32, y: i32, width: u32, height: u32, rgb: u32) {
+    unsafe {
+        let root = ffi::XDefaultRootWindow(conn.dpy);
+        let gc = XCreateGC(conn.dpy, root, 0, std::ptr::null_mut());
+        XSetForeground(conn.dpy, gc, rgb as raw::c_ulong);
+        XFillRectangle(conn.dpy, root, gc, x, y, width, height);
+        XFreeGC(conn.dpy, gc);
+        XSync(conn.dpy, 0);
+    }
+}
+
+/// How long `start` waits for Xvfb to announce its display. The announcement
+/// normally arrives within a fraction of a second; the bound only fires when
+/// the server is broken or the machine is wedged.
+const START_TIMEOUT: Duration = Duration::from_secs(10);
+
+extern "C" {
+    // pipe(2): the displayfd channel between the test and the Xvfb child.
+    fn pipe(fds: *mut raw::c_int) -> raw::c_int;
+}
+
+static X_THREADS: std::sync::Once = std::sync::Once::new();
+
+/// Xlib guards its global state with a lock that only exists once
+/// XInitThreads has run, and it must run before the first Xlib call in the
+/// process. Tests run in parallel threads, so every test that touches X
+/// reaches this first; without it, concurrent XOpenDisplay/XCloseDisplay race
+/// inside Xlib and corrupt its state (crashes and spurious connect failures).
+pub fn init_x_threads() {
+    X_THREADS.call_once(|| unsafe {
+        XInitThreads();
+    });
+}
+
+static X_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Xlib is single-threaded by contract (the session keeps one thread on the
+/// controller, see [`crate::input::x11`]), but `cargo test` runs tests in
+/// parallel threads, so two tests can be inside Xlib at once. That races and
+/// corrupts Xlib's heap - glibc aborts with a corrupted tcache, or a thread
+/// segfaults in free - even though [`init_x_threads`] reduces the internal
+/// races. Holding this lock for the whole of an X test serializes every Xlib
+/// call, so only one test is ever inside Xlib. Poisoning is recovered so one
+/// panicking test cannot cascade into the rest.
+pub fn x_access() -> std::sync::MutexGuard<'static, ()> {
+    X_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// A private Xvfb server; killed and cleaned up when dropped.
+pub struct Xvfb {
+    child: Child,
+    /// The display number, e.g. `91`.
+    number: u32,
+    /// The display name, e.g. `":91"`.
+    pub display: String,
+    /// Held from [`Xvfb::start`] until the server drops, so the whole test is
+    /// the only one inside Xlib (see [`x_access`]).
+    _access: std::sync::MutexGuard<'static, ()>,
+}
+
+fn socket_path(number: u32) -> std::path::PathBuf {
+    std::path::PathBuf::from(format!("/tmp/.X11-unix/X{number}"))
+}
+
+fn lock_path(number: u32) -> std::path::PathBuf {
+    std::path::PathBuf::from(format!("/tmp/.X{number}-lock"))
+}
+
+/// The server PID recorded in the display's lock file, if there is one.
+fn lock_pid(number: u32) -> Option<u32> {
+    std::fs::read_to_string(lock_path(number))
+        .ok()?
+        .trim()
+        .parse()
+        .ok()
+}
+
+impl Xvfb {
+    /// Start a private Xvfb. `None` when Xvfb is not installed or the server
+    /// never announces a display (the test then skips).
+    pub fn start() -> Option<Xvfb> {
+        // Serialize Xlib for the whole test: the guard is held until the
+        // server drops, so no other test is inside Xlib meanwhile.
+        let access = x_access();
+        init_x_threads();
+        let mut fds: [raw::c_int; 2] = [0; 2];
+        if unsafe { pipe(fds.as_mut_ptr()) } != 0 {
+            return None;
+        }
+        // The write end becomes the child's stdin: Xvfb writes the display
+        // number to fd 0 once it is ready to accept connections. Xvfb picks
+        // the number itself, so parallel tests and other X servers can never
+        // collide on a display.
+        let mut child = Command::new("Xvfb")
+            .arg("-displayfd")
+            .arg("0")
+            .arg("-screen")
+            .arg("0")
+            .arg("1024x768x24")
+            .stdin(Stdio::from(unsafe { std::fs::File::from_raw_fd(fds[1]) }))
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .ok()?;
+        let mut announced = unsafe { std::fs::File::from_raw_fd(fds[0]) };
+        match read_announced_display(&mut announced) {
+            Some(number) => Some(Xvfb {
+                child,
+                number,
+                display: format!(":{number}"),
+                _access: access,
+            }),
+            None => {
+                // Never came up: kill it so neither the server nor its display
+                // number leaks.
+                let _ = child.kill();
+                let _ = child.wait();
+                None
+            }
+        }
+    }
+}
+
+impl Drop for Xvfb {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        // Xvfb is SIGKILLed and cannot clean up after itself, so remove its
+        // socket and lock files here - but only while they still name our
+        // server: the moment it dies its display number is free again, and a
+        // server that claimed it since must keep its own files.
+        if lock_pid(self.number) == Some(self.child.id()) {
+            let _ = std::fs::remove_file(socket_path(self.number));
+            let _ = std::fs::remove_file(lock_path(self.number));
+        }
+    }
+}
+
+/// Read the display number Xvfb announces on the pipe. The write happens when
+/// the server is ready to accept connections, so an announced number means the
+/// display answers; `None` on timeout, server death, or garbage.
+fn read_announced_display(announced: &mut std::fs::File) -> Option<u32> {
+    let deadline = Instant::now() + START_TIMEOUT;
+    let mut bytes = Vec::new();
+    let mut chunk = [0u8; 16];
+    loop {
+        if Instant::now() >= deadline {
+            return None;
+        }
+        let mut pf = ffi::PollFd {
+            fd: announced.as_raw_fd(),
+            events: ffi::POLLIN,
+            revents: 0,
+        };
+        let ready = unsafe { ffi::poll(&mut pf, 1, 250) };
+        if ready < 0 {
+            return None;
+        }
+        if ready == 0 {
+            continue;
+        }
+        let read = match announced.read(&mut chunk) {
+            Ok(0) => return None, // the server died before announcing
+            Ok(n) => n,
+            Err(_) => return None,
+        };
+        bytes.extend_from_slice(&chunk[..read]);
+        if bytes.contains(&b'\n') {
+            break;
+        }
+        if bytes.len() > chunk.len() {
+            return None; // not a display number
+        }
+    }
+    let text = String::from_utf8_lossy(&bytes);
+    let number = text
+        .split('\n')
+        .next()?
+        .trim()
+        .trim_start_matches(':')
+        .parse()
+        .ok()?;
+    Some(number)
+}
+
+/// A test-owned X connection, closed on drop.
+pub struct TestConn {
+    pub dpy: *mut ffi::Display,
+}
+
+impl TestConn {
+    pub fn open(display: &str) -> Option<TestConn> {
+        let dpy = open_raw(display)?;
+        Some(TestConn { dpy })
+    }
+}
+
+impl Drop for TestConn {
+    fn drop(&mut self) {
+        if !self.dpy.is_null() {
+            unsafe {
+                ffi::XCloseDisplay(self.dpy);
+            }
+        }
+    }
+}
+
+pub fn open_raw(display: &str) -> Option<*mut ffi::Display> {
+    let name = std::ffi::CString::new(display).ok()?;
+    let dpy = unsafe { ffi::XOpenDisplay(name.as_ptr()) };
+    if dpy.is_null() {
+        None
+    } else {
+        Some(dpy)
+    }
+}
+
+/// A mapped, focused test window that receives key and button events.
+pub struct TestWindow {
+    pub window: ffi::Window,
+}
+
+impl TestWindow {
+    pub fn new(conn: &TestConn) -> TestWindow {
+        let root = unsafe { ffi::XDefaultRootWindow(conn.dpy) };
+        let window = unsafe { ffi::XCreateSimpleWindow(conn.dpy, root, 40, 40, 300, 200, 0, 0, 0) };
+        let mask = KEY_PRESS_MASK | KEY_RELEASE_MASK | BUTTON_PRESS_MASK | BUTTON_RELEASE_MASK;
+        unsafe {
+            XSelectInput(conn.dpy, window, mask);
+            XMapWindow(conn.dpy, window);
+            XSync(conn.dpy, 0);
+            XSetInputFocus(conn.dpy, window, REVERT_TO_PARENT, ffi::CURRENT_TIME);
+            XSync(conn.dpy, 0);
+        }
+        TestWindow { window }
+    }
+}
+
+/// One raw XEvent (the 192-byte union), parsed on demand.
+pub struct RawEvent([u64; 24]);
+
+impl RawEvent {
+    pub fn event_type(&self) -> raw::c_int {
+        unsafe { *(self.0.as_ptr() as *const raw::c_int) }
+    }
+    pub fn key(&self) -> &KeyEvent {
+        unsafe { &*(self.0.as_ptr() as *const KeyEvent) }
+    }
+    pub fn button(&self) -> &ButtonEvent {
+        unsafe { &*(self.0.as_ptr() as *const ButtonEvent) }
+    }
+    fn as_ptr(&self) -> *mut raw::c_void {
+        self.0.as_ptr() as *mut raw::c_void
+    }
+}
+
+/// Block for the next event on the connection.
+pub fn next_event(conn: &TestConn) -> RawEvent {
+    let ev = RawEvent([0; 24]);
+    unsafe {
+        ffi::XNextEvent(conn.dpy, ev.as_ptr());
+    }
+    ev
+}
+
+/// True when at least one event is queued.
+pub fn pending(conn: &TestConn) -> bool {
+    unsafe { ffi::XPending(conn.dpy) > 0 }
+}
+
+/// XLookupString on a raw event: the text and keysym the server resolved.
+pub fn lookup_string(ev: &RawEvent) -> (String, u64) {
+    let mut buf = [0u8; 32];
+    let mut keysym: ffi::KeySym = 0;
+    let mut status = [0u64; 8];
+    let count = unsafe {
+        XLookupString(
+            ev.as_ptr(),
+            buf.as_mut_ptr() as *mut raw::c_char,
+            buf.len() as raw::c_int,
+            &mut keysym,
+            status.as_mut_ptr() as *mut raw::c_void,
+        )
+    };
+    let len = if count > 0 {
+        (count as usize).min(buf.len())
+    } else {
+        0
+    };
+    (String::from_utf8_lossy(&buf[..len]).into_owned(), keysym)
+}

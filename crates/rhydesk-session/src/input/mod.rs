@@ -1,0 +1,19 @@
+//! Input injection for a rhYdesk session: pointer, keyboard, held state and
+//! release-all on transport loss (design section 06: "Release held keys and
+//! buttons immediately on transport loss").
+//!
+//! [`InputController`] is generic over a [`Backend`]: the X11 implementation
+//! ([`X11Backend`]) injects through XTEST, and tests drive it with a recording
+//! mock. The controller owns the held-key/held-button bookkeeping, the
+//! modifier-aware uppercase wrap and `release_all`; the backend only moves
+//! keysyms and buttons.
+
+mod controller;
+mod keysym;
+mod x11;
+
+pub use controller::{Backend, InputController};
+pub use keysym::{
+    Key, MouseButton, MOD_ALT, MOD_CONTROL, MOD_LOCK, MOD_META, MOD_NUMLOCK, MOD_SHIFT,
+};
+pub use x11::X11Backend;

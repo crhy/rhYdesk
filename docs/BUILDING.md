@@ -1,0 +1,41 @@
+# Building rhYdesk (plan 0.1, 2026-12-13)
+
+What it takes to build and test the workspace on Spaced Linux (Devuan, X11, sysvinit). Rust 1.99 from
+`/usr/bin/cargo`; no other toolchain components.
+
+## System packages
+
+One apt line (all five are already installed on the dev machine):
+
+    apt install libvpx-dev libx11-dev libxext-dev libxtst-dev xvfb
+
+| Package | Needed for |
+|---|---|
+| `libvpx-dev` (1.17.0) | VP8/VP9 encode/decode: `rhydesk-session` links `libvpx` through hand-written `extern "C"` declarations |
+| `libx11-dev` (1.8.14) | Xlib display, window and input injection (`libX11`) |
+| `libxext-dev` (1.3.4) | MIT-SHM screen capture (`libXext`, `X11/extensions/XShm.h`) |
+| `libxtst-dev` | XTest input injection (`libXtst`) |
+| `xvfb` | Test-only X server (also provides `xvfb-run`); tests that need it skip when it is absent |
+
+No `libxcb*` packages are needed: the session crate talks to X11 through its own `extern "C"` block
+(like RustDesk's `libs/scrap/src/x11/ffi.rs`, but Xlib instead of XCB), so there is no bindgen, no
+pkg-config and no build script.
+
+## Build and test
+
+    cargo build --workspace
+    cargo test --workspace          # no DISPLAY needed; Xvfb tests start their own server
+    cargo clippy --workspace --all-targets -- -D warnings
+    cargo fmt --all --check
+
+Build output stays in `target/` (ignored). If the root filesystem is tight, point cargo somewhere
+else with `CARGO_TARGET_DIR=/path/on/a/big/disk cargo test --workspace`.
+
+Two things worth knowing:
+
+- The throughput test (`encode_1080p_reaches_20_frames_per_second`) measures the real pipeline end to
+  end (BGRA conversion + libvpx). The workspace test profile runs at `opt-level = 2`
+  (root `Cargo.toml`, `[profile.test]`) so unoptimized harness arithmetic does not dominate the
+  measurement; production builds use release.
+- Code adapted from RustDesk is AGPL-3.0 (see LICENSE); every adapted file keeps its copyright notice
+  and an `Adapted from RustDesk <path> @ <commit>` header.
