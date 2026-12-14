@@ -1,0 +1,155 @@
+#!/bin/bash
+# guest-setup.sh: prepare one Spaced 12.26.1 VM for the rd23 two-VM gate.
+#
+# Runs on the guest as root (the gate reaches it over SSH). Argument: the LAN
+# address to give this VM's second NIC. It stops avahi (so the capture sees no
+# mDNS), disables IPv6 (so no 0x86dd frames), gives the LAN NIC a static
+# address, drops the WAN default route (the VMs must not phone home), installs
+# the rhYdesk binaries the gate copied to /tmp, creates this install's identity,
+# starts the daemon with its consent on a FIFO (the gate answers each prompt by
+# writing a line to /tmp/rd23-consent-in), and opens a maximized focused
+# terminal for the typing proof. The daemon, the FIFO writer and the terminal
+# are setsid-detached so they outlive this SSH session. Exit 0 when ready,
+# nonzero on any failure.
+set -u
+
+LAN_IP=${1:?usage: guest-setup.sh LAN_IP}
+
+export DISPLAY=:0
+export XAUTHORITY=/home/user/.Xauthority
+export XDG_RUNTIME_DIR=/run/user/1000
+
+log() { echo "[guest-setup] $*"; }
+die() { log "FATAL: $*"; exit 1; }
+
+# 1. Identify the WAN (default-route) and LAN interfaces.
+WAN_IF=$(ip -4 route show default 2>/dev/null | awk '{print $5; exit}')
+[ -n "$WAN_IF" ] || WAN_IF=eth0
+LAN_IF=$(ls /sys/class/net/ | grep -vx lo | grep -vx "$WAN_IF" | head -1)
+[ -n "$LAN_IF" ] || die "no LAN interface found (WAN_IF=$WAN_IF)"
+printf '%s\n' "$LAN_IF" >/tmp/rd23-lan-if
+log "WAN_IF=$WAN_IF LAN_IF=$LAN_IF"
+
+# 2. Stop avahi so the capture sees no mDNS traffic.
+if ! /etc/init.d/avahi-daemon stop >/dev/null 2>&1 && ! service avahi-daemon stop >/dev/null 2>&1; then
+    pkill -x avahi-daemon 2>/dev/null || true
+fi
+sleep 1
+if pgrep -x avahi-daemon >/dev/null 2>&1; then
+    die "avahi-daemon is still running"
+fi
+log "avahi stopped"
+
+# 3. Disable IPv6 so no 0x86dd frames appear on the wire.
+sysctl -w net.ipv6.conf.all.disable_ipv6=1 >/dev/null 2>&1 || true
+sysctl -w net.ipv6.conf.default.disable_ipv6=1 >/dev/null 2>&1 || true
+[ "$(sysctl -n net.ipv6.conf.all.disable_ipv6 2>/dev/null)" = "1" ] || die "could not disable IPv6"
+log "IPv6 disabled"
+
+# 4. Static LAN address on the LAN interface. NetworkManager keeps a DHCP
+#    profile on this NIC and can re-apply it once the desktop settles, which
+#    drops the address and the route to the peer; take the NIC out of NM's
+#    hands first so the static address stays for the whole run.
+if command -v nmcli >/dev/null 2>&1; then
+    LAN_CONN=$(nmcli -t -f NAME,DEVICE connection show 2>/dev/null \
+        | awk -F: -v dev="$LAN_IF" '$2 == dev {print $1; exit}')
+    if [ -n "$LAN_CONN" ]; then
+        nmcli connection down "$LAN_CONN" >/dev/null 2>&1 || true
+        nmcli connection modify "$LAN_CONN" connection.autoconnect no >/dev/null 2>&1 || true
+        log "NetworkManager connection '$LAN_CONN' brought down and set to not autoconnect"
+    fi
+    nmcli device set "$LAN_IF" managed no >/dev/null 2>&1 || true
+fi
+ip addr flush dev "$LAN_IF" 2>/dev/null || true
+ip link set "$LAN_IF" up
+ip addr add "$LAN_IP/24" dev "$LAN_IF"
+log "$LAN_IF addressed $LAN_IP/24"
+
+# 5. Drop the WAN default route: the VMs must not reach the internet.
+#    NetworkManager owns this connection and puts the route back, so first tell
+#    it the connection never wants a default route, then delete the live one.
+if command -v nmcli >/dev/null 2>&1; then
+    CONN=$(nmcli -t -f NAME,DEVICE connection show 2>/dev/null \
+        | awk -F: -v dev="$WAN_IF" '$2 == dev {print $1; exit}')
+    if [ -n "$CONN" ]; then
+        nmcli connection modify "$CONN" ipv4.never-default yes >/dev/null 2>&1 || true
+        nmcli connection up "$CONN" >/dev/null 2>&1 || true
+        log "NetworkManager connection '$CONN' set to never-default"
+    fi
+fi
+for _ in 1 2 3; do
+    ip route del default 2>/dev/null || break
+done
+ip -4 route show default 2>/dev/null | grep -q . && die "default route still present"
+sleep 5
+ip -4 route show default 2>/dev/null | grep -q . && die "default route came back"
+log "default route removed"
+
+# 6. Install the binaries (the gate copied them to /tmp).
+[ -x /tmp/rhydesk ] || die "/tmp/rhydesk missing (the gate must copy it first)"
+[ -x /tmp/rhydeskd ] || die "/tmp/rhydeskd missing (the gate must copy it first)"
+install -m 0755 /tmp/rhydesk /usr/local/bin/rhydesk
+install -m 0755 /tmp/rhydeskd /usr/local/bin/rhydeskd
+log "binaries installed to /usr/local/bin"
+
+# 7. Create this install's identity in the default data dir.
+rhydesk init >/tmp/rhydesk-init.log 2>&1 || { cat /tmp/rhydesk-init.log; die "rhydesk init failed"; }
+log "identity created"
+
+# 8. Start the daemon (port 21001, default data dir) with its consent stdin on
+#    a FIFO. A persistent writer (tail -f /dev/null) holds the FIFO open so the
+#    daemon never sees EOF; the gate answers each prompt by writing one line to
+#    the FIFO, and a prompt nobody answers denies after the consent timeout.
+rm -f /tmp/rhydeskd.log /tmp/rd23-consent-in
+mkfifo /tmp/rd23-consent-in
+setsid tail -f /dev/null > /tmp/rd23-consent-in &
+setsid rhydeskd < /tmp/rd23-consent-in > /tmp/rhydeskd.log 2>&1 &
+for _ in $(seq 1 60); do
+    grep -q "listening on" /tmp/rhydeskd.log 2>/dev/null && break
+    grep -q "cannot capture the desktop" /tmp/rhydeskd.log 2>/dev/null && {
+        cat /tmp/rhydeskd.log; die "daemon cannot capture the desktop"; }
+    sleep 0.5
+done
+grep -q "listening on" /tmp/rhydeskd.log 2>/dev/null || { cat /tmp/rhydeskd.log; die "daemon did not start listening"; }
+log "daemon listening: $(grep 'capturing' /tmp/rhydeskd.log | head -1)"
+
+# 9. Open a maximized, focused terminal for the typing proof. The window is
+#    found by the process that owns it: the desktop does not publish a client
+#    list until it has settled, and a title is not set yet, so neither the
+#    window list diff nor the active window can be trusted this early.
+BEFORE_PIDS=$(pgrep -x mate-terminal 2>/dev/null | tr '\n' ' ')
+setsid mate-terminal </dev/null >/dev/null 2>&1 &
+TERM_PID=""
+for _ in $(seq 1 40); do
+    for pid in $(pgrep -x mate-terminal 2>/dev/null); do
+        case " $BEFORE_PIDS " in *" $pid "*) ;; *) TERM_PID=$pid ;; esac
+    done
+    [ -n "$TERM_PID" ] && break
+    sleep 0.5
+done
+[ -n "$TERM_PID" ] || die "mate-terminal did not start"
+
+WIN=""
+for _ in $(seq 1 40); do
+    WIN=$(wmctrl -l -p 2>/dev/null | awk -v pid="$TERM_PID" '$3 == pid {print $1; exit}')
+    [ -n "$WIN" ] && break
+    sleep 0.5
+done
+[ -n "$WIN" ] || { wmctrl -l -p 2>&1; die "no window owned by mate-terminal pid $TERM_PID"; }
+wmctrl -i -r "$WIN" -e 0,0,0,1280,800 2>/dev/null || true
+xdotool windowactivate --sync "$WIN" 2>/dev/null || true
+printf '%s\n' "$WIN" >/tmp/rd23-win-id
+log "terminal window $WIN (pid $TERM_PID) focused, active=$(xdotool getactivewindow 2>/dev/null)"
+
+# 10. Wake the display. The live session boots with its screen blank (only the
+#     pointer is drawn), and a black screen would make every capture useless.
+#     One wake is enough: the screen stays on afterwards.
+xset s reset >/dev/null 2>&1 || true
+xset dpms force on >/dev/null 2>&1 || true
+xdotool mousemove 640 400 >/dev/null 2>&1 || true
+xdotool key --clearmodifiers shift >/dev/null 2>&1 || true
+sleep 1
+log "display woken"
+
+log "guest setup complete for $LAN_IP"
+exit 0
