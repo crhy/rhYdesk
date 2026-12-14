@@ -80,7 +80,7 @@ pub struct ComputerRow {
     /// Remembered routes.
     pub routes: Vec<String>,
     /// Unix seconds of the last authenticated contact, if any.
-    pub last_authenticated_secs: Option<u64>,
+    pub last_authenticated_secs: Option<u32>,
     /// The identity changed and blocks reconnection.
     pub identity_changed: bool,
     /// The status word from [`rhydesk_status`].
@@ -101,7 +101,7 @@ pub struct AccessRow {
     /// The allowed capabilities: View, Control, Clipboard.
     pub scopes: Vec<String>,
     /// Unix seconds of expiry, `None` when it does not expire.
-    pub expires_at_secs: Option<u64>,
+    pub expires_at_secs: Option<u32>,
     /// Revoked grants close sessions at once.
     pub revoked: bool,
 }
@@ -147,13 +147,17 @@ pub fn complete_first_run(display_name: &str) -> Result<MachineInfo, FfiError> {
 }
 
 /// First run against an explicit directory (tests).
-pub(crate) fn complete_first_run_in(dir: &Path, display_name: &str) -> Result<MachineInfo, FfiError> {
+pub(crate) fn complete_first_run_in(
+    dir: &Path,
+    display_name: &str,
+) -> Result<MachineInfo, FfiError> {
     let name = rhydesk_directory::validate_name(display_name).map_err(FfiError::new)?;
     let vault = Vault::new(dir);
     match vault.load() {
         Ok(_) => {
             // Already initialized: keep the identity, update the display name.
-            let mut config = machine::load_config(dir)?.unwrap_or_else(|| MachineConfig::first_run(&name));
+            let mut config =
+                machine::load_config(dir)?.unwrap_or_else(|| MachineConfig::first_run(&name));
             config.display_name = name;
             machine::save_config(dir, &config)?;
             machine_info_in(dir, &config)
@@ -161,7 +165,9 @@ pub(crate) fn complete_first_run_in(dir: &Path, display_name: &str) -> Result<Ma
         Err(VaultError::Missing) => {
             let identity = Identity::generate();
             let keys = StaticKeys::generate();
-            vault.save(&identity, keys.secret()).map_err(FfiError::new)?;
+            vault
+                .save(&identity, keys.secret())
+                .map_err(FfiError::new)?;
             let config = MachineConfig::first_run(&name);
             machine::save_config(dir, &config)?;
             machine_info_in(dir, &config)
@@ -186,7 +192,11 @@ pub fn list_computers() -> Result<Vec<ComputerRow>, FfiError> {
 pub(crate) fn list_computers_in(dir: &Path) -> Result<Vec<ComputerRow>, FfiError> {
     let computers = Computers::open(dir).map_err(FfiError::new)?;
     let now = now_unix_secs();
-    Ok(computers.list().iter().map(|record| computer_row_from(record, now)).collect())
+    Ok(computers
+        .list()
+        .iter()
+        .map(|record| computer_row_from(record, now))
+        .collect())
 }
 
 /// Search across alias and advertised name (Ctrl+F, design 01).
@@ -199,7 +209,11 @@ pub fn search_computers(query: &str) -> Result<Vec<ComputerRow>, FfiError> {
 pub(crate) fn search_computers_in(dir: &Path, query: &str) -> Result<Vec<ComputerRow>, FfiError> {
     let computers = Computers::open(dir).map_err(FfiError::new)?;
     let now = now_unix_secs();
-    Ok(computers.search(query).iter().map(|record| computer_row_from(record, now)).collect())
+    Ok(computers
+        .search(query)
+        .iter()
+        .map(|record| computer_row_from(record, now))
+        .collect())
 }
 
 /// Rename by pencil or F2; the directory rules (trim, no empty or control
@@ -276,7 +290,10 @@ pub(crate) fn revoke_access_in(dir: &Path, device_id: &str) -> Result<Vec<String
         .map_err(FfiError::new)?
         .revoke(&id)
         .map_err(FfiError::new)?;
-    Ok(closed.iter().map(DeviceIdWord::word).collect())
+    Ok(closed
+        .iter()
+        .map(std::string::ToString::to_string)
+        .collect())
 }
 
 /// Revoke every client now; returns the device IDs whose sessions must close.
@@ -291,7 +308,10 @@ pub(crate) fn revoke_all_access_in(dir: &Path) -> Result<Vec<String>, FfiError> 
         .map_err(FfiError::new)?
         .revoke_all()
         .map_err(FfiError::new)?;
-    Ok(closed.iter().map(DeviceIdWord::word).collect())
+    Ok(closed
+        .iter()
+        .map(std::string::ToString::to_string)
+        .collect())
 }
 
 /// "Share this computer": issue a fresh invitation (design 03). `protected`
@@ -318,11 +338,16 @@ pub(crate) fn issue_invitation_in(
     let keys = StaticKeys::from_secret_bytes(static_secret);
     let public_static = keys.public().to_owned();
     static_secret.zeroize();
-    let config = machine::load_config(dir)?.unwrap_or_else(|| MachineConfig::first_run("this computer"));
+    let config =
+        machine::load_config(dir)?.unwrap_or_else(|| MachineConfig::first_run("this computer"));
     let book = InvitationBook::new();
     let clock = MonotonicClock::new();
     let spec = IssueSpec {
-        mode: if protected { Mode::Protected } else { Mode::Quick },
+        mode: if protected {
+            Mode::Protected
+        } else {
+            Mode::Quick
+        },
         display_name: config.display_name.clone(),
         hints: rhydesk_cli::interface_addresses()
             .into_iter()
@@ -332,9 +357,11 @@ pub(crate) fn issue_invitation_in(
         permissions: Permissions::VIEW | Permissions::CONTROL,
     };
     let invitation = if regenerate {
-        book.regenerate(&identity, &public_static, &clock, &spec).map_err(FfiError::new)?
+        book.regenerate(&identity, &public_static, &clock, &spec)
+            .map_err(FfiError::new)?
     } else {
-        book.issue(&identity, &public_static, &clock, &spec).map_err(FfiError::new)?
+        book.issue(&identity, &public_static, &clock, &spec)
+            .map_err(FfiError::new)?
     };
     let (qr_text, words) = if protected {
         let words = InvitationWords::generate();
@@ -364,12 +391,12 @@ pub fn connect_computer(name: &str) -> Result<(), FfiError> {
 /// "Add computer": redeem a pasted invitation with `rhydesk add`, the same
 /// pairing code the CLI uses.
 #[frb(sync)]
-pub fn add_computer(invitation: &str, words: Option<&str>) -> Result<(), FfiError> {
+pub fn add_computer(invitation: &str, words: Option<String>) -> Result<(), FfiError> {
     let program = spawn::resolve_binary("rhydesk")?;
     let mut args = vec!["add".to_string(), invitation.to_string()];
     if let Some(words) = words {
         args.push("--words".to_string());
-        args.push(words.to_string());
+        args.push(words);
     }
     spawn::spawn(program, args)?;
     Ok(())
@@ -440,7 +467,8 @@ pub(crate) fn set_incoming_enabled_in(dir: &Path, enabled: bool) -> Result<(), F
 fn machine_info_for(dir: &Path) -> Result<Option<MachineInfo>, FfiError> {
     match Vault::new(dir).load() {
         Ok(_) => {
-            let config = machine::load_config(dir)?.unwrap_or_else(|| MachineConfig::first_run("this computer"));
+            let config = machine::load_config(dir)?
+                .unwrap_or_else(|| MachineConfig::first_run("this computer"));
             machine_info_in(dir, &config).map(Some)
         }
         Err(VaultError::Missing) => Ok(None),
@@ -468,15 +496,6 @@ fn parse_device_id(text: &str) -> Result<rhydesk_identity::DeviceId, FfiError> {
     text.parse().map_err(FfiError::new)
 }
 
-/// A device ID as a display word (it renders itself in base32 groups).
-struct DeviceIdWord;
-
-impl DeviceIdWord {
-    fn word(id: &rhydesk_identity::DeviceId) -> String {
-        id.to_string()
-    }
-}
-
 fn computer_row_from(record: &PeerRecord, now_secs: u64) -> ComputerRow {
     let status = status_for(record, now_secs);
     ComputerRow {
@@ -487,7 +506,9 @@ fn computer_row_from(record: &PeerRecord, now_secs: u64) -> ComputerRow {
         platform: record.platform().as_str().to_string(),
         pinned: record.is_pinned(),
         routes: record.routes().to_vec(),
-        last_authenticated_secs: record.last_authenticated(),
+        last_authenticated_secs: record
+            .last_authenticated()
+            .and_then(|secs| u32::try_from(secs).ok()),
         identity_changed: record.is_identity_changed(),
         status: status.to_string(),
         status_hint: status.hint().map(str::to_string),
@@ -499,13 +520,8 @@ fn access_row_from(grant: &rhydesk_directory::Grant) -> AccessRow {
         subject: grant.subject().to_string(),
         subject_name: grant.subject_name().to_string(),
         fingerprint: grant.subject().short_fingerprint(),
-        scopes: grant
-            .scope()
-            .flags()
-            .into_iter()
-            .map(scope_word)
-            .collect(),
-        expires_at_secs: grant.expiry(),
+        scopes: grant.scope().flags().into_iter().map(scope_word).collect(),
+        expires_at_secs: grant.expiry().and_then(|secs| u32::try_from(secs).ok()),
         revoked: grant.is_revoked(),
     }
 }
@@ -548,17 +564,16 @@ pub(crate) fn status_for(record: &PeerRecord, now_secs: u64) -> Status {
 
 /// Local network when a remembered route is private, otherwise Direct.
 pub(crate) fn route_path(routes: &[String]) -> StatusPath {
-    let local = routes
-        .iter()
-        .any(|route| {
-            let host = route.rsplit_once(':').map_or(route.as_str(), |(head, _)| head);
-            host
-                .trim_start_matches('[')
-                .trim_end_matches(']')
-                .parse::<std::net::IpAddr>()
-                .map(is_local_address)
-                .unwrap_or(false)
-        });
+    let local = routes.iter().any(|route| {
+        let host = route
+            .rsplit_once(':')
+            .map_or(route.as_str(), |(head, _)| head);
+        host.trim_start_matches('[')
+            .trim_end_matches(']')
+            .parse::<std::net::IpAddr>()
+            .map(is_local_address)
+            .unwrap_or(false)
+    });
     if local {
         StatusPath::LocalNetwork
     } else {
@@ -578,9 +593,7 @@ fn is_local_address(addr: std::net::IpAddr) -> bool {
                 || (v4.octets()[0] == 169 && v4.octets()[1] == 254)
         }
         IpAddr::V6(v6) => {
-            v6.is_loopback()
-                || (v6.octets()[0] & 0xfe) == 0xfc
-                || (v6.octets()[0] & 0xfe) == 0xfe
+            v6.is_loopback() || (v6.octets()[0] & 0xfe) == 0xfc || (v6.octets()[0] & 0xfe) == 0xfe
         }
     }
 }
@@ -677,7 +690,10 @@ mod tests {
         let mut computers = Computers::open_with(&dir, clock).unwrap();
         let _ = computers.update_public_key(&id, *other.public_key().as_bytes());
         let blocked = computers.get(&id).unwrap().clone();
-        assert_eq!(status_for(&blocked, 1_000_010).to_string(), "Identity changed");
+        assert_eq!(
+            status_for(&blocked, 1_000_010).to_string(),
+            "Identity changed"
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -687,8 +703,14 @@ mod tests {
             route_path(&["192.168.1.20:21001".to_string()]),
             StatusPath::LocalNetwork
         );
-        assert_eq!(route_path(&["10.0.0.5:21001".to_string()]), StatusPath::LocalNetwork);
-        assert_eq!(route_path(&["203.0.113.9:21001".to_string()]), StatusPath::Direct);
+        assert_eq!(
+            route_path(&["10.0.0.5:21001".to_string()]),
+            StatusPath::LocalNetwork
+        );
+        assert_eq!(
+            route_path(&["203.0.113.9:21001".to_string()]),
+            StatusPath::Direct
+        );
         assert_eq!(route_path(&[]), StatusPath::Direct);
     }
 
@@ -731,7 +753,10 @@ mod tests {
         let rows = list_access_in(&dir).unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].subject_name, "Studio PC");
-        assert_eq!(rows[0].scopes, vec!["View".to_string(), "Control".to_string()]);
+        assert_eq!(
+            rows[0].scopes,
+            vec!["View".to_string(), "Control".to_string()]
+        );
         assert_eq!(rows[0].expires_at_secs, Some(42));
         assert!(!rows[0].revoked);
         let subject_word = subject.device_id().to_string();
@@ -784,7 +809,7 @@ mod tests {
         let (program, args) = receiver.recv().unwrap();
         assert!(program.ends_with("rhydesk"));
         assert_eq!(args, vec!["connect".to_string(), "Studio PC".to_string()]);
-        add_computer("rhYdesk:abc", Some("abandon abandon about")).unwrap();
+        add_computer("rhYdesk:abc", Some("abandon abandon about".to_string())).unwrap();
         let (_, args) = receiver.recv().unwrap();
         assert_eq!(
             args,

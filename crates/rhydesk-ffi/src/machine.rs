@@ -97,8 +97,7 @@ pub(crate) fn load_config(directory: &Path) -> Result<Option<MachineConfig>, Ffi
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(FfiError::new(error)),
     };
-    let config: MachineConfig =
-        serde_json::from_slice(&contents).map_err(FfiError::new)?;
+    let config: MachineConfig = serde_json::from_slice(&contents).map_err(FfiError::new)?;
     if config.version != FORMAT_VERSION {
         return Err(FfiError::new(format!(
             "machine.json version {} is not supported",
@@ -152,7 +151,10 @@ mod tests {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let mode = fs::metadata(dir.join(MACHINE_FILE)).unwrap().permissions().mode();
+            let mode = fs::metadata(dir.join(MACHINE_FILE))
+                .unwrap()
+                .permissions()
+                .mode();
             assert_eq!(mode & 0o777, 0o600);
         }
         fs::remove_dir_all(&dir).unwrap();
@@ -160,7 +162,8 @@ mod tests {
 
     #[test]
     fn a_wrong_version_refuses_to_load() {
-        let dir = std::env::temp_dir().join(format!("rhydesk-ffi-machine-bad-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("rhydesk-ffi-machine-bad-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         fs::write(
             dir.join(MACHINE_FILE),

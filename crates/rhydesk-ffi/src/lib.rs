@@ -9,6 +9,7 @@
 //! touches the real install or sleeps.
 
 mod api;
+mod frb_generated; /* AUTO INJECTED BY flutter_rust_bridge. */
 mod machine;
 mod spawn;
 

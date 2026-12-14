@@ -1,0 +1,214 @@
+import 'package:flutter/services.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:material_ui/material_ui.dart';
+import 'package:rhydesk/src/app.dart';
+import 'package:rhydesk/src/controller.dart';
+import 'package:rhydesk/src/fake_backend.dart';
+import 'package:rhydesk/src/native/api.dart';
+
+/// Design 01: the Computers list — pinned first, status in words, path or
+/// last contact, rename by F2, connect, forget, search, Ctrl+N.
+const int nowSecs = 1700000000;
+final DateTime now = DateTime.fromMillisecondsSinceEpoch(nowSecs * 1000, isUtc: true);
+
+MachineInfo machine() => MachineInfo(
+  deviceId: 'fake-machine-device-id',
+  fingerprint: 'FAKE01',
+  displayName: 'Road laptop',
+  incomingEnabled: false,
+  theme: 'system',
+);
+
+List<ComputerRow> rows() => [
+  testRow(
+    deviceId: 'studio',
+    alias: 'Studio PC',
+    advertisedName: 'studio.local',
+    platform: 'Windows',
+    pinned: true,
+    status: 'Online',
+    routes: ['192.168.1.20:21001'],
+    lastAuthenticatedSecs: nowSecs - 10,
+  ),
+  testRow(
+    deviceId: 'annex',
+    alias: 'Road annex',
+    advertisedName: 'road-annex.local',
+    status: 'Unreachable',
+    statusHint: 'No direct route from here.',
+    lastAuthenticatedSecs: nowSecs - 7200,
+  ),
+  testRow(
+    deviceId: 'work',
+    alias: 'Work laptop',
+    advertisedName: 'work.local',
+  ),
+  testRow(
+    deviceId: 'old',
+    alias: 'Old machine',
+    advertisedName: 'old.local',
+    status: 'Unreachable',
+    lastAuthenticatedSecs: nowSecs - 259200,
+  ),
+];
+
+Controller seeded({List<ComputerRow>? computers}) {
+  final backend = FakeBackend(machine: machine(), computers: computers ?? rows());
+  return Controller(backend: backend, clock: () => now)..refresh();
+}
+
+Future<void> open(Controller controller, WidgetTester tester) async {
+  await tester.pumpWidget(RhYdeskApp(controller: controller));
+  await tester.pumpAndSettle();
+}
+
+/// A row carries both onTap (select) and onDoubleTap (connect, design 01),
+/// so a single tap only resolves once the double-tap window has closed.
+Future<void> tapRow(WidgetTester tester, Finder finder) async {
+  await tester.tap(finder);
+  await tester.pump(const Duration(milliseconds: 300));
+  await tester.pumpAndSettle();
+}
+
+void main() {
+  testWidgets('pinned first, status in words, path or last contact',
+      (tester) async {
+    final controller = seeded();
+    await open(controller, tester);
+
+    // Pinned favorites sort first: the directory order, never re-sorted here.
+    expect(find.text('Studio PC'), findsOneWidget);
+    expect(find.text('Road annex'), findsOneWidget);
+    expect(find.text('Work laptop'), findsOneWidget);
+    expect(find.text('Old machine'), findsOneWidget);
+    final studioY = tester.getTopLeft(find.text('Studio PC')).dy;
+    final annexY = tester.getTopLeft(find.text('Road annex')).dy;
+    expect(studioY, lessThan(annexY));
+
+    // Status words from rhydesk-status.
+    expect(find.text('Online'), findsOneWidget);
+    expect(find.text('Unreachable'), findsNWidgets(2));
+    expect(find.text('Checking'), findsOneWidget);
+
+    // Path or last contact under the word.
+    expect(find.textContaining('192.168.1.20:21001'), findsOneWidget);
+    expect(find.textContaining('No direct route from here.'), findsOneWidget);
+    expect(find.textContaining('Never contacted'), findsOneWidget);
+    expect(find.textContaining('Last contact 3 d ago'), findsOneWidget);
+  });
+
+  testWidgets('F2 renames the selected computer; Enter saves, Escape cancels',
+      (tester) async {
+    final controller = seeded();
+    await open(controller, tester);
+
+    await tapRow(tester, find.text('Studio PC'));
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.f2);
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.f2);
+    await tester.pumpAndSettle();
+
+    // The editor opens with the existing name selected.
+    final field = find.byType(TextField).last;
+    expect(tester.widget<TextField>(field).controller?.text, 'Studio PC');
+
+    await tester.enterText(field, 'Studio');
+    await tester.testTextInput.receiveAction(TextInputAction.done);
+    await tester.pumpAndSettle();
+    expect(controller.computers.first.alias, 'Studio');
+    expect(find.text('Studio'), findsOneWidget);
+
+    // Escape cancels the rename.
+    await tapRow(tester, find.text('Road annex'));
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.f2);
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.f2);
+    await tester.pumpAndSettle();
+    final second = find.byType(TextField).last;
+    await tester.enterText(second, 'Annex renamed');
+    await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+    await tester.pumpAndSettle();
+    expect(find.text('Road annex'), findsOneWidget);
+    expect(find.text('Annex renamed'), findsNothing);
+  });
+
+  testWidgets('double-click and Connect start rhydesk connect',
+      (tester) async {
+    final backend = FakeBackend(machine: machine(), computers: rows());
+    final controller = Controller(backend: backend, clock: () => now)..refresh();
+    await open(controller, tester);
+
+    // The row's double-tap recognizer holds the arena, so the second tap must
+    // land 40-300 ms after the first for the double tap to register.
+    await tester.tap(find.text('Studio PC'));
+    await tester.pump(const Duration(milliseconds: 100));
+    await tester.tap(find.text('Studio PC'));
+    await tester.pumpAndSettle();
+    expect(backend.spawned, [
+      ['connect', 'Studio PC'],
+    ]);
+
+    // The Connect button sits inside the row, so its tap also waits out the
+    // double-tap window before the arena is swept.
+    await tester.tap(find.text('Connect').first);
+    await tester.pump(const Duration(milliseconds: 300));
+    await tester.pumpAndSettle();
+    expect(backend.spawned, [
+      ['connect', 'Studio PC'],
+      ['connect', 'Studio PC'],
+    ]);
+  });
+
+  testWidgets('search filters alias and advertised name', (tester) async {
+    final controller = seeded();
+    await open(controller, tester);
+
+    await tester.enterText(find.byType(TextField).first, 'road');
+    await tester.pumpAndSettle();
+    expect(find.text('Road annex'), findsOneWidget);
+    expect(find.text('Studio PC'), findsNothing);
+    expect(find.text('Work laptop'), findsNothing);
+    expect(find.text('Old machine'), findsNothing);
+  });
+
+  testWidgets('Forget removes the row from the directory', (tester) async {
+    final controller = seeded();
+    await open(controller, tester);
+
+    // The menu button is inside the row, so its tap only opens the menu once
+    // the row's double-tap window has closed.
+    await tester.tap(find.byTooltip('Menu').first);
+    await tester.pump(const Duration(milliseconds: 300));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Forget'));
+    await tester.pumpAndSettle();
+    expect(controller.computers, hasLength(3));
+    expect(find.text('Studio PC'), findsNothing);
+  });
+
+  testWidgets('Ctrl+N opens Add computer', (tester) async {
+    final controller = seeded();
+    await open(controller, tester);
+
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.controlLeft);
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.keyN);
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.keyN);
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.controlLeft);
+    await tester.pumpAndSettle();
+
+    expect(find.text('Invitation'), findsOneWidget);
+    await tester.tap(find.text('Cancel'));
+    await tester.pumpAndSettle();
+    expect(find.text('Invitation'), findsNothing);
+  });
+
+  testWidgets('the bottom strip toggles the incoming policy',
+      (tester) async {
+    final controller = seeded();
+    await open(controller, tester);
+
+    expect(tester.widget<Switch>(find.byType(Switch)).value, isFalse);
+    await tester.tap(find.byType(Switch));
+    await tester.pumpAndSettle();
+    expect(tester.widget<Switch>(find.byType(Switch)).value, isTrue);
+    expect(controller.machine!.incomingEnabled, isTrue);
+  });
+}

@@ -10,7 +10,7 @@ repository.workspace = true
 crate-type = ["cdylib", "lib"]
 
 [dependencies]
-flutter_rust_bridge = "2.13"
+flutter_rust_bridge = "=2.13.0"
 rhydesk-cli = { path = "../rhydesk-cli" }
 rhydesk-daemon = { path = "../rhydesk-daemon" }
 rhydesk-directory = { path = "../rhydesk-directory" }
