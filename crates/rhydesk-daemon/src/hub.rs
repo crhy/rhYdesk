@@ -22,6 +22,7 @@ use std::time::{Duration, SystemTime};
 
 use rhydesk_directory::{Access, AccessError, Clock, Grant, SystemClock};
 use rhydesk_identity::{DeviceId, Identity};
+use rhydesk_transport::StaticKeys;
 
 use crate::session;
 use crate::source::{FrameSource, InputSink};
@@ -58,6 +59,7 @@ struct GrantWatch {
 #[derive(Clone)]
 pub struct DaemonHub {
     identity: Arc<Identity>,
+    keys: Arc<StaticKeys>,
     data_dir: PathBuf,
     active: Arc<Mutex<Option<ActiveSession>>>,
     stop: Arc<AtomicBool>,
@@ -67,17 +69,24 @@ pub struct DaemonHub {
 }
 
 impl DaemonHub {
-    /// A hub over `identity`, reading its inbound list from `data_dir` on the
-    /// system clock.
-    pub fn new(identity: Identity, data_dir: PathBuf) -> Self {
-        Self::new_with_clock(identity, data_dir, Arc::new(SystemClock))
+    /// A hub over `identity` and its static Noise keys, reading its inbound
+    /// list from `data_dir` on the system clock. The static keys are the ones
+    /// the pairing invitation and the directory records pin (task rd20).
+    pub fn new(identity: Identity, keys: StaticKeys, data_dir: PathBuf) -> Self {
+        Self::new_with_clock(identity, keys, data_dir, Arc::new(SystemClock))
     }
 
     /// A hub with an injected clock: every expiry check reads this clock, so
     /// tests decide time without sleeping.
-    pub fn new_with_clock(identity: Identity, data_dir: PathBuf, clock: Arc<dyn Clock>) -> Self {
+    pub fn new_with_clock(
+        identity: Identity,
+        keys: StaticKeys,
+        data_dir: PathBuf,
+        clock: Arc<dyn Clock>,
+    ) -> Self {
         Self {
             identity: Arc::new(identity),
+            keys: Arc::new(keys),
             data_dir,
             active: Arc::new(Mutex::new(None)),
             stop: Arc::new(AtomicBool::new(false)),
@@ -162,6 +171,12 @@ impl DaemonHub {
     /// The daemon's identity.
     pub fn identity(&self) -> &Identity {
         &self.identity
+    }
+
+    /// The daemon's static Noise keys: the ones the invitation and the
+    /// directory records pin, presented in every handshake (task rd20).
+    pub fn static_keys(&self) -> &StaticKeys {
+        &self.keys
     }
 
     /// The directory folder holding `access.json` and the vault.
@@ -317,15 +332,17 @@ mod tests {
         fn release_all(&self) {}
     }
 
-    /// Start a hub on an ephemeral port; returns the hub and its address.
+    /// Start a hub on an ephemeral port; returns the hub and its address. The
+    /// hub presents `keys` in every handshake, so tests pin them (task rd20).
     fn spawn_hub(
         dir: &Path,
         identity: Identity,
+        keys: &StaticKeys,
         ui: Arc<dyn HostUi>,
         source: Arc<dyn FrameSource>,
         sink: Arc<dyn InputSink>,
     ) -> (DaemonHub, SocketAddr) {
-        spawn_hub_with_clock(dir, identity, Arc::new(SystemClock), ui, source, sink)
+        spawn_hub_with_clock(dir, identity, keys, Arc::new(SystemClock), ui, source, sink)
     }
 
     /// Start a hub whose expiry checks read `clock`, so a test decides time
@@ -333,12 +350,18 @@ mod tests {
     fn spawn_hub_with_clock(
         dir: &Path,
         identity: Identity,
+        keys: &StaticKeys,
         clock: Arc<dyn Clock>,
         ui: Arc<dyn HostUi>,
         source: Arc<dyn FrameSource>,
         sink: Arc<dyn InputSink>,
     ) -> (DaemonHub, SocketAddr) {
-        let hub = DaemonHub::new_with_clock(identity, dir.to_path_buf(), clock);
+        let hub = DaemonHub::new_with_clock(
+            identity,
+            StaticKeys::from_secret_bytes(*keys.secret()),
+            dir.to_path_buf(),
+            clock,
+        );
         let listener = DaemonHub::bind(0).unwrap();
         let addr = listener.local_addr().unwrap();
         let thread_hub = hub.clone();
@@ -370,12 +393,13 @@ mod tests {
         fn hide_strip(&self) {}
     }
 
-    /// Connect a controller: hello, ack, handshake, request, and the consent
-    /// result the host decided.
+    /// Connect a controller: hello, ack, handshake pinning the hub's static
+    /// key, request, and the consent result the host decided (task rd20).
     fn establish(
         addr: &SocketAddr,
         controller: &Identity,
         host_key: VerifyingKey,
+        host_static: &[u8; 32],
         scope: &[&str],
     ) -> Result<(Session<TcpStream>, ConsentResult), String> {
         let mut stream = TcpStream::connect(addr).map_err(|error| error.to_string())?;
@@ -396,7 +420,7 @@ mod tests {
         let mut session = connect(
             controller,
             &StaticKeys::generate(),
-            &SessionConfig::new(host_key),
+            &SessionConfig::new(host_key).with_remote_static_key(host_static),
             stream,
         )
         .map_err(|error| error.to_string())?;
@@ -455,6 +479,7 @@ mod tests {
         let dir = testutil::temp_dir("view-only");
         let host = Identity::generate();
         let host_key = host.public_key();
+        let host_keys = StaticKeys::generate();
         let controller = Identity::generate();
         let controller_id = *controller.device_id();
 
@@ -474,9 +499,10 @@ mod tests {
         let ui = Arc::new(FixedHostUi::new(ConsentDecision::approved(
             ScopeFlags::VIEW,
         )));
-        let (hub, addr) = spawn_hub(&dir, host, ui, Arc::new(NullFrameSource), sink);
+        let (hub, addr) = spawn_hub(&dir, host, &host_keys, ui, Arc::new(NullFrameSource), sink);
 
-        let (mut session, consent) = establish(&addr, &controller, host_key, &["view"]).unwrap();
+        let (mut session, consent) =
+            establish(&addr, &controller, host_key, host_keys.public(), &["view"]).unwrap();
         assert!(consent.is_approved());
         assert_eq!(consent.granted, vec!["view".to_string()]);
 
@@ -503,6 +529,7 @@ mod tests {
         let dir = testutil::temp_dir("control");
         let host = Identity::generate();
         let host_key = host.public_key();
+        let host_keys = StaticKeys::generate();
         let controller = Identity::generate();
         let controller_id = *controller.device_id();
 
@@ -522,10 +549,16 @@ mod tests {
         let ui = Arc::new(FixedHostUi::new(ConsentDecision::approved(
             view_and_control(),
         )));
-        let (hub, addr) = spawn_hub(&dir, host, ui, Arc::new(NullFrameSource), sink);
+        let (hub, addr) = spawn_hub(&dir, host, &host_keys, ui, Arc::new(NullFrameSource), sink);
 
-        let (mut session, consent) =
-            establish(&addr, &controller, host_key, &["view", "control"]).unwrap();
+        let (mut session, consent) = establish(
+            &addr,
+            &controller,
+            host_key,
+            host_keys.public(),
+            &["view", "control"],
+        )
+        .unwrap();
         assert!(consent.is_approved());
 
         // Input under control is applied.
@@ -544,6 +577,7 @@ mod tests {
         let dir = testutil::temp_dir("revoke-mid");
         let host = Identity::generate();
         let host_key = host.public_key();
+        let host_keys = StaticKeys::generate();
         let controller = Identity::generate();
         let controller_id = *controller.device_id();
 
@@ -562,10 +596,16 @@ mod tests {
             view_and_control(),
         )));
         let sink = Arc::new(RecordingSink::new());
-        let (hub, addr) = spawn_hub(&dir, host, ui, Arc::new(NullFrameSource), sink);
+        let (hub, addr) = spawn_hub(&dir, host, &host_keys, ui, Arc::new(NullFrameSource), sink);
 
-        let (mut session, consent) =
-            establish(&addr, &controller, host_key, &["view", "control"]).unwrap();
+        let (mut session, consent) = establish(
+            &addr,
+            &controller,
+            host_key,
+            host_keys.public(),
+            &["view", "control"],
+        )
+        .unwrap();
         assert!(consent.is_approved());
 
         // Revoking while the session is live closes it at once.
@@ -586,6 +626,7 @@ mod tests {
         let dir = testutil::temp_dir("denied");
         let host = Identity::generate();
         let host_key = host.public_key();
+        let host_keys = StaticKeys::generate();
         let controller = Identity::generate();
         let controller_id = *controller.device_id();
 
@@ -602,9 +643,10 @@ mod tests {
 
         let ui = Arc::new(FixedHostUi::new(ConsentDecision::denied("not approved")));
         let sink = Arc::new(RecordingSink::new());
-        let (hub, addr) = spawn_hub(&dir, host, ui, Arc::new(NullFrameSource), sink);
+        let (hub, addr) = spawn_hub(&dir, host, &host_keys, ui, Arc::new(NullFrameSource), sink);
 
-        let (mut session, consent) = establish(&addr, &controller, host_key, &["view"]).unwrap();
+        let (mut session, consent) =
+            establish(&addr, &controller, host_key, host_keys.public(), &["view"]).unwrap();
         assert!(!consent.is_approved());
         assert_eq!(consent.reason.as_deref(), Some("not approved"));
 
@@ -624,6 +666,7 @@ mod tests {
         let dir = testutil::temp_dir("one-controller");
         let host = Identity::generate();
         let host_key = host.public_key();
+        let host_keys = StaticKeys::generate();
         let controller = Identity::generate();
         let controller_id = *controller.device_id();
 
@@ -642,9 +685,10 @@ mod tests {
             ScopeFlags::VIEW,
         )));
         let sink = Arc::new(RecordingSink::new());
-        let (hub, addr) = spawn_hub(&dir, host, ui, Arc::new(NullFrameSource), sink);
+        let (hub, addr) = spawn_hub(&dir, host, &host_keys, ui, Arc::new(NullFrameSource), sink);
 
-        let (mut session, consent) = establish(&addr, &controller, host_key, &["view"]).unwrap();
+        let (mut session, consent) =
+            establish(&addr, &controller, host_key, host_keys.public(), &["view"]).unwrap();
         assert!(consent.is_approved());
 
         // A second controller is refused at hello while the first is live.
@@ -675,6 +719,7 @@ mod tests {
         let dir = testutil::temp_dir("revoke-during-prompt");
         let host = Identity::generate();
         let host_key = host.public_key();
+        let host_keys = StaticKeys::generate();
         let controller = Identity::generate();
         let controller_id = *controller.device_id();
 
@@ -697,10 +742,16 @@ mod tests {
             decision: ConsentDecision::approved(view_and_control()),
         });
         let sink = Arc::new(RecordingSink::new());
-        let (hub, addr) = spawn_hub(&dir, host, ui, Arc::new(NullFrameSource), sink);
+        let (hub, addr) = spawn_hub(&dir, host, &host_keys, ui, Arc::new(NullFrameSource), sink);
 
-        let (mut session, consent) =
-            establish(&addr, &controller, host_key, &["view", "control"]).unwrap();
+        let (mut session, consent) = establish(
+            &addr,
+            &controller,
+            host_key,
+            host_keys.public(),
+            &["view", "control"],
+        )
+        .unwrap();
         assert!(!consent.is_approved());
         assert_eq!(consent.reason.as_deref(), Some("access revoked"));
 
@@ -728,6 +779,7 @@ mod tests {
         let dir = testutil::temp_dir("expiry-mid-session");
         let host = Identity::generate();
         let host_key = host.public_key();
+        let host_keys = StaticKeys::generate();
         let controller = Identity::generate();
         let controller_id = *controller.device_id();
 
@@ -750,14 +802,21 @@ mod tests {
         let (hub, addr) = spawn_hub_with_clock(
             &dir,
             host,
+            &host_keys,
             clock.clone(),
             ui,
             Arc::new(NullFrameSource),
             sink,
         );
 
-        let (mut session, consent) =
-            establish(&addr, &controller, host_key, &["view", "control"]).unwrap();
+        let (mut session, consent) = establish(
+            &addr,
+            &controller,
+            host_key,
+            host_keys.public(),
+            &["view", "control"],
+        )
+        .unwrap();
         assert!(consent.is_approved());
 
         // The clock passes the expiry mid-session. The file never changes, so
@@ -786,6 +845,7 @@ mod tests {
         let dir = testutil::temp_dir("consent-no-write");
         let host = Identity::generate();
         let host_key = host.public_key();
+        let host_keys = StaticKeys::generate();
         let controller = Identity::generate();
         let controller_id = *controller.device_id();
 
@@ -811,6 +871,7 @@ mod tests {
         let (hub, addr) = spawn_hub_with_clock(
             &dir,
             host,
+            &host_keys,
             clock.clone(),
             ui,
             Arc::new(NullFrameSource),
@@ -819,8 +880,14 @@ mod tests {
 
         // The host answers Allow control - wider than the grant. The session
         // runs with the intersection (view only) and consent writes nothing.
-        let (mut session, consent) =
-            establish(&addr, &controller, host_key, &["view", "control"]).unwrap();
+        let (mut session, consent) = establish(
+            &addr,
+            &controller,
+            host_key,
+            host_keys.public(),
+            &["view", "control"],
+        )
+        .unwrap();
         assert!(consent.is_approved());
         assert_eq!(consent.granted, vec!["view".to_string()]);
 
@@ -850,13 +917,59 @@ mod tests {
             .unwrap()
             .revoke(&controller_id)
             .unwrap();
-        let refused = establish(&addr, &controller, host_key, &["view", "control"]);
+        let refused = establish(
+            &addr,
+            &controller,
+            host_key,
+            host_keys.public(),
+            &["view", "control"],
+        );
         match refused {
             Err(message) => assert_eq!(message, "access revoked"),
             Ok(_) => panic!("a revoked device must be refused before consent runs"),
         }
         let access = Access::open(&dir).unwrap();
         assert!(access.get(&controller_id).unwrap().is_revoked());
+
+        hub.stop();
+        testutil::cleanup(&dir);
+    }
+
+    #[test]
+    fn a_session_from_a_client_whose_pinned_host_key_does_not_match_is_refused() {
+        let dir = testutil::temp_dir("wrong-static-key");
+        let host = Identity::generate();
+        let host_key = host.public_key();
+        let host_keys = StaticKeys::generate();
+        let controller = Identity::generate();
+        let controller_id = *controller.device_id();
+
+        GrantStore::open(&dir)
+            .unwrap()
+            .issue(
+                *host.device_id(),
+                controller_id,
+                "Road laptop",
+                ScopeFlags::VIEW,
+                None,
+            )
+            .unwrap();
+
+        let ui = Arc::new(FixedHostUi::new(ConsentDecision::approved(
+            ScopeFlags::VIEW,
+        )));
+        let sink = Arc::new(RecordingSink::new());
+        let (hub, addr) = spawn_hub(&dir, host, &host_keys, ui, Arc::new(NullFrameSource), sink);
+
+        // The client pins a static key the daemon does not hold (task rd20):
+        // the XK handshake fails and no session is ever established, even
+        // though the hello and the grant are both valid.
+        let impostor = StaticKeys::generate();
+        let refused = establish(&addr, &controller, host_key, impostor.public(), &["view"]);
+        assert!(
+            refused.is_err(),
+            "a client pinning a different host static key must be refused"
+        );
 
         hub.stop();
         testutil::cleanup(&dir);

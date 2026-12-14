@@ -2,9 +2,10 @@
 //!
 //! Resolves the peer from the outgoing computer list (refusing a record whose
 //! identity changed), introduces itself with the bounded plaintext hello the
-//! daemon expects, handshakes pinning the stored host key, requests the scopes,
-//! and waits for the host's consent decision. Once approved it streams the
-//! frames the host sends and forwards typed text as input events.
+//! daemon expects, handshakes over Noise XK pinning the stored host static key
+//! (task rd20), requests the scopes, and waits for the host's consent decision.
+//! Once approved it streams the frames the host sends and forwards typed text
+//! as input events.
 //!
 //! The capture and input backends (rd10, rd11) are not available yet, so this is
 //! the stopgap terminal viewer: it reports frame statistics rather than drawing
@@ -26,6 +27,7 @@ use rhydesk_daemon::{hub::DEFAULT_PORT, DaemonError};
 use rhydesk_directory::{Computers, PeerRecord};
 use rhydesk_identity::{DeviceId, VerifyingKey};
 use rhydesk_transport::{connect, SessionConfig, StaticKeys, TransportError};
+use zeroize::Zeroize;
 
 use crate::{hex_encode, load_identity, CliError};
 
@@ -53,7 +55,9 @@ pub fn run_connect(
     options: &ConnectOptions,
     out: &mut impl Write,
 ) -> Result<(), CliError> {
-    let identity = load_identity(data_dir)?;
+    let (identity, mut static_secret) = load_identity(data_dir)?;
+    let keys = StaticKeys::from_secret_bytes(static_secret);
+    static_secret.zeroize();
     let record = select_peer(data_dir, &options.name)?;
     if record.is_identity_changed() {
         return Err(CliError::Argument(format!(
@@ -83,13 +87,11 @@ pub fn run_connect(
         return Err(CliError::Protocol(format!("host refused: {reason}")));
     }
 
-    // Handshake pinning exactly the stored host key.
-    let mut session = connect(
-        &identity,
-        &StaticKeys::generate(),
-        &SessionConfig::new(pinned_key),
-        stream,
-    )?;
+    // Handshake over Noise XK, pinning exactly the stored host static key:
+    // the handshake authenticates that exact host and a different one fails
+    // (task rd20).
+    let config = SessionConfig::new(pinned_key).with_remote_static_key(record.static_key());
+    let mut session = connect(&identity, &keys, &config, stream)?;
 
     // Request view and control inside the session.
     let scope = vec!["view".to_string(), "control".to_string()];
@@ -284,6 +286,7 @@ mod tests {
             .add(PeerRecord::new(
                 DeviceId::from_public_key(&key),
                 key,
+                [8u8; 32],
                 "Studio PC",
                 "Studio PC",
                 Platform::Linux,
@@ -305,6 +308,7 @@ mod tests {
             .add(PeerRecord::new(
                 device_id,
                 key,
+                [8u8; 32],
                 "Road",
                 "Road",
                 Platform::Linux,
@@ -331,7 +335,8 @@ mod tests {
     fn resolve_addr_prefers_host_then_route_then_default_port() {
         let key = [3u8; 32];
         let device_id = DeviceId::from_public_key(&key);
-        let mut record = PeerRecord::new(device_id, key, "Road", "Road", Platform::Linux);
+        let mut record =
+            PeerRecord::new(device_id, key, [8u8; 32], "Road", "Road", Platform::Linux);
         // Seed a route through the store so the private field is set the real way.
         let dir = temp_dir("route");
         let mut computers = Computers::open(&dir).unwrap();
@@ -373,7 +378,7 @@ mod tests {
     fn resolve_addr_needs_a_route_or_a_host() {
         let key = [4u8; 32];
         let device_id = DeviceId::from_public_key(&key);
-        let record = PeerRecord::new(device_id, key, "Road", "Road", Platform::Linux);
+        let record = PeerRecord::new(device_id, key, [8u8; 32], "Road", "Road", Platform::Linux);
         let options = ConnectOptions {
             name: "Road".into(),
             host: None,

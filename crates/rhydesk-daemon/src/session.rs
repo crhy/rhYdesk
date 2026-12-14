@@ -3,8 +3,9 @@
 //!
 //! The controller introduces itself with a bounded plaintext [`Hello`] before
 //! the Noise handshake; the daemon pins exactly the claimed key, checks the
-//! inbound grant, and only then runs the handshake, whose identity
-//! attestation proves the controller holds that key. Inside the session the
+//! inbound grant, and only then runs the handshake — Noise XK over the
+//! install's persistent static keys, whose identity attestation proves the
+//! controller holds that key (task rd20). Inside the session the
 //! controller requests scopes once; the host UI decides (Deny / View only /
 //! Allow control, no answer within the window denies). Consent never writes a
 //! grant: it records only this session's decision, and the grant is re-checked
@@ -24,7 +25,7 @@ use std::time::Duration;
 
 use rhydesk_directory::{AccessError, ScopeFlag, ScopeFlags};
 use rhydesk_identity::{DeviceId, VerifyingKey};
-use rhydesk_transport::{accept, Session, SessionConfig, StaticKeys, TransportError};
+use rhydesk_transport::{accept, Session, SessionConfig, TransportError};
 
 use crate::consent::{parse_scope_names, scope_names, ConsentRequest};
 use crate::hub::DaemonHub;
@@ -91,8 +92,10 @@ pub fn handle_connection(
     };
     let name = grant.subject_name().to_string();
 
-    // Ack, then the handshake pinning exactly the claimed key; the identity
-    // attestation proves the controller holds it.
+    // Ack, then the handshake pinning exactly the claimed key. Noise XK runs
+    // with the install's persistent static keys — the ones the pairing
+    // invitation and the directory records pin — and the identity attestation
+    // proves the controller holds the claimed key (task rd20).
     write_bounded(
         &mut stream,
         &serde_json::to_vec(&HelloAck::ok())?,
@@ -100,7 +103,7 @@ pub fn handle_connection(
     )?;
     let mut session = accept(
         hub.identity(),
-        &StaticKeys::generate(),
+        hub.static_keys(),
         &SessionConfig::new(verifying_key),
         stream,
     )?;

@@ -8,7 +8,7 @@ use thiserror::Error;
 use crate::clock::{Clock, SystemClock};
 use crate::grant::Grant;
 use crate::plan::{PlannedClient, RevokePlan};
-use crate::store::{read_json, StoreError, FORMAT_VERSION};
+use crate::store::{access_version_supported, read_json, StoreError};
 
 /// File name of the inbound list inside the directory folder.
 const ACCESS_FILE: &str = "access.json";
@@ -65,7 +65,7 @@ impl Access {
         let file = read_json::<AccessFile>(&path)?;
         let grants = match file {
             Some(file) => {
-                if file.version != FORMAT_VERSION {
+                if !access_version_supported(file.version) {
                     return Err(StoreError::UnsupportedVersion(file.version).into());
                 }
                 file.grants
@@ -239,6 +239,18 @@ mod tests {
                 crate::store::StoreError::UnsupportedVersion(9)
             ))
         ));
+        testutil::cleanup(&dir);
+    }
+
+    #[test]
+    fn a_legacy_access_file_without_generations_reads() {
+        let dir = testutil::temp_dir("access-legacy-read");
+        let access = open(&dir);
+        // Grant entries are unchanged between version 1 and 2 (task rd21):
+        // the legacy file reads with generation 0 and the next write
+        // upgrades it.
+        std::fs::write(access.path(), "{\"version\": 1, \"grants\": []}").unwrap();
+        assert!(Access::open(&dir).unwrap().list().is_empty());
         testutil::cleanup(&dir);
     }
 }

@@ -752,6 +752,22 @@ mod tests {
     }
 
     #[test]
+    fn a_version_one_computer_list_is_rejected_so_it_cannot_pair_unpinned() {
+        let dir = testutil::temp_dir("legacy-computers");
+        let computers = open(&dir);
+        // Version 1 records carry no pinned static key (task rd20): the list
+        // is rejected, and re-pairing is the migration.
+        std::fs::write(computers.path(), "{\"version\": 1, \"peers\": []}").unwrap();
+        assert!(matches!(
+            Computers::open(&dir),
+            Err(ComputersError::Directory(
+                crate::store::StoreError::UnsupportedVersion(1)
+            ))
+        ));
+        testutil::cleanup(&dir);
+    }
+
+    #[test]
     fn missing_computers_file_starts_empty() {
         let dir = testutil::temp_dir("fresh");
         let computers = open(&dir);

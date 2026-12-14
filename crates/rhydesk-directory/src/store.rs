@@ -8,9 +8,22 @@ use serde::{de::DeserializeOwned, Serialize};
 use thiserror::Error;
 
 /// The format version written into every persisted file. Version 2 adds the
-/// pinned static Noise X25519 key to every peer record; version 1 files are
-/// rejected so a stale list can never pair against an unpinned host.
+/// pinned static Noise X25519 key to every peer record; version 1 computer
+/// lists are rejected so a stale list can never pair against an unpinned host.
 pub(crate) const FORMAT_VERSION: u32 = 2;
+
+/// The `access.json` format version written before `generation` existed (task
+/// rd21). Grant entries are unchanged between it and version 2 — version 2
+/// only adds the pinned static key to peer records — so a legacy access file
+/// reads with generation 0 and is rewritten at the current version on the
+/// next write. There is no legacy computer list or address book.
+pub(crate) const LEGACY_ACCESS_VERSION: u32 = 1;
+
+/// Whether an `access.json` version can be read: the current format or the
+/// legacy one without generations. Any other version is unsupported.
+pub(crate) fn access_version_supported(version: u32) -> bool {
+    version == FORMAT_VERSION || version == LEGACY_ACCESS_VERSION
+}
 
 /// Persistence failures shared by the computer list and the access list.
 #[derive(Debug, Error)]

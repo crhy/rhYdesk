@@ -17,7 +17,7 @@ use thiserror::Error;
 
 use crate::access::AccessFile;
 use crate::grant::{Grant, ScopeFlags};
-use crate::store::{read_json, write_json, StoreError, FORMAT_VERSION};
+use crate::store::{access_version_supported, read_json, write_json, StoreError, FORMAT_VERSION};
 
 /// File name of the inbound list inside the directory folder.
 const ACCESS_FILE: &str = "access.json";
@@ -191,7 +191,7 @@ fn load(path: &Path) -> Result<State, GrantStoreError> {
     let file = read_json::<AccessFile>(path)?;
     Ok(match file {
         Some(file) => {
-            if file.version != FORMAT_VERSION {
+            if !access_version_supported(file.version) {
                 return Err(StoreError::UnsupportedVersion(file.version).into());
             }
             State {

@@ -73,12 +73,14 @@ pub fn data_dir() -> Result<PathBuf, DaemonError> {
     Ok(base.join("rhydesk"))
 }
 
-/// Load this install's identity from the vault; a missing vault is the
-/// "run `rhydesk init` first" error.
-pub fn load_identity(data_dir: &Path) -> Result<Identity, DaemonError> {
+/// Load this install's identity and its static Noise secret from the vault; a
+/// missing vault is the "run `rhydesk init` first" error. The secret is the
+/// key the pairing invitation and the directory records pin, so the daemon
+/// presents the same static key on every session.
+pub fn load_identity(data_dir: &Path) -> Result<(Identity, [u8; 32]), DaemonError> {
     let vault = Vault::new(data_dir);
     match vault.load() {
-        Ok(identity) => Ok(identity),
+        Ok((identity, static_secret)) => Ok((identity, static_secret)),
         Err(VaultError::Missing) => Err(DaemonError::Argument(
             "no identity yet: run `rhydesk init` first".into(),
         )),

@@ -20,6 +20,7 @@ use rhydesk_daemon::{
     ui::{HostUi, StdioHostUi},
     DaemonError,
 };
+use rhydesk_transport::StaticKeys;
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -58,8 +59,11 @@ fn run(args: &[String]) -> Result<(), DaemonError> {
 
     let dir = data_dir_arg.unwrap_or(data_dir()?);
     std::fs::create_dir_all(&dir)?;
-    let identity = load_identity(&dir)?;
-    let hub = DaemonHub::new(identity, dir);
+    let (identity, static_secret) = load_identity(&dir)?;
+    // The vault's static key is the one invitations and directory records
+    // pin; the daemon presents it on every session (task rd20).
+    let keys = StaticKeys::from_secret_bytes(static_secret);
+    let hub = DaemonHub::new(identity, keys, dir);
     let listener = DaemonHub::bind(port)?;
 
     // The rd10 encoder and rd11 input backend are not available yet; the null
