@@ -1,0 +1,34 @@
+18:50:00 rd13 two-VM gate starting
+18:50:00 ISO: /media/rhy/data/spaced-454-wt/build/cache/published-isos/v12.26.1/spaced-linux-12.26.1-amd64.iso
+18:50:00 building rhydesk and rhydeskd (release)
+18:50:00 binaries: /media/rhy/data/rhydesk-target/release/rhydesk, /media/rhy/data/rhydesk-target/release/rhydeskd
+18:50:01 VM A launched (pid 30760, SSH :2260, LAN listen :24444)
+18:50:02 VM A QMP up
+18:50:02 VM B launched (pid 30779, SSH :2261, LAN connect :24444)
+18:50:03 VM B QMP up
+18:50:31 VM A SSH up
+18:50:31 VM B SSH up
+18:50:35 both desktops up
+18:50:47 VM A guest setup ok
+18:50:57 VM B guest setup ok
+18:50:58 VM A screen awake: mean 39.22 (min 4.0), non-black 1000130 (min 50000)
+18:50:59 VM B screen awake: mean 39.19 (min 4.0), non-black 1000130 (min 50000)
+18:51:00 VM A isolated (no default route, internet unreachable)
+18:51:01 VM B isolated (no default route, internet unreachable)
+18:51:03 LAN link A<->B working
+18:51:04 pcap capturing on VM B interface eth1
+18:51:05 round 1: B sharing by words
+18:51:05 round 1: A paired with B (words)
+18:51:13 round 1: A controlled B (159 frames)
+18:51:14 pointer at (640,400) matches the requested move (640,400)
+18:51:14 round 1: B received mouse + typing
+18:51:14 round 1: SSIM 0.994168
+18:51:15 round 2: A sharing by QR
+18:51:16 round 2: B paired with A (QR)
+18:51:24 round 2: B controlled A (360 frames)
+18:51:24 pointer at (320,240) matches the requested move (320,240)
+18:51:24 round 2: A received mouse + typing
+18:51:24 round 2: SSIM 0.994168
+18:51:26 pcap: packets: 481 (ARP 0, IPv4 481)
+18:51:26 ALL CHECKS PASSED — PASS written to build/two-vm-gate/PASS
+GATE_EXIT=0

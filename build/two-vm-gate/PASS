@@ -1,0 +1,9 @@
+rd13 two-VM gate PASS
+date: 2026-12-13T18:58:13-08:00
+ISO: /media/rhy/data/spaced-454-wt/build/cache/published-isos/v12.26.1/spaced-linux-12.26.1-amd64.iso
+VM A: 192.168.77.10 (SSH :2260), VM B: 192.168.77.11 (SSH :2261)
+round 1: A paired with B by words and controlled B
+round 2: B paired with A by QR and controlled A
+frame fidelity: SSIM 0.994073 / SSIM 0.994168
+isolation: no default route, internet unreachable on both VMs
+LAN pcap: packets: 491 (ARP 0, IPv4 491)

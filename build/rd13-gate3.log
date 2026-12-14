@@ -1,0 +1,521 @@
+    Checking rhydesk-transport v0.1.0 (/home/rhy/strata-fleet/repos/rhYdesk/crates/rhydesk-transport)
+    Checking rhydesk-daemon v0.1.0 (/home/rhy/strata-fleet/repos/rhYdesk/crates/rhydesk-daemon)
+    Checking rhydesk-cli v0.1.0 (/home/rhy/strata-fleet/repos/rhYdesk/crates/rhydesk-cli)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.74s
+   Compiling rhydesk-transport v0.1.0 (/home/rhy/strata-fleet/repos/rhYdesk/crates/rhydesk-transport)
+   Compiling rhydesk-daemon v0.1.0 (/home/rhy/strata-fleet/repos/rhYdesk/crates/rhydesk-daemon)
+   Compiling rhydesk-cli v0.1.0 (/home/rhy/strata-fleet/repos/rhYdesk/crates/rhydesk-cli)
+    Finished `test` profile [optimized + debuginfo] target(s) in 3.83s
+     Running unittests src/lib.rs (/media/rhy/data/rhydesk-target/debug/deps/rhydesk_cli-e047552dd227a8fb)
+
+running 29 tests
+test client::tests::alias_uses_the_host_name_when_it_is_valid ... ok
+test client::tests::alias_falls_back_to_the_device_id_when_the_name_is_invalid ... ok
+test connect::tests::bgra_to_rgb_orders_channels_and_drops_alpha ... ok
+test commands::tests::list_and_access_start_empty ... ok
+test connect::tests::plain_lines_stay_text_and_directives_map_to_events ... ok
+test connect::tests::malformed_directives_are_reported_not_sent ... ok
+test connect::tests::resolve_addr_needs_a_route_or_a_host ... ok
+test discovery::tests::a_single_advertising_host_is_resolved_to_its_address ... ok
+test connect::tests::select_peer_reports_an_unknown_name ... ok
+test discovery::tests::two_hosts_sharing_one_secret_are_ambiguous ... ok
+test discovery::tests::no_advertising_host_resolves_to_nothing ... ok
+test host::tests::redeem_reason_names_every_failure ... ok
+test host::tests::default_share_window_is_the_invitation_expiry ... ok
+test discovery::tests::only_the_matching_secret_resolves_a_host ... ok
+test preface::tests::oversized_preface_declaration_is_rejected_before_reading_the_payload ... ok
+test messages::tests::outcomes_round_trip_through_json ... ok
+test preface::tests::preface_round_trips_through_the_framing ... ok
+test preface::tests::preface_rejects_unknown_fields_bad_version_and_bad_shapes ... ok
+test preface::tests::qr_preface_validates_to_an_invitation_id ... ok
+test tests::data_dir_follows_xdg_data_home ... ok
+test tests::hex_decode_rejects_odd_length_and_non_hex ... ok
+test tests::hex_round_trips ... ok
+test preface::tests::words_preface_validates_to_a_secret ... ok
+test connect::tests::the_ppm_writer_replaces_the_previous_image_atomically ... ok
+test commands::tests::init_creates_then_recognises_the_identity ... ok
+test connect::tests::select_peer_resolves_a_device_id ... ok
+test connect::tests::select_peer_matches_a_unique_alias_case_insensitively ... ok
+test connect::tests::resolve_addr_prefers_host_then_route_then_default_port ... ok
+test connect::tests::a_saved_frame_decodes_to_the_pixels_that_were_sent ... ok
+
+test result: ok. 29 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.08s
+
+     Running unittests src/main.rs (/media/rhy/data/rhydesk-target/debug/deps/rhydesk-78d4824397f92d0c)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/pairing.rs (/media/rhy/data/rhydesk-target/debug/deps/pairing-96ab4c914907ea10)
+
+running 4 tests
+test pair_both_ends_show_the_same_phrase_and_list_each_other ... ok
+test a_reused_invitation_is_rejected ... ok
+test wrong_words_fail_without_burning_the_invitation ... ok
+test a_revoked_device_is_refused_even_with_a_fresh_invitation ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.31s
+
+     Running unittests src/lib.rs (/media/rhy/data/rhydesk-target/debug/deps/rhydesk_daemon-f1f799fe4817ce79)
+
+running 42 tests
+test backends::tests::a_pointer_move_event_moves_the_pointer_to_the_absolute_position ... ok
+test backends::tests::an_unmappable_keysym_is_reported_not_silently_dropped ... ok
+test backends::tests::a_scroll_event_clicks_the_wheel_button ... ok
+test backends::tests::button_events_press_and_release_the_right_x11_button_numbers ... ok
+test backends::tests::keysym_mapping_covers_letters_latin1_unicode_and_the_named_keys ... ok
+test backends::tests::key_events_map_named_keysyms_and_reject_unknown_ones ... ok
+test backends::tests::text_events_type_every_character_and_return ... ok
+test backends::tests::the_frame_source_refuses_a_zero_frame_rate ... ok
+test consent::tests::allow_control_grants_view_and_control ... ok
+test consent::tests::clipboard_parses_but_is_never_granted_by_the_decision ... ok
+test consent::tests::denial_keeps_the_reason_and_no_scope ... ok
+test consent::tests::no_answer_denies_the_session ... ok
+test consent::tests::scope_names_round_trip_through_parsing ... ok
+test consent::tests::unknown_scope_names_are_refused ... ok
+test consent::tests::view_only_grants_view_and_never_control ... ok
+test protocol::tests::a_chunk_index_out_of_range_is_rejected ... ok
+test protocol::tests::bounded_framing_round_trips_and_rejects_oversized_declarations ... ok
+test protocol::tests::frame_body_is_capped_below_the_transport_payload_limit ... ok
+test protocol::tests::a_chunk_that_arrives_out_of_order_is_rejected ... ok
+test protocol::tests::every_input_event_variant_round_trips ... ok
+auto-consent control for Road laptop (aaaa) - granted: view, control
+test protocol::tests::frames_round_trip_and_reject_truncation ... ok
+auto-consent deny for Road laptop (aaaa) - granted: nothing
+test protocol::tests::hex_round_trips_and_rejects_odd_length ... ok
+auto-consent view for Road laptop (aaaa) - granted: view
+test protocol::tests::hello_acks_round_trip_and_reject_unknown_fields ... ok
+Allow Road laptop (aaaa) to connect? scope requested: view, control - [y]es control / [v]iew only / [n]o, 5s
+test protocol::tests::unknown_input_kinds_and_oversized_text_are_rejected ... ok
+Allow Road laptop (aaaa) to connect? scope requested: view, control - [y]es control / [v]iew only / [n]o, 0s
+test source::tests::the_null_source_never_streams_and_the_null_sink_applies_nothing ... ok
+Allow Road laptop (aaaa) to connect? scope requested: view, control - [y]es control / [v]iew only / [n]o, 5s
+test source::tests::the_queue_streams_frames_in_order ... ok
+test source::tests::the_recorder_counts_applied_events_and_releases ... ok
+Allow Road laptop (aaaa) to connect? scope requested: view, control - [y]es control / [v]iew only / [n]o, 5s
+test tests::data_dir_ends_with_rhydesk ... okBeing viewed by Road laptop (view, control) - Stop sharing: revoke this device or stop the daemon
+sharing stopped
+
+test protocol::tests::the_measured_desktop_keyframe_splits_and_reassembles ... ok
+test ui::tests::auto_consent_control_approves_view_and_control ... ok
+test ui::tests::auto_consent_denied_refuses_every_session_with_a_reason ... ok
+test ui::tests::auto_consent_view_grants_view_only ... ok
+test ui::tests::the_auto_consent_modes_parse_from_their_names ... ok
+test ui::tests::end_of_input_denies_like_a_timeout ... ok
+test ui::tests::the_auto_ui_counts_the_strips_it_shows_and_hides ... ok
+Allow Road laptop (aaaa) to connect? scope requested: view, control - [y]es control / [v]iew only / [n]o, 5s
+test ui::tests::stdin_lines_map_to_the_three_answers ... ok
+test ui::tests::no_answer_within_the_window_denies ... ok
+test hub::tests::denied_consent_closes_the_session ... ok
+test hub::tests::control_scope_applies_input ... ok
+test hub::tests::a_second_controller_is_refused_while_one_session_is_live ... ok
+test hub::tests::revoked_access_closes_the_live_session ... ok
+test hub::tests::view_only_drops_input ... ok
+
+test result: ok. 42 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.32s
+
+     Running unittests src/main.rs (/media/rhy/data/rhydesk-target/debug/deps/rhydeskd-63810a48af3d2d84)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/lib.rs (/media/rhy/data/rhydesk-target/debug/deps/rhydesk_directory-1aaa3c92e74a29c6)
+
+running 41 tests
+test clock::tests::fixed_clock_reports_what_it_was_set_to ... ok
+test clock::tests::system_clock_is_after_the_epoch ... ok
+test access::tests::wrong_format_version_is_an_error_for_access_too ... ok
+test access::tests::access_round_trips_through_access_json ... ok
+test access::tests::revoke_plan_names_affected_clients_and_changes_nothing_until_revoke ... ok
+test computers::tests::add_rejects_duplicate_device_ids_and_invalid_aliases ... ok
+test computers::tests::missing_computers_file_starts_empty ... ok
+test access::tests::a_revoked_device_fails_its_next_authorization_check ... ok
+test access::tests::an_expired_grant_fails_authorization_on_the_injected_clock ... ok
+test access::tests::revoke_all_plan_names_every_active_client ... ok
+test computers::tests::duplicate_aliases_get_the_short_fingerprint_appended ... ok
+test computers::tests::last_authenticated_is_stamped_from_the_injected_clock_and_persisted ... ok
+test access::tests::revoke_marks_the_grant_revoked_and_returns_the_device_id_to_close ... ok
+test computers::tests::grant_reference_is_stored_and_survives_reload ... ok
+test access::tests::revoke_all_returns_every_active_subject_and_is_idempotent ... ok
+test computers::tests::identity_changed_blocks_until_explicitly_replaced ... ok
+test computers::tests::wrong_format_version_is_an_error_and_never_resets_the_file ... ok
+test grant::tests::scope_flags_combine_and_serialize_as_canonical_names ... ok
+test grant::tests::unknown_scope_flags_are_rejected ... ok
+test hex::tests::hex_round_trips_through_json ... ok
+test hex::tests::parse_hex_accepts_both_cases_and_rejects_bad_input ... ok
+test plan::tests::plan_describes_no_change_when_empty ... ok
+test plan::tests::plan_lists_every_client_when_several_are_affected ... ok
+test plan::tests::plan_names_the_affected_client ... ok
+test rename::tests::rename_allows_up_to_64_visible_characters ... ok
+test rename::tests::rename_counts_grapheme_clusters_not_bytes_or_chars ... ok
+test rename::tests::rename_rejects_control_characters ... ok
+test rename::tests::rename_rejects_empty_names ... ok
+test rename::tests::rename_trims_whitespace_and_keeps_inner_spaces ... ok
+test export::tests::address_book_parse_enforces_version_and_size_limits ... ok
+test export::tests::address_book_export_contains_names_and_fingerprints_only ... ok
+test computers::tests::search_matches_alias_and_advertised_name_case_insensitively ... ok
+test export::tests::address_book_saves_and_loads_with_mode_0600 ... ok
+test access::tests::issuing_again_replaces_the_previous_grant_for_the_subject ... ok
+test computers::tests::forget_removes_only_the_outgoing_record_and_returns_the_device_id ... ok
+test computers::tests::computers_round_trip_through_computers_json ... ok
+test computers::tests::rename_never_changes_the_key_or_any_grant ... ok
+test computers::tests::order_stays_stable_when_only_status_changes ... ok
+test computers::tests::listing_pins_first_then_alphabetical_case_insensitive ... ok
+test export::tests::address_book_import_restores_names_but_cannot_restore_access ... ok
+test computers::tests::last_good_routes_are_capped_at_eight_newest_first ... ok
+
+test result: ok. 41 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.04s
+
+     Running unittests src/lib.rs (/media/rhy/data/rhydesk-target/debug/deps/rhydesk_discovery-d5c66d4e96482446)
+
+running 20 tests
+test announce::tests::announcer_debug_never_shows_the_secrets ... ok
+test announce::tests::pair_announcement_carries_one_token_per_peer ... ok
+test announce::tests::pair_tokens_need_the_secret_and_the_own_key ... ok
+test announce::tests::pair_tokens_rotate_without_a_share_window ... ok
+test bus::tests::register_then_browse_then_unregister ... ok
+test announce::tests::share_window_advertises_rotating_identifier_and_close_stops_it ... ok
+test clock::tests::fake_clock_can_be_moved_by_tests ... ok
+test clock::tests::system_clock_reads_epoch_seconds ... ok
+test discover::tests::explicit_fallback_adds_addresses_when_multicast_is_blocked ... ok
+test discover::tests::sharing_discovery_matches_only_the_invitations_secret ... ok
+test record::tests::parse_txt_rejects_bad_version_and_malformed_values ... ok
+test record::tests::record_carries_only_tokens_and_addresses ... ok
+test record::tests::too_many_pair_tokens_is_rejected_at_build ... ok
+test record::tests::txt_round_trips_through_the_parser ... ok
+test token::tests::invitation_identifier_rotates_every_five_minutes ... ok
+test token::tests::invitation_matches_accept_only_the_derived_identifier ... ok
+test token::tests::matches_allow_one_window_of_clock_skew ... ok
+test token::tests::pair_token_is_pair_specific_and_symmetric ... ok
+test token::tests::pair_token_rotates_every_five_minutes ... ok
+test token::tests::tokens_round_trip_through_hex ... ok
+
+test result: ok. 20 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/discovery.rs (/media/rhy/data/rhydesk-target/debug/deps/discovery-a145c6e1b5e46087)
+
+running 4 tests
+test explicit_address_fallback_when_multicast_is_blocked ... ok
+test no_plaintext_identity_in_any_record ... ok
+test paired_peers_discover_each_other_with_rotating_tokens ... ok
+test two_in_process_responders_are_discovered_by_the_right_secret_only ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/lib.rs (/media/rhy/data/rhydesk-target/debug/deps/rhydesk_identity-c96f08b76cf8ead2)
+
+running 16 tests
+test device_id::tests::device_id_display_and_parse_round_trip ... ok
+test device_id::tests::device_id_rejects_bad_characters ... ok
+test device_id::tests::device_id_rejects_bad_length ... ok
+test device_id::tests::device_id_serializes_as_its_display_string ... ok
+test device_id::tests::short_fingerprint_is_the_first_four_groups ... ok
+test identity::tests::debug_output_contains_no_key_bytes ... ok
+test identity::tests::identity_round_trips_through_secret_bytes ... ok
+test identity::tests::two_generated_identities_have_unique_ids ... ok
+test identity::tests::signature_from_another_key_fails ... ok
+test identity::tests::tampered_message_fails_verification ... ok
+test vault::tests::vault_reports_secure_storage_false ... ok
+test vault::tests::missing_vault_file_is_an_error ... ok
+test vault::tests::corrupt_vault_file_is_an_error ... ok
+test vault::tests::vault_file_mode_is_0600 ... ok
+test vault::tests::vault_save_leaves_only_the_identity_file ... ok
+test vault::tests::device_id_is_stable_across_save_and_load ... ok
+
+test result: ok. 16 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/lib.rs (/media/rhy/data/rhydesk-target/debug/deps/rhydesk_invite-f37a21abac3149de)
+
+running 47 tests
+test book::tests::consume_returns_the_issued_invitation ... ok
+test book::tests::display_name_over_64_chars_is_rejected ... ok
+test book::tests::expiry_over_300_seconds_is_rejected_at_issue ... ok
+test book::tests::host_restart_cancels_outstanding_invitations ... ok
+test book::tests::issued_ids_and_secrets_are_unique ... ok
+test book::tests::invitation_expires_at_301_seconds ... ok
+test book::tests::regenerate_cancels_all_older_invitations ... ok
+test book::tests::replayed_id_is_rejected_after_consume ... ok
+test book::tests::too_many_hints_is_rejected ... ok
+test book::tests::unknown_id_is_cancelled ... ok
+test clock::tests::fake_clock_can_be_moved_by_tests ... ok
+test clock::tests::monotonic_clock_never_goes_backwards ... ok
+test book::tests::two_simultaneous_claims_yield_exactly_one_success ... ok
+test envelope::tests::a_truncated_envelope_fails_without_panicking ... ok
+test envelope::tests::an_envelope_over_1024_bytes_is_rejected ... ok
+test envelope::tests::a_flipped_bit_anywhere_fails ... ok
+test envelope::tests::a_changed_version_or_mode_byte_fails_as_the_same_error ... ok
+test envelope::tests::qr_text_is_url_safe_base64_of_the_envelope ... ok
+test envelope::tests::sealed_invitation_round_trips_through_the_words ... ok
+test invitation::tests::canonical_encoding_is_bounded_to_1_kib ... ok
+test envelope::tests::wrong_words_fail_with_the_generic_error ... ok
+test invitation::tests::canonical_encoding_round_trips ... ok
+test invitation::tests::canonical_parse_rejects_trailing_bytes ... ok
+test invitation::tests::canonical_parse_rejects_truncated_input ... ok
+test invitation::tests::mode_parses_only_known_bytes ... ok
+test invitation::tests::debug_output_never_shows_the_pairing_secret ... ok
+test invitation::tests::permissions_reject_unknown_bits_and_combine ... ok
+test envelope::tests::two_seals_of_the_same_invitation_differ ... ok
+test qr::tests::input_over_1024_bytes_is_rejected_before_decoding ... ok
+test qr::tests::invalid_base64_is_rejected ... ok
+test qr::tests::payload_too_short_is_rejected ... ok
+test qr::tests::altered_endpoint_fails_signature ... ok
+test qr::tests::bad_signature_is_rejected ... ok
+test qr::tests::unknown_prefix_is_rejected_and_never_read_as_a_url ... ok
+test qr::tests::invitation_round_trips_through_qr ... ok
+test qr::tests::trailing_bytes_are_rejected ... ok
+test qr::tests::qr_text_is_url_safe_and_within_the_limit_even_at_worst_case ... ok
+test words::tests::a_bad_checksum_is_detected ... ok
+test qr::tests::wrong_mode_is_rejected ... ok
+test qr::tests::wrong_version_is_rejected ... ok
+test words::tests::all_zero_entropy_is_the_abandon_test_vector ... ok
+test words::tests::an_unknown_word_is_named ... ok
+test words::tests::debug_never_shows_the_words ... ok
+test words::tests::generated_words_are_unique_and_use_the_os_rng ... ok
+test words::tests::parse_is_case_insensitive_and_accepts_any_whitespace ... ok
+test words::tests::the_wrong_word_count_is_rejected ... ok
+test words::tests::words_round_trip_through_the_secret ... ok
+
+test result: ok. 47 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/lib.rs (/media/rhy/data/rhydesk-target/debug/deps/rhydesk_session-5d42cf48e8db7828)
+
+running 79 tests
+test clipboard::tests::denied_session_cannot_get_text ... ok
+test clipboard::tests::denied_session_cannot_set_text ... ok
+test clipboard::tests::grant_starts_denied_and_toggles ... ok
+test clipboard::tests::revoke_without_a_connection_is_safe ... ok
+test capture::tests::an_unopenable_display_fails_as_a_connection_error ... ok
+test input::controller::tests::a_failed_uppercase_key_undoes_its_shift ... ok
+test input::controller::tests::button_down_twice_presses_once ... ok
+test input::controller::tests::button_down_up_track_and_release ... ok
+test input::controller::tests::button_up_without_a_hold_does_nothing ... ok
+test input::controller::tests::caps_lock_and_num_lock_map_to_their_mask_bits ... ok
+test input::controller::tests::click_is_press_then_release ... ok
+test input::controller::tests::held_keys_are_reported_in_press_order ... ok
+test input::controller::tests::key_down_tracks_the_key_and_sends_its_keysym ... ok
+test input::controller::tests::key_down_twice_presses_once ... ok
+test input::controller::tests::key_up_releases_and_untracks ... ok
+test input::controller::tests::key_up_without_a_hold_does_nothing ... ok
+test input::controller::tests::meta_maps_to_the_mod4_bit ... ok
+test input::controller::tests::modifier_mask_counts_the_virtual_shift_of_an_uppercase_wrap ... ok
+test clipboard::tests::oversized_text_is_refused_before_any_connection ... ok
+test input::controller::tests::modifier_mask_is_zero_when_nothing_is_held ... ok
+test input::controller::tests::modifier_mask_reports_held_modifiers ... ok
+test input::controller::tests::move_to_sends_an_absolute_move ... ok
+test input::controller::tests::pointer_position_reads_the_backend ... ok
+test input::controller::tests::move_relative_queries_then_moves_absolutely ... ok
+test input::controller::tests::release_all_releases_held_buttons_and_keys_together ... ok
+test input::controller::tests::release_all_releases_held_keys_newest_first ... ok
+test input::controller::tests::release_all_releases_the_uppercase_wrap_shift ... ok
+test input::controller::tests::release_all_reports_the_first_error_but_clears_state ... ok
+test input::controller::tests::release_all_with_nothing_held_is_a_no_op ... ok
+test input::controller::tests::scroll_x_uses_the_horizontal_wheel_buttons ... ok
+test input::controller::tests::scroll_y_negative_clicks_the_up_wheel_button ... ok
+test encode::tests::the_encoder_refuses_frames_of_the_wrong_size ... ok
+test input::controller::tests::scroll_zero_does_nothing ... ok
+test input::controller::tests::scroll_y_positive_clicks_the_down_wheel_button ... ok
+test input::controller::tests::tap_is_down_then_up ... ok
+test input::controller::tests::type_text_maps_newline_to_return_and_tab_to_tab ... ok
+test input::controller::tests::type_text_stops_at_an_uninjectable_character ... ok
+test input::controller::tests::type_text_taps_each_character_in_order ... ok
+test input::controller::tests::type_text_wraps_uppercase_with_shift ... ok
+test input::controller::tests::uppercase_letter_is_held_as_shift_plus_lowercase ... ok
+test input::keysym::tests::ascii_chars_keep_their_code_point_as_keysym ... ok
+test input::keysym::tests::button_numbers_match_the_x11_core_pointer ... ok
+test input::keysym::tests::chars_above_latin1_use_the_unicode_keysym_form ... ok
+test input::keysym::tests::function_keys_run_from_f1_to_f12 ... ok
+test input::keysym::tests::latin1_chars_keep_their_code_point_as_keysym ... ok
+test input::keysym::tests::modifier_mask_bits_are_distinct ... ok
+test input::keysym::tests::named_keys_have_their_x11_keysym_values ... ok
+test input::keysym::tests::numpad_keys_have_their_keysym_values ... ok
+test input::keysym::tests::only_uppercase_letters_need_the_shift_wrap ... ok
+test input::keysym::tests::sent_keysym_for_uppercase_is_the_lowercase_one ... ok
+test encode::tests::vp8_round_trip_keeps_the_pattern_above_30db ... ok
+test capture::tests::capture_reads_the_test_pattern_under_xvfb ... ok
+test encode::tests::vp9_round_trip_keeps_the_pattern_above_30db ... ok
+test capture::tests::captured_pattern_survives_an_encode_decode_round_trip ... ok
+test capture::tests::frames_carry_timestamps_from_the_injected_clock ... ok
+test clipboard::tests::a_denied_session_does_not_touch_the_selection ... ok
+test clipboard::tests::an_unopenable_display_is_reported ... ok
+test tests::a_display_name_with_a_nul_is_refused_before_opening ... ok
+test tests::a_granted_session_can_be_revoked_back_to_denied ... ok
+test tests::a_released_display_does_not_keep_session_text ... ok
+test clipboard::tests::clipboard_is_session_scoped ... ok
+test tests::clipboard_grant_is_denied_by_default ... ok
+test tests::oversized_clipboard_text_is_refused ... ok
+test tests::session_errors_describe_themselves ... ok
+test clipboard::tests::clipboard_text_round_trips_under_xvfb ... ok
+test encode::tests::encode_1080p_reaches_20_frames_per_second ... ok
+test clipboard::tests::revoke_releases_ownership_immediately ... ok
+test input::x11::tests::button_down_and_up_reach_the_window_under_the_pointer ... ok
+test input::x11::tests::click_sends_press_then_release ... ok
+test input::x11::tests::held_shift_types_uppercase ... ok
+test input::x11::tests::keysyms_resolve_to_keycodes_on_xvfb ... ok
+test input::x11::tests::pointer_move_relative_follows_the_current_position ... ok
+test input::x11::tests::pointer_move_to_reads_back_via_query_pointer ... ok
+test input::x11::tests::release_all_clears_the_shift_wrap_so_later_text_is_lowercase ... ok
+test input::x11::tests::release_all_releases_held_keys_and_buttons_on_drop ... ok
+test input::x11::tests::scroll_y_negative_sends_wheel_up_clicks ... ok
+test input::x11::tests::scroll_y_positive_sends_wheel_down_clicks ... ok
+test input::x11::tests::type_text_arrives_in_the_focused_window ... ok
+test tests::an_unopenable_display_is_reported_as_a_connection_error ... ok
+
+test result: ok. 79 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.07s
+
+     Running unittests src/lib.rs (/media/rhy/data/rhydesk-target/debug/deps/rhydesk_status-6c60db3ccee02877)
+
+running 33 tests
+test clock::tests::fake_clock_starts_at_zero_and_advances ... ok
+test clock::tests::system_clock_is_monotonic ... ok
+test peer::tests::checking_appears_on_launch_wake_and_network_changes ... ok
+test peer::tests::access_revoked_follows_an_authenticated_denial ... ok
+test peer::tests::identity_changed_is_sticky_until_an_explicit_repair ... ok
+test peer::tests::offline_follows_an_authenticated_graceful_shutdown_and_shows_last_contact ... ok
+test peer::tests::online_requires_an_authenticated_response_within_45_seconds ... ok
+test peer::tests::pending_has_no_confirmed_grant ... ok
+test peer::tests::reachable_does_not_grant_access ... ok
+test peer::tests::silence_is_never_offline ... ok
+test peer::tests::unreachable_follows_a_timeout_with_last_contact ... ok
+test rng::tests::below_stays_in_range ... ok
+test rng::tests::seeded_rng_is_deterministic ... ok
+test rng::tests::system_rng_produces_values ... ok
+test scheduler::tests::back_off_unreachable_peers_doubling_up_to_five_minutes ... ok
+test scheduler::tests::hidden_peers_are_not_probed ... ok
+test scheduler::tests::jitter_stays_within_plus_minus_20_percent ... ok
+test scheduler::tests::launch_wake_or_network_change_makes_visible_peers_due_first ... ok
+test scheduler::tests::probe_visible_peers_first_at_most_eight_concurrent ... ok
+test scheduler::tests::refresh_now_overrides_the_backoff ... ok
+test scheduler::tests::refresh_visible_active_peers_every_15_seconds_with_jitter ... ok
+test scheduler::tests::seeded_rng_makes_the_jitter_deterministic ... ok
+test scheduler::tests::stop_probing_keeps_a_peer_out_of_the_schedule ... ok
+test status::tests::display_strings_are_exact ... ok
+test status::tests::is_online_only_for_online ... ok
+test status::tests::online_displays_the_route_words ... ok
+test status::tests::unreachable_explains_no_direct_route_from_here ... ok
+test table::tests::add_keeps_an_existing_peer_status ... ok
+test table::tests::count_only_verified_online_peers ... ok
+test table::tests::events_for_unknown_peers_are_ignored ... ok
+test table::tests::remove_forgets_a_peer ... ok
+test table::tests::repair_clears_identity_changed_in_the_table ... ok
+test table::tests::table_resolves_statuses_against_the_clock ... ok
+
+test result: ok. 33 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/lib.rs (/media/rhy/data/rhydesk-target/debug/deps/rhydesk_transport-df3eeb35f7532915)
+
+running 16 tests
+test keys::tests::static_keys_debug_contains_no_secret ... ok
+test keys::tests::static_keys_round_trip_through_secret_bytes ... ok
+test keys::tests::two_generated_static_keys_differ ... ok
+test phrase::tests::verification_phrase_tracks_the_handshake_hash ... ok
+test phrase::tests::verification_phrase_is_deterministic ... ok
+test phrase::tests::verification_phrase_has_five_english_words ... ok
+test session::tests::rekey_threshold_is_two_pow_twenty ... ok
+test session::tests::oversized_frame_is_rejected_before_reading_the_body ... ok
+test session::tests::session_is_bound_to_the_invitation_id ... ok
+test session::tests::wrong_pinned_key_closes_with_identity_mismatch_before_data ... ok
+test session::tests::phrase_is_derived_from_the_handshake_hash ... ok
+test session::tests::both_peers_see_the_same_verification_phrase ... ok
+test session::tests::clean_close_ends_the_session ... ok
+test session::tests::man_in_the_middle_with_own_keys_yields_different_phrases ... ok
+test session::tests::rekey_after_threshold_keeps_the_stream_alive ... ok
+test session::tests::data_round_trips_in_both_directions ... ok
+
+test result: ok. 16 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.18s
+
+     Running unittests src/lib.rs (/media/rhy/data/rhydesk-target/debug/deps/rhydesk_wallet-99174d517bba3830)
+
+running 27 tests
+test entry::tests::entry_holds_only_the_public_card_and_nothing_secret ... ok
+test entry::tests::entry_rejects_empty_names_and_control_characters ... ok
+test hex::tests::hex_round_trips_through_json ... ok
+test entry::tests::entry_rejects_names_over_64_visible_characters ... ok
+test entry::tests::entry_rejects_more_than_eight_endpoint_hints ... ok
+test import::tests::oversize_import_input_is_rejected_before_parsing ... ok
+test wallet::tests::same_device_id_with_a_different_public_key_is_refused_and_never_overwritten ... ok
+test import::tests::importing_a_bundle_that_claims_257_entries_is_rejected ... ok
+test wallet::tests::add_from_invitation_keeps_only_the_public_card_and_drops_the_pairing_secret ... ok
+test import::tests::tampered_bundle_is_rejected ... ok
+test wallet::tests::wallet_persists_atomically_with_mode_0600_and_a_version_field ... ok
+test wallet::tests::the_pairing_secret_never_appears_in_the_serialized_wallet_or_bundle ... ok
+test wallet::tests::rename_changes_only_the_name ... ok
+test wallet::tests::remove_deletes_the_entry_and_unknown_ids_are_not_found ... ok
+test wallet::tests::send_one_sends_only_the_selected_entry ... ok
+test wallet::tests::same_device_id_with_the_same_public_key_refreshes_the_card ... ok
+test import::tests::import_round_trips_from_qr_text ... ok
+test import::tests::changed_key_reports_identity_changed_and_is_not_overwritten ... ok
+test import::tests::bundle_expires_at_301_seconds ... ok
+test import::tests::imported_peers_are_pending_with_no_grant ... ok
+test import::tests::replayed_bundle_id_is_rejected ... ok
+test wallet::tests::send_some_sends_the_selected_entries ... ok
+test import::tests::existing_peers_are_left_untouched ... ok
+test wallet::tests::send_all_sends_every_entry ... ok
+test wallet::tests::wipe_empties_the_file ... ok
+test wallet::tests::qr_text_exists_only_when_the_bundle_fits_in_one_qr ... ok
+test import::tests::sending_257_entries_is_rejected ... ok
+
+test result: ok. 27 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.58s
+
+   Doc-tests rhydesk_cli
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests rhydesk_daemon
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests rhydesk_directory
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests rhydesk_discovery
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests rhydesk_identity
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests rhydesk_invite
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests rhydesk_session
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests rhydesk_status
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests rhydesk_transport
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests rhydesk_wallet
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+GATE_EXIT=0

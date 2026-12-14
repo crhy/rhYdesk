@@ -1,0 +1,13 @@
+[guest-setup] WAN_IF=eth0 LAN_IF=eth1
+[guest-setup] avahi stopped
+[guest-setup] IPv6 disabled
+[guest-setup] NetworkManager connection 'Wired connection 2' brought down and set to not autoconnect
+[guest-setup] eth1 addressed 192.168.77.11/24
+[guest-setup] NetworkManager connection 'Wired connection 1' set to never-default
+[guest-setup] default route removed
+[guest-setup] binaries installed to /usr/local/bin
+[guest-setup] identity created
+[guest-setup] daemon listening: capturing 1280x800 at 10 fps, 1500 kbps
+[guest-setup] terminal window 0x03a00006 (pid 3680) focused, active=60817414
+[guest-setup] display woken
+[guest-setup] guest setup complete for 192.168.77.11

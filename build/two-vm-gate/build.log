@@ -1,0 +1,20 @@
+   Compiling rhydesk-session v0.1.0 (/home/rhy/strata-fleet/repos/rhYdesk/crates/rhydesk-session)
+   Compiling rhydesk-daemon v0.1.0 (/home/rhy/strata-fleet/repos/rhYdesk/crates/rhydesk-daemon)
+   Compiling rhydesk-cli v0.1.0 (/home/rhy/strata-fleet/repos/rhYdesk/crates/rhydesk-cli)
+    Finished `release` profile [optimized] target(s) in 3.00s
+    Finished `release` profile [optimized] target(s) in 0.04s
+    Finished `release` profile [optimized] target(s) in 0.04s
+   Compiling rhydesk-session v0.1.0 (/home/rhy/strata-fleet/repos/rhYdesk/crates/rhydesk-session)
+   Compiling rhydesk-daemon v0.1.0 (/home/rhy/strata-fleet/repos/rhYdesk/crates/rhydesk-daemon)
+   Compiling rhydesk-cli v0.1.0 (/home/rhy/strata-fleet/repos/rhYdesk/crates/rhydesk-cli)
+    Finished `release` profile [optimized] target(s) in 2.89s
+    Finished `release` profile [optimized] target(s) in 0.04s
+   Compiling rhydesk-session v0.1.0 (/home/rhy/strata-fleet/repos/rhYdesk/crates/rhydesk-session)
+   Compiling rhydesk-transport v0.1.0 (/home/rhy/strata-fleet/repos/rhYdesk/crates/rhydesk-transport)
+   Compiling rhydesk-daemon v0.1.0 (/home/rhy/strata-fleet/repos/rhYdesk/crates/rhydesk-daemon)
+   Compiling rhydesk-cli v0.1.0 (/home/rhy/strata-fleet/repos/rhYdesk/crates/rhydesk-cli)
+    Finished `release` profile [optimized] target(s) in 2.92s
+    Finished `release` profile [optimized] target(s) in 0.04s
+    Finished `release` profile [optimized] target(s) in 0.05s
+    Finished `release` profile [optimized] target(s) in 0.04s
+    Finished `release` profile [optimized] target(s) in 0.04s

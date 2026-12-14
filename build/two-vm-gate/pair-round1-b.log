@@ -1,0 +1,10 @@
+listening on 0.0.0.0:21000
+host: PDET-BFZI-BABZ-4GYJ-PNLQ-P62S-5WF2-I7AD
+name: rd13-b
+words: organ sing fresh stay saddle seek else wealth memory word crisp nasty
+descriptor: invitation=0aede75b70dfb8fde56e1b4a394cb8c6 public-key=bb3adc537c98bacf766c7de18cbe985c10cff3acf403653f9ad23d5cc63bc8dc expires-in=300s
+waiting for a claimant (timeout 120s)
+claim from 192.168.77.10:51566
+verification phrase: sock real inform thumb repeat
+Allow rd13-a (phrase sock real inform thumb repeat)? [y/N/view] 
+approved rd13-a (E4PI-4L2L-QQ2K-GSOI-TB27-WGW6-TCST-3G3O)

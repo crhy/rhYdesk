@@ -1,0 +1,29 @@
+18:42:46 rd13 two-VM gate starting
+18:42:46 ISO: /media/rhy/data/spaced-454-wt/build/cache/published-isos/v12.26.1/spaced-linux-12.26.1-amd64.iso
+18:42:46 building rhydesk and rhydeskd (release)
+18:42:46 binaries: /media/rhy/data/rhydesk-target/release/rhydesk, /media/rhy/data/rhydesk-target/release/rhydeskd
+18:42:46 VM A launched (pid 10994, SSH :2260, LAN listen :24444)
+18:42:47 VM A QMP up
+18:42:47 VM B launched (pid 11016, SSH :2261, LAN connect :24444)
+18:42:48 VM B QMP up
+18:43:16 VM A SSH up
+18:43:17 VM B SSH up
+18:43:22 both desktops up
+18:43:32 VM A guest setup ok
+18:43:41 VM B guest setup ok
+18:43:43 VM A screen awake: mean 40.67 (min 4.0), non-black 1023948 (min 50000)
+18:43:44 VM B screen awake: mean 39.18 (min 4.0), non-black 1000130 (min 50000)
+18:43:45 VM A isolated (no default route, internet unreachable)
+18:43:46 VM B isolated (no default route, internet unreachable)
+18:43:48 LAN link A<->B working
+18:43:49 pcap capturing on VM B interface eth1
+18:43:50 round 1: B sharing by words
+18:43:51 round 1: A paired with B (words)
+18:43:58 round 1: A controlled B (146 frames)
+18:43:59 pointer at (640,400) matches the requested move (640,400)
+18:43:59 round 1: B received mouse + typing
+18:43:59 round 1: SSIM 0.994039
+18:44:00 round 2: A sharing by QR
+error: I/O error: Network is unreachable (os error 101)
+18:44:00 FAIL: round 2: B could not pair with A
+GATE_EXIT=1

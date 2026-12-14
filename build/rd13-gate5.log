@@ -1,0 +1,25 @@
+18:34:04 rd13 two-VM gate starting
+18:34:04 ISO: /media/rhy/data/spaced-454-wt/build/cache/published-isos/v12.26.1/spaced-linux-12.26.1-amd64.iso
+18:34:04 building rhydesk and rhydeskd (release)
+18:34:04 binaries: /media/rhy/data/rhydesk-target/release/rhydesk, /media/rhy/data/rhydesk-target/release/rhydeskd
+18:34:04 VM A launched (pid 1243, SSH :2260, LAN listen :24444)
+18:34:05 VM A QMP up
+18:34:05 VM B launched (pid 1265, SSH :2261, LAN connect :24444)
+18:34:06 VM B QMP up
+18:34:35 VM A SSH up
+18:34:35 VM B SSH up
+18:34:40 both desktops up
+18:34:51 VM A guest setup ok
+18:35:00 VM B guest setup ok
+18:35:02 VM A screen awake: mean 39.18 (min 4.0), non-black 1000130 (min 50000)
+18:35:03 VM B screen awake: mean 39.18 (min 4.0), non-black 1000130 (min 50000)
+18:35:04 VM A isolated (no default route, internet unreachable)
+18:35:05 VM B isolated (no default route, internet unreachable)
+18:35:07 LAN link A<->B working
+18:35:08 pcap capturing on VM B interface eth1
+18:35:08 round 1: B sharing by words
+18:35:09 round 1: A paired with B (words)
+18:35:17 round 1: A controlled B (140 frames)
+18:35:17 pointer at (640,400) matches the requested move (640,400)
+18:35:17 FAIL: round 1: typed marker missing on B
+GATE_EXIT=1

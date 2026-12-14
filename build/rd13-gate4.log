@@ -1,0 +1,24 @@
+18:30:52 rd13 two-VM gate starting
+18:30:52 ISO: /media/rhy/data/spaced-454-wt/build/cache/published-isos/v12.26.1/spaced-linux-12.26.1-amd64.iso
+18:30:52 building rhydesk and rhydeskd (release)
+18:30:55 binaries: /media/rhy/data/rhydesk-target/release/rhydesk, /media/rhy/data/rhydesk-target/release/rhydeskd
+18:30:55 VM A launched (pid 30693, SSH :2260, LAN listen :24444)
+18:30:56 VM A QMP up
+18:30:56 VM B launched (pid 30712, SSH :2261, LAN connect :24444)
+18:30:57 VM B QMP up
+18:31:26 VM A SSH up
+18:31:26 VM B SSH up
+18:31:31 both desktops up
+18:31:42 VM A guest setup ok
+18:31:51 VM B guest setup ok
+18:31:53 VM A screen awake: mean 39.17 (min 4.0), non-black 1000018 (min 50000)
+18:31:54 VM B screen awake: mean 39.17 (min 4.0), non-black 1000018 (min 50000)
+18:31:55 VM A isolated (no default route, internet unreachable)
+18:31:56 VM B isolated (no default route, internet unreachable)
+18:31:58 LAN link A<->B working
+18:31:59 pcap capturing on VM B interface eth1
+18:31:59 round 1: B sharing by words
+18:32:00 round 1: A paired with B (words)
+18:32:08 round 1: A controlled B (139 frames)
+18:32:08 FAIL: no pointer position in /home/rhy/strata-fleet/repos/rhYdesk/build/two-vm-gate/mouse-on-b.log: 
+GATE_EXIT=1

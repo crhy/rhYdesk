@@ -1,0 +1,5 @@
+active=58720262
+want=0x03800006
+0x01600003  0 2150   spaced Bottom Panel
+0x01800006 -1 2335   spaced Desktop
+0x03800006  0 3583   spaced root@spaced:~

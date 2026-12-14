@@ -1,0 +1,27 @@
+18:20:42 rd13 two-VM gate starting
+18:20:42 ISO: /media/rhy/data/spaced-454-wt/build/cache/published-isos/v12.26.1/spaced-linux-12.26.1-amd64.iso
+18:20:42 building rhydesk and rhydeskd (release)
+18:20:42 binaries: /media/rhy/data/rhydesk-target/release/rhydesk, /media/rhy/data/rhydesk-target/release/rhydeskd
+18:20:42 VM A launched (pid 30521, SSH :2260, LAN listen :24444)
+18:20:43 VM A QMP up
+18:20:43 VM B launched (pid 30539, SSH :2261, LAN connect :24444)
+18:20:44 VM B QMP up
+18:21:12 VM A SSH up
+18:21:12 VM B SSH up
+18:21:17 both desktops up
+18:21:28 VM A guest setup ok
+18:21:37 VM B guest setup ok
+18:21:39 VM A screen awake: mean 39.17 (min 4.0), non-black 1000018 (min 50000)
+18:21:40 VM B screen awake: mean 39.17 (min 4.0), non-black 1000018 (min 50000)
+18:21:41 VM A isolated (no default route, internet unreachable)
+18:21:42 VM B isolated (no default route, internet unreachable)
+18:21:44 LAN link A<->B working
+18:21:45 pcap capturing on VM B interface eth1
+18:21:46 round 1: B sharing by words
+18:21:46 round 1: A paired with B (words)
+connected to rd13-b (QEUS-G3MT-YY3U-AML7-HRLV-4GQH-DTJU-MJQB), scope: view, control
+type text and press Enter to send it; :move X Y, :button left|right|middle down|up, :scroll N, :send LINE and :quit drive the session; the session ends when the host stops or you press Ctrl-D
+frame 0 (1280x800, 71 bytes)
+error: protocol error: X11 call failed: vpx_codec_decode failed: libvpx error 1
+18:21:50 FAIL: round 1: connect failed
+EXIT=1

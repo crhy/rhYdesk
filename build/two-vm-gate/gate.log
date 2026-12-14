@@ -1,0 +1,41 @@
+18:56:49 rd13 two-VM gate starting
+18:56:49 ISO: /media/rhy/data/spaced-454-wt/build/cache/published-isos/v12.26.1/spaced-linux-12.26.1-amd64.iso
+18:56:49 building rhydesk and rhydeskd (release)
+18:56:49 binaries: /media/rhy/data/rhydesk-target/release/rhydesk, /media/rhy/data/rhydesk-target/release/rhydeskd
+Formatting '/home/rhy/bench-vms/rd13-gate/disk-a.qcow2', fmt=qcow2 cluster_size=65536 extended_l2=off compression_type=zlib size=8589934592 lazy_refcounts=off refcount_bits=16
+Formatting '/home/rhy/bench-vms/rd13-gate/disk-b.qcow2', fmt=qcow2 cluster_size=65536 extended_l2=off compression_type=zlib size=8589934592 lazy_refcounts=off refcount_bits=16
+18:56:49 VM A launched (pid 8329, SSH :2260, LAN listen :24444)
+screendump ok
+18:56:50 VM A QMP up
+18:56:50 VM B launched (pid 8354, SSH :2261, LAN connect :24444)
+screendump ok
+18:56:51 VM B QMP up
+18:57:19 VM A SSH up
+18:57:19 VM B SSH up
+18:57:24 both desktops up
+18:57:35 VM A guest setup ok
+18:57:44 VM B guest setup ok
+screendump ok
+18:57:46 VM A screen awake: mean 39.21 (min 4.0), non-black 1000130 (min 50000)
+screendump ok
+18:57:47 VM B screen awake: mean 39.19 (min 4.0), non-black 1000130 (min 50000)
+18:57:48 VM A isolated (no default route, internet unreachable)
+18:57:49 VM B isolated (no default route, internet unreachable)
+18:57:51 LAN link A<->B working
+18:57:52 pcap capturing on VM B interface eth1
+18:57:52 round 1: B sharing by words
+18:57:53 round 1: A paired with B (words)
+18:58:01 round 1: A controlled B (158 frames)
+18:58:01 pointer at (640,400) matches the requested move (640,400)
+screendump ok
+18:58:02 round 1: B received mouse + typing
+18:58:02 round 1: SSIM 0.994073
+18:58:02 round 2: A sharing by QR
+18:58:04 round 2: B paired with A (QR)
+18:58:11 round 2: B controlled A (351 frames)
+18:58:11 pointer at (320,240) matches the requested move (320,240)
+screendump ok
+18:58:12 round 2: A received mouse + typing
+18:58:12 round 2: SSIM 0.994168
+18:58:13 pcap: packets: 491 (ARP 0, IPv4 491)
+18:58:13 ALL CHECKS PASSED — PASS written to build/two-vm-gate/PASS
