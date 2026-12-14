@@ -1,0 +1,141 @@
+name: release
+
+# Fires on v* tags only. rhY/Claude tag by hand after review; the workflow
+# never creates tags (task rd19).
+#
+# The Linux bundle is tar.gz + .deb, not Flatpak/AppImage: Spaced Linux is
+# sysvinit-only, the release gate (scripts/vm/two-vm-gate.sh) exercises the
+# bare rhydesk and rhydeskd binaries on Spaced outside any sandbox, in VMs
+# with no internet - so a sandboxed runtime (a Flatpak runtime download)
+# cannot be part of the packaged artefacts. The .deb carries the proven
+# sysvinit script and XDG autostart entry (packaging/). Before a tag is
+# trusted, the two-VM gate (scripts/vm/two-vm-gate.sh) is re-run by hand
+# against the packaged binaries from the same cargo build (task rd19 step 4);
+# CI has no VMs. See docs/RELEASE.md and scripts/package-linux.sh.
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+jobs:
+  rust:
+    name: Rust checks
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - name: System packages (docs/BUILDING.md)
+        run: sudo apt-get update && sudo apt-get install -y libvpx-dev libx11-dev libxext-dev libxtst-dev xvfb
+      - name: cargo fmt --check
+        run: cargo fmt --all --check
+      - name: cargo clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      # RHYDESK_REQUIRE_XVFB=1 turns the Xvfb skip into a failure, so CI can
+      # never go green by silently skipping the X11 tests (docs/BUILDING.md).
+      - name: cargo test
+        run: RHYDESK_REQUIRE_XVFB=1 cargo test --workspace
+
+  flutter:
+    name: Flutter tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+      - name: flutter test
+        working-directory: app
+        run: |
+          flutter pub get
+          flutter test
+
+  linux:
+    name: Linux bundle (tar.gz + .deb)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+      - name: System packages
+        run: sudo apt-get update && sudo apt-get install -y libvpx-dev libx11-dev libxext-dev libxtst-dev xvfb libgtk-3-dev clang cmake ninja-build
+      - name: Tag matches the workspace version
+        run: |
+          tag="${GITHUB_REF_NAME#v}"
+          ver="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)"
+          if [ "$tag" != "$ver" ]; then
+            echo "tag v$tag does not match the workspace version $ver" >&2
+            exit 1
+          fi
+      - name: Package (tar.gz + .deb + SHA256SUMS)
+        run: bash scripts/package-linux.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rhYdesk-linux
+          path: build/release/
+
+  android:
+    name: Android APK
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+      # 0.1.0 ships a DEBUG-SIGNED APK on purpose: the companion wallet is a
+      # build preview (the Rust bridge is not yet packaged into the APK, see
+      # docs/RELEASE.md), so a store signature would protect nothing. A signed
+      # build comes with the Android delivery milestone.
+      - name: flutter build apk
+        working-directory: app
+        run: |
+          flutter pub get
+          flutter build apk --release
+      - name: Collect
+        run: |
+          mkdir -p dist
+          cp app/build/app/outputs/flutter-apk/app-release.apk "dist/rhydesk-${GITHUB_REF_NAME#v}-android.apk"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rhYdesk-android
+          path: dist/
+
+  release:
+    name: GitHub release
+    needs: [rust, flutter, linux, android]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: rhYdesk-*
+          path: dist
+          merge-multiple: true
+      - name: One SHA256SUMS for every artefact
+        working-directory: dist
+        run: |
+          rm -f SHA256SUMS
+          sha256sum rhydesk-* > SHA256SUMS
+          cat SHA256SUMS
+      - name: Attach to the GitHub release
+        uses: softprops/action-gh-release@v3
+        with:
+          files: |
+            dist/rhydesk-*
+            dist/SHA256SUMS
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          overwrite_files: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
