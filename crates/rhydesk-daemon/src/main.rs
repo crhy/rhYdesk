@@ -4,9 +4,9 @@
 //! transport, and asks the host for consent on every new session. With the
 //! `gtk4` feature and a desktop session, the prompt and strip are GTK4
 //! windows; otherwise the stdin/stdout UI takes over (the sysvinit path). The
-//! capture and input backends (rd10, rd11) are not available yet, so the
-//! daemon runs behind the null [`FrameSource`] and [`InputSink`] until they
-//! land.
+//! real desktop backends ([`desktop`]) capture the logged-in user's display and
+//! inject input through XTEST; when the display cannot be opened, the null
+//! [`FrameSource`] and [`InputSink`] keep the session loop honest.
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -14,6 +14,7 @@ use std::sync::Arc;
 
 use rhydesk_daemon::{
     data_dir,
+    desktop::{DesktopFrameSource, DesktopInputSink, VIDEO_BITRATE_KBPS, VIDEO_INTERVAL},
     hub::{DaemonHub, DEFAULT_PORT},
     load_identity,
     source::{FrameSource, InputSink, NoopInputSink, NullFrameSource},
@@ -33,6 +34,10 @@ fn main() -> ExitCode {
 }
 
 fn run(args: &[String]) -> Result<(), DaemonError> {
+    // The capture thread and the session thread both touch Xlib; this must run
+    // before the first X call in the process (idempotent).
+    rhydesk_session::init_x_threads();
+
     let mut port = DEFAULT_PORT;
     let mut data_dir_arg: Option<PathBuf> = None;
     let mut index = 0;
@@ -62,10 +67,31 @@ fn run(args: &[String]) -> Result<(), DaemonError> {
     let hub = DaemonHub::new(identity, dir);
     let listener = DaemonHub::bind(port)?;
 
-    // The rd10 encoder and rd11 input backend are not available yet; the null
-    // seams keep the session loop honest until they land.
-    let source: Arc<dyn FrameSource> = Arc::new(NullFrameSource);
-    let sink: Arc<dyn InputSink> = Arc::new(NoopInputSink);
+    // The real desktop backends (task rd22): X11 capture with VP8/VP9 encoding
+    // and XTEST input injection. When the display cannot be opened, the null
+    // seams keep the session loop honest.
+    let source: Arc<dyn FrameSource> = {
+        let desktop = Arc::new(DesktopFrameSource::new());
+        match desktop.start(
+            None,
+            rhydesk_session::VideoCodec::Vp9,
+            VIDEO_INTERVAL,
+            VIDEO_BITRATE_KBPS,
+        ) {
+            Ok(_handle) => desktop,
+            Err(error) => {
+                eprintln!("cannot capture the desktop ({error}); streaming no frames");
+                Arc::new(NullFrameSource)
+            }
+        }
+    };
+    let sink: Arc<dyn InputSink> = match DesktopInputSink::open(None) {
+        Ok(desktop) => Arc::new(desktop),
+        Err(error) => {
+            eprintln!("cannot inject input ({error}); input is ignored");
+            Arc::new(NoopInputSink)
+        }
+    };
 
     #[cfg(feature = "gtk4")]
     {

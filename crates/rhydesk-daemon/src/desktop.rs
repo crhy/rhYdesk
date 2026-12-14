@@ -1,0 +1,360 @@
+//! The real desktop backends (task rd22): X11 MIT-SHM screen capture with
+//! VP8/VP9 encoding, and XTEST input injection, wired into the daemon's
+//! [`FrameSource`] and [`InputSink`] seams.
+//!
+//! The capture side runs on its own thread: it opens its own X display (the
+//! `$DISPLAY` of the logged-in desktop user in production), grabs the root
+//! window through MIT-SHM and encodes every frame with the rd10 encoder. The
+//! packets land in a bounded queue ([`VIDEO_QUEUE_CAPACITY`] frames); when the
+//! encoder falls behind the oldest queued frame is dropped and counted, so
+//! memory stays bounded and the stream stays live. [`DesktopFrameSource::stop`]
+//! ends the thread, and the encoder is flushed so no frame is lost.
+//!
+//! The input side keeps one [`InputController`] behind a mutex, so the session
+//! thread injects one event at a time (Xlib connections are not thread-safe;
+//! the X11 backend is `Send`, see the session crate). [`InputSink::release_all`]
+//! releases every held key and button, which the session calls immediately on
+//! transport loss.
+
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use rhydesk_session::{
+    Capturer, Encoder, InputController, MouseButton as SessionMouseButton, Packet, VideoCodec,
+    X11Backend,
+};
+
+use crate::protocol::{Frame, InputEvent, MouseButton, CODEC_VP8, CODEC_VP9};
+use crate::source::{FrameSource, InputSink};
+use crate::DaemonError;
+
+/// Frames queued for streaming at most; the oldest is dropped when the encoder
+/// falls behind, so memory stays bounded (task rd22).
+pub const VIDEO_QUEUE_CAPACITY: usize = 8;
+
+/// The capture interval: about 30 frames per second.
+pub const VIDEO_INTERVAL: Duration = Duration::from_millis(33);
+
+/// The target video bitrate in kbps (the encoder runs CBR).
+pub const VIDEO_BITRATE_KBPS: u32 = 2000;
+
+/// Captures the desktop screen, encodes it and queues the packets for the
+/// session; [`FrameSource`] pops them in order.
+#[derive(Default)]
+pub struct DesktopFrameSource {
+    frames: Mutex<VecDeque<Frame>>,
+    dropped: AtomicU64,
+    stopped: AtomicBool,
+}
+
+impl DesktopFrameSource {
+    /// A new empty source with no thread started yet.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Queue one encoded frame, dropping and counting the oldest when the
+    /// queue is already full.
+    pub fn push(&self, frame: Frame) {
+        let mut queue = self.frames.lock().unwrap();
+        if queue.len() >= VIDEO_QUEUE_CAPACITY {
+            queue.pop_front();
+            self.dropped.fetch_add(1, Ordering::Relaxed);
+        }
+        queue.push_back(frame);
+    }
+
+    /// How many frames were dropped because the queue was full.
+    pub fn dropped(&self) -> u64 {
+        self.dropped.load(Ordering::Relaxed)
+    }
+
+    /// Ask the capture thread to stop; it flushes the encoder and exits.
+    pub fn stop(&self) {
+        self.stopped.store(true, Ordering::Relaxed);
+    }
+
+    /// Start the capture thread: open `display` (`None` uses `$DISPLAY`),
+    /// encode the root window with `codec` every `interval` at `bitrate_kbps`
+    /// and queue the packets. Returns the thread handle; the caller keeps the
+    /// [`Arc`] and drains it through [`FrameSource`].
+    pub fn start(
+        self: &Arc<Self>,
+        display: Option<&str>,
+        codec: VideoCodec,
+        interval: Duration,
+        bitrate_kbps: u32,
+    ) -> Result<JoinHandle<()>, DaemonError> {
+        let capturer = Capturer::new(display)?;
+        let width = capturer.width();
+        let height = capturer.height();
+        let encoder = match codec {
+            VideoCodec::Vp8 => Encoder::vp8(width, height, bitrate_kbps)?,
+            VideoCodec::Vp9 => Encoder::vp9(width, height, bitrate_kbps)?,
+        };
+        let codec_byte = match codec {
+            VideoCodec::Vp8 => CODEC_VP8,
+            VideoCodec::Vp9 => CODEC_VP9,
+        };
+        let mut worker = CaptureWorker { capturer, encoder };
+        let source = Arc::clone(self);
+        Ok(std::thread::spawn(move || {
+            let mut seq: u32 = 0;
+            while !source.stopped.load(Ordering::Relaxed) {
+                let started = Instant::now();
+                match worker.next_packets() {
+                    Ok(packets) => {
+                        for packet in packets {
+                            source.push(Frame::with_codec(
+                                codec_byte,
+                                seq,
+                                packet.pts as u64,
+                                width,
+                                height,
+                                packet.data,
+                            ));
+                            seq = seq.wrapping_add(1);
+                        }
+                    }
+                    Err(error) => {
+                        eprintln!("capture failed: {error}");
+                        break;
+                    }
+                }
+                let elapsed = started.elapsed();
+                if elapsed < interval {
+                    std::thread::sleep(interval - elapsed);
+                }
+            }
+            // Drain the encoder so the last frames are not lost on stop.
+            match worker.encoder.flush() {
+                Ok(packets) => {
+                    for packet in packets {
+                        source.push(Frame::with_codec(
+                            codec_byte,
+                            seq,
+                            packet.pts as u64,
+                            width,
+                            height,
+                            packet.data,
+                        ));
+                        seq = seq.wrapping_add(1);
+                    }
+                }
+                Err(error) => eprintln!("encoder flush failed: {error}"),
+            }
+        }))
+    }
+}
+
+impl FrameSource for DesktopFrameSource {
+    fn try_frame(&self) -> Option<Frame> {
+        self.frames.lock().unwrap().pop_front()
+    }
+}
+
+/// One capture thread's X11 connection and encoder. Both are created on the
+/// calling thread and moved into exactly one spawned thread, where they live
+/// and die alone: the capturer owns a `Display` no other thread opens, and the
+/// libvpx context is touched by this thread only.
+struct CaptureWorker {
+    capturer: Capturer,
+    encoder: Encoder,
+}
+
+// SAFETY: `CaptureWorker` is moved into exactly one thread and never shared;
+// the capturer's `Display` is private to it (the input backend opens its own),
+// and `init_x_threads` has run process-wide before any X call, so Xlib's
+// internal state is thread-safe. No two threads are ever inside one Xlib
+// connection, which is all `Send` requires here.
+unsafe impl Send for CaptureWorker {}
+
+impl CaptureWorker {
+    /// Grab one screen frame and encode it into video packets.
+    fn next_packets(&mut self) -> Result<Vec<Packet>, DaemonError> {
+        let frame = self.capturer.frame()?;
+        Ok(self.encoder.encode(frame.pts_ms as i64, frame.data)?)
+    }
+}
+
+/// Injects granted input into the desktop through XTEST.
+pub struct DesktopInputSink {
+    input: Mutex<InputController<X11Backend>>,
+}
+
+impl DesktopInputSink {
+    /// Open the desktop's display (`None` uses `$DISPLAY`) for injection.
+    pub fn open(display: Option<&str>) -> Result<Self, DaemonError> {
+        let backend = X11Backend::open(display)?;
+        Ok(Self {
+            input: Mutex::new(InputController::new(backend)),
+        })
+    }
+}
+
+impl InputSink for DesktopInputSink {
+    fn apply(&self, event: &InputEvent) {
+        let mut input = self.input.lock().unwrap();
+        let result = match event {
+            InputEvent::PointerMove { x, y } => input.move_to(i32::from(*x), i32::from(*y)),
+            InputEvent::Button { button, down } => {
+                let button = match button {
+                    MouseButton::Left => SessionMouseButton::Left,
+                    MouseButton::Right => SessionMouseButton::Right,
+                    MouseButton::Middle => SessionMouseButton::Middle,
+                };
+                if *down {
+                    input.button_down(button)
+                } else {
+                    input.button_up(button)
+                }
+            }
+            InputEvent::Scroll { delta } => input.scroll_y(*delta),
+            InputEvent::Key { keysym, down } => {
+                if *down {
+                    input.keysym_down(u64::from(*keysym))
+                } else {
+                    input.keysym_up(u64::from(*keysym))
+                }
+            }
+            InputEvent::Text { text } => input.type_text(text),
+        };
+        if let Err(error) = result {
+            // Injection only ever fails on a lost display or an unknown
+            // keysym; the session keeps running and reports it.
+            eprintln!("input injection failed: {error}");
+        }
+    }
+
+    fn release_all(&self) {
+        if let Err(error) = self.input.lock().unwrap().release_all() {
+            eprintln!("release-all failed: {error}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rhydesk_session::{
+        xvfb::{
+            fill_rect, lookup_string, next_event, x_access, TestConn, TestWindow, Xvfb, KEY_PRESS,
+        },
+        Decoder,
+    };
+
+    /// Poll for the first frame until a deadline. The capture thread needs
+    /// wall time to run, so the wait is bounded by an `Instant` deadline, not
+    /// a fixed sleep (AGENTS.md: no sleeps as synchronization).
+    fn wait_for_frame(source: &DesktopFrameSource) -> Frame {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Some(frame) = source.try_frame() {
+                return frame;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "no frame arrived within the 10 s deadline"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn the_video_queue_drops_the_oldest_frame_on_overflow() {
+        let source = DesktopFrameSource::new();
+        let pushed = VIDEO_QUEUE_CAPACITY as u32 + 2;
+        for seq in 0..pushed {
+            source.push(Frame::new(seq, 0, 1, 1, vec![seq as u8]));
+        }
+        assert_eq!(source.dropped(), 2, "two frames overflowed the queue");
+        let mut seqs = Vec::new();
+        while let Some(frame) = source.try_frame() {
+            seqs.push(frame.seq);
+        }
+        assert_eq!(seqs, (2..pushed).collect::<Vec<u32>>());
+    }
+
+    #[test]
+    fn the_desktop_source_encodes_the_screen_under_xvfb() {
+        let _access = x_access();
+        let Some(xvfb) = Xvfb::start_unlocked() else {
+            eprintln!("skipping: Xvfb not available");
+            return;
+        };
+        let conn = TestConn::open(&xvfb.display).expect("the host display answers");
+        fill_rect(&conn, 10, 10, 50, 50, 0xFF0000); // red on the root window
+
+        let source = Arc::new(DesktopFrameSource::new());
+        let handle = source
+            .start(
+                Some(&xvfb.display),
+                VideoCodec::Vp8,
+                Duration::from_millis(5),
+                VIDEO_BITRATE_KBPS,
+            )
+            .expect("the desktop source starts");
+        let frame = wait_for_frame(&source);
+        source.stop();
+        handle.join().unwrap();
+
+        assert_eq!(frame.width, 1024);
+        assert_eq!(frame.height, 768);
+        assert_eq!(frame.codec, CODEC_VP8);
+        assert!(!frame.bytes.is_empty(), "the encoder emitted no packet");
+
+        let mut decoder = Decoder::vp8().expect("decoder");
+        let mut decoded = decoder.decode(&frame.bytes).expect("decode");
+        decoded.extend(decoder.flush().expect("flush"));
+        assert!(!decoded.is_empty(), "the packet decoded to no frame");
+        let screen = &decoded[0];
+        assert_eq!((screen.width, screen.height), (1024, 768));
+
+        // The drawn pixel (20, 20) is inside the red rectangle: BGRA order,
+        // so R is byte +2. Chroma subsampling keeps the block flat, so a
+        // generous threshold still proves the colour.
+        let bgra = screen.to_bgra();
+        let i = (20 * 1024 + 20) * 4;
+        assert!(
+            bgra[i + 2] > 128,
+            "the red channel did not survive: {:?}",
+            &bgra[i..i + 4]
+        );
+        assert!(bgra[i + 1] < 128);
+        assert!(bgra[i] < 128);
+    }
+
+    #[test]
+    fn granted_text_input_is_injected_into_the_focused_window_under_xvfb() {
+        let _access = x_access();
+        let Some(xvfb) = Xvfb::start_unlocked() else {
+            eprintln!("skipping: Xvfb not available");
+            return;
+        };
+        let conn = TestConn::open(&xvfb.display).expect("the host display answers");
+        let window = TestWindow::new(&conn);
+        let sink = DesktopInputSink::open(Some(&xvfb.display)).expect("the input sink opens");
+
+        sink.apply(&InputEvent::Text { text: "Hi".into() });
+
+        // 'H' is Shift + 'h': Shift press, 'h' press, 'h' release, Shift
+        // release, then 'i' press and release - six events, two text presses.
+        let mut typed = String::new();
+        for _ in 0..6 {
+            let ev = next_event(&conn);
+            if ev.event_type() == KEY_PRESS {
+                assert_eq!(
+                    ev.key().window,
+                    window.window,
+                    "the key went to the test window"
+                );
+                let (text, _keysym) = lookup_string(&ev);
+                typed.push_str(&text);
+            }
+        }
+        assert_eq!(typed, "Hi");
+    }
+}

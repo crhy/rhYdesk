@@ -1,10 +1,11 @@
-//! The capture and input seams (task rd12).
+//! The capture and input seams (task rd12; the real backends landed in task
+//! rd22).
 //!
-//! The rd10 encoder and rd11 input backend are not available yet, so the
-//! daemon drives everything through [`FrameSource`] and [`InputSink`]. The
-//! real backends plug in here once those crates land; until then the null
-//! implementations keep the session loop honest: no frames stream and no
-//! input is applied, and nothing pretends otherwise.
+//! The session loop drives [`FrameSource`] and [`InputSink`]. The real X11
+//! capture and input backends implement both seams in [`crate::desktop`]; the
+//! null and queue implementations here are test doubles that keep the session
+//! loop honest: no frames stream and no input is applied, and nothing pretends
+//! otherwise.
 
 use std::collections::VecDeque;
 use std::sync::Mutex;
@@ -26,7 +27,7 @@ pub trait InputSink: Send + Sync {
     fn release_all(&self);
 }
 
-/// A source with nothing to stream: the null backend until rd10 lands.
+/// A source with nothing to stream: the null backend for tests and headless runs.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct NullFrameSource;
 

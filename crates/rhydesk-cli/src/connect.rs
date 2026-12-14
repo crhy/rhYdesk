@@ -1,17 +1,18 @@
-//! Client side of a live session: `rhydesk connect <name>` (task rd12).
+//! Client side of a live session: `rhydesk connect <name>` (task rd12; the real
+//! window viewer landed in task rd22).
 //!
 //! Resolves the peer from the outgoing computer list (refusing a record whose
 //! identity changed), introduces itself with the bounded plaintext hello the
 //! daemon expects, handshakes pinning the stored host key, requests the scopes,
-//! and waits for the host's consent decision. Once approved it streams the
-//! frames the host sends and forwards typed text as input events.
-//!
-//! The capture and input backends (rd10, rd11) are not available yet, so this is
-//! the stopgap terminal viewer: it reports frame statistics rather than drawing
-//! pixels, and the host drops input until the real backends land.
+//! and waits for the host's consent decision. Once approved it prefers the
+//! window viewer, which decodes and shows the host's frames and forwards
+//! keyboard and mouse input; when no X display answers it falls back to the
+//! terminal viewer, which reports frame statistics and forwards typed text so a
+//! headless client still works.
 
 use std::io::{BufRead, Write};
 use std::net::{SocketAddr, TcpStream};
+use std::os::fd::AsRawFd;
 use std::path::Path;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
@@ -25,8 +26,9 @@ use rhydesk_daemon::protocol::{
 use rhydesk_daemon::{hub::DEFAULT_PORT, DaemonError};
 use rhydesk_directory::{Computers, PeerRecord};
 use rhydesk_identity::{DeviceId, VerifyingKey};
-use rhydesk_transport::{connect, SessionConfig, StaticKeys, TransportError};
+use rhydesk_transport::{connect, Session, SessionConfig, StaticKeys, TransportError};
 
+use crate::viewer;
 use crate::{hex_encode, load_identity, CliError};
 
 /// How long one stream wait blocks before the loop checks for input or a close.
@@ -67,6 +69,9 @@ pub fn run_connect(
 
     let mut stream = TcpStream::connect(addr)?;
     stream.set_read_timeout(Some(POLL))?;
+    // A duplicate of the stream for the viewer's poll loop. The session keeps
+    // the original; the duplicate's descriptor is only polled, never read.
+    let viewer_stream = stream.try_clone()?;
 
     // The bounded plaintext hello: claim this machine's identity key.
     let hello = Hello {
@@ -134,12 +139,37 @@ pub fn run_connect(
         record.device_id(),
         result.granted.join(", ")
     )?;
-    writeln!(
-        out,
-        "type text and press Enter to send it; the session ends when the host stops or you press Ctrl-D"
-    )?;
-    out.flush()?;
 
+    // Prefer the window viewer; fall back to the terminal viewer when no X
+    // display answers so a headless client still works.
+    let control = result.granted.iter().any(|scope| scope == "control");
+    let frames = if let Ok(mut window) = viewer::Window::open(None) {
+        window.pump(&mut session, viewer_stream.as_raw_fd(), control)?
+    } else {
+        writeln!(
+            out,
+            "no X display for the window viewer; using the terminal viewer"
+        )?;
+        writeln!(
+            out,
+            "type text and press Enter to send it; the session ends when the host stops or you press Ctrl-D"
+        )?;
+        out.flush()?;
+        terminal_viewer(&mut session, out)?
+    };
+
+    writeln!(out, "session ended: {frames} frames received")?;
+    out.flush()?;
+    let _ = session.close();
+    Ok(())
+}
+
+/// The headless fallback viewer: forward stdin lines as text input and print
+/// frame statistics until the session ends. Returns how many frames arrived.
+fn terminal_viewer(
+    session: &mut Session<TcpStream>,
+    out: &mut impl Write,
+) -> Result<u64, CliError> {
     // A reader thread turns stdin lines into input events without blocking the
     // frame loop; the loop forwards them and prints frame statistics.
     let (tx, rx) = mpsc::channel::<String>();
@@ -190,11 +220,7 @@ pub fn run_connect(
             Err(error) => return Err(error.into()),
         }
     }
-
-    writeln!(out, "session ended: {frames} frames received")?;
-    out.flush()?;
-    let _ = session.close();
-    Ok(())
+    Ok(frames)
 }
 
 /// The peer record for `name`: a device ID, else a unique alias match.
@@ -251,7 +277,7 @@ fn resolve_addr(record: &PeerRecord, options: &ConnectOptions) -> Result<SocketA
 }
 
 /// Map a daemon protocol error into a CLI error.
-fn session_error(error: DaemonError) -> CliError {
+pub(crate) fn session_error(error: DaemonError) -> CliError {
     match error {
         DaemonError::Io(io) => CliError::Io(io),
         other => CliError::Protocol(other.to_string()),

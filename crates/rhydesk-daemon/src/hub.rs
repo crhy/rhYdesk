@@ -12,7 +12,7 @@
 //! [`DaemonHub::stop`] (the sysvinit stop path).
 
 use std::io;
-use std::net::TcpListener;
+use std::net::{Shutdown, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
@@ -39,11 +39,15 @@ pub const DEFAULT_PORT: u16 = 21001;
 const ACCESS_FILE: &str = "access.json";
 
 /// The one active controller session.
-#[derive(Clone)]
 pub struct ActiveSession {
     pub device: DeviceId,
     pub name: String,
     pub stop: mpsc::Sender<()>,
+    /// A duplicate of the session's stream (task rd22): shutting it down
+    /// unblocks the pump at once, so a stop, a revoke or an expiry lands in
+    /// well under 300 ms even while the pump is blocked on a send over a slow
+    /// link.
+    pub stream: TcpStream,
 }
 
 /// The last loaded view of `access.json`: the grant list plus the file time
@@ -140,7 +144,7 @@ impl DaemonHub {
     pub fn stop_active(&self) {
         let active = self.active.lock().unwrap();
         if let Some(active) = active.as_ref() {
-            let _ = active.stop.send(());
+            signal_close(active);
         }
     }
 
@@ -195,11 +199,14 @@ impl DaemonHub {
     }
 
     /// Become the one active controller; fails when a session is active.
+    /// `stream` is a duplicate of the session's TCP stream, kept so the hub
+    /// can cut it directly (task rd22).
     pub fn register(
         &self,
         device: DeviceId,
         name: String,
         stop: mpsc::Sender<()>,
+        stream: TcpStream,
     ) -> Result<(), DaemonError> {
         let mut active = self.active.lock().unwrap();
         if active.is_some() {
@@ -207,7 +214,12 @@ impl DaemonHub {
                 "another controller is connected".into(),
             ));
         }
-        *active = Some(ActiveSession { device, name, stop });
+        *active = Some(ActiveSession {
+            device,
+            name,
+            stop,
+            stream,
+        });
         Ok(())
     }
 
@@ -227,7 +239,7 @@ impl DaemonHub {
         let active = self.active.lock().unwrap();
         if let Some(active) = active.as_ref() {
             if active.device == *device {
-                let _ = active.stop.send(());
+                signal_close(active);
             }
         }
     }
@@ -257,18 +269,29 @@ impl DaemonHub {
             }
         }
 
-        let active = self.active.lock().unwrap().clone();
-        let Some(active) = active else {
+        let device = self
+            .active
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|active| active.device);
+        let Some(device) = device else {
             return;
         };
-        if let Err(error) = self.current_grant(&active.device) {
-            println!(
-                "access changed for {}; closing session: {error}",
-                active.device
-            );
-            let _ = active.stop.send(());
+        if let Err(error) = self.current_grant(&device) {
+            println!("access changed for {device}; closing session: {error}");
+            self.close_active_if(&device);
         }
     }
+}
+
+/// Cut an active session: signal the pump and shut the duplicate stream down,
+/// so a send or recv blocked in the pump returns at once and the close lands
+/// in well under 300 ms even on a slow link (task rd22). The shutdown is best
+/// effort; the signal alone still ends the session.
+fn signal_close(active: &ActiveSession) {
+    let _ = active.stop.send(());
+    let _ = active.stream.shutdown(Shutdown::Both);
 }
 
 /// The modification time of `access.json`, if it exists.
@@ -294,10 +317,11 @@ mod tests {
 
     use crate::consent::{ConsentDecision, ConsentRequest};
     use crate::protocol::{
-        hex_encode, ConsentResult, Hello, HelloAck, InputEvent, MouseButton, SessionRequest,
-        HELLO_MAX_BYTES, HELLO_VERSION, KIND_CONSENT, KIND_INPUT, KIND_REQUEST,
+        hex_encode, ConsentResult, Frame, FrameAssembler, Hello, HelloAck, InputEvent, MouseButton,
+        SessionRequest, CODEC_VP9, HELLO_MAX_BYTES, HELLO_VERSION, KIND_CONSENT, KIND_INPUT,
+        KIND_REQUEST, MAX_CHUNK_BODY,
     };
-    use crate::source::{FrameSource, InputSink, NullFrameSource, RecordingSink};
+    use crate::source::{FrameQueue, FrameSource, InputSink, NullFrameSource, RecordingSink};
     use crate::testutil;
     use crate::ui::{FixedHostUi, HostUi};
 
@@ -775,6 +799,161 @@ mod tests {
         assert!(
             elapsed < Duration::from_secs(1),
             "the session closed after {elapsed:?}; expiry must close it within 1 s"
+        );
+
+        hub.stop();
+        testutil::cleanup(&dir);
+    }
+
+    #[test]
+    fn frames_stream_as_bounded_chunks_and_reassemble_on_the_controller() {
+        let dir = testutil::temp_dir("chunked-frames");
+        let host = Identity::generate();
+        let host_key = host.public_key();
+        let controller = Identity::generate();
+        let controller_id = *controller.device_id();
+
+        GrantStore::open(&dir)
+            .unwrap()
+            .issue(
+                *host.device_id(),
+                controller_id,
+                "Road laptop",
+                ScopeFlags::VIEW,
+                None,
+            )
+            .unwrap();
+
+        // One frame larger than a single transport message: the pump cuts it
+        // into bounded chunks and the controller reassembles them exactly
+        // (task rd22).
+        let big = Frame::with_codec(
+            CODEC_VP9,
+            4,
+            100,
+            1920,
+            1080,
+            vec![0x5A; MAX_CHUNK_BODY + 500],
+        );
+        let queue = FrameQueue::new();
+        queue.push(big.clone());
+
+        let ui = Arc::new(FixedHostUi::new(ConsentDecision::approved(
+            ScopeFlags::VIEW,
+        )));
+        let (hub, addr) = spawn_hub(
+            &dir,
+            host,
+            ui,
+            Arc::new(queue),
+            Arc::new(RecordingSink::new()),
+        );
+
+        let (mut session, consent) = establish(&addr, &controller, host_key, &["view"]).unwrap();
+        assert!(consent.is_approved());
+
+        let mut assembler = FrameAssembler::new();
+        let mut done = None;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while done.is_none() {
+            assert!(
+                Instant::now() < deadline,
+                "the chunks did not all arrive within the deadline"
+            );
+            let mut buffer = Vec::new();
+            match session.recv(&mut buffer) {
+                Ok(()) => done = assembler.feed(&buffer).unwrap().or(done),
+                Err(_) => break,
+            }
+        }
+        assert_eq!(done, Some(big));
+        assert_eq!(assembler.dropped(), 0);
+
+        let _ = session.close();
+        hub.stop();
+        testutil::cleanup(&dir);
+    }
+
+    #[test]
+    fn stopping_a_session_ends_the_stream_within_300ms_while_frames_stream() {
+        let dir = testutil::temp_dir("stop-under-load");
+        let host = Identity::generate();
+        let host_key = host.public_key();
+        let controller = Identity::generate();
+        let controller_id = *controller.device_id();
+
+        GrantStore::open(&dir)
+            .unwrap()
+            .issue(
+                *host.device_id(),
+                controller_id,
+                "Road laptop",
+                view_and_control(),
+                None,
+            )
+            .unwrap();
+
+        // Enough queued frames that the pump is still streaming when the stop
+        // lands: the cut must not wait for the queue to drain (task rd22).
+        let queue = FrameQueue::new();
+        for seq in 0..8u32 {
+            queue.push(Frame::new(
+                seq,
+                u64::from(seq) * 33,
+                640,
+                480,
+                vec![0x5A; 200_000],
+            ));
+        }
+
+        let ui = Arc::new(FixedHostUi::new(ConsentDecision::approved(
+            view_and_control(),
+        )));
+        let (hub, addr) = spawn_hub(
+            &dir,
+            host,
+            ui,
+            Arc::new(queue),
+            Arc::new(RecordingSink::new()),
+        );
+
+        let (mut session, consent) =
+            establish(&addr, &controller, host_key, &["view", "control"]).unwrap();
+        assert!(consent.is_approved());
+
+        // Read the first complete frame, then stop sharing.
+        let mut assembler = FrameAssembler::new();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut first = false;
+        while !first {
+            assert!(
+                Instant::now() < deadline,
+                "the first frame never arrived within the deadline"
+            );
+            let mut buffer = Vec::new();
+            match session.recv(&mut buffer) {
+                Ok(()) => first = assembler.feed(&buffer).unwrap().is_some(),
+                Err(_) => break,
+            }
+        }
+        assert!(first, "the first frame never arrived");
+
+        let started = Instant::now();
+        hub.stop_active();
+        // Drain until the stream ends: the hub cut it, so this cannot wait for
+        // the remaining frames.
+        let mut closed = false;
+        while !closed {
+            let mut buffer = Vec::new();
+            match session.recv(&mut buffer) {
+                Ok(()) => {}
+                Err(_) => closed = true,
+            }
+        }
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(300),
+            "stop sharing took {elapsed:?}; the task bounds it at 300 ms"
         );
 
         hub.stop();

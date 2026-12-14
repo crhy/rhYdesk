@@ -92,7 +92,11 @@ pub fn handle_connection(
     let name = grant.subject_name().to_string();
 
     // Ack, then the handshake pinning exactly the claimed key; the identity
-    // attestation proves the controller holds it.
+    // attestation proves the controller holds it. A duplicate of the stream is
+    // kept for the hub: shutting it down unblocks the pump at once, so a stop,
+    // a revoke or an expiry lands in well under 300 ms even while the pump is
+    // blocked on a send over a slow link (task rd22).
+    let control = stream.try_clone()?;
     write_bounded(
         &mut stream,
         &serde_json::to_vec(&HelloAck::ok())?,
@@ -114,12 +118,19 @@ pub fn handle_connection(
     let request: SessionRequest = serde_json::from_slice(&buffer[1..])
         .map_err(|_| DaemonError::Protocol("malformed session request".into()))?;
 
-    let (granted, rights, stop_rx) =
-        match consent_phase(&mut session, &request, &name, device, &hub, ui.as_ref())? {
-            Some(negotiated) => negotiated,
-            // Denied: the result was sent and the session closed inside.
-            None => return Ok(()),
-        };
+    let (granted, rights, stop_rx) = match consent_phase(
+        &mut session,
+        &request,
+        &name,
+        device,
+        &hub,
+        ui.as_ref(),
+        control,
+    )? {
+        Some(negotiated) => negotiated,
+        // Denied: the result was sent and the session closed inside.
+        None => return Ok(()),
+    };
 
     // Show the strip, then pump until the stop signal, the peer, or a fault.
     let granted_names = scope_names(granted);
@@ -190,6 +201,7 @@ fn consent_phase(
     device: DeviceId,
     hub: &DaemonHub,
     ui: &dyn HostUi,
+    stream: TcpStream,
 ) -> Result<Option<(ScopeFlags, SessionRights, mpsc::Receiver<()>)>, DaemonError> {
     let requested = match parse_scope_names(&request.scope) {
         Ok(flags) => flags,
@@ -252,9 +264,13 @@ fn consent_phase(
     }
 
     // Register before the approval is sent, so a revoke landing during the
-    // prompt can never be approved into a session nobody is watching.
+    // prompt can never be approved into a session nobody is watching. The
+    // duplicate stream lets the hub cut the session directly (task rd22).
     let (stop_tx, stop_rx) = mpsc::channel();
-    if hub.register(device, name.to_string(), stop_tx).is_err() {
+    if hub
+        .register(device, name.to_string(), stop_tx, stream)
+        .is_err()
+    {
         send_consent(
             session,
             &ConsentResult::denied("another controller is connected"),
@@ -271,7 +287,9 @@ fn consent_phase(
 /// and stop on the hub's signal, the peer's close, a fault, or a grant that
 /// no longer passes. The rights are re-evaluated on every pass against the
 /// live grant: a revoke, a re-issue or an expiry reaches the session at once
-/// (task rd21). Input without Control is dropped.
+/// (task rd21). Input without Control is dropped. Frames larger than one
+/// transport message are cut into bounded chunks (task rd22), and a stop
+/// landing mid-frame ends the send at the next chunk.
 #[allow(clippy::too_many_arguments)]
 fn pump(
     session: &mut Session<TcpStream>,
@@ -301,7 +319,14 @@ fn pump(
 
         if scope.has(ScopeFlag::View) {
             while let Some(frame) = source.try_frame() {
-                session.send(&frame.encode())?;
+                for chunk in frame.chunks() {
+                    if let Err(error) = session.send(&chunk) {
+                        return transport_fault(stop_rx, error);
+                    }
+                    if stop_rx.try_recv().is_ok() {
+                        return Ok(());
+                    }
+                }
                 *frames_streamed += 1;
             }
         }
@@ -342,9 +367,19 @@ fn pump(
             Err(TransportError::Io(error)) if error.kind() == std::io::ErrorKind::WouldBlock => {
                 continue;
             }
-            Err(TransportError::Closed) => return Ok(()),
-            Err(error) => return Err(error.into()),
+            Err(error) => return transport_fault(stop_rx, error),
         }
+    }
+}
+
+/// A transport fault ends the session. When the hub cut the stream (stop,
+/// revoke or expiry, task rd22) the fault is the intended close, not a
+/// failure: the stop signal says so, and the session ends cleanly.
+fn transport_fault(stop_rx: &mpsc::Receiver<()>, error: TransportError) -> Result<(), DaemonError> {
+    match error {
+        TransportError::Closed => Ok(()),
+        _ if stop_rx.try_recv().is_ok() => Ok(()),
+        other => Err(other.into()),
     }
 }
 

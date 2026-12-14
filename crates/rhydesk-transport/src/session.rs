@@ -383,7 +383,7 @@ fn exchange_proof<R: Read + Write>(
 
 fn read_frame<R: Read>(stream: &mut R, buf: &mut Vec<u8>) -> Result<usize, TransportError> {
     let mut len_buf = [0u8; LENGTH_PREFIX];
-    stream.read_exact(&mut len_buf)?;
+    stream.read_exact(&mut len_buf).map_err(peer_end)?;
     let declared = u32::from_be_bytes(len_buf);
     let len = usize::try_from(declared)
         .map_err(|_| TransportError::FrameTooLong(usize::MAX, MAX_FRAME_BYTES))?;
@@ -393,8 +393,19 @@ fn read_frame<R: Read>(stream: &mut R, buf: &mut Vec<u8>) -> Result<usize, Trans
     if buf.len() < len {
         buf.resize(len, 0);
     }
-    stream.read_exact(&mut buf[..len])?;
+    stream.read_exact(&mut buf[..len]).map_err(peer_end)?;
     Ok(len)
+}
+
+/// The peer closed its end cleanly: an end-of-stream read is [`Closed`], not
+/// an IO failure. A shut-down session therefore ends the peer's `recv` with
+/// [`TransportError::Closed`] even when no close message could be written.
+fn peer_end(error: std::io::Error) -> TransportError {
+    if error.kind() == std::io::ErrorKind::UnexpectedEof {
+        TransportError::Closed
+    } else {
+        TransportError::Io(error)
+    }
 }
 
 fn write_frame<W: Write>(stream: &mut W, bytes: &[u8]) -> Result<(), TransportError> {

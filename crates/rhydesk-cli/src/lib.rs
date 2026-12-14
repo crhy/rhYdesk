@@ -23,6 +23,7 @@ mod discovery;
 mod host;
 mod messages;
 mod preface;
+mod viewer;
 
 pub use client::{run_add, AddOptions};
 pub use commands::{run_access, run_init, run_list, run_revoke};
@@ -50,6 +51,8 @@ pub enum CliError {
     Protocol(String),
     #[error("transport failed: {0}")]
     Transport(#[from] rhydesk_transport::TransportError),
+    #[error("session backend error: {0}")]
+    Session(#[from] rhydesk_session::SessionError),
     #[error("invitation rejected: {0}")]
     Invite(#[from] rhydesk_invite::DecodeError),
     #[error("words rejected: {0}")]

@@ -16,12 +16,14 @@
 //! tick, so revoking, re-issuing or expiring access closes live sessions at
 //! once.
 //!
-//! The capture and input backends (rd10, rd11) are not available yet, so the
-//! daemon ships behind the [`source::FrameSource`] and [`source::InputSink`]
-//! seams: [`source::NullFrameSource`] and [`source::NoopInputSink`] keep the
-//! loop honest until those crates land.
+//! The daemon wires the real desktop backends ([`desktop`]) into the
+//! [`source::FrameSource`] and [`source::InputSink`] seams: X11 MIT-SHM
+//! capture with VP8/VP9 encoding and XTEST input injection (task rd22). When
+//! the display cannot be opened, [`source::NullFrameSource`] and
+//! [`source::NoopInputSink`] keep the loop honest.
 
 pub mod consent;
+pub mod desktop;
 pub mod hub;
 pub mod protocol;
 pub mod session;
@@ -60,6 +62,9 @@ pub enum DaemonError {
     /// The identity vault could not be read.
     #[error("vault error: {0}")]
     Vault(#[from] VaultError),
+    /// The session backend (capture, encode or input) failed.
+    #[error("session backend: {0}")]
+    Session(#[from] rhydesk_session::SessionError),
 }
 
 /// Where this machine keeps its identity and directory files:

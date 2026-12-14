@@ -12,10 +12,19 @@
 //! * [`KIND_INPUT`] — an [`InputEvent`] from the controller.
 //!
 //! Untrusted input is bounded before parsing (AGENTS.md): the hello exchange is
-//! capped at [`HELLO_MAX_BYTES`], frame bodies at [`MAX_FRAME_BODY`], input text
-//! at [`INPUT_TEXT_MAX_BYTES`], and unknown kinds or variants are rejected.
+//! capped at [`HELLO_MAX_BYTES`], frame chunks at [`MAX_CHUNK_BODY`], reassembled
+//! frames at [`MAX_FRAME_BYTES`] and [`MAX_FRAME_CHUNKS`], input text at
+//! [`INPUT_TEXT_MAX_BYTES`], and unknown kinds or variants are rejected.
 //! Consent decisions only ever come from the local host UI — there is no wire
 //! message by which a remote session can approve itself.
+//!
+//! The transport splits any message larger than its payload limit into several
+//! messages (task rd22), so a frame bigger than one message would arrive
+//! fragmented. [`Frame::chunks`] therefore cuts every frame into messages no
+//! larger than the transport's own limit, and [`FrameAssembler`] reassembles
+//! them with bounded memory: a frame that exceeds [`MAX_FRAME_BYTES`] or
+//! [`MAX_FRAME_CHUNKS`], or whose chunks arrive out of order, is dropped and
+//! counted, never buffered without bound.
 
 use serde::{Deserialize, Serialize};
 
@@ -39,11 +48,26 @@ pub const KIND_FRAME: u8 = 0x03;
 /// Kind byte: a controller input event.
 pub const KIND_INPUT: u8 = 0x04;
 
-/// Size of the frame message header: kind, seq, pts, width, height.
-pub const FRAME_HEADER_LEN: usize = 1 + 4 + 8 + 4 + 4;
+/// Codec byte: the frame was encoded with VP8.
+pub const CODEC_VP8: u8 = 1;
 
-/// Largest video packet body carried inside one transport message.
-pub const MAX_FRAME_BODY: usize = rhydesk_transport::MAX_PAYLOAD_BYTES - FRAME_HEADER_LEN;
+/// Codec byte: the frame was encoded with VP9.
+pub const CODEC_VP9: u8 = 2;
+
+/// Size of the frame message header: kind, codec, seq, pts, width, height,
+/// chunk count and chunk index (task rd22).
+pub const FRAME_HEADER_LEN: usize = 1 + 1 + 4 + 8 + 4 + 4 + 4 + 4;
+
+/// Most chunks one frame may have (task rd22: bounded reassembly).
+pub const MAX_FRAME_CHUNKS: usize = 128;
+
+/// Largest reassembled frame the controller will buffer, in bytes (task rd22:
+/// a frame above this is dropped, never grown without bound).
+pub const MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
+
+/// Largest video chunk body carried inside one transport message, so the
+/// transport never has to split a frame chunk further (task rd22).
+pub const MAX_CHUNK_BODY: usize = rhydesk_transport::MAX_PAYLOAD_BYTES - FRAME_HEADER_LEN;
 
 /// Largest input text event, in bytes.
 pub const INPUT_TEXT_MAX_BYTES: usize = 4096;
@@ -150,60 +174,278 @@ impl ConsentResult {
 }
 
 /// One streamed video frame: a seq, a presentation timestamp in milliseconds,
-/// the frame size, and the encoded packet bytes (the rd10 encoder's output).
+/// the frame size, the codec that encoded it ([`CODEC_VP8`] or [`CODEC_VP9`]),
+/// and the encoded packet bytes (the rd10 encoder's output).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Frame {
     pub seq: u32,
     pub pts_ms: u64,
     pub width: u32,
     pub height: u32,
+    pub codec: u8,
     pub bytes: Vec<u8>,
 }
 
 impl Frame {
-    /// A frame with the given metadata and packet bytes.
+    /// A VP9 frame with the given metadata and packet bytes.
     pub fn new(seq: u32, pts_ms: u64, width: u32, height: u32, bytes: Vec<u8>) -> Self {
+        Self::with_codec(CODEC_VP9, seq, pts_ms, width, height, bytes)
+    }
+
+    /// A frame with the given metadata, codec and packet bytes.
+    pub fn with_codec(
+        codec: u8,
+        seq: u32,
+        pts_ms: u64,
+        width: u32,
+        height: u32,
+        bytes: Vec<u8>,
+    ) -> Self {
         Self {
             seq,
             pts_ms,
             width,
             height,
+            codec,
             bytes,
         }
     }
 
-    /// The full wire message: kind byte, then the big-endian header fields,
-    /// then the packet bytes.
+    /// How many transport messages this frame is cut into (task rd22).
+    pub fn chunk_count(&self) -> usize {
+        self.bytes.len().div_ceil(MAX_CHUNK_BODY).max(1)
+    }
+
+    /// The frame as one or more transport messages, each no larger than the
+    /// transport's own payload limit, so the transport never splits a chunk
+    /// further (task rd22). Every message carries the full header plus one
+    /// slice of the packet bytes.
+    pub fn chunks(&self) -> Vec<Vec<u8>> {
+        let total = self.chunk_count();
+        let mut out = Vec::with_capacity(total);
+        for index in 0..total {
+            let start = index * MAX_CHUNK_BODY;
+            let end = (start + MAX_CHUNK_BODY).min(self.bytes.len());
+            let mut message = Vec::with_capacity(FRAME_HEADER_LEN + end - start);
+            message.push(KIND_FRAME);
+            message.push(self.codec);
+            message.extend_from_slice(&self.seq.to_be_bytes());
+            message.extend_from_slice(&self.pts_ms.to_be_bytes());
+            message.extend_from_slice(&self.width.to_be_bytes());
+            message.extend_from_slice(&self.height.to_be_bytes());
+            message.extend_from_slice(&(total as u32).to_be_bytes());
+            message.extend_from_slice(&(index as u32).to_be_bytes());
+            message.extend_from_slice(&self.bytes[start..end]);
+            out.push(message);
+        }
+        out
+    }
+
+    /// The full wire message as a single chunk. Only valid for frames up to
+    /// [`MAX_CHUNK_BODY`] bytes; larger frames go through [`Frame::chunks`].
     pub fn encode(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(FRAME_HEADER_LEN + self.bytes.len());
         out.push(KIND_FRAME);
+        out.push(self.codec);
         out.extend_from_slice(&self.seq.to_be_bytes());
         out.extend_from_slice(&self.pts_ms.to_be_bytes());
         out.extend_from_slice(&self.width.to_be_bytes());
         out.extend_from_slice(&self.height.to_be_bytes());
+        out.extend_from_slice(&1u32.to_be_bytes());
+        out.extend_from_slice(&0u32.to_be_bytes());
         out.extend_from_slice(&self.bytes);
         out
     }
 
-    /// Parse a frame message, checking every length and the kind byte.
+    /// Parse a single-chunk frame message, checking every length, the kind
+    /// byte and that the message carries exactly one chunk.
     pub fn decode(message: &[u8]) -> Result<Self, DaemonError> {
-        if message.len() < FRAME_HEADER_LEN {
-            return Err(DaemonError::Protocol("truncated frame message".into()));
+        let header = frame_header(message)?;
+        if header.chunk_count != 1 || header.chunk_index != 0 {
+            return Err(DaemonError::Protocol(
+                "a complete frame message carries exactly one chunk".into(),
+            ));
         }
-        if message[0] != KIND_FRAME {
-            return Err(DaemonError::Protocol("not a frame message".into()));
-        }
-        let seq = u32::from_be_bytes(message[1..5].try_into().expect("length checked"));
-        let pts_ms = u64::from_be_bytes(message[5..13].try_into().expect("length checked"));
-        let width = u32::from_be_bytes(message[13..17].try_into().expect("length checked"));
-        let height = u32::from_be_bytes(message[17..21].try_into().expect("length checked"));
         Ok(Self {
-            seq,
-            pts_ms,
-            width,
-            height,
+            seq: header.seq,
+            pts_ms: header.pts_ms,
+            width: header.width,
+            height: header.height,
+            codec: header.codec,
             bytes: message[FRAME_HEADER_LEN..].to_vec(),
         })
+    }
+}
+
+/// The parsed header of one frame chunk message (task rd22).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FrameHeader {
+    codec: u8,
+    seq: u32,
+    pts_ms: u64,
+    width: u32,
+    height: u32,
+    chunk_count: usize,
+    chunk_index: usize,
+}
+
+/// Parse and bound-check a frame chunk header: kind, codec, seq, pts, size and
+/// chunk fields, all big-endian (task rd22).
+fn frame_header(message: &[u8]) -> Result<FrameHeader, DaemonError> {
+    if message.len() < FRAME_HEADER_LEN {
+        return Err(DaemonError::Protocol("truncated frame message".into()));
+    }
+    if message[0] != KIND_FRAME {
+        return Err(DaemonError::Protocol("not a frame message".into()));
+    }
+    Ok(FrameHeader {
+        codec: message[1],
+        seq: u32::from_be_bytes(message[2..6].try_into().expect("length checked")),
+        pts_ms: u64::from_be_bytes(message[6..14].try_into().expect("length checked")),
+        width: u32::from_be_bytes(message[14..18].try_into().expect("length checked")),
+        height: u32::from_be_bytes(message[18..22].try_into().expect("length checked")),
+        chunk_count: u32::from_be_bytes(message[22..26].try_into().expect("length checked"))
+            as usize,
+        chunk_index: u32::from_be_bytes(message[26..30].try_into().expect("length checked"))
+            as usize,
+    })
+}
+
+/// One frame still being reassembled from its chunks (task rd22).
+struct PendingFrame {
+    codec: u8,
+    seq: u32,
+    pts_ms: u64,
+    width: u32,
+    height: u32,
+    chunk_count: usize,
+    next_index: usize,
+    bytes: Vec<u8>,
+}
+
+/// Reassembles chunked frame messages into complete [`Frame`]s with bounded
+/// memory (task rd22): at most one frame is in flight, its bytes are capped at
+/// [`MAX_FRAME_BYTES`], and a frame that overflows the chunk count, exceeds the
+/// size cap, or whose chunks arrive out of order is dropped and counted.
+#[derive(Default)]
+pub struct FrameAssembler {
+    pending: Option<PendingFrame>,
+    dropped: u64,
+    /// True once a frame was dropped for exceeding [`MAX_FRAME_BYTES`]: the
+    /// rest of that frame's chunks arrive next (messages keep their order) and
+    /// are discarded without counting again, so `dropped` counts frames, not
+    /// chunk events. A chunk zero or a complete frame resets it.
+    overflow_dropped: bool,
+}
+
+impl FrameAssembler {
+    /// A new empty assembler.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// How many frames were dropped (overflow, out of order or superseded).
+    pub fn dropped(&self) -> u64 {
+        self.dropped
+    }
+
+    /// Feed one frame chunk message. `Ok(None)` while a frame is incomplete,
+    /// `Ok(Some(frame))` when its last chunk lands, `Err` on a malformed or
+    /// wrong-kind message.
+    pub fn feed(&mut self, message: &[u8]) -> Result<Option<Frame>, DaemonError> {
+        let header = frame_header(message)?;
+        let chunk_count = header.chunk_count;
+        let chunk_index = header.chunk_index;
+
+        // Bounds first (task rd22): a frame that can never fit is refused whole.
+        if chunk_count == 0 || chunk_count > MAX_FRAME_CHUNKS {
+            self.drop_pending();
+            self.overflow_dropped = false;
+            return Ok(None);
+        }
+        if chunk_count == 1 {
+            // A complete frame supersedes anything half-received.
+            self.drop_pending();
+            self.overflow_dropped = false;
+            return Ok(Some(Frame::with_codec(
+                header.codec,
+                header.seq,
+                header.pts_ms,
+                header.width,
+                header.height,
+                message[FRAME_HEADER_LEN..].to_vec(),
+            )));
+        }
+        if chunk_index >= chunk_count {
+            self.drop_pending();
+            return Ok(None);
+        }
+
+        // In-order append, or the slot restarts with chunk zero.
+        let appendable = self
+            .pending
+            .as_ref()
+            .is_some_and(|pending| pending.next_index == chunk_index);
+        if !appendable {
+            if self.pending.is_some() || (chunk_index != 0 && !self.overflow_dropped) {
+                // An incomplete frame was abandoned, or a stray chunk arrived.
+                self.dropped += 1;
+            }
+            self.pending = None;
+        }
+
+        if chunk_index == 0 {
+            // Chunk zero starts the frame and carries its first body slice.
+            self.overflow_dropped = false;
+            self.pending = Some(PendingFrame {
+                codec: header.codec,
+                seq: header.seq,
+                pts_ms: header.pts_ms,
+                width: header.width,
+                height: header.height,
+                chunk_count,
+                next_index: 1,
+                bytes: message[FRAME_HEADER_LEN..].to_vec(),
+            });
+        } else {
+            // A non-zero chunk only appends into its own matching slot; a
+            // stray one (no frame, or a gap) was already counted above.
+            let Some(pending) = self.pending.as_mut() else {
+                return Ok(None);
+            };
+            let chunk = &message[FRAME_HEADER_LEN..];
+            if pending.bytes.len() + chunk.len() > MAX_FRAME_BYTES {
+                // The frame cannot fit: drop it and stop buffering it.
+                self.pending = None;
+                self.dropped += 1;
+                self.overflow_dropped = true;
+                return Ok(None);
+            }
+            pending.bytes.extend_from_slice(chunk);
+            pending.next_index += 1;
+        }
+
+        if let Some(pending) = self.pending.as_ref() {
+            if pending.next_index == pending.chunk_count {
+                let done = self.pending.take().expect("just checked");
+                return Ok(Some(Frame {
+                    codec: done.codec,
+                    seq: done.seq,
+                    pts_ms: done.pts_ms,
+                    width: done.width,
+                    height: done.height,
+                    bytes: done.bytes,
+                }));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Abandon the half-received frame, counting it as dropped.
+    fn drop_pending(&mut self) {
+        if self.pending.take().is_some() {
+            self.dropped += 1;
+        }
     }
 }
 
@@ -350,12 +592,160 @@ mod tests {
     }
 
     #[test]
-    fn frame_body_is_capped_below_the_transport_payload_limit() {
-        const { assert!(MAX_FRAME_BODY < rhydesk_transport::MAX_PAYLOAD_BYTES) };
+    fn chunk_bodies_are_capped_below_the_transport_payload_limit() {
+        const { assert!(MAX_CHUNK_BODY < rhydesk_transport::MAX_PAYLOAD_BYTES) };
         assert_eq!(
-            MAX_FRAME_BODY,
+            MAX_CHUNK_BODY,
             rhydesk_transport::MAX_PAYLOAD_BYTES - FRAME_HEADER_LEN
         );
+    }
+
+    /// One VP9 chunk message at pts 0 with the given header fields and body
+    /// (task rd22).
+    fn chunk_message(
+        seq: u32,
+        width: u32,
+        height: u32,
+        count: u32,
+        index: u32,
+        body: &[u8],
+    ) -> Vec<u8> {
+        let mut message = vec![KIND_FRAME, CODEC_VP9];
+        message.extend_from_slice(&seq.to_be_bytes());
+        message.extend_from_slice(&0u64.to_be_bytes());
+        message.extend_from_slice(&width.to_be_bytes());
+        message.extend_from_slice(&height.to_be_bytes());
+        message.extend_from_slice(&count.to_be_bytes());
+        message.extend_from_slice(&index.to_be_bytes());
+        message.extend_from_slice(body);
+        message
+    }
+
+    #[test]
+    fn frames_reassemble_from_chunks_in_order() {
+        let frame = Frame::with_codec(CODEC_VP9, 9, 500, 640, 480, vec![0xAB; 300]);
+        let mut assembler = FrameAssembler::new();
+        let chunks = frame.chunks();
+        assert_eq!(chunks.len(), 1); // 300 bytes fit one chunk
+        assert_eq!(assembler.feed(&chunks[0]).unwrap(), Some(frame));
+        assert_eq!(assembler.dropped(), 0);
+
+        // A multi-chunk frame: cut it beyond one chunk's body.
+        let big = Frame::with_codec(
+            CODEC_VP8,
+            10,
+            533,
+            1920,
+            1080,
+            vec![7u8; MAX_CHUNK_BODY + 5],
+        );
+        let chunks = big.chunks();
+        assert_eq!(chunks.len(), 2);
+        assert!(assembler.feed(&chunks[0]).unwrap().is_none());
+        let done = assembler
+            .feed(&chunks[1])
+            .unwrap()
+            .expect("last chunk completes");
+        assert_eq!(done, big);
+    }
+
+    #[test]
+    fn a_1080p_keyframe_round_trips_through_bounded_chunks() {
+        // Task rd22: prove with a large 1080p keyframe that the chunks stay
+        // within the transport's message limit, the chunk count stays bounded,
+        // the total stays within the frame cap, and reassembly is exact.
+        let keyframe = Frame::with_codec(CODEC_VP9, 0, 0, 1920, 1080, vec![0x5A; 600_000]);
+        let chunks = keyframe.chunks();
+        assert!(chunks.len() <= MAX_FRAME_CHUNKS);
+        for chunk in &chunks {
+            assert!(
+                chunk.len() <= rhydesk_transport::MAX_PAYLOAD_BYTES,
+                "a chunk of {} bytes would be split further by the transport",
+                chunk.len()
+            );
+        }
+        assert!(keyframe.bytes.len() <= MAX_FRAME_BYTES);
+
+        let mut assembler = FrameAssembler::new();
+        let mut done = None;
+        for chunk in &chunks {
+            done = assembler.feed(chunk).unwrap().or(done);
+        }
+        assert_eq!(done, Some(keyframe));
+        assert_eq!(assembler.dropped(), 0);
+    }
+
+    #[test]
+    fn a_frame_with_more_chunks_than_the_maximum_is_dropped() {
+        let mut assembler = FrameAssembler::new();
+        let message = chunk_message(1, 640, 480, MAX_FRAME_CHUNKS as u32 + 1, 0, &[1]);
+        assert!(assembler.feed(&message).unwrap().is_none());
+        assert_eq!(assembler.dropped(), 0); // nothing was buffered to drop
+
+        // A half frame superseded by one that can never fit counts as dropped.
+        let half = chunk_message(2, 640, 480, 3, 0, &[2]);
+        assert!(assembler.feed(&half).unwrap().is_none());
+        let too_many = chunk_message(3, 640, 480, MAX_FRAME_CHUNKS as u32 + 1, 0, &[3]);
+        assert!(assembler.feed(&too_many).unwrap().is_none());
+        assert_eq!(assembler.dropped(), 1);
+    }
+
+    #[test]
+    fn a_frame_larger_than_the_maximum_is_dropped_not_buffered() {
+        // Task rd22: chunks that would push the frame past MAX_FRAME_BYTES are
+        // dropped at the cap, so memory stays bounded.
+        let mut assembler = FrameAssembler::new();
+        let count = (MAX_FRAME_BYTES / MAX_CHUNK_BODY) as u32 + 2;
+        assert!((count as usize) <= MAX_FRAME_CHUNKS);
+        let mut done = None;
+        for index in 0..count {
+            done = assembler
+                .feed(&chunk_message(
+                    4,
+                    1920,
+                    1080,
+                    count,
+                    index,
+                    &[9; MAX_CHUNK_BODY],
+                ))
+                .unwrap()
+                .or(done);
+        }
+        assert!(done.is_none());
+        assert_eq!(assembler.dropped(), 1);
+    }
+
+    #[test]
+    fn out_of_order_chunks_drop_the_frame() {
+        let mut assembler = FrameAssembler::new();
+        let frame = Frame::with_codec(CODEC_VP9, 5, 100, 640, 480, vec![3u8; MAX_CHUNK_BODY + 10]);
+        let chunks = frame.chunks();
+        assert_eq!(chunks.len(), 2);
+
+        // The second chunk arrives first: nothing can be appended yet.
+        assert!(assembler.feed(&chunks[1]).unwrap().is_none());
+        assert_eq!(assembler.dropped(), 1); // the stray chunk
+                                            // Chunk zero starts a fresh frame; chunk one completes it.
+        assert!(assembler.feed(&chunks[0]).unwrap().is_none());
+        assert_eq!(assembler.feed(&chunks[1]).unwrap(), Some(frame));
+        assert_eq!(assembler.dropped(), 1);
+    }
+
+    #[test]
+    fn a_new_frame_supersedes_an_incomplete_one() {
+        let mut assembler = FrameAssembler::new();
+        let partial = chunk_message(6, 640, 480, 3, 0, &[1; 10]);
+        assert!(assembler.feed(&partial).unwrap().is_none());
+        let whole = Frame::new(7, 33, 640, 480, vec![2; 20]);
+        assert_eq!(assembler.feed(&whole.encode()).unwrap(), Some(whole));
+        assert_eq!(assembler.dropped(), 1); // the superseded partial
+    }
+
+    #[test]
+    fn a_multi_chunk_message_is_not_a_complete_frame() {
+        // decode() only accepts single-chunk messages (task rd22).
+        let message = chunk_message(1, 640, 480, 2, 0, &[1]);
+        assert!(Frame::decode(&message).is_err());
     }
 
     #[test]

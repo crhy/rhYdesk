@@ -19,6 +19,7 @@ rhydesk-identity = { path = "../rhydesk-identity" }
 rhydesk-invite = { path = "../rhydesk-invite" }
 rhydesk-directory = { path = "../rhydesk-directory" }
 rhydesk-discovery = { path = "../rhydesk-discovery" }
+rhydesk-session = { path = "../rhydesk-session" }
 rhydesk-transport = { path = "../rhydesk-transport" }
 rhydesk-daemon = { path = "../rhydesk-daemon" }
 serde = { version = "1", features = ["derive"] }
