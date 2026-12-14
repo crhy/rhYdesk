@@ -60,7 +60,11 @@ const CLIENT_MESSAGE: raw::c_int = 33;
 
 // Event selection mask (X.h): keyboard, buttons, pointer motion and the
 // structure notifications that carry the window-manager delete message.
-const EVENT_MASK: raw::c_long = (1 << 0) | (1 << 1) | (1 << 2) | (1 << 3) | (1 << 6) | (1 << 17);
+// ButtonRelease (1 << 4) and PointerMotion (1 << 7) are required: the router
+// maps both, and without them a forwarded click would never be released and the
+// pointer would never reach the host at all.
+const EVENT_MASK: raw::c_long =
+    (1 << 0) | (1 << 1) | (1 << 2) | (1 << 3) | (1 << 4) | (1 << 6) | (1 << 7) | (1 << 17);
 
 /// Bytes reserved for one key's text in [`XLookupString`].
 const LOOKUP_BUFFER: usize = 64;
@@ -184,7 +188,9 @@ struct XClientMessageEvent {
 }
 
 /// `XEvent` (Xlib.h): the event union. `kind` overlaps the first field of each
-/// event struct, so it always holds the event type.
+/// event struct, so it always holds the event type. Xlib 1.8 keeps
+/// `long pad[24]` inside the union, so `XNextEvent` writes 192 bytes whatever
+/// the event's own size is; the pad member keeps every read inside the union.
 #[repr(C)]
 union XEventUnion {
     kind: raw::c_int,
@@ -192,6 +198,7 @@ union XEventUnion {
     xbutton: XButtonEvent,
     xmotion: XMotionEvent,
     xclient: XClientMessageEvent,
+    pad: [raw::c_long; 24],
 }
 
 /// `XWindowAttributes` (Xlib.h), truncated to the geometry the tests read.
@@ -287,6 +294,7 @@ extern "C" {
         protocols: *const u64,
         count: raw::c_int,
     ) -> raw::c_int;
+    fn XStoreName(dpy: *mut raw::c_void, window: u64, name: *const raw::c_char) -> raw::c_int;
 
     // Test-only: reading the window back and its geometry.
     #[cfg(test)]
@@ -308,6 +316,23 @@ extern "C" {
         dpy: *mut raw::c_void,
         window: u64,
         attributes: *mut XWindowAttributes,
+    ) -> raw::c_int;
+    #[cfg(test)]
+    fn XSync(dpy: *mut raw::c_void, discard: raw::c_int) -> raw::c_int;
+    #[cfg(test)]
+    fn XFetchName(dpy: *mut raw::c_void, window: u64, name: *mut *mut raw::c_char) -> raw::c_int;
+    #[allow(clippy::too_many_arguments)]
+    #[cfg(test)]
+    fn XWarpPointer(
+        dpy: *mut raw::c_void,
+        src_w: u64,
+        dst_w: u64,
+        src_x: raw::c_int,
+        src_y: raw::c_int,
+        width: raw::c_uint,
+        height: raw::c_uint,
+        dest_x: raw::c_int,
+        dest_y: raw::c_int,
     ) -> raw::c_int;
 }
 
@@ -464,6 +489,8 @@ impl Window {
         let wm_delete = unsafe { XInternAtom(display, c"WM_DELETE_WINDOW".as_ptr(), 0) };
         // SAFETY: window and wm_delete are valid.
         unsafe { XSetWMProtocols(display, window, &wm_delete, 1) };
+        // SAFETY: window is valid on this display; the name is a null-terminated C string.
+        unsafe { XStoreName(display, window, c"rhYdesk".as_ptr()) };
         // SAFETY: window is valid on this display.
         let gc = unsafe { XCreateGC(display, window, 0, ptr::null_mut()) };
         // SAFETY: display is non-null.
@@ -1165,6 +1192,72 @@ mod tests {
         // SAFETY: the window is valid on this display.
         unsafe { XGetWindowAttributes(window.display, window.window, &mut attrs) };
         assert_eq!((attrs.width, attrs.height), (40, 30));
+    }
+
+    /// The viewer window selects pointer motion: a warp under Xvfb delivers a
+    /// MotionNotify, so a real pointer move reaches the router and is forwarded.
+    /// Without the PointerMotion mask bit the session would never learn the
+    /// pointer moved and control would be impossible.
+    #[test]
+    fn the_viewer_window_receives_pointer_motion_under_xvfb() {
+        let _access = x_access();
+        let Some(xvfb) = Xvfb::start_unlocked() else {
+            eprintln!("skipping: Xvfb not available");
+            return;
+        };
+        let mut window = Window::open(Some(&xvfb.display)).expect("the viewer opens on Xvfb");
+        // Map and size the window so the pointer has somewhere to land inside it.
+        window
+            .put_bgra(&vec![0u8; 64 * 64 * 4], 64, 64)
+            .expect("the blit lands");
+        unsafe { XSync(window.display, 0) };
+        // A warp whose destination is the root window moves the pointer to
+        // absolute root coordinates; (32,32) and (48,48) sit inside the window.
+        // SAFETY: the display is valid and its root window exists on it.
+        let root = unsafe { XDefaultRootWindow(window.display) };
+        unsafe { XWarpPointer(window.display, 0, root, 0, 0, 0, 0, 32, 32) };
+        unsafe { XWarpPointer(window.display, 0, root, 0, 0, 0, 0, 48, 48) };
+        unsafe { XSync(window.display, 0) };
+        let mut motion = 0u32;
+        while unsafe { XPending(window.display) } > 0 {
+            let mut event = XEventUnion { kind: 0 };
+            // SAFETY: an event is pending, so XNextEvent will not block.
+            unsafe { XNextEvent(window.display, &mut event) };
+            if unsafe { event.kind } == MOTION_NOTIFY {
+                motion += 1;
+            }
+        }
+        assert!(
+            motion >= 1,
+            "the window selected pointer motion but no MotionNotify arrived"
+        );
+    }
+
+    /// The viewer titles its window "rhYdesk": the two-VM gate finds the viewer
+    /// by that title, and a window without one stays unnamed in every window
+    /// list and list of window managers.
+    #[test]
+    fn the_viewer_window_has_a_title() {
+        let _access = x_access();
+        let Some(xvfb) = Xvfb::start_unlocked() else {
+            eprintln!("skipping: Xvfb not available");
+            return;
+        };
+        let window = Window::open(Some(&xvfb.display)).expect("the viewer opens on Xvfb");
+        let mut name: *mut raw::c_char = ptr::null_mut();
+        // SAFETY: the window is valid on this display.
+        unsafe { XFetchName(window.display, window.window, &mut name) };
+        let title = if name.is_null() {
+            String::new()
+        } else {
+            let text = unsafe { std::ffi::CStr::from_ptr(name) }
+                .to_string_lossy()
+                .into_owned();
+            // SAFETY: XFetchName allocated the string; XFree releases it.
+            unsafe { XFree(name as *mut raw::c_void) };
+            text
+        };
+        assert_eq!(title, "rhYdesk");
     }
 
     #[test]
