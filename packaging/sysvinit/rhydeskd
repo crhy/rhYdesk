@@ -6,10 +6,13 @@
 # Default-Start:     2 3 4 5
 # Default-Stop:      0 1 6
 # Short-Description: rhYdesk host daemon (consent, grants, live sessions)
-# Description:       Runs rhydeskd so this machine can be viewed and controlled
-#                    by an authorised peer over the rhYdesk transport. Headless
-#                    boot uses the stdio consent UI; the GTK4 prompt appears when
-#                    the daemon runs inside a desktop session.
+# Description:       Optional headless service. Attended desktop operation is the
+#                    XDG autostart entry (packaging/xdg-autostart), which runs
+#                    rhydeskd as the logged-in user so capture, input and consent
+#                    share that user's XDG identity and access store. This script
+#                    is only for a system-wide headless boot; headless uses the
+#                    stdio consent UI, and the GTK4 prompt appears when the daemon
+#                    runs inside a desktop session.
 ### END INIT INFO
 
 PATH=/sbin:/usr/sbin:/bin:/usr/bin

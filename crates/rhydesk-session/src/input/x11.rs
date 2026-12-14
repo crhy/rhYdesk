@@ -11,13 +11,22 @@ use super::Backend;
 use crate::ffi;
 use crate::{Result, SessionError};
 
-/// Injects into one X11 display. Single-threaded: Xlib connections are not
-/// thread-safe, and the session thread owns the controller.
+/// Injects into one X11 display. The daemon keeps one controller behind its
+/// session mutex, so a single thread injects through it at a time; the capture
+/// thread opens its own display and never shares a connection (see the `Send`
+/// impl below).
 pub struct X11Backend {
     dpy: *mut ffi::Display,
     screen: raw::c_int,
     root: ffi::Window,
 }
+
+// SAFETY: the daemon serializes the one controller behind a mutex, so only one
+// thread is inside a backend at a time; `init_x_threads` guards Xlib's
+// process-wide state; the capture thread opens its own `Display` and never
+// shares this pointer. Moving a backend between threads therefore never runs
+// two Xlib calls on one connection concurrently.
+unsafe impl Send for X11Backend {}
 
 impl X11Backend {
     /// Open a display: `None` uses `$DISPLAY`, `Some(name)` opens that display
@@ -370,5 +379,13 @@ mod tests {
             let keycode = unsafe { ffi::XKeysymToKeycode(backend.display(), key.keysym()) };
             assert_ne!(keycode, 0, "{key:?} has no keycode in the Xvfb keymap");
         }
+    }
+
+    /// The daemon moves one controller behind its session mutex (task rd22),
+    /// so the backend must be `Send`; this pins that guarantee at compile time.
+    #[test]
+    fn x11_backend_is_send_for_the_daemon_session_thread() {
+        fn assert_send<T: Send>() {}
+        assert_send::<X11Backend>();
     }
 }

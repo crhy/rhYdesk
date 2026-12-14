@@ -5,10 +5,17 @@
 //! rhYdesk needs: no protobuf frames, no quality/two-pass controls, no
 //! hardware codecs. The live-encoding settings follow RustDesk: CBR, realtime
 //! deadline, dropped-frame threshold 25, undershoot 95, error resilience on,
-//! keyframes disabled to save bandwidth (the first frame is still a keyframe),
 //! and the codec speed controls (VP9: cpu-used 7 with row multi-threading and
 //! 4 tile columns; VP8: cpu-used 12). RustDesk's `STRIDE_ALIGN` (64, from
 //! `libs/scrap/src/common/mod.rs`) aligns the I420 plane strides.
+//!
+//! One deliberate deviation: RustDesk disables keyframes after the first
+//! (`kf_max_dist = 0`) because its connection is persistent and never loses a
+//! frame. rhYdesk's video queue drops the oldest frame when the encoder falls
+//! behind, so a stream with a single keyframe breaks permanently once that
+//! keyframe is dropped or a controller joins mid-stream. Keyframes are therefore
+//! periodic (`VPX_KF_AUTO`, at most [`KEYFRAME_INTERVAL`] frames apart), so a
+//! dropped frame or a late joiner resyncs at the next keyframe.
 //!
 //! RustDesk converts BGRA captures to I420 with libyuv
 //! (`libs/scrap/src/convert.rs`); rhYdesk has no libyuv dependency, so the
@@ -23,6 +30,11 @@ use std::slice;
 
 /// I420 plane stride alignment, as RustDesk uses it (vpx_img_alloc callers).
 const STRIDE_ALIGN: raw::c_uint = 64;
+
+/// The greatest number of frames between two keyframes. At the daemon's
+/// capture interval this is about two seconds, so a dropped frame or a late
+/// joiner resyncs quickly without paying a keyframe every frame.
+pub const KEYFRAME_INTERVAL: u32 = 60;
 
 /// Which libvpx algorithm a codec handles.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -140,9 +152,9 @@ impl Encoder {
         cfg.g_threads = codec_threads(64);
         cfg.g_error_resilient = vpx::VPX_ERROR_RESILIENT_DEFAULT;
         cfg.rc_end_usage = vpx::VPX_CBR;
-        cfg.kf_mode = vpx::VPX_KF_DISABLED;
+        cfg.kf_mode = vpx::VPX_KF_AUTO;
         cfg.kf_min_dist = 0;
-        cfg.kf_max_dist = 0;
+        cfg.kf_max_dist = KEYFRAME_INTERVAL;
         cfg.rc_target_bitrate = bitrate_kbps;
 
         let mut ctx = vpx::vpx_codec_ctx_t::default();
@@ -662,6 +674,51 @@ mod tests {
         assert!(
             fps >= 20.0,
             "1080p encode ran at {fps:.1} fps, below 20 fps"
+        );
+    }
+
+    /// A keyframe dropped from the stream does not break it forever: the
+    /// periodic keyframe lets a decoder that missed the first one resync. This
+    /// is what makes the daemon's bounded video queue safe (task rd22): when the
+    /// queue drops the oldest frame under backpressure, the stream recovers at
+    /// the next keyframe instead of staying broken.
+    #[test]
+    fn a_dropped_keyframe_resyncs_at_the_next_keyframe() {
+        let (width, height) = (128u32, 128u32);
+        // One frame past the interval, so the forced keyframe is in the stream.
+        let frames = usize::try_from(KEYFRAME_INTERVAL).expect("fits") + 5;
+        let mut encoder = Encoder::vp8(width, height, 2000).expect("encoder");
+        let mut packets = Vec::new();
+        for i in 0..frames {
+            let frame = synthetic_bgra(width as usize, height as usize, i);
+            packets.extend(encoder.encode(i as i64 * 33, &frame).expect("encode"));
+        }
+        packets.extend(encoder.flush().expect("flush"));
+
+        // The stream opens with a keyframe and the interval forces a second.
+        assert!(
+            packets.first().is_some_and(|p| p.key),
+            "the first frame is not a keyframe"
+        );
+        assert!(
+            packets.iter().filter(|p| p.key).count() >= 2,
+            "no keyframe within {KEYFRAME_INTERVAL} frames, so a dropped frame could not resync"
+        );
+
+        // The queue dropped the first keyframe, so a controller joining at the
+        // next packet cannot decode the inter frames that follow; the next
+        // keyframe resyncs the decoder and frames come back.
+        let mut decoder = Decoder::vp8().expect("decoder");
+        let mut decoded = 0usize;
+        for packet in packets.iter().skip(1) {
+            if let Ok(out) = decoder.decode(&packet.data) {
+                decoded += out.len();
+            }
+        }
+        decoded += decoder.flush().expect("flush").len();
+        assert!(
+            decoded > 0,
+            "the decoder never resynced after the dropped keyframe"
         );
     }
 }

@@ -38,6 +38,9 @@ struct HeldKey {
 pub struct InputController<B: Backend> {
     backend: B,
     held_keys: Vec<HeldKey>,
+    /// Raw keysyms pressed by the wire's Key events, which carry keysyms
+    /// rather than [`Key`]s (task rd22).
+    held_keysyms: Vec<u64>,
     held_buttons: Vec<MouseButton>,
 }
 
@@ -46,6 +49,7 @@ impl<B: Backend> InputController<B> {
         Self {
             backend,
             held_keys: Vec::new(),
+            held_keysyms: Vec::new(),
             held_buttons: Vec::new(),
         }
     }
@@ -179,6 +183,28 @@ impl<B: Backend> InputController<B> {
         self.key_up(key)
     }
 
+    /// Press a raw keysym and remember it as held. The wire's Key events carry
+    /// keysyms the host layout resolved, not [`Key`]s (task rd22). Pressing an
+    /// already-held keysym does nothing, so no key gets stuck.
+    pub fn keysym_down(&mut self, keysym: u64) -> Result<()> {
+        if self.held_keysyms.contains(&keysym) {
+            return Ok(());
+        }
+        self.backend.key_event(keysym, true)?;
+        self.held_keysyms.push(keysym);
+        Ok(())
+    }
+
+    /// Release a held raw keysym. Releasing a keysym that is not held does
+    /// nothing.
+    pub fn keysym_up(&mut self, keysym: u64) -> Result<()> {
+        let Some(pos) = self.held_keysyms.iter().position(|k| *k == keysym) else {
+            return Ok(());
+        };
+        self.held_keysyms.remove(pos);
+        self.backend.key_event(keysym, false)
+    }
+
     /// Type text: each character is tapped. `'\n'`/`'\r'` type Return and
     /// `'\t'` types Tab; other characters go through the keymap and fail with
     /// [`SessionError::KeysymNotInKeymap`] when the layout has no keycode for
@@ -210,12 +236,18 @@ impl<B: Backend> InputController<B> {
                 }
             }
         }
+        for keysym in self.held_keysyms.iter().rev() {
+            if let Err(err) = self.backend.key_event(*keysym, false) {
+                first_error.get_or_insert(err);
+            }
+        }
         for button in self.held_buttons.iter().rev() {
             if let Err(err) = self.backend.button_event(button.number(), false) {
                 first_error.get_or_insert(err);
             }
         }
         self.held_keys.clear();
+        self.held_keysyms.clear();
         self.held_buttons.clear();
         match first_error {
             Some(err) => Err(err),
@@ -526,6 +558,54 @@ mod tests {
         assert_eq!(
             backend.calls(),
             vec![Call::Key(0xff09, true), Call::Key(0xff09, false)],
+        );
+    }
+
+    #[test]
+    fn keysym_down_presses_once_and_keysym_up_releases() {
+        let (mut input, backend) = controller();
+        input.keysym_down(0x61).unwrap();
+        input.keysym_down(0x61).unwrap(); // already held: no double press
+        assert_eq!(backend.calls(), vec![Call::Key(0x61, true)]);
+        input.keysym_up(0x61).unwrap();
+        assert_eq!(
+            backend.calls(),
+            vec![Call::Key(0x61, true), Call::Key(0x61, false)],
+        );
+    }
+
+    #[test]
+    fn keysym_up_without_a_hold_does_nothing() {
+        let (mut input, backend) = controller();
+        input.keysym_up(0x62).unwrap();
+        assert!(backend.calls().is_empty());
+    }
+
+    #[test]
+    fn a_held_raw_keysym_is_released_by_release_all() {
+        let (mut input, backend) = controller();
+        input.keysym_down(0x61).unwrap();
+        input.release_all().unwrap();
+        assert_eq!(
+            backend.calls(),
+            vec![Call::Key(0x61, true), Call::Key(0x61, false)],
+        );
+    }
+
+    #[test]
+    fn release_all_releases_raw_keysyms_newest_first() {
+        let (mut input, backend) = controller();
+        input.keysym_down(0x61).unwrap();
+        input.keysym_down(0xffe1).unwrap();
+        input.release_all().unwrap();
+        assert_eq!(
+            backend.calls(),
+            vec![
+                Call::Key(0x61, true),
+                Call::Key(0xffe1, true),
+                Call::Key(0xffe1, false),
+                Call::Key(0x61, false),
+            ],
         );
     }
 

@@ -14,6 +14,8 @@
 //!   timestamps (the RustDesk scrap side).
 //! - [`encode`]: VP8/VP9 video encoding and decoding over libvpx, plus the
 //!   BGRA <-> I420 conversion and a PSNR helper.
+//! - [`xvfb`]: the private Xvfb servers and X11 bindings the crate's tests and
+//!   the CLI's end-to-end test drive; production code never calls them.
 //!
 //! Screen capture and video encoding live in the same crate as input and
 //! clipboard on the RustDesk side; all four share this module (design
@@ -24,8 +26,7 @@ pub mod clipboard;
 pub mod encode;
 pub mod input;
 
-#[cfg(test)]
-mod xvfb;
+pub mod xvfb;
 
 mod ffi;
 mod vpx;
@@ -79,6 +80,13 @@ impl std::error::Error for SessionError {}
 
 /// The crate's result type.
 pub type Result<T> = std::result::Result<T, SessionError>;
+
+/// Initialize Xlib for use from more than one thread. This must run before the
+/// first X11 call in a process whose capture thread and session thread both
+/// touch X (the daemon does); it is idempotent.
+pub fn init_x_threads() {
+    ffi::init_x_threads();
+}
 
 /// Open an X display: `None` uses `$DISPLAY`, `Some(name)` opens that display
 /// by name (tests use a private Xvfb and never read `$DISPLAY`).

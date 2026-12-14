@@ -1,4 +1,5 @@
-//! Private Xvfb displays and the X11 bindings the tests need.
+//! Private Xvfb displays and the X11 bindings the tests and the CLI's
+//! end-to-end test need.
 //!
 //! Every test that needs X spawns its own Xvfb and connects by explicit name;
 //! `$DISPLAY` is never read, so rhY's desktop is never touched. The server is
@@ -9,9 +10,11 @@
 //! file, so a server is never used while it is still starting. Tests skip
 //! (return early) when Xvfb is not installed or never announces a display.
 //!
-//! These bindings exist only for tests: reading events back and focusing a
-//! window is something production never does, so they stay out of
-//! [`crate::ffi`] and out of the shipped crate.
+//! These bindings back this crate's tests and the CLI's end-to-end test, which
+//! drives a real daemon and a real viewer against private Xvfb servers.
+//! Production never calls them - reading events back and focusing a window is
+//! not something a session does - so they live here rather than in
+//! [`crate::ffi`].
 
 use std::io::Read;
 use std::os::fd::{AsRawFd, FromRawFd};
@@ -79,7 +82,6 @@ pub struct ButtonEvent {
 
 #[link(name = "X11")]
 extern "C" {
-    pub fn XInitThreads() -> raw::c_int;
     pub fn XSync(dpy: *mut ffi::Display, discard: raw::c_int);
     pub fn XSelectInput(
         dpy: *mut ffi::Display,
@@ -128,7 +130,8 @@ extern "C" {
 }
 
 /// Fill a rectangle on the root window with an X color (0xRRGGBB) and make
-/// it visible; the capture tests draw their known pattern with this.
+/// it visible; the capture and end-to-end tests draw their known pattern
+/// with this.
 pub fn fill_rect(conn: &TestConn, x: i32, y: i32, width: u32, height: u32, rgb: u32) {
     unsafe {
         let root = ffi::XDefaultRootWindow(conn.dpy);
@@ -150,18 +153,9 @@ extern "C" {
     fn pipe(fds: *mut raw::c_int) -> raw::c_int;
 }
 
-static X_THREADS: std::sync::Once = std::sync::Once::new();
-
-/// Xlib guards its global state with a lock that only exists once
-/// XInitThreads has run, and it must run before the first Xlib call in the
-/// process. Tests run in parallel threads, so every test that touches X
-/// reaches this first; without it, concurrent XOpenDisplay/XCloseDisplay race
-/// inside Xlib and corrupt its state (crashes and spurious connect failures).
-pub fn init_x_threads() {
-    X_THREADS.call_once(|| unsafe {
-        XInitThreads();
-    });
-}
+/// The production Xlib thread initializer, re-exported for the tests (see
+/// [`crate::ffi::init_x_threads`]).
+pub use crate::ffi::init_x_threads;
 
 static X_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
@@ -186,9 +180,10 @@ pub struct Xvfb {
     number: u32,
     /// The display name, e.g. `":91"`.
     pub display: String,
-    /// Held from [`Xvfb::start`] until the server drops, so the whole test is
-    /// the only one inside Xlib (see [`x_access`]).
-    _access: std::sync::MutexGuard<'static, ()>,
+    /// The [`x_access`] guard [`Xvfb::start`] took, held until the server
+    /// drops so the whole test is the only one inside Xlib. `None` when
+    /// [`Xvfb::start_unlocked`] left the caller holding the lock itself.
+    _access: Option<std::sync::MutexGuard<'static, ()>>,
 }
 
 fn socket_path(number: u32) -> std::path::PathBuf {
@@ -209,12 +204,22 @@ fn lock_pid(number: u32) -> Option<u32> {
 }
 
 impl Xvfb {
-    /// Start a private Xvfb. `None` when Xvfb is not installed or the server
-    /// never announces a display (the test then skips).
+    /// Start a private Xvfb, taking [`x_access`] for the whole test: the guard
+    /// is held until the server drops, so no other test is inside Xlib
+    /// meanwhile. `None` when Xvfb is not installed or the server never
+    /// announces a display (the test then skips).
     pub fn start() -> Option<Xvfb> {
-        // Serialize Xlib for the whole test: the guard is held until the
-        // server drops, so no other test is inside Xlib meanwhile.
-        let access = x_access();
+        Self::spawn(Some(x_access()))
+    }
+
+    /// Start a private Xvfb without taking [`x_access`]. A test that drives two
+    /// displays at once cannot take the process lock twice, so it holds
+    /// [`x_access`] itself for the whole test and starts each server with this.
+    pub fn start_unlocked() -> Option<Xvfb> {
+        Self::spawn(None)
+    }
+
+    fn spawn(access: Option<std::sync::MutexGuard<'static, ()>>) -> Option<Xvfb> {
         init_x_threads();
         let mut fds: [raw::c_int; 2] = [0; 2];
         if unsafe { pipe(fds.as_mut_ptr()) } != 0 {
@@ -421,4 +426,28 @@ pub fn lookup_string(ev: &RawEvent) -> (String, u64) {
         0
     };
     (String::from_utf8_lossy(&buf[..len]).into_owned(), keysym)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A test that drives two displays at once cannot take the process lock
+    /// twice, so it holds [`x_access`] itself and starts each server unlocked.
+    #[test]
+    fn two_displays_run_in_one_test_with_the_lock_held_by_the_test() {
+        let _access = x_access();
+        let Some(host) = Xvfb::start_unlocked() else {
+            eprintln!("skipping: Xvfb not available");
+            return;
+        };
+        let Some(viewer) = Xvfb::start_unlocked() else {
+            eprintln!("skipping: Xvfb not available");
+            return;
+        };
+        assert_ne!(host.display, viewer.display);
+        let host_conn = TestConn::open(&host.display).expect("the host display answers");
+        let viewer_conn = TestConn::open(&viewer.display).expect("the viewer display answers");
+        assert!(host_conn.dpy != viewer_conn.dpy);
+    }
 }

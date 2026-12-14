@@ -151,6 +151,7 @@ pub const VPX_ENCODER_ABI_VERSION: raw::c_int = 39;
 pub const VPX_DECODER_ABI_VERSION: raw::c_int = 12;
 pub const VPX_IMG_FMT_I420: raw::c_int = 258;
 pub const VPX_CBR: raw::c_uint = 1;
+pub const VPX_KF_AUTO: raw::c_uint = 1;
 pub const VPX_KF_DISABLED: raw::c_uint = 0;
 pub const VPX_DL_REALTIME: raw::c_long = 1;
 pub const VPX_FRAME_IS_KEY: raw::c_uint = 0x1;

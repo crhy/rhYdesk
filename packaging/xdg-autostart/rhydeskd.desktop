@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=rhYdesk host
+Comment=Let authorised peers view and control this machine
+Exec=/usr/bin/rhydeskd
+Terminal=false
+Categories=Utility;

@@ -122,6 +122,7 @@ pub struct ShmSegmentInfo {
 
 #[link(name = "X11")]
 extern "C" {
+    pub fn XInitThreads() -> raw::c_int;
     pub fn XOpenDisplay(name: *const raw::c_char) -> *mut Display;
     pub fn XCloseDisplay(dpy: *mut Display) -> raw::c_int;
     pub fn XDefaultScreen(dpy: *mut Display) -> raw::c_int;
@@ -289,4 +290,18 @@ extern "C" {
 
 extern "C" {
     pub fn poll(fds: *mut PollFd, nfds: raw::c_ulong, timeout: raw::c_int) -> raw::c_int;
+}
+
+static X_THREADS: std::sync::Once = std::sync::Once::new();
+
+/// Xlib guards its global state with a lock that only exists once
+/// XInitThreads has run, and it must run before the first Xlib call in the
+/// process. A daemon captures on one thread and injects on another, and tests
+/// run in parallel threads, so every process that touches X reaches this
+/// first; without it, concurrent XOpenDisplay/XCloseDisplay race inside Xlib
+/// and corrupt its state (crashes and spurious connect failures).
+pub fn init_x_threads() {
+    X_THREADS.call_once(|| unsafe {
+        XInitThreads();
+    });
 }
