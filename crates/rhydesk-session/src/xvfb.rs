@@ -79,6 +79,7 @@ pub struct ButtonEvent {
 
 #[link(name = "X11")]
 extern "C" {
+    pub fn XInitThreads() -> raw::c_int;
     pub fn XSync(dpy: *mut ffi::Display, discard: raw::c_int);
     pub fn XSelectInput(
         dpy: *mut ffi::Display,
@@ -114,6 +115,35 @@ extern "C" {
     fn pipe(fds: *mut raw::c_int) -> raw::c_int;
 }
 
+static X_THREADS: std::sync::Once = std::sync::Once::new();
+
+/// Xlib guards its global state with a lock that only exists once
+/// XInitThreads has run, and it must run before the first Xlib call in the
+/// process. Tests run in parallel threads, so every test that touches X
+/// reaches this first; without it, concurrent XOpenDisplay/XCloseDisplay race
+/// inside Xlib and corrupt its state (crashes and spurious connect failures).
+pub fn init_x_threads() {
+    X_THREADS.call_once(|| unsafe {
+        XInitThreads();
+    });
+}
+
+static X_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Xlib is single-threaded by contract (the session keeps one thread on the
+/// controller, see [`crate::input::x11`]), but `cargo test` runs tests in
+/// parallel threads, so two tests can be inside Xlib at once. That races and
+/// corrupts Xlib's heap - glibc aborts with a corrupted tcache, or a thread
+/// segfaults in free - even though [`init_x_threads`] reduces the internal
+/// races. Holding this lock for the whole of an X test serializes every Xlib
+/// call, so only one test is ever inside Xlib. Poisoning is recovered so one
+/// panicking test cannot cascade into the rest.
+pub fn x_access() -> std::sync::MutexGuard<'static, ()> {
+    X_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 /// A private Xvfb server; killed and cleaned up when dropped.
 pub struct Xvfb {
     child: Child,
@@ -121,6 +151,9 @@ pub struct Xvfb {
     number: u32,
     /// The display name, e.g. `":91"`.
     pub display: String,
+    /// Held from [`Xvfb::start`] until the server drops, so the whole test is
+    /// the only one inside Xlib (see [`x_access`]).
+    _access: std::sync::MutexGuard<'static, ()>,
 }
 
 fn socket_path(number: u32) -> std::path::PathBuf {
@@ -144,6 +177,10 @@ impl Xvfb {
     /// Start a private Xvfb. `None` when Xvfb is not installed or the server
     /// never announces a display (the test then skips).
     pub fn start() -> Option<Xvfb> {
+        // Serialize Xlib for the whole test: the guard is held until the
+        // server drops, so no other test is inside Xlib meanwhile.
+        let access = x_access();
+        init_x_threads();
         let mut fds: [raw::c_int; 2] = [0; 2];
         if unsafe { pipe(fds.as_mut_ptr()) } != 0 {
             return None;
@@ -169,6 +206,7 @@ impl Xvfb {
                 child,
                 number,
                 display: format!(":{number}"),
+                _access: access,
             }),
             None => {
                 // Never came up: kill it so neither the server nor its display

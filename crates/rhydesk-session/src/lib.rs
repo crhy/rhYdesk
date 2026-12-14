@@ -117,6 +117,8 @@ mod tests {
 
     #[test]
     fn an_unopenable_display_is_reported_as_a_connection_error() {
+        let _access = crate::xvfb::x_access();
+        crate::xvfb::init_x_threads();
         assert!(matches!(
             open_display(Some(":99999")),
             Err(SessionError::Connection(_))

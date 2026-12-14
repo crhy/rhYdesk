@@ -392,6 +392,8 @@ mod tests {
 
     #[test]
     fn an_unopenable_display_is_reported() {
+        let _access = xvfb::x_access();
+        xvfb::init_x_threads();
         let mut clip = SessionClipboard::new(Some(":99999"), ClipboardGrant::Granted);
         assert!(matches!(
             clip.set_text("x").unwrap_err(),
