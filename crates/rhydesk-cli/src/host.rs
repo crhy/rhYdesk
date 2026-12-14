@@ -98,9 +98,10 @@ pub fn run_share(
                     Mode::Quick
                 },
                 display_name: options.name.clone(),
-                // The listen address, so a same-machine client can pair from
-                // the QR alone; --host still overrides it.
-                hints: vec![EndpointHint::new(addr.ip(), addr.port())],
+                // Every usable interface address of this host at the listen
+                // port, never the 0.0.0.0 listen address: a wildcard is not a
+                // route a peer can dial (design section 04).
+                hints: interface_hints(addr.port()),
                 expires_in_secs: MAX_EXPIRY_SECS,
                 permissions: Permissions::VIEW | Permissions::CONTROL,
             },
@@ -170,6 +171,18 @@ pub fn run_share(
     writeln!(out, "share window closed")?;
     out.flush()?;
     Ok(())
+}
+
+/// The share QR's endpoint hints: every usable non-loopback interface address
+/// of this host at `port` (design section 04, "Find a route"). Never the
+/// wildcard listen address — 0.0.0.0 and :: are not routes — so a QR alone
+/// gives another PC concrete addresses to dial. A host with no usable
+/// interface carries no hint; the client then needs `--host` or `--discover`.
+fn interface_hints(port: u16) -> Vec<EndpointHint> {
+    crate::routes::interface_addresses()
+        .into_iter()
+        .map(|addr| EndpointHint::new(addr, port))
+        .collect()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -466,5 +479,25 @@ mod tests {
     #[test]
     fn default_share_window_is_the_invitation_expiry() {
         assert_eq!(DEFAULT_TIMEOUT_SECS, u64::from(MAX_EXPIRY_SECS));
+    }
+
+    #[test]
+    fn the_share_hints_are_concrete_interface_addresses_never_a_wildcard() {
+        // "list every non-loopback address of the host": the QR hints are the
+        // concrete interface addresses at the listen port, never 0.0.0.0 —
+        // the old QR carried the wildcard listen address, which is not a route.
+        let hints = interface_hints(21000);
+        let expected: Vec<SocketAddr> = crate::routes::interface_addresses()
+            .into_iter()
+            .map(|addr| SocketAddr::from((addr, 21000)))
+            .collect();
+        let actual: Vec<SocketAddr> = hints
+            .iter()
+            .map(|hint| SocketAddr::from((hint.addr(), hint.port())))
+            .collect();
+        assert_eq!(actual, expected);
+        for hint in &hints {
+            assert!(!hint.addr().is_unspecified());
+        }
     }
 }

@@ -7,8 +7,8 @@ use std::process::ExitCode;
 
 use rhydesk_cli::{
     data_dir, local_hostname, run_access, run_add, run_connect, run_init, run_list, run_receipt,
-    run_revoke, run_share, AddOptions, CliError, ConnectOptions, ReceiptOptions, ShareOptions,
-    DEFAULT_PORT, DEFAULT_TIMEOUT_SECS,
+    run_revoke, run_share, run_status, AddOptions, CliError, ConnectOptions, ReceiptOptions,
+    ShareOptions, StatusOptions, DEFAULT_PORT, DEFAULT_TIMEOUT_SECS,
 };
 
 fn main() -> ExitCode {
@@ -54,6 +54,10 @@ fn run(args: &[String]) -> Result<(), CliError> {
         "receipt" => {
             let options = parse_receipt_args(&args[1..])?;
             run_receipt(&data_dir, &options, &mut stdout)
+        }
+        "status" => {
+            let options = parse_status_args(&args[1..])?;
+            run_status(&data_dir, &options, &mut stdout)
         }
         "" | "help" | "-h" | "--help" => {
             print_usage();
@@ -214,6 +218,41 @@ fn parse_receipt_args(args: &[String]) -> Result<ReceiptOptions, CliError> {
     })
 }
 
+/// Parse `status` flags and the optional positional computer name.
+fn parse_status_args(args: &[String]) -> Result<StatusOptions, CliError> {
+    let mut name = None;
+    let mut host = None;
+    let mut port = None;
+    let mut index = 0;
+    while index < args.len() {
+        let arg = args[index].as_str();
+        if arg == "--host" {
+            let value = flag_value(args, &mut index, "--host")?;
+            host = Some(
+                value
+                    .parse()
+                    .map_err(|_| CliError::Argument(format!("invalid host address: {value}")))?,
+            );
+        } else if arg == "--port" {
+            port = Some(
+                flag_value(args, &mut index, "--port")?
+                    .parse()
+                    .map_err(|_| CliError::Argument("invalid port".into()))?,
+            );
+        } else if arg.starts_with('-') {
+            return Err(CliError::Argument(format!("unknown status option: {arg}")));
+        } else if name.is_none() {
+            name = Some(arg.to_string());
+        } else {
+            return Err(CliError::Argument(
+                "status takes one optional computer name".into(),
+            ));
+        }
+        index += 1;
+    }
+    Ok(StatusOptions { name, host, port })
+}
+
 /// Read the value that follows a flag, advancing the index past it.
 fn flag_value(args: &[String], index: &mut usize, flag: &str) -> Result<String, CliError> {
     let value = args
@@ -238,6 +277,8 @@ usage:
                                                 open a session with a paired computer
   rhydesk receipt <host-device-id> [--host ip:port]
                                                 re-fetch a lost grant receipt
+  rhydesk status [name] [--host ip:port] [--port N]
+                                                probe paired computers over real routes
   rhydesk list                                   show paired computers
   rhydesk access                                 show inbound grants
   rhydesk revoke <device-id>                     revoke a device's access now"#

@@ -25,6 +25,8 @@ mod discovery;
 mod host;
 mod messages;
 mod preface;
+mod routes;
+mod status;
 mod viewer;
 
 pub use client::{run_add, run_receipt, AddOptions, ReceiptOptions};
@@ -33,6 +35,11 @@ pub use connect::{run_connect, ConnectOptions};
 pub use discovery::{discovered_host, DISCOVER_TIMEOUT};
 pub use host::{run_share, ClaimOutcome, ShareOptions, DEFAULT_PORT, DEFAULT_TIMEOUT_SECS};
 pub use preface::{read_preface, write_preface, PREFACE_MAX_BYTES};
+pub use routes::{
+    connect_bounded, interface_addresses, usable_interface_addresses, InterfaceAddress,
+    RouteResolver, CONNECT_TIMEOUT_SECS,
+};
+pub use status::{run_status, StatusOptions};
 
 use std::fs;
 use std::path::{Path, PathBuf};

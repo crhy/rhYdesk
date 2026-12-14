@@ -10,6 +10,13 @@
 //! a possession proof over the handshake hash. After approval the client
 //! saves the host with the static key the handshake proved it holds.
 //!
+//! `add` races the candidate routes the shared [`crate::routes::RouteResolver`]
+//! builds — the manual `--host` endpoint, the QR's concrete interface hints,
+//! and LAN discovery when `--discover` is set — in resolver order. Every QR
+//! hint is this host's own interface, so the host's refusal is its decision;
+//! a candidate that never answers is not a route from here and the race moves
+//! to the next one. The route that paired is remembered.
+//!
 //! Receipt recovery needs no invitation: the client pins the host key it
 //! already stores and proves its own identity inside the session, so an
 //! approved device re-fetches its grant scope.
@@ -21,12 +28,12 @@ use std::time::Duration;
 
 use rhydesk_directory::{validate_name, Computers, ComputersError, PeerRecord, Platform};
 use rhydesk_discovery::{MdnsWire, SystemClock};
-use rhydesk_identity::{DeviceId, VerifyingKey};
+use rhydesk_identity::{DeviceId, Identity, VerifyingKey};
 use rhydesk_invite::{
     decode_qr, open_envelope_qr, parse_signed, parse_words, seal_proof, Invitation,
     ENVELOPE_QR_PREFIX,
 };
-use rhydesk_transport::{connect, SessionConfig, StaticKeys};
+use rhydesk_transport::{connect, SessionConfig, StaticKeys, TransportError};
 use zeroize::Zeroize;
 
 use crate::discovery::{discovered_host, DISCOVER_TIMEOUT};
@@ -34,6 +41,7 @@ use crate::messages::{SessionMessage, SessionOutcome};
 use crate::preface::{
     read_preface, write_preface, ClientPreface, HostError, HostPreface, PREFACE_VERSION,
 };
+use crate::routes::{connect_bounded, RouteResolver, CONNECT_TIMEOUT_SECS};
 use crate::{hex_encode, load_identity, CliError};
 
 /// How long the handshake and the host's answer may take, in seconds.
@@ -101,93 +109,31 @@ pub fn run_add(
         }
     };
 
-    // Resolve the host address: --host wins; else, when --discover is set, LAN
-    // discovery by the pairing secret; else the QR's first hint.
-    let addr = resolve_host(options, &invitation)?;
-
-    let mut stream = TcpStream::connect(addr)?;
-    stream.set_read_timeout(Some(Duration::from_secs(ADD_TIMEOUT_SECS)))?;
-
-    // Introduce ourselves with the bounded preface: the invitation ID only.
-    // The pairing secret stays out of the clear; it is proved inside the
-    // encrypted session.
-    let preface = ClientPreface {
-        v: PREFACE_VERSION,
-        public_key: hex_encode(identity.public_key().as_bytes()),
-        invitation: Some(invitation.id().to_hex()),
-        receipt: None,
-    };
-    write_preface(&mut stream, &preface)?;
-
-    // Read the host's answer: a refusal, or the binding to handshake against.
-    let bytes = read_preface(&mut stream)?;
-    let host_preface = match serde_json::from_slice::<HostError>(&bytes) {
-        Ok(error) => return Err(CliError::Protocol(error.error)),
-        Err(_) => serde_json::from_slice::<HostPreface>(&bytes)
-            .map_err(|_| CliError::Protocol("malformed host reply".into()))?,
-    };
-    if host_preface.invitation != Some(invitation.id().to_hex()) {
-        return Err(CliError::Protocol(
-            "host paired a different invitation".into(),
-        ));
-    }
-
-    // Pin the host static key from the signed invitation before connecting:
-    // the XK handshake authenticates that exact host, so a different host
-    // fails the handshake.
-    let config = SessionConfig::new(*invitation.host_public_key())
-        .with_remote_static_key(invitation.host_static_key());
-    let mut session = connect(&identity, &keys, &config, stream)?;
-    writeln!(out, "verification phrase: {}", session.phrase())?;
-    out.flush()?;
-
-    // Prove possession of the invitation secret inside the encrypted session,
-    // sealed over the handshake hash, and wait for the host's decision.
-    let proof = seal_proof(invitation.pairing_secret(), session.handshake_hash());
-    let message = SessionMessage {
-        r#type: "pair".to_string(),
-        name: Some(options.name.clone()),
-        proof: Some(hex_encode(&proof)),
-    };
-    session.send(&serde_json::to_vec(&message)?)?;
-    let mut buffer = Vec::new();
-    session.recv(&mut buffer)?;
-    let outcome: SessionOutcome = serde_json::from_slice(&buffer)
-        .map_err(|_| CliError::Protocol("malformed host decision".into()))?;
-    if outcome.r#type != "approved" {
-        let reason = outcome.reason.unwrap_or_else(|| "denied".to_string());
-        return Err(CliError::Protocol(format!("host denied: {reason}")));
-    }
-
-    // Save the host in the outgoing list, pinning the static key the handshake
-    // proved the host holds.
-    let host_device_id = *session.peer_device_id();
-    let alias = alias_for(&invitation, host_device_id);
-    let mut computers = Computers::open(data_dir)?;
-    let record = PeerRecord::new(
-        host_device_id,
-        *invitation.host_public_key().as_bytes(),
-        *session.peer_static_key(),
-        &alias,
-        &alias,
-        Platform::Linux,
-    );
-    match computers.add(record) {
-        Ok(()) => {}
-        Err(ComputersError::Duplicate(_)) => {
-            computers
-                .update_public_key(&host_device_id, *invitation.host_public_key().as_bytes())?;
+    // Race the candidate routes in resolver order: the manual --host endpoint,
+    // the QR's concrete interface hints, then LAN discovery when --discover is
+    // set. Pairing dials each candidate at the address it carries (the share
+    // port), so the resolver keeps every hint's port.
+    let candidates = add_candidates(options, &invitation)?;
+    let mut last_error = None;
+    for addr in &candidates {
+        match attempt_pairing(*addr, &identity, &keys, &invitation, &options.name, out)? {
+            PairAttempt::Paired(pairing) => {
+                // Save the host in the outgoing list, pinning the static key
+                // the handshake proved the host holds, and remember the route
+                // that paired it.
+                let alias = save_host(data_dir, &invitation, &pairing)?;
+                writeln!(out, "paired with {alias} ({})", pairing.device_id)?;
+                writeln!(out, "scope: {}", pairing.scope.join(", "))?;
+                out.flush()?;
+                return Ok(());
+            }
+            PairAttempt::Decided(error) => return Err(error),
+            PairAttempt::Failed(error) => last_error = Some(error),
         }
-        Err(error) => return Err(error.into()),
     }
-    computers.add_route(&host_device_id, &addr.to_string())?;
-    computers.note_authenticated(&host_device_id)?;
-
-    writeln!(out, "paired with {alias} ({host_device_id})")?;
-    writeln!(out, "scope: {}", outcome.scope.join(", "))?;
-    out.flush()?;
-    let _ = session.close();
-    Ok(())
+    Err(last_error.unwrap_or_else(|| {
+        CliError::Argument("no endpoint: pass --host ip:port or --discover".into())
+    }))
 }
 
 /// Run `rhydesk receipt`: re-fetch the grant receipt for an already-approved
@@ -275,15 +221,50 @@ pub fn run_receipt(
     Ok(())
 }
 
-/// Resolve the host address for `add`: `--host` wins; else, when `--discover`
-/// is set, LAN discovery by the pairing secret carried in the invitation;
-/// else the QR's first hint; else an error naming both ways.
-fn resolve_host(options: &AddOptions, invitation: &Invitation) -> Result<SocketAddr, CliError> {
-    if let Some(addr) = options.host {
-        return Ok(addr);
+/// What one pairing candidate resolved to.
+enum PairAttempt {
+    /// The host approved on this candidate; the pairing carries the route,
+    /// the host device, the proved static key and the scope.
+    Paired(Pairing),
+    /// The host answered with a decision: a refusal, a different invitation,
+    /// a changed identity or an in-session denial. Every QR hint is this
+    /// host's own interface, so the decision stands.
+    Decided(CliError),
+    /// This candidate could not be reached or answered: connect timeout, a
+    /// failed preface, garbage or a malformed answer. Try the next candidate.
+    Failed(CliError),
+}
+
+/// What one successful pairing candidate produced.
+struct Pairing {
+    /// The route that paired.
+    addr: SocketAddr,
+    /// The host device ID the session proved.
+    device_id: DeviceId,
+    /// The host static key the handshake proved the host holds.
+    static_key: [u8; 32],
+    /// The approved scope names.
+    scope: Vec<String>,
+}
+
+/// The candidate routes `add` races, in resolver order: the manual `--host`
+/// endpoint, the QR's concrete interface hints (each at its own port — the
+/// share port), then LAN discovery by the pairing secret when `--discover` is
+/// set. Pairing dials each candidate at the address it carries, so the
+/// resolver keeps every hint's port. Discovery runs upfront only when asked,
+/// so a QR-only pairing never pays its wait.
+fn add_candidates(
+    options: &AddOptions,
+    invitation: &Invitation,
+) -> Result<Vec<SocketAddr>, CliError> {
+    let mut resolver = RouteResolver::new();
+    if let Some(host) = options.host {
+        resolver.manual(host);
     }
-    // LAN discovery: match the identifier derived from the pairing secret.
+    resolver.hints(invitation.hints());
     if options.discover {
+        // LAN discovery: match the identifier derived from the pairing secret.
+        // More than one match is an error naming --host (discovery.rs).
         let bus = MdnsWire::new(&[]).map_err(CliError::Discovery)?;
         if let Some(addr) = discovered_host(
             invitation.pairing_secret(),
@@ -291,16 +272,162 @@ fn resolve_host(options: &AddOptions, invitation: &Invitation) -> Result<SocketA
             &SystemClock,
             DISCOVER_TIMEOUT,
         )? {
-            return Ok(addr);
+            resolver.discovered(&[addr]);
         }
     }
-    // Explicit fallback: the QR's first hint.
-    if let Some(hint) = invitation.hints().first() {
-        return Ok(SocketAddr::from((hint.addr(), hint.port())));
+    let candidates = resolver.build();
+    if candidates.is_empty() {
+        return Err(CliError::Argument(
+            "no endpoint: pass --host ip:port or --discover".into(),
+        ));
     }
-    Err(CliError::Argument(
-        "no endpoint: pass --host ip:port or --discover".into(),
-    ))
+    Ok(candidates)
+}
+
+/// Pair against one candidate route. A candidate that never answered lost the
+/// race — connect timeout, a failed preface, garbage or a malformed answer;
+/// the race moves to the next candidate. The host's refusal, a different
+/// invitation, a changed identity and an in-session denial are decisions that
+/// stand, because every QR hint is this host's own interface.
+fn attempt_pairing(
+    addr: SocketAddr,
+    identity: &Identity,
+    keys: &StaticKeys,
+    invitation: &Invitation,
+    name: &str,
+    out: &mut impl Write,
+) -> Result<PairAttempt, CliError> {
+    // A bounded connect: a dead candidate costs no wait, so the race moves on
+    // at once (design 04 races viable paths).
+    let mut stream = match connect_bounded(addr, Duration::from_secs(CONNECT_TIMEOUT_SECS)) {
+        Ok(stream) => stream,
+        Err(error) => return Ok(PairAttempt::Failed(CliError::Io(error))),
+    };
+    stream.set_read_timeout(Some(Duration::from_secs(ADD_TIMEOUT_SECS)))?;
+
+    // Introduce ourselves with the bounded preface: the invitation ID only.
+    // The pairing secret stays out of the clear; it is proved inside the
+    // encrypted session.
+    let preface = ClientPreface {
+        v: PREFACE_VERSION,
+        public_key: hex_encode(identity.public_key().as_bytes()),
+        invitation: Some(invitation.id().to_hex()),
+        receipt: None,
+    };
+    if let Err(error) = write_preface(&mut stream, &preface) {
+        return Ok(PairAttempt::Failed(error));
+    }
+
+    // Read the host's answer: a refusal is the host's decision; a malformed
+    // answer is not one.
+    let bytes = match read_preface(&mut stream) {
+        Ok(bytes) => bytes,
+        Err(error) => return Ok(PairAttempt::Failed(error)),
+    };
+    let host_preface = match serde_json::from_slice::<HostError>(&bytes) {
+        Ok(error) => return Ok(PairAttempt::Decided(CliError::Protocol(error.error))),
+        Err(_) => match serde_json::from_slice::<HostPreface>(&bytes) {
+            Ok(parsed) => parsed,
+            Err(_) => {
+                return Ok(PairAttempt::Failed(CliError::Protocol(
+                    "malformed host reply".into(),
+                )));
+            }
+        },
+    };
+    if host_preface.invitation != Some(invitation.id().to_hex()) {
+        return Ok(PairAttempt::Decided(CliError::Protocol(
+            "host paired a different invitation".into(),
+        )));
+    }
+
+    // Pin the host static key from the signed invitation before connecting:
+    // the XK handshake authenticates that exact host, so a different host
+    // fails the handshake.
+    let config = SessionConfig::new(*invitation.host_public_key())
+        .with_remote_static_key(invitation.host_static_key());
+    let mut session = match connect(identity, keys, &config, stream) {
+        Ok(session) => session,
+        Err(TransportError::IdentityMismatch) => {
+            return Ok(PairAttempt::Decided(CliError::Protocol(
+                "host identity does not match the invitation".into(),
+            )));
+        }
+        Err(error) => return Ok(PairAttempt::Failed(error.into())),
+    };
+    writeln!(out, "verification phrase: {}", session.phrase())?;
+    out.flush()?;
+
+    // Prove possession of the invitation secret inside the encrypted session,
+    // sealed over the handshake hash, and wait for the host's decision.
+    let proof = seal_proof(invitation.pairing_secret(), session.handshake_hash());
+    let message = SessionMessage {
+        r#type: "pair".to_string(),
+        name: Some(name.to_string()),
+        proof: Some(hex_encode(&proof)),
+    };
+    let message_bytes = serde_json::to_vec(&message)?;
+    if let Err(error) = session.send(&message_bytes) {
+        return Ok(PairAttempt::Failed(error.into()));
+    }
+    let mut buffer = Vec::new();
+    if let Err(error) = session.recv(&mut buffer) {
+        return Ok(PairAttempt::Failed(error.into()));
+    }
+    let outcome: SessionOutcome = match serde_json::from_slice(&buffer) {
+        Ok(outcome) => outcome,
+        Err(_) => {
+            return Ok(PairAttempt::Failed(CliError::Protocol(
+                "malformed host decision".into(),
+            )));
+        }
+    };
+    if outcome.r#type != "approved" {
+        let reason = outcome.reason.unwrap_or_else(|| "denied".to_string());
+        return Ok(PairAttempt::Decided(CliError::Protocol(format!(
+            "host denied: {reason}"
+        ))));
+    }
+
+    let pairing = Pairing {
+        addr,
+        device_id: *session.peer_device_id(),
+        static_key: *session.peer_static_key(),
+        scope: outcome.scope,
+    };
+    let _ = session.close();
+    Ok(PairAttempt::Paired(pairing))
+}
+
+/// Save the paired host in the outgoing list, pinning the static key the
+/// handshake proved the host holds, and remember the route that paired it.
+/// Returns the alias to display.
+fn save_host(
+    data_dir: &Path,
+    invitation: &Invitation,
+    pairing: &Pairing,
+) -> Result<String, CliError> {
+    let alias = alias_for(invitation, pairing.device_id);
+    let mut computers = Computers::open(data_dir)?;
+    let record = PeerRecord::new(
+        pairing.device_id,
+        *invitation.host_public_key().as_bytes(),
+        pairing.static_key,
+        &alias,
+        &alias,
+        Platform::Linux,
+    );
+    match computers.add(record) {
+        Ok(()) => {}
+        Err(ComputersError::Duplicate(_)) => {
+            computers
+                .update_public_key(&pairing.device_id, *invitation.host_public_key().as_bytes())?;
+        }
+        Err(error) => return Err(error.into()),
+    }
+    computers.add_route(&pairing.device_id, &pairing.addr.to_string())?;
+    computers.note_authenticated(&pairing.device_id)?;
+    Ok(alias)
 }
 
 /// The alias to store for the host: the invitation's display name when it

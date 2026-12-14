@@ -1,14 +1,18 @@
 //! Client side of a live session: `rhydesk connect <name>` (task rd12; the real
-//! window viewer landed in task rd22).
+//! window viewer landed in task rd22; the route resolver landed in task rd24).
 //!
 //! Resolves the peer from the outgoing computer list (refusing a record whose
-//! identity changed), introduces itself with the bounded plaintext hello the
-//! daemon expects, handshakes over Noise XK pinning the stored host static key
-//! (task rd20), requests the scopes, and waits for the host's consent decision.
-//! Once approved it prefers the window viewer, which decodes and shows the
-//! host's frames and forwards keyboard and mouse input; when no X display
-//! answers it falls back to the terminal viewer, which reports frame statistics
-//! and forwards typed text so a headless client still works.
+//! identity changed), then races the candidate routes the shared
+//! [`crate::routes::RouteResolver`] builds — the remembered last working route
+//! first, then the manual `--host` endpoint — introducing itself on each with
+//! the bounded plaintext hello the daemon expects and handshaking over Noise XK
+//! pinning the stored host static key (task rd20). The first candidate that
+//! authenticates wins and is remembered as the last working route; the session
+//! then requests the scopes and waits for the host's consent decision. Once
+//! approved it prefers the window viewer, which decodes and shows the host's
+//! frames and forwards keyboard and mouse input; when no X display answers it
+//! falls back to the terminal viewer, which reports frame statistics and
+//! forwards typed text so a headless client still works.
 
 use std::io::{BufRead, Write};
 use std::net::{SocketAddr, TcpStream};
@@ -25,10 +29,11 @@ use rhydesk_daemon::protocol::{
 };
 use rhydesk_daemon::{hub::DEFAULT_PORT, DaemonError};
 use rhydesk_directory::{Computers, PeerRecord};
-use rhydesk_identity::{DeviceId, VerifyingKey};
+use rhydesk_identity::{DeviceId, Identity, VerifyingKey};
 use rhydesk_transport::{connect, Session, SessionConfig, StaticKeys, TransportError};
 use zeroize::Zeroize;
 
+use crate::routes::{connect_bounded, RouteResolver, CONNECT_TIMEOUT_SECS};
 use crate::viewer;
 use crate::{hex_encode, load_identity, CliError};
 
@@ -44,7 +49,7 @@ const CONSENT_GRACE_SECS: u64 = 5;
 pub struct ConnectOptions {
     /// The peer's alias or device ID.
     pub name: String,
-    /// Host address override; otherwise the peer's first stored route.
+    /// Host address override; otherwise the peer's remembered routes.
     pub host: Option<SocketAddr>,
     /// Daemon port override; otherwise the daemon's default.
     pub port: Option<u16>,
@@ -53,7 +58,8 @@ pub struct ConnectOptions {
     pub save_frame: Option<PathBuf>,
 }
 
-/// Run `rhydesk connect`: resolve the peer, handshake, request, and pump.
+/// Run `rhydesk connect`: resolve the peer, race its routes, handshake, request,
+/// and pump.
 pub fn run_connect(
     data_dir: &Path,
     options: &ConnectOptions,
@@ -62,43 +68,39 @@ pub fn run_connect(
     let (identity, mut static_secret) = load_identity(data_dir)?;
     let keys = StaticKeys::from_secret_bytes(static_secret);
     static_secret.zeroize();
-    let record = select_peer(data_dir, &options.name)?;
+    let mut computers = Computers::open(data_dir)?;
+    let record = select_peer(&computers, &options.name)?;
     if record.is_identity_changed() {
         return Err(CliError::Argument(format!(
             "{} has a changed identity and is blocked until it is explicitly replaced",
             record.device_id()
         )));
     }
-    let addr = resolve_addr(&record, options)?;
     let pinned_key = VerifyingKey::from_bytes(record.public_key())
         .map_err(|_| CliError::Protocol("stored public key is invalid".into()))?;
 
-    let mut stream = TcpStream::connect(addr)?;
-    stream.set_read_timeout(Some(POLL))?;
-    // A duplicate of the stream for the viewer's poll loop. The session keeps
-    // the original; the duplicate's descriptor is only polled, never read.
-    let viewer_stream = stream.try_clone()?;
-
-    // The bounded plaintext hello: claim this machine's identity key.
-    let hello = Hello {
-        v: HELLO_VERSION,
-        public_key: hex_encode(identity.public_key().as_bytes()),
-    };
-    write_bounded(&mut stream, &serde_json::to_vec(&hello)?, HELLO_MAX_BYTES)
-        .map_err(session_error)?;
-    let ack_bytes = read_bounded(&mut stream, HELLO_MAX_BYTES).map_err(session_error)?;
-    let ack: HelloAck = serde_json::from_slice(&ack_bytes)
-        .map_err(|_| CliError::Protocol("malformed hello ack".into()))?;
-    if !ack.is_ok() {
-        let reason = ack.reason.unwrap_or_else(|| "refused".to_string());
-        return Err(CliError::Protocol(format!("host refused: {reason}")));
+    // Race the candidate routes: the remembered last working route first, then
+    // the manual endpoint. The first candidate that authenticates wins, and its
+    // address is remembered so the next connect tries it first (design 04).
+    let candidates = connect_candidates(&record, options)?;
+    let mut established = None;
+    let mut last_error = None;
+    for addr in &candidates {
+        match handshake_candidate(*addr, &identity, &keys, &pinned_key, record.static_key()) {
+            Ok((session, viewer_stream)) => {
+                established = Some((session, viewer_stream, *addr));
+                break;
+            }
+            Err(error) => last_error = Some(error),
+        }
     }
-
-    // Handshake over Noise XK, pinning exactly the stored host static key:
-    // the handshake authenticates that exact host and a different one fails
-    // (task rd20).
-    let config = SessionConfig::new(pinned_key).with_remote_static_key(record.static_key());
-    let mut session = connect(&identity, &keys, &config, stream)?;
+    let (mut session, viewer_stream, addr) = established.ok_or_else(|| {
+        last_error.unwrap_or_else(|| {
+            CliError::Argument(format!("no route for {}: pair it first", record.alias()))
+        })
+    })?;
+    computers.add_route(&record.device_id(), &addr.to_string())?;
+    computers.note_authenticated(&record.device_id())?;
 
     // Request view and control inside the session.
     let scope = vec!["view".to_string(), "control".to_string()];
@@ -238,9 +240,9 @@ fn terminal_viewer(
     Ok(frames)
 }
 
-/// The peer record for `name`: a device ID, else a unique alias match.
-fn select_peer(data_dir: &Path, name: &str) -> Result<PeerRecord, CliError> {
-    let computers = Computers::open(data_dir)?;
+/// The peer record for `name`: a device ID, else a unique alias match. Shared
+/// with the status probe so both resolve a name the same way.
+pub(crate) fn select_peer(computers: &Computers, name: &str) -> Result<PeerRecord, CliError> {
     if let Ok(device_id) = name.parse::<DeviceId>() {
         return computers
             .get(&device_id)
@@ -264,31 +266,71 @@ fn select_peer(data_dir: &Path, name: &str) -> Result<PeerRecord, CliError> {
     }
 }
 
-/// The daemon address for a peer: `--host` (or `--port`) wins; otherwise the
-/// first stored route's address with the daemon port.
-fn resolve_addr(record: &PeerRecord, options: &ConnectOptions) -> Result<SocketAddr, CliError> {
+/// The candidate routes `connect` races, in resolver order: the remembered last
+/// working routes (tried first, exactly as stored), then the same IPs and the
+/// manual `--host` endpoint at the service port. Empty — no route and no host —
+/// is an argument error naming both ways.
+fn connect_candidates(
+    record: &PeerRecord,
+    options: &ConnectOptions,
+) -> Result<Vec<SocketAddr>, CliError> {
     let port = options
         .port
         .or_else(|| options.host.map(|host| host.port()))
         .unwrap_or(DEFAULT_PORT);
-    let ip = match options.host {
-        Some(host) => host.ip(),
-        None => {
-            let route = record.routes().first().ok_or_else(|| {
-                CliError::Argument(format!(
-                    "no route for {}: pair it first or pass --host",
-                    record.alias()
-                ))
-            })?;
-            route
-                .parse::<SocketAddr>()
-                .map_err(|_| {
-                    CliError::Argument(format!("stored route is not an address: {route}"))
-                })?
-                .ip()
-        }
+    let mut resolver = RouteResolver::new();
+    resolver.remember(record.routes());
+    if let Some(host) = options.host {
+        resolver.manual(host);
+    }
+    let candidates = resolver.service_candidates(port);
+    if candidates.is_empty() {
+        return Err(CliError::Argument(format!(
+            "no route for {}: pair it first or pass --host",
+            record.alias()
+        )));
+    }
+    Ok(candidates)
+}
+
+/// Introduce and authenticate against one candidate route: the bounded
+/// plaintext hello, then the Noise XK handshake pinning exactly the stored host
+/// static key (task rd20). Returns the session plus a duplicate of the stream
+/// for the viewer's poll loop. Any failure here means this candidate lost the
+/// race; the caller moves to the next candidate.
+fn handshake_candidate(
+    addr: SocketAddr,
+    identity: &Identity,
+    keys: &StaticKeys,
+    pinned_key: &VerifyingKey,
+    pinned_static: &[u8; 32],
+) -> Result<(Session<TcpStream>, TcpStream), CliError> {
+    let mut stream = connect_bounded(addr, Duration::from_secs(CONNECT_TIMEOUT_SECS))?;
+    stream.set_read_timeout(Some(POLL))?;
+    // A duplicate of the stream for the viewer's poll loop. The session keeps
+    // the original; the duplicate's descriptor is only polled, never read.
+    let viewer_stream = stream.try_clone()?;
+
+    // The bounded plaintext hello: claim this machine's identity key.
+    let hello = Hello {
+        v: HELLO_VERSION,
+        public_key: hex_encode(identity.public_key().as_bytes()),
     };
-    Ok(SocketAddr::from((ip, port)))
+    write_bounded(&mut stream, &serde_json::to_vec(&hello)?, HELLO_MAX_BYTES)
+        .map_err(session_error)?;
+    let ack_bytes = read_bounded(&mut stream, HELLO_MAX_BYTES).map_err(session_error)?;
+    let ack: HelloAck = serde_json::from_slice(&ack_bytes)
+        .map_err(|_| CliError::Protocol("malformed hello ack".into()))?;
+    if !ack.is_ok() {
+        let reason = ack.reason.unwrap_or_else(|| "refused".to_string());
+        return Err(CliError::Protocol(format!("host refused: {reason}")));
+    }
+
+    // Handshake over Noise XK, pinning exactly the stored host static key:
+    // the handshake authenticates that exact host and a different one fails.
+    let config = SessionConfig::new(*pinned_key).with_remote_static_key(pinned_static);
+    let session = connect(identity, keys, &config, stream)?;
+    Ok((session, viewer_stream))
 }
 
 /// Map a daemon protocol error into a CLI error.
@@ -316,6 +358,10 @@ mod tests {
         let _ = fs::remove_dir_all(dir);
     }
 
+    fn addr(text: &str) -> SocketAddr {
+        text.parse().unwrap()
+    }
+
     #[test]
     fn select_peer_matches_a_unique_alias_case_insensitively() {
         let dir = temp_dir("alias");
@@ -332,7 +378,7 @@ mod tests {
             ))
             .unwrap();
 
-        let found = select_peer(&dir, "studio pc").unwrap();
+        let found = select_peer(&computers, "studio pc").unwrap();
         assert_eq!(found.alias(), "Studio PC");
         cleanup(&dir);
     }
@@ -354,7 +400,7 @@ mod tests {
             ))
             .unwrap();
 
-        let found = select_peer(&dir, &device_id.to_string()).unwrap();
+        let found = select_peer(&computers, &device_id.to_string()).unwrap();
         assert_eq!(found.device_id(), device_id);
         cleanup(&dir);
     }
@@ -362,62 +408,80 @@ mod tests {
     #[test]
     fn select_peer_reports_an_unknown_name() {
         let dir = temp_dir("unknown");
-        Computers::open(&dir).unwrap();
+        let computers = Computers::open(&dir).unwrap();
         assert!(matches!(
-            select_peer(&dir, "ghost"),
+            select_peer(&computers, "ghost"),
             Err(CliError::Argument(_))
         ));
         cleanup(&dir);
     }
 
     #[test]
-    fn resolve_addr_prefers_host_then_route_then_default_port() {
+    fn connect_tries_remembered_routes_first_then_the_manual_host() {
+        // Design 04: "Try the last authenticated address, fresh invitation hints
+        // and user-supplied reachable addresses." The remembered route is tried
+        // first exactly as stored, then the same IP at the service port, then the
+        // manual endpoint at the service port.
         let key = [3u8; 32];
         let device_id = DeviceId::from_public_key(&key);
-        let mut record =
-            PeerRecord::new(device_id, key, [8u8; 32], "Road", "Road", Platform::Linux);
-        // Seed a route through the store so the private field is set the real way.
         let dir = temp_dir("route");
         let mut computers = Computers::open(&dir).unwrap();
-        computers.add(record.clone()).unwrap();
+        computers
+            .add(PeerRecord::new(
+                device_id,
+                key,
+                [8u8; 32],
+                "Road",
+                "Road",
+                Platform::Linux,
+            ))
+            .unwrap();
         computers.add_route(&device_id, "10.0.0.5:21000").unwrap();
-        record = computers.get(&device_id).unwrap().clone();
+        let record = computers.get(&device_id).unwrap().clone();
 
-        // --host is an explicit endpoint: its port is respected.
+        // --host is a manual endpoint; the service port falls back to its port.
         let options = ConnectOptions {
             name: "Road".into(),
-            host: Some("10.9.0.1:22000".parse().unwrap()),
+            host: Some(addr("10.9.0.1:22000")),
             port: None,
             save_frame: None,
         };
-        let addr = resolve_addr(&record, &options).unwrap();
-        assert_eq!(addr.ip().to_string(), "10.9.0.1");
-        assert_eq!(addr.port(), 22000);
+        assert_eq!(
+            connect_candidates(&record, &options).unwrap(),
+            vec![
+                addr("10.0.0.5:21000"), // remembered route, exactly as stored
+                addr("10.0.0.5:22000"), // route IP at the service port
+                addr("10.9.0.1:22000"), // manual endpoint at the service port
+            ]
+        );
 
-        // --port overrides the host's port.
+        // --port overrides the resolved service port.
         let options = ConnectOptions {
             name: "Road".into(),
-            host: Some("10.9.0.1:22000".parse().unwrap()),
+            host: Some(addr("10.9.0.1:22000")),
             port: Some(3000),
             save_frame: None,
         };
-        assert_eq!(resolve_addr(&record, &options).unwrap().port(), 3000);
+        let candidates = connect_candidates(&record, &options).unwrap();
+        assert!(candidates.contains(&addr("10.0.0.5:3000")));
+        assert!(candidates.contains(&addr("10.9.0.1:3000")));
 
-        // No host: the stored route's address with the daemon port.
+        // No host: the remembered route is tried first, then at the daemon port.
         let options = ConnectOptions {
             name: "Road".into(),
             host: None,
             port: None,
             save_frame: None,
         };
-        let addr = resolve_addr(&record, &options).unwrap();
-        assert_eq!(addr.ip().to_string(), "10.0.0.5");
-        assert_eq!(addr.port(), DEFAULT_PORT);
+        assert_eq!(
+            connect_candidates(&record, &options).unwrap(),
+            vec![addr("10.0.0.5:21000"), addr("10.0.0.5:21001")]
+        );
         cleanup(&dir);
     }
 
     #[test]
-    fn resolve_addr_needs_a_route_or_a_host() {
+    fn connect_candidates_need_a_route_or_a_host() {
         let key = [4u8; 32];
         let device_id = DeviceId::from_public_key(&key);
         let record = PeerRecord::new(device_id, key, [8u8; 32], "Road", "Road", Platform::Linux);
@@ -428,7 +492,7 @@ mod tests {
             save_frame: None,
         };
         assert!(matches!(
-            resolve_addr(&record, &options),
+            connect_candidates(&record, &options),
             Err(CliError::Argument(_))
         ));
     }
