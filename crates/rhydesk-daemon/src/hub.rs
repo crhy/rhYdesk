@@ -981,9 +981,14 @@ mod tests {
             Arc::new(RecordingSink::new()),
         );
 
-        let (mut session, consent) =
-            establish(&addr, &controller, host_key, host_keys.public(), &["view", "control"])
-                .unwrap();
+        let (mut session, consent) = establish(
+            &addr,
+            &controller,
+            host_key,
+            host_keys.public(),
+            &["view", "control"],
+        )
+        .unwrap();
         assert!(consent.is_approved());
 
         // Read the first complete frame, then stop sharing.

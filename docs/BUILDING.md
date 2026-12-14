@@ -17,6 +17,10 @@ One apt line (all five are already installed on the dev machine):
 | `libxtst-dev` | XTest input injection (`libXtst`) |
 | `xvfb` | Test-only X server (also provides `xvfb-run`); tests that need it skip when it is absent |
 
+`RHYDESK_REQUIRE_XVFB=1` turns the skip into a failure: with it set, every X11
+test fails when Xvfb is missing or never announces a display, so CI can never
+go green by silently skipping them. The gate runs the suite with it set.
+
 No `libxcb*` packages are needed: the session crate talks to X11 through its own `extern "C"` block
 (like RustDesk's `libs/scrap/src/x11/ffi.rs`, but Xlib instead of XCB), so there is no bindgen, no
 pkg-config and no build script.

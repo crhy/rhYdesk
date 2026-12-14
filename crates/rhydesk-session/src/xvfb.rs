@@ -8,7 +8,9 @@
 //! and writes the number to the pipe only once it is ready to accept
 //! connections. The test waits on that write instead of polling for a socket
 //! file, so a server is never used while it is still starting. Tests skip
-//! (return early) when Xvfb is not installed or never announces a display.
+//! (return early) when Xvfb is not installed or never announces a display -
+//! unless `RHYDESK_REQUIRE_XVFB=1` is set, where the same absence fails them
+//! (docs/BUILDING.md "System packages").
 //!
 //! These bindings back this crate's tests and the CLI's end-to-end test, which
 //! drives a real daemon and a real viewer against private Xvfb servers.
@@ -207,7 +209,8 @@ impl Xvfb {
     /// Start a private Xvfb, taking [`x_access`] for the whole test: the guard
     /// is held until the server drops, so no other test is inside Xlib
     /// meanwhile. `None` when Xvfb is not installed or the server never
-    /// announces a display (the test then skips).
+    /// announces a display (the test then skips) - unless
+    /// `RHYDESK_REQUIRE_XVFB=1` is set, where the absence fails the test.
     pub fn start() -> Option<Xvfb> {
         Self::spawn(Some(x_access()))
     }
@@ -215,6 +218,7 @@ impl Xvfb {
     /// Start a private Xvfb without taking [`x_access`]. A test that drives two
     /// displays at once cannot take the process lock twice, so it holds
     /// [`x_access`] itself for the whole test and starts each server with this.
+    /// The same `RHYDESK_REQUIRE_XVFB=1` rule applies as in [`Xvfb::start`].
     pub fn start_unlocked() -> Option<Xvfb> {
         Self::spawn(None)
     }
@@ -223,13 +227,13 @@ impl Xvfb {
         init_x_threads();
         let mut fds: [raw::c_int; 2] = [0; 2];
         if unsafe { pipe(fds.as_mut_ptr()) } != 0 {
-            return None;
+            return missing("pipe(2) failed");
         }
         // The write end becomes the child's stdin: Xvfb writes the display
         // number to fd 0 once it is ready to accept connections. Xvfb picks
         // the number itself, so parallel tests and other X servers can never
         // collide on a display.
-        let mut child = Command::new("Xvfb")
+        let child = Command::new("Xvfb")
             .arg("-displayfd")
             .arg("0")
             .arg("-screen")
@@ -238,8 +242,11 @@ impl Xvfb {
             .stdin(Stdio::from(unsafe { std::fs::File::from_raw_fd(fds[1]) }))
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .spawn()
-            .ok()?;
+            .spawn();
+        let mut child = match child {
+            Ok(child) => child,
+            Err(_) => return missing("Xvfb could not be started (is it installed?)"),
+        };
         let mut announced = unsafe { std::fs::File::from_raw_fd(fds[0]) };
         match read_announced_display(&mut announced) {
             Some(number) => Some(Xvfb {
@@ -253,10 +260,29 @@ impl Xvfb {
                 // number leaks.
                 let _ = child.kill();
                 let _ = child.wait();
-                None
+                missing("the X server never announced a display")
             }
         }
     }
+}
+
+/// CI sets `RHYDESK_REQUIRE_XVFB=1` so a missing X server fails the X11 tests
+/// instead of skipping them (docs/BUILDING.md): a run that silently skips every
+/// X test is not a green run.
+fn xvfb_required() -> bool {
+    std::env::var("RHYDESK_REQUIRE_XVFB")
+        .ok()
+        .as_deref()
+        .is_some_and(|value| value == "1")
+}
+
+/// The skip-or-fail decision every `None` path of [`Xvfb::spawn`] goes
+/// through: skip by default, fail when CI requires Xvfb.
+fn missing(reason: &str) -> Option<Xvfb> {
+    if xvfb_required() {
+        panic!("RHYDESK_REQUIRE_XVFB=1 needs Xvfb, but {reason}");
+    }
+    None
 }
 
 impl Drop for Xvfb {
