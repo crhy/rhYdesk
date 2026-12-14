@@ -6,11 +6,15 @@
 //! plaintext hello, checks the inbound grant ([`rhydesk_directory::Access`]
 //! answers "Who can connect here?") and only then runs the handshake. The
 //! controller requests scopes; the host UI asks the human (Deny / View only /
-//! Allow control, [`consent::CONSENT_TIMEOUT_SECS`] seconds, no answer denies);
-//! on approval the grant is re-issued with the decided scope. Frames stream to
-//! the controller and input is applied only when Control was granted. The hub
-//! watches `access.json`, so revoking (or re-issuing) access closes live
-//! sessions at once.
+//! Allow control, [`consent::CONSENT_TIMEOUT_SECS`] seconds, no answer denies).
+//! Consent never writes a grant: it records only the session's decision, the
+//! grant is re-checked after the prompt returns, and a running session's
+//! rights are the intersection of the current grant, the request and the
+//! decision, re-evaluated on every grant change and on a timer for expiry
+//! (task rd21). Frames stream while View holds and input is applied only
+//! while Control holds. The hub watches `access.json` and re-checks on its
+//! tick, so revoking, re-issuing or expiring access closes live sessions at
+//! once.
 //!
 //! The capture and input backends (rd10, rd11) are not available yet, so the
 //! daemon ships behind the [`source::FrameSource`] and [`source::InputSink`]

@@ -146,7 +146,6 @@ impl Access {
                 .collect(),
         }
     }
-
 }
 #[cfg(test)]
 mod tests {
@@ -172,7 +171,13 @@ mod tests {
         let dir = testutil::temp_dir("revoke-plan");
         GrantStore::open(&dir)
             .unwrap()
-            .issue(device_id(9), device_id(1), "Road laptop", ScopeFlags::VIEW, None)
+            .issue(
+                device_id(9),
+                device_id(1),
+                "Road laptop",
+                ScopeFlags::VIEW,
+                None,
+            )
             .unwrap();
         let access = open(&dir);
         let road = device_id(1);

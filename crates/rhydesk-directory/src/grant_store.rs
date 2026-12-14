@@ -31,7 +31,9 @@ pub enum GrantStoreError {
     /// The list changed under this writer: the write was refused, nothing
     /// was persisted, and the newest revocation stands. Re-open the store to
     /// see the current generation and decide again.
-    #[error("access list changed under this writer (expected generation {expected}, found {actual})")]
+    #[error(
+        "access list changed under this writer (expected generation {expected}, found {actual})"
+    )]
     Conflict { expected: u64, actual: u64 },
 }
 
@@ -250,21 +252,22 @@ mod tests {
     fn a_legacy_file_without_generations_reads_as_generation_zero() {
         let dir = testutil::temp_dir("grant-legacy");
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(
-            dir.join(ACCESS_FILE),
-            r#"{"version": 1, "grants": []}"#,
-        )
-        .unwrap();
+        std::fs::write(dir.join(ACCESS_FILE), r#"{"version": 1, "grants": []}"#).unwrap();
         let store = GrantStore::open(&dir).unwrap();
         assert_eq!(store.generation(), 0);
         // A write from generation zero lands and adds the generation field.
         store
-            .issue(device_id(9), device_id(1), "Road laptop", ScopeFlags::VIEW, None)
+            .issue(
+                device_id(9),
+                device_id(1),
+                "Road laptop",
+                ScopeFlags::VIEW,
+                None,
+            )
             .unwrap();
         assert_eq!(store.generation(), 1);
         let json: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(dir.join(ACCESS_FILE)).unwrap())
-                .unwrap();
+            serde_json::from_str(&std::fs::read_to_string(dir.join(ACCESS_FILE)).unwrap()).unwrap();
         assert_eq!(json["generation"], serde_json::json!(1));
         testutil::cleanup(&dir);
     }
@@ -373,11 +376,20 @@ mod tests {
         let store = GrantStore::open(&dir).unwrap();
         let road = device_id(1);
         store
-            .issue(device_id(9), road, "Road laptop", ScopeFlags::VIEW, Some(2000))
+            .issue(
+                device_id(9),
+                road,
+                "Road laptop",
+                ScopeFlags::VIEW,
+                Some(2000),
+            )
             .unwrap();
 
         let clock = Arc::new(FixedClock::new(1999));
-        assert!(Access::open_with(&dir, clock.clone()).unwrap().authorize(&road).is_ok());
+        assert!(Access::open_with(&dir, clock.clone())
+            .unwrap()
+            .authorize(&road)
+            .is_ok());
         clock.set(2000);
         assert!(matches!(
             Access::open_with(&dir, clock).unwrap().authorize(&road),
@@ -535,8 +547,7 @@ mod tests {
             .unwrap();
 
         let json: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(dir.join(ACCESS_FILE)).unwrap())
-                .unwrap();
+            serde_json::from_str(&std::fs::read_to_string(dir.join(ACCESS_FILE)).unwrap()).unwrap();
         assert_eq!(json["version"], serde_json::json!(crate::FORMAT_VERSION));
         assert_eq!(json["generation"], serde_json::json!(1));
         assert_eq!(json["grants"].as_array().unwrap().len(), 1);
@@ -572,7 +583,9 @@ mod tests {
         std::fs::write(dir.join(ACCESS_FILE), "{\"version\": 9, \"grants\": []}").unwrap();
         assert!(matches!(
             GrantStore::open(&dir),
-            Err(GrantStoreError::Directory(crate::store::StoreError::UnsupportedVersion(9)))
+            Err(GrantStoreError::Directory(
+                crate::store::StoreError::UnsupportedVersion(9)
+            ))
         ));
         testutil::cleanup(&dir);
     }

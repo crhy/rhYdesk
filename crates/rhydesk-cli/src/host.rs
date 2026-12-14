@@ -16,7 +16,8 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use rhydesk_directory::{
-    validate_name, Access, Computers, ComputersError, PeerRecord, Platform, ScopeFlag, ScopeFlags,
+    validate_name, Access, Computers, ComputersError, GrantStore, PeerRecord, Platform, ScopeFlag,
+    ScopeFlags,
 };
 use rhydesk_discovery::Announcer;
 use rhydesk_identity::{DeviceId, Identity};
@@ -189,7 +190,7 @@ fn handle_claim(
 
     // A revoked device is refused before anything else, so it cannot pair
     // again even with a fresh invitation.
-    let mut access = Access::open(data_dir)?;
+    let access = Access::open(data_dir)?;
     if access
         .get(&device_id)
         .is_some_and(|grant| grant.is_revoked())
@@ -287,8 +288,8 @@ fn handle_claim(
         });
     }
 
-    // Approved: issue the grant and save the client.
-    access.issue(*identity.device_id(), device_id, &name, scope, None)?;
+    // Approved: issue the grant through the single writer and save the client.
+    GrantStore::open(data_dir)?.issue(*identity.device_id(), device_id, &name, scope, None)?;
     let mut computers = Computers::open(data_dir)?;
     let record = PeerRecord::new(
         device_id,

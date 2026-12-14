@@ -3,22 +3,24 @@
 //!
 //! [`DaemonHub::run`] accepts connections on a non-blocking listener and runs
 //! each through [`crate::session::handle_connection`] on its own thread. Every
-//! tick it re-checks `access.json`: when the inbound list changes (a revoke,
-//! an expiry, or a re-issue), the live session is re-authorized and closed if
-//! the grant no longer passes - so revoking takes effect at once. The same
+//! tick it reloads `access.json` when the file changed (a revoke or a
+//! re-issue) and re-authorizes the live session against the current state and
+//! the clock even when the file did not change: a grant can expire by time
+//! alone, so the tick is a timer re-check, not only a file watch (task rd21).
+//! When the grant no longer passes, the session is closed at once. The same
 //! tick services [`DaemonHub::revoke_now`] (the direct signal) and
 //! [`DaemonHub::stop`] (the sysvinit stop path).
 
 use std::io;
 use std::net::TcpListener;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, SystemTime};
 
-use rhydesk_directory::Access;
+use rhydesk_directory::{Access, AccessError, Clock, Grant, SystemClock};
 use rhydesk_identity::{DeviceId, Identity};
 
 use crate::session;
@@ -44,6 +46,14 @@ pub struct ActiveSession {
     pub stop: mpsc::Sender<()>,
 }
 
+/// The last loaded view of `access.json`: the grant list plus the file time
+/// it was read at, so the tick knows when to reload (task rd21).
+#[derive(Default)]
+struct GrantWatch {
+    access: Option<Access>,
+    mtime: Option<SystemTime>,
+}
+
 /// The listening hub. Clone it to hand to connection threads.
 #[derive(Clone)]
 pub struct DaemonHub {
@@ -52,19 +62,28 @@ pub struct DaemonHub {
     active: Arc<Mutex<Option<ActiveSession>>>,
     stop: Arc<AtomicBool>,
     close_request: Arc<Mutex<Option<DeviceId>>>,
-    last_watch: Arc<Mutex<Option<SystemTime>>>,
+    watch: Arc<Mutex<GrantWatch>>,
+    clock: Arc<dyn Clock>,
 }
 
 impl DaemonHub {
-    /// A hub over `identity`, reading its inbound list from `data_dir`.
+    /// A hub over `identity`, reading its inbound list from `data_dir` on the
+    /// system clock.
     pub fn new(identity: Identity, data_dir: PathBuf) -> Self {
+        Self::new_with_clock(identity, data_dir, Arc::new(SystemClock))
+    }
+
+    /// A hub with an injected clock: every expiry check reads this clock, so
+    /// tests decide time without sleeping.
+    pub fn new_with_clock(identity: Identity, data_dir: PathBuf, clock: Arc<dyn Clock>) -> Self {
         Self {
             identity: Arc::new(identity),
             data_dir,
             active: Arc::new(Mutex::new(None)),
             stop: Arc::new(AtomicBool::new(false)),
             close_request: Arc::new(Mutex::new(None)),
-            last_watch: Arc::new(Mutex::new(None)),
+            watch: Arc::new(Mutex::new(GrantWatch::default())),
+            clock,
         }
     }
 
@@ -150,6 +169,31 @@ impl DaemonHub {
         &self.data_dir
     }
 
+    /// The current grant for `device`, checked against the hub's clock: fails
+    /// when there is no grant, it is revoked, or it has expired. The session
+    /// pump re-evaluates its rights with this on every pass, so a grant change
+    /// or an expiry reaches the live session (task rd21). The loaded list is
+    /// refreshed by the tick whenever `access.json` changes.
+    pub fn current_grant(&self, device: &DeviceId) -> Result<Grant, AccessError> {
+        let mut watch = self.watch.lock().unwrap();
+        if watch.access.is_none() {
+            watch.mtime = file_mtime(&self.data_dir);
+            watch.access = Access::open_with(&self.data_dir, self.clock.clone()).ok();
+        }
+        match watch.access.as_ref() {
+            Some(access) => access.authorize(device).cloned(),
+            None => Err(AccessError::NoGrant(*device)),
+        }
+    }
+
+    /// A fresh read of the grant for `device` from disk, checked against the
+    /// hub's clock. The session runs this after the consent prompt returns, so
+    /// a revoke or expiry that landed during the prompt is caught (task rd21).
+    pub fn authorize_fresh(&self, device: &DeviceId) -> Result<Grant, AccessError> {
+        let access = Access::open_with(&self.data_dir, self.clock.clone())?;
+        access.authorize(device).cloned()
+    }
+
     /// Become the one active controller; fails when a session is active.
     pub fn register(
         &self,
@@ -195,47 +239,60 @@ impl DaemonHub {
         }
     }
 
-    /// Re-check the inbound list whenever `access.json` changes: a revoke or
-    /// an expiry closes the live session at once; a re-issue keeps it.
+    /// Re-check the inbound list every tick: reload it when the file changed
+    /// (a revoke or a re-issue), and re-authorize the live session against the
+    /// current state and the clock even when the file did not change - a grant
+    /// expires by time alone, which a file watch alone would never notice
+    /// (task rd21). A failing check closes the session at once.
     fn watch_access(&self) {
-        let path = self.data_dir.join(ACCESS_FILE);
-        let mtime = std::fs::metadata(&path)
-            .ok()
-            .and_then(|metadata| metadata.modified().ok());
-        if mtime == *self.last_watch.lock().unwrap() {
-            return;
+        let mtime = file_mtime(&self.data_dir);
+        {
+            let mut watch = self.watch.lock().unwrap();
+            if mtime != watch.mtime {
+                watch.mtime = mtime;
+                match Access::open_with(&self.data_dir, self.clock.clone()) {
+                    Ok(access) => watch.access = Some(access),
+                    Err(error) => println!("watch: cannot read the access list: {error}"),
+                }
+            }
         }
-        *self.last_watch.lock().unwrap() = mtime;
 
         let active = self.active.lock().unwrap().clone();
         let Some(active) = active else {
             return;
         };
-        match Access::open(&self.data_dir) {
-            Ok(access) => {
-                if access.authorize(&active.device).is_err() {
-                    println!("access changed for {}; closing session", active.device);
-                    let _ = active.stop.send(());
-                }
-            }
-            Err(error) => println!("watch: cannot read the access list: {error}"),
+        if let Err(error) = self.current_grant(&active.device) {
+            println!(
+                "access changed for {}; closing session: {error}",
+                active.device
+            );
+            let _ = active.stop.send(());
         }
     }
+}
+
+/// The modification time of `access.json`, if it exists.
+fn file_mtime(data_dir: &Path) -> Option<SystemTime> {
+    std::fs::metadata(data_dir.join(ACCESS_FILE))
+        .ok()
+        .and_then(|metadata| metadata.modified().ok())
 }
 
 #[cfg(test)]
 mod tests {
     use std::net::{SocketAddr, TcpStream};
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
     use std::sync::mpsc;
     use std::sync::Arc;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
-    use rhydesk_directory::{Access, ScopeFlag, ScopeFlags};
-    use rhydesk_identity::{Identity, VerifyingKey};
+    use rhydesk_directory::{
+        Access, AccessError, Clock, FixedClock, GrantStore, ScopeFlag, ScopeFlags, SystemClock,
+    };
+    use rhydesk_identity::{DeviceId, Identity, VerifyingKey};
     use rhydesk_transport::{connect, Session, SessionConfig, StaticKeys, TransportError};
 
-    use crate::consent::ConsentDecision;
+    use crate::consent::{ConsentDecision, ConsentRequest};
     use crate::protocol::{
         hex_encode, ConsentResult, Hello, HelloAck, InputEvent, MouseButton, SessionRequest,
         HELLO_MAX_BYTES, HELLO_VERSION, KIND_CONSENT, KIND_INPUT, KIND_REQUEST,
@@ -268,7 +325,20 @@ mod tests {
         source: Arc<dyn FrameSource>,
         sink: Arc<dyn InputSink>,
     ) -> (DaemonHub, SocketAddr) {
-        let hub = DaemonHub::new(identity, dir.to_path_buf());
+        spawn_hub_with_clock(dir, identity, Arc::new(SystemClock), ui, source, sink)
+    }
+
+    /// Start a hub whose expiry checks read `clock`, so a test decides time
+    /// without sleeping (task rd21).
+    fn spawn_hub_with_clock(
+        dir: &Path,
+        identity: Identity,
+        clock: Arc<dyn Clock>,
+        ui: Arc<dyn HostUi>,
+        source: Arc<dyn FrameSource>,
+        sink: Arc<dyn InputSink>,
+    ) -> (DaemonHub, SocketAddr) {
+        let hub = DaemonHub::new_with_clock(identity, dir.to_path_buf(), clock);
         let listener = DaemonHub::bind(0).unwrap();
         let addr = listener.local_addr().unwrap();
         let thread_hub = hub.clone();
@@ -276,6 +346,28 @@ mod tests {
             let _ = thread_hub.run(listener, ui, source, sink);
         });
         (hub, addr)
+    }
+
+    /// A UI that revokes the grant while the consent prompt is open, then
+    /// answers as instructed (task rd21: a revoke during the prompt denies).
+    struct RevokingUi {
+        dir: PathBuf,
+        device: DeviceId,
+        decision: ConsentDecision,
+    }
+
+    impl HostUi for RevokingUi {
+        fn ask_consent(&self, _request: &ConsentRequest) -> ConsentDecision {
+            GrantStore::open(&self.dir)
+                .unwrap()
+                .revoke(&self.device)
+                .unwrap();
+            self.decision.clone()
+        }
+
+        fn show_strip(&self, _name: &str, _scope: &[String]) {}
+
+        fn hide_strip(&self) {}
     }
 
     /// Connect a controller: hello, ack, handshake, request, and the consent
@@ -366,8 +458,8 @@ mod tests {
         let controller = Identity::generate();
         let controller_id = *controller.device_id();
 
-        let mut access = Access::open(&dir).unwrap();
-        access
+        GrantStore::open(&dir)
+            .unwrap()
             .issue(
                 *host.device_id(),
                 controller_id,
@@ -414,8 +506,8 @@ mod tests {
         let controller = Identity::generate();
         let controller_id = *controller.device_id();
 
-        let mut access = Access::open(&dir).unwrap();
-        access
+        GrantStore::open(&dir)
+            .unwrap()
             .issue(
                 *host.device_id(),
                 controller_id,
@@ -455,8 +547,8 @@ mod tests {
         let controller = Identity::generate();
         let controller_id = *controller.device_id();
 
-        let mut access = Access::open(&dir).unwrap();
-        access
+        GrantStore::open(&dir)
+            .unwrap()
             .issue(
                 *host.device_id(),
                 controller_id,
@@ -497,8 +589,8 @@ mod tests {
         let controller = Identity::generate();
         let controller_id = *controller.device_id();
 
-        let mut access = Access::open(&dir).unwrap();
-        access
+        GrantStore::open(&dir)
+            .unwrap()
             .issue(
                 *host.device_id(),
                 controller_id,
@@ -535,8 +627,8 @@ mod tests {
         let controller = Identity::generate();
         let controller_id = *controller.device_id();
 
-        let mut access = Access::open(&dir).unwrap();
-        access
+        GrantStore::open(&dir)
+            .unwrap()
             .issue(
                 *host.device_id(),
                 controller_id,
@@ -574,6 +666,198 @@ mod tests {
         );
 
         let _ = session.close();
+        hub.stop();
+        testutil::cleanup(&dir);
+    }
+
+    #[test]
+    fn revoking_during_the_consent_prompt_denies_the_session() {
+        let dir = testutil::temp_dir("revoke-during-prompt");
+        let host = Identity::generate();
+        let host_key = host.public_key();
+        let controller = Identity::generate();
+        let controller_id = *controller.device_id();
+
+        GrantStore::open(&dir)
+            .unwrap()
+            .issue(
+                *host.device_id(),
+                controller_id,
+                "Road laptop",
+                view_and_control(),
+                None,
+            )
+            .unwrap();
+
+        // The host answers Allow control, but the revoke lands while the
+        // prompt is open: the re-check after the prompt refuses the session.
+        let ui = Arc::new(RevokingUi {
+            dir: dir.clone(),
+            device: controller_id,
+            decision: ConsentDecision::approved(view_and_control()),
+        });
+        let sink = Arc::new(RecordingSink::new());
+        let (hub, addr) = spawn_hub(&dir, host, ui, Arc::new(NullFrameSource), sink);
+
+        let (mut session, consent) =
+            establish(&addr, &controller, host_key, &["view", "control"]).unwrap();
+        assert!(!consent.is_approved());
+        assert_eq!(consent.reason.as_deref(), Some("access revoked"));
+
+        // The session is closed.
+        let mut buffer = Vec::new();
+        assert!(matches!(
+            session.recv(&mut buffer),
+            Err(TransportError::Closed)
+        ));
+
+        // The revocation stands: consent did not resurrect the grant.
+        let access = Access::open(&dir).unwrap();
+        assert!(access.get(&controller_id).unwrap().is_revoked());
+        assert!(matches!(
+            access.authorize(&controller_id),
+            Err(AccessError::Revoked(_))
+        ));
+
+        hub.stop();
+        testutil::cleanup(&dir);
+    }
+
+    #[test]
+    fn a_grant_expiring_mid_session_closes_the_session_within_one_second() {
+        let dir = testutil::temp_dir("expiry-mid-session");
+        let host = Identity::generate();
+        let host_key = host.public_key();
+        let controller = Identity::generate();
+        let controller_id = *controller.device_id();
+
+        GrantStore::open(&dir)
+            .unwrap()
+            .issue(
+                *host.device_id(),
+                controller_id,
+                "Road laptop",
+                view_and_control(),
+                Some(1005),
+            )
+            .unwrap();
+
+        let clock = Arc::new(FixedClock::new(1000));
+        let ui = Arc::new(FixedHostUi::new(ConsentDecision::approved(
+            view_and_control(),
+        )));
+        let sink = Arc::new(RecordingSink::new());
+        let (hub, addr) = spawn_hub_with_clock(
+            &dir,
+            host,
+            clock.clone(),
+            ui,
+            Arc::new(NullFrameSource),
+            sink,
+        );
+
+        let (mut session, consent) =
+            establish(&addr, &controller, host_key, &["view", "control"]).unwrap();
+        assert!(consent.is_approved());
+
+        // The clock passes the expiry mid-session. The file never changes, so
+        // only the timer re-check can notice: the hub's tick re-authorizes on
+        // the clock and closes the session (task rd21).
+        clock.set(1005);
+        let started = Instant::now();
+        let mut buffer = Vec::new();
+        let result = session.recv(&mut buffer);
+        assert!(
+            matches!(result, Err(TransportError::Closed)),
+            "an expiring grant must close the live session, got {result:?}"
+        );
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "the session closed after {elapsed:?}; expiry must close it within 1 s"
+        );
+
+        hub.stop();
+        testutil::cleanup(&dir);
+    }
+
+    #[test]
+    fn consent_cannot_extend_or_resurrect_a_grant() {
+        let dir = testutil::temp_dir("consent-no-write");
+        let host = Identity::generate();
+        let host_key = host.public_key();
+        let controller = Identity::generate();
+        let controller_id = *controller.device_id();
+
+        // A grant with an expiry and a narrow scope.
+        GrantStore::open(&dir)
+            .unwrap()
+            .issue(
+                *host.device_id(),
+                controller_id,
+                "Road laptop",
+                ScopeFlags::VIEW,
+                Some(9000),
+            )
+            .unwrap();
+        let access_path = dir.join("access.json");
+        let before = std::fs::read_to_string(&access_path).unwrap();
+
+        let clock = Arc::new(FixedClock::new(8000));
+        let ui = Arc::new(FixedHostUi::new(ConsentDecision::approved(
+            view_and_control(),
+        )));
+        let sink = Arc::new(RecordingSink::new());
+        let (hub, addr) = spawn_hub_with_clock(
+            &dir,
+            host,
+            clock.clone(),
+            ui,
+            Arc::new(NullFrameSource),
+            sink,
+        );
+
+        // The host answers Allow control - wider than the grant. The session
+        // runs with the intersection (view only) and consent writes nothing.
+        let (mut session, consent) =
+            establish(&addr, &controller, host_key, &["view", "control"]).unwrap();
+        assert!(consent.is_approved());
+        assert_eq!(consent.granted, vec!["view".to_string()]);
+
+        let _ = session.close();
+        // The daemon side ends the session; the active slot frees for the
+        // reconnection below.
+        for _ in 0..100 {
+            if hub.active_device().is_none() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(hub.active_device().is_none());
+
+        // access.json is byte-identical: consent wrote no grant, so the
+        // expiry was not cleared and the scope was not replaced.
+        let after = std::fs::read_to_string(&access_path).unwrap();
+        assert_eq!(before, after);
+        let access = Access::open(&dir).unwrap();
+        let grant = access.get(&controller_id).unwrap();
+        assert_eq!(grant.expiry(), Some(9000));
+        assert_eq!(grant.scope(), ScopeFlags::VIEW);
+
+        // Resurrect: a revoked device is refused before consent even runs,
+        // and the revocation stands.
+        GrantStore::open(&dir)
+            .unwrap()
+            .revoke(&controller_id)
+            .unwrap();
+        let refused = establish(&addr, &controller, host_key, &["view", "control"]);
+        match refused {
+            Err(message) => assert_eq!(message, "access revoked"),
+            Ok(_) => panic!("a revoked device must be refused before consent runs"),
+        }
+        let access = Access::open(&dir).unwrap();
+        assert!(access.get(&controller_id).unwrap().is_revoked());
+
         hub.stop();
         testutil::cleanup(&dir);
     }

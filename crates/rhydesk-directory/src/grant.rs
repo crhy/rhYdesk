@@ -165,7 +165,10 @@ mod tests {
             .intersect(request)
             .intersect(ScopeFlags::from_flags([ScopeFlag::Clipboard]));
         assert_eq!(withheld, ScopeFlags::EMPTY);
-        assert_eq!(ScopeFlags::VIEW.intersect(ScopeFlags::EMPTY), ScopeFlags::EMPTY);
+        assert_eq!(
+            ScopeFlags::VIEW.intersect(ScopeFlags::EMPTY),
+            ScopeFlags::EMPTY
+        );
     }
 
     #[test]

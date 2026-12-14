@@ -4,7 +4,7 @@
 use std::io::Write;
 use std::path::Path;
 
-use rhydesk_directory::{Access, Computers};
+use rhydesk_directory::{Access, Computers, GrantStore};
 use rhydesk_identity::{DeviceId, Identity, Vault, VaultError};
 
 use crate::CliError;
@@ -95,13 +95,15 @@ pub fn run_access(data_dir: &Path, out: &mut impl Write) -> Result<(), CliError>
 }
 
 /// Run `rhydesk revoke <device-id>`: revoke a device's inbound grant now, after
-/// describing exactly what changes.
+/// describing exactly what changes. The write goes through [`GrantStore`], the
+/// single writer: a list that changed under this command is refused, never
+/// overwritten.
 pub fn run_revoke(
     data_dir: &Path,
     device_id: &DeviceId,
     out: &mut impl Write,
 ) -> Result<(), CliError> {
-    let mut access = Access::open(data_dir)?;
+    let access = Access::open(data_dir)?;
     let plan = access.revoke_plan(device_id);
     if plan.is_empty() {
         writeln!(out, "no active grant for {device_id}")?;
@@ -109,7 +111,8 @@ pub fn run_revoke(
         return Ok(());
     }
     writeln!(out, "{}", plan.describe())?;
-    let closed = access.revoke(device_id)?;
+    let store = GrantStore::open(data_dir)?;
+    let (closed, _) = store.revoke(device_id)?;
     if closed.is_empty() {
         writeln!(out, "already revoked")?;
     } else {

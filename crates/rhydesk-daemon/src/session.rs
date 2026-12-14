@@ -6,19 +6,23 @@
 //! inbound grant, and only then runs the handshake, whose identity
 //! attestation proves the controller holds that key. Inside the session the
 //! controller requests scopes once; the host UI decides (Deny / View only /
-//! Allow control, no answer within the window denies); approval registers the
-//! session as the one active controller and re-issues the grant with the
-//! decided scope. Frames stream to the controller and input is applied only
-//! when Control was granted - a view-only session drops input. The hub's stop
-//! signal or a revoked grant ends the session; teardown always releases
-//! input, hides the strip and unregisters.
+//! Allow control, no answer within the window denies). Consent never writes a
+//! grant: it records only this session's decision, and the grant is re-checked
+//! after the prompt returns, so a revoke or expiry that landed during the
+//! prompt refuses the session (task rd21). A running session's rights are the
+//! intersection of the current grant, the client's request and the host's
+//! decision, re-evaluated on every grant change and on the hub's timer for
+//! expiry. Frames stream while View holds and input is applied only while
+//! Control holds; the hub's stop signal, a revoked grant or an expiry ends the
+//! session, and teardown always releases input, hides the strip and
+//! unregisters.
 
 use std::net::{SocketAddr, TcpStream};
 use std::sync::mpsc;
 use std::sync::Arc;
 use std::time::Duration;
 
-use rhydesk_directory::{Access, AccessError, ScopeFlag, ScopeFlags};
+use rhydesk_directory::{AccessError, ScopeFlag, ScopeFlags};
 use rhydesk_identity::{DeviceId, VerifyingKey};
 use rhydesk_transport::{accept, Session, SessionConfig, StaticKeys, TransportError};
 
@@ -76,13 +80,13 @@ pub fn handle_connection(
     }
 
     // The inbound grant is checked on every new session (design 06): no
-    // grant, revoked or expired is refused before the handshake.
-    let access = match Access::open(hub.data_dir()) {
-        Ok(access) => access,
-        Err(error) => return refuse(&mut stream, &format!("access list unavailable: {error}")),
-    };
-    let grant = match access.authorize(&device) {
-        Ok(grant) => grant.clone(),
+    // grant, revoked or expired is refused before the handshake. The hub's
+    // clock decides expiry, so injected-clock tests are consistent (rd21).
+    let grant = match hub.authorize_fresh(&device) {
+        Ok(grant) => grant,
+        Err(AccessError::Directory(error)) => {
+            return refuse(&mut stream, &format!("access list unavailable: {error}"))
+        }
         Err(error) => return refuse(&mut stream, &grant_reason(&error)),
     };
     let name = grant.subject_name().to_string();
@@ -110,7 +114,7 @@ pub fn handle_connection(
     let request: SessionRequest = serde_json::from_slice(&buffer[1..])
         .map_err(|_| DaemonError::Protocol("malformed session request".into()))?;
 
-    let (granted, stop_rx) =
+    let (granted, rights, stop_rx) =
         match consent_phase(&mut session, &request, &name, device, &hub, ui.as_ref())? {
             Some(negotiated) => negotiated,
             // Denied: the result was sent and the session closed inside.
@@ -129,7 +133,9 @@ pub fn handle_connection(
     let mut frames_streamed = 0u64;
     let outcome = pump(
         &mut session,
-        granted,
+        &rights,
+        &device,
+        &hub,
         source.as_ref(),
         sink.as_ref(),
         &stop_rx,
@@ -151,9 +157,32 @@ pub fn handle_connection(
     Ok(())
 }
 
+/// What one session may do, re-evaluated against the live grant on every
+/// pump pass (task rd21): the rights are the intersection of the current
+/// grant, the client's request and the host's decision.
+#[derive(Clone, Copy)]
+struct SessionRights {
+    /// The scopes the controller asked for.
+    requested: ScopeFlags,
+    /// The scopes the host's consent decision approved.
+    decision: ScopeFlags,
+}
+
+impl SessionRights {
+    /// The rights this session has under a grant of `grant_scope`.
+    fn effective(&self, grant_scope: ScopeFlags) -> ScopeFlags {
+        grant_scope
+            .intersect(self.requested)
+            .intersect(self.decision)
+    }
+}
+
 /// Ask for consent and, on approval, register the session as the one active
-/// controller and re-issue the grant with the decided scope. `None` means
-/// denied: the result was sent and the session closed inside.
+/// controller. Consent never writes a grant: it records only this session's
+/// decision, and the grant is re-checked after the prompt returns, so a
+/// revoke or expiry that landed during the prompt refuses the session
+/// (task rd21). `None` means denied: the result was sent and the session
+/// closed inside.
 fn consent_phase(
     session: &mut Session<TcpStream>,
     request: &SessionRequest,
@@ -161,7 +190,7 @@ fn consent_phase(
     device: DeviceId,
     hub: &DaemonHub,
     ui: &dyn HostUi,
-) -> Result<Option<(ScopeFlags, mpsc::Receiver<()>)>, DaemonError> {
+) -> Result<Option<(ScopeFlags, SessionRights, mpsc::Receiver<()>)>, DaemonError> {
     let requested = match parse_scope_names(&request.scope) {
         Ok(flags) => flags,
         Err(error) => {
@@ -195,6 +224,33 @@ fn consent_phase(
         return Ok(None);
     }
 
+    // Re-check the grant AFTER the prompt returns (task rd21): a revoke or an
+    // expiry that landed while the host was deciding refuses the session. The
+    // read is fresh, so it sees writes that landed during the prompt.
+    let grant = match hub.authorize_fresh(&device) {
+        Ok(grant) => grant,
+        Err(error) => {
+            let reason = grant_reason(&error);
+            send_consent(session, &ConsentResult::denied(reason.clone()))?;
+            let _ = session.close();
+            println!("denied {name} ({device}): {reason}");
+            return Ok(None);
+        }
+    };
+
+    // Session rights: grant ∩ request ∩ decision. Nothing in common denies.
+    let rights = SessionRights {
+        requested,
+        decision: decision.scope,
+    };
+    let effective = rights.effective(grant.scope());
+    if effective.is_empty() {
+        send_consent(session, &ConsentResult::denied("no shared permission"))?;
+        let _ = session.close();
+        println!("denied {name} ({device}): no shared permission");
+        return Ok(None);
+    }
+
     // Register before the approval is sent, so a revoke landing during the
     // prompt can never be approved into a session nobody is watching.
     let (stop_tx, stop_rx) = mpsc::channel();
@@ -207,29 +263,21 @@ fn consent_phase(
         return Ok(None);
     }
 
-    // Permission change: re-issue the grant with the decided scope.
-    let mut access = Access::open(hub.data_dir())?;
-    access.issue(
-        *hub.identity().device_id(),
-        device,
-        name,
-        decision.scope,
-        None,
-    )?;
-
-    send_consent(
-        session,
-        &ConsentResult::approved(&scope_names(decision.scope)),
-    )?;
-    Ok(Some((decision.scope, stop_rx)))
+    send_consent(session, &ConsentResult::approved(&scope_names(effective)))?;
+    Ok(Some((effective, rights, stop_rx)))
 }
 
-/// Stream frames, apply granted input, and stop on the hub's signal, the
-/// peer's close, or a fault. Input without Control is dropped (task rd12).
+/// Stream frames while View holds, apply granted input while Control holds,
+/// and stop on the hub's signal, the peer's close, a fault, or a grant that
+/// no longer passes. The rights are re-evaluated on every pass against the
+/// live grant: a revoke, a re-issue or an expiry reaches the session at once
+/// (task rd21). Input without Control is dropped.
 #[allow(clippy::too_many_arguments)]
 fn pump(
     session: &mut Session<TcpStream>,
-    scope: ScopeFlags,
+    rights: &SessionRights,
+    device: &DeviceId,
+    hub: &DaemonHub,
     source: &dyn FrameSource,
     sink: &dyn InputSink,
     stop_rx: &mpsc::Receiver<()>,
@@ -240,9 +288,22 @@ fn pump(
         if stop_rx.try_recv().is_ok() {
             return Ok(());
         }
-        while let Some(frame) = source.try_frame() {
-            session.send(&frame.encode())?;
-            *frames_streamed += 1;
+
+        // Re-evaluate the rights against the current grant: revoked, expired
+        // or gone ends the session; a narrowed grant narrows the rights.
+        let scope = match hub.current_grant(device) {
+            Ok(grant) => rights.effective(grant.scope()),
+            Err(_) => return Ok(()),
+        };
+        if scope.is_empty() {
+            return Ok(());
+        }
+
+        if scope.has(ScopeFlag::View) {
+            while let Some(frame) = source.try_frame() {
+                session.send(&frame.encode())?;
+                *frames_streamed += 1;
+            }
         }
 
         let mut message = Vec::new();

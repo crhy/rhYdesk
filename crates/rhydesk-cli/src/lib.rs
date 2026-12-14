@@ -60,6 +60,8 @@ pub enum CliError {
     Computers(#[from] rhydesk_directory::ComputersError),
     #[error(transparent)]
     Access(#[from] rhydesk_directory::AccessError),
+    #[error(transparent)]
+    Grant(#[from] rhydesk_directory::GrantStoreError),
     #[error("vault error: {0}")]
     Vault(#[from] rhydesk_identity::VaultError),
     #[error("json error: {0}")]
