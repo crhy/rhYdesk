@@ -7,8 +7,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use serde::{de::DeserializeOwned, Serialize};
 use thiserror::Error;
 
-/// The format version written into every persisted file.
-pub(crate) const FORMAT_VERSION: u32 = 1;
+/// The format version written into every persisted file. Version 2 adds the
+/// pinned static Noise X25519 key to every peer record; version 1 files are
+/// rejected so a stale list can never pair against an unpinned host.
+pub(crate) const FORMAT_VERSION: u32 = 2;
 
 /// Persistence failures shared by the computer list and the access list.
 #[derive(Debug, Error)]

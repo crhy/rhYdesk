@@ -135,6 +135,7 @@ mod tests {
             .add(PeerRecord::new(
                 studio,
                 [1u8; 32],
+                [11u8; 32],
                 "Studio PC",
                 "workshop",
                 Platform::Linux,
@@ -172,6 +173,7 @@ mod tests {
             .add(PeerRecord::new(
                 studio,
                 [1u8; 32],
+                [11u8; 32],
                 "Studio PC",
                 "workshop",
                 Platform::Linux,
@@ -232,17 +234,18 @@ mod tests {
         assert_eq!(parsed.version(), crate::FORMAT_VERSION);
 
         assert!(matches!(
-            AddressBook::parse("{\"version\": 2, \"entries\": []}"),
-            Err(crate::store::StoreError::UnsupportedVersion(2))
+            AddressBook::parse("{\"version\": 9, \"entries\": []}"),
+            Err(crate::store::StoreError::UnsupportedVersion(9))
         ));
 
         let oversized = format!(
-            "{{\"version\": 1, \"entries\": [{{\"alias\": \"{}\", \"advertised_name\": \"a\", \"fingerprint\": \"f\"}}]}}",
+            "{{\"version\": {}, \"entries\": [{{\"alias\": \"{}\", \"advertised_name\": \"a\", \"fingerprint\": \"f\"}}]}}",
+            crate::FORMAT_VERSION,
             "x".repeat(MAX_NAME_LEN + 1)
         );
         assert!(AddressBook::parse(&oversized).is_err());
 
-        let mut many = String::from("{\"version\": 1, \"entries\": [");
+        let mut many = format!("{{\"version\": {}, \"entries\": [", crate::FORMAT_VERSION);
         for index in 0..=MAX_ENTRIES {
             if index > 0 {
                 many.push(',');

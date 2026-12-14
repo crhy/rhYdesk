@@ -178,10 +178,14 @@ mod tests {
     use std::sync::Arc;
 
     use rhydesk_directory::FixedClock;
-    use rhydesk_invite::{EndpointHint, FakeClock, InvitationBook, IssueSpec, Mode, Permissions};
+    use rhydesk_invite::{
+        EndpointHint, FakeClock, InvitationBook, IssueSpec, Mode, Permissions, STATIC_KEY_LEN,
+    };
 
     use super::*;
     use crate::bundle::{Selection, MAX_QR_BYTES};
+
+    const HOST_STATIC_KEY: [u8; STATIC_KEY_LEN] = [7u8; STATIC_KEY_LEN];
 
     fn temp_dir(name: &str) -> PathBuf {
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -211,7 +215,7 @@ mod tests {
             expires_in_secs: 300,
             permissions: Permissions::VIEW | Permissions::CONTROL,
         };
-        let invitation = book.issue(&host, &clock, &spec).unwrap();
+        let invitation = book.issue(&host, &HOST_STATIC_KEY, &clock, &spec).unwrap();
         (host, invitation)
     }
 
@@ -277,6 +281,7 @@ mod tests {
         let invitation_b = book
             .issue(
                 &host_b,
+                &HOST_STATIC_KEY,
                 &clock,
                 &IssueSpec {
                     mode: Mode::Quick,
@@ -319,6 +324,7 @@ mod tests {
         let refreshed = book
             .issue(
                 &host,
+                &HOST_STATIC_KEY,
                 &clock,
                 &IssueSpec {
                     mode: Mode::Quick,

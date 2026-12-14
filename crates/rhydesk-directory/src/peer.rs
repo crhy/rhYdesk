@@ -38,13 +38,17 @@ impl fmt::Display for Platform {
 ///
 /// The record is anchored by the device ID; the public key is kept beside it
 /// so a peer whose key changed can be flagged [`Computers::update_public_key`]
-/// as IdentityChanged and blocked until explicitly replaced. Renaming only
-/// ever changes [`PeerRecord::alias`].
+/// as IdentityChanged and blocked until explicitly replaced. The static
+/// Noise X25519 key is kept beside it too: this machine pins it when it
+/// initiates a session to the peer, so the handshake authenticates that exact
+/// host. Renaming only ever changes [`PeerRecord::alias`].
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct PeerRecord {
     pub(crate) device_id: DeviceId,
     #[serde(with = "crate::hex")]
     pub(crate) public_key: [u8; 32],
+    #[serde(with = "crate::hex")]
+    pub(crate) static_key: [u8; 32],
     pub(crate) alias: String,
     pub(crate) advertised_name: String,
     pub(crate) platform: Platform,
@@ -58,9 +62,13 @@ pub struct PeerRecord {
 impl PeerRecord {
     /// A record for a paired peer. The alias and advertised name are stored
     /// as given; [`crate::Computers::add`] enforces the name rules.
+    /// `static_key` is the peer's static Noise X25519 public key, learned
+    /// during the handshake and pinned on every later session this machine
+    /// initiates to the peer.
     pub fn new(
         device_id: DeviceId,
         public_key: [u8; 32],
+        static_key: [u8; 32],
         alias: &str,
         advertised_name: &str,
         platform: Platform,
@@ -68,6 +76,7 @@ impl PeerRecord {
         Self {
             device_id,
             public_key,
+            static_key,
             alias: alias.to_string(),
             advertised_name: advertised_name.to_string(),
             platform,
@@ -87,6 +96,12 @@ impl PeerRecord {
     /// The 32-byte public key verified for this peer.
     pub fn public_key(&self) -> &[u8; 32] {
         &self.public_key
+    }
+
+    /// The peer's static Noise X25519 public key, pinned when this machine
+    /// initiates a session to the peer.
+    pub fn static_key(&self) -> &[u8; 32] {
+        &self.static_key
     }
 
     /// The local alias shown in the computer list.

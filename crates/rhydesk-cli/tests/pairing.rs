@@ -1,20 +1,26 @@
 //! End-to-end pairing: two `rhydesk` processes in temporary data directories
 //! on 127.0.0.1 pair over the real transport. Both ends must show the same
 //! verification phrase, the host answers the stdin prompt, and both list each
-//! other afterwards. Wrong words, a reused invitation and a revoked device are
-//! all refused. No test sleeps: every read blocks on the process pipes, and a
+//! other afterwards. A recording proxy proves the pairing secret never rides
+//! in the clear before the Noise handshake; a denied claimant leaves the
+//! invitation usable; an approved device recovers its receipt without a new
+//! invitation; wrong words, a reused invitation and a revoked device are all
+//! refused. No test sleeps: every read blocks on the process pipes, and a
 //! hung host exits by itself when its share window closes.
 
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const BIN: &str = env!("CARGO_BIN_EXE_rhydesk");
 
-/// A valid BIP-39 phrase that is not the issued invitation's secret.
+/// A valid BIP-39 phrase that is not the issued envelope's words.
 const WRONG_WORDS: &str =
     "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
 
@@ -191,11 +197,83 @@ fn phrase_of(line: &str) -> String {
         .to_string()
 }
 
+/// The device ID from a host `approved <name> (<id>)` line (the claimant's).
 fn device_id_from(line: &str) -> String {
     let rest = line.trim_start_matches("approved ");
     rest.rsplit_once('(')
         .map(|(_, tail)| tail.trim().trim_end_matches(')').trim().to_string())
         .unwrap_or_default()
+}
+
+/// The device ID from a client `paired with <alias> (<id>)` line (the host's).
+fn host_id_from(line: &str) -> String {
+    let rest = line.trim_start_matches("paired with ");
+    rest.rsplit_once('(')
+        .map(|(_, tail)| tail.trim().trim_end_matches(')').trim().to_string())
+        .unwrap_or_default()
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// A recording TCP proxy between the client and the host: every byte that
+/// crosses is captured, so a test can prove what rode in the clear.
+fn start_proxy(host: SocketAddr) -> (SocketAddr, Arc<Mutex<Vec<u8>>>, JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let capture = Arc::new(Mutex::new(Vec::new()));
+    let returned_capture = Arc::clone(&capture);
+    let handle = std::thread::spawn(move || {
+        let (client, _) = listener.accept().expect("the proxy accepts one client");
+        let mut upstream = TcpStream::connect(host).expect("the proxy reaches the host");
+        // Each direction gets its own handle on the socket: the forward
+        // thread reads the client and writes the upstream clone, the main
+        // loop reads the upstream and writes the client clone.
+        let mut client_out = client.try_clone().expect("clone the client stream");
+        let mut forward_upstream = upstream.try_clone().expect("clone the upstream stream");
+
+        // Client -> host, recording every byte.
+        let forward_capture = Arc::clone(&capture);
+        let to_host = std::thread::spawn(move || {
+            let mut client = client;
+            let mut buffer = [0u8; 4096];
+            loop {
+                match client.read(&mut buffer) {
+                    Ok(0) => break,
+                    Ok(count) => {
+                        forward_capture
+                            .lock()
+                            .unwrap()
+                            .extend_from_slice(&buffer[..count]);
+                        if forward_upstream.write_all(&buffer[..count]).is_err() {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+            let _ = client.shutdown(Shutdown::Write);
+        });
+
+        // Host -> client, recording every byte.
+        let mut buffer = [0u8; 4096];
+        loop {
+            match upstream.read(&mut buffer) {
+                Ok(0) => break,
+                Ok(count) => {
+                    capture.lock().unwrap().extend_from_slice(&buffer[..count]);
+                    if client_out.write_all(&buffer[..count]).is_err() {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        let _ = client_out.shutdown(Shutdown::Write);
+        let _ = to_host.join();
+    });
+    (addr, returned_capture, handle)
 }
 
 #[test]
@@ -252,7 +330,7 @@ fn pair_both_ends_show_the_same_phrase_and_list_each_other() {
 }
 
 #[test]
-fn wrong_words_fail_without_burning_the_invitation() {
+fn protected_words_round_trip_and_wrong_words_leave_the_invitation_usable() {
     let host_dir = TempDir::new("words-host");
     let client_dir = TempDir::new("words-client");
     run_ok(host_dir.path(), &["init"]);
@@ -260,32 +338,38 @@ fn wrong_words_fail_without_burning_the_invitation() {
 
     let mut host = start_share(host_dir.path(), "Studio", true);
     let port = listen_port(&host.read_until("listening on "));
+    let envelope_qr = qr_text(&host.read_until("qr: "));
     let real_words = words_text(&host.read_until("words: "));
     let host_arg = format!("127.0.0.1:{port}");
 
-    // A wrong guess is refused, and nothing about the pairing leaks to stdout.
+    // A wrong guess is refused on the client before anything reaches the
+    // host: the envelope cannot be opened, and nothing about the pairing
+    // leaks to stdout.
     let (stdout, stderr, ok) = run(
         client_dir.path(),
-        &["add", "--words", WRONG_WORDS, "--host", host_arg.as_str()],
+        &[
+            "add",
+            envelope_qr.as_str(),
+            "--words",
+            WRONG_WORDS,
+            "--host",
+            host_arg.as_str(),
+        ],
     );
     assert!(!ok, "the wrong words must fail");
-    assert!(
-        stderr.contains("words do not match the issued invitation"),
-        "{stderr}"
-    );
+    assert!(stderr.contains("envelope cannot be opened"), "{stderr}");
     assert!(
         stdout.is_empty(),
         "a refused claim prints nothing: {stdout}"
     );
-    let refused = host.read_until("claim refused: ");
-    assert!(refused.contains("words do not match"), "{refused}");
 
     // The real words still pair: the wrong guess did not consume the
     // single-use invitation.
-    let client = spawn(
+    let mut client = spawn(
         client_dir.path(),
         &[
             "add",
+            envelope_qr.as_str(),
             "--words",
             real_words.as_str(),
             "--host",
@@ -294,12 +378,208 @@ fn wrong_words_fail_without_burning_the_invitation() {
             "Laptop",
         ],
     );
+    host.read_until("verification phrase: ");
+    client.read_until("verification phrase: ");
     host.write_line("y\n");
     let approved = host.read_until("approved ");
     assert!(approved.contains("Laptop"), "{approved}");
     let (stdout, stderr, ok) = client.wait_output();
     assert!(ok, "the real words must pair: {stderr}");
     assert!(stdout.contains("paired with Studio"), "{stdout}");
+    host.kill();
+}
+
+#[test]
+fn words_without_a_protected_qr_is_an_argument_error() {
+    let dir = TempDir::new("args");
+    run_ok(dir.path(), &["init"]);
+
+    // Words with no QR at all.
+    let (_, stderr, ok) = run(dir.path(), &["add", "--words", WRONG_WORDS]);
+    assert!(!ok, "words without a QR must fail");
+    assert!(stderr.contains("pass the invitation QR text"), "{stderr}");
+
+    // Words with a Quick QR: the Quick QR carries no envelope to unlock.
+    let (_, stderr, ok) = run(
+        dir.path(),
+        &["add", "RHYD1:not-a-real-qr", "--words", WRONG_WORDS],
+    );
+    assert!(!ok, "words with a Quick QR must fail");
+    assert!(
+        stderr.contains("--words belongs to a protected invitation QR"),
+        "{stderr}"
+    );
+
+    // A protected QR without its words.
+    let (_, stderr, ok) = run(dir.path(), &["add", "RHYD1P:not-a-real-envelope"]);
+    assert!(!ok, "a protected QR without words must fail");
+    assert!(
+        stderr.contains("a protected invitation needs --words"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn a_denied_claimant_leaves_the_invitation_usable() {
+    let host_dir = TempDir::new("deny-host");
+    let client_dir = TempDir::new("deny-client");
+    run_ok(host_dir.path(), &["init"]);
+    run_ok(client_dir.path(), &["init"]);
+
+    let mut host = start_share(host_dir.path(), "Studio", false);
+    let port = listen_port(&host.read_until("listening on "));
+    let qr = qr_text(&host.read_until("qr: "));
+    let host_arg = format!("127.0.0.1:{port}");
+
+    // The first claimant proves the secret, but the host says no.
+    let mut first = spawn(
+        client_dir.path(),
+        &[
+            "add",
+            qr.as_str(),
+            "--host",
+            host_arg.as_str(),
+            "--name",
+            "Laptop",
+        ],
+    );
+    host.read_until("verification phrase: ");
+    first.read_until("verification phrase: ");
+    host.write_line("n\n");
+    let denied = host.read_until("denied: ");
+    assert!(denied.contains("not approved"), "{denied}");
+    let (_, stderr, ok) = first.wait_output();
+    assert!(!ok, "the denied claim must fail");
+    assert!(stderr.contains("host denied: not approved"), "{stderr}");
+
+    // The invitation was not consumed: a second claimant still pairs.
+    let mut second = spawn(
+        client_dir.path(),
+        &[
+            "add",
+            qr.as_str(),
+            "--host",
+            host_arg.as_str(),
+            "--name",
+            "Laptop",
+        ],
+    );
+    host.read_until("verification phrase: ");
+    second.read_until("verification phrase: ");
+    host.write_line("y\n");
+    let approved = host.read_until("approved ");
+    assert!(approved.contains("Laptop"), "{approved}");
+    let (_, stderr, ok) = second.wait_output();
+    assert!(ok, "the second claim must pair: {stderr}");
+    host.kill();
+}
+
+#[test]
+fn the_pairing_secret_never_rides_before_the_noise_handshake() {
+    let host_dir = TempDir::new("secret-host");
+    let client_dir = TempDir::new("secret-client");
+    run_ok(host_dir.path(), &["init"]);
+    run_ok(client_dir.path(), &["init"]);
+
+    let mut host = start_share(host_dir.path(), "Studio", false);
+    let port = listen_port(&host.read_until("listening on "));
+    let qr = qr_text(&host.read_until("qr: "));
+    let host_addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+    let (proxy_addr, capture, proxy) = start_proxy(host_addr);
+
+    // The signed QR itself tells the test which bytes must never appear.
+    let invitation = rhydesk_invite::decode_qr(&qr).expect("the QR decodes");
+    let id_hex = invitation.id().to_hex();
+    let secret_hex = hex(invitation.pairing_secret());
+
+    let mut client = spawn(
+        client_dir.path(),
+        &[
+            "add",
+            qr.as_str(),
+            "--host",
+            proxy_addr.to_string().as_str(),
+            "--name",
+            "Laptop",
+        ],
+    );
+    host.read_until("verification phrase: ");
+    client.read_until("verification phrase: ");
+    host.write_line("y\n");
+    host.read_until("approved ");
+    let (stdout, stderr, ok) = client.wait_output();
+    assert!(ok, "the client must pair through the proxy: {stderr}");
+    assert!(stdout.contains("paired with Studio"), "{stdout}");
+    host.kill();
+    proxy
+        .join()
+        .expect("the proxy finishes when both ends close");
+
+    let bytes = capture.lock().unwrap();
+    let text = String::from_utf8_lossy(&bytes);
+    assert!(
+        text.contains(&id_hex),
+        "the plaintext preface carries the invitation ID"
+    );
+    assert!(
+        !text.contains(&secret_hex),
+        "the pairing secret must never ride in the clear"
+    );
+}
+
+#[test]
+fn receipt_recovery_returns_the_granted_scope_and_stops_after_revoke() {
+    let host_dir = TempDir::new("receipt-host");
+    let client_dir = TempDir::new("receipt-client");
+    run_ok(host_dir.path(), &["init"]);
+    run_ok(client_dir.path(), &["init"]);
+
+    let mut host = start_share(host_dir.path(), "Studio", false);
+    let port = listen_port(&host.read_until("listening on "));
+    let qr = qr_text(&host.read_until("qr: "));
+    let host_arg = format!("127.0.0.1:{port}");
+
+    let mut first = spawn(
+        client_dir.path(),
+        &[
+            "add",
+            qr.as_str(),
+            "--host",
+            host_arg.as_str(),
+            "--name",
+            "Laptop",
+        ],
+    );
+    host.read_until("verification phrase: ");
+    first.read_until("verification phrase: ");
+    host.write_line("y\n");
+    let approved = host.read_until("approved ");
+    let client_device = device_id_from(&approved);
+    assert!(!client_device.is_empty(), "{approved}");
+    let (stdout, stderr, ok) = first.wait_output();
+    assert!(ok, "the first claim must pair: {stderr}");
+    let host_device = host_id_from(
+        stdout
+            .lines()
+            .find(|line| line.starts_with("paired with"))
+            .unwrap_or_default(),
+    );
+    assert!(!host_device.is_empty(), "{stdout}");
+
+    // The approved device re-fetches its receipt without a new invitation:
+    // it pins the stored host key and proves its own key in the session.
+    let receipt = run_ok(client_dir.path(), &["receipt", host_device.as_str()]);
+    assert!(
+        receipt.contains(&format!("receipt for {host_device}")),
+        "{receipt}"
+    );
+    assert!(receipt.contains("scope: view, control"), "{receipt}");
+
+    // After revoke the same device can no longer recover its receipt.
+    run_ok(host_dir.path(), &["revoke", client_device.as_str()]);
+    let (_, stderr, ok) = run(client_dir.path(), &["receipt", host_device.as_str()]);
+    assert!(!ok, "a revoked device must not recover its receipt");
+    assert!(stderr.contains("no active grant"), "{stderr}");
     host.kill();
 }
 
@@ -335,7 +615,9 @@ fn a_reused_invitation_is_rejected() {
     assert!(ok, "the first claim must pair: {stderr}");
     assert!(stdout.contains("paired with Studio"), "{stdout}");
 
-    // Exactly one destination can redeem an invitation; the copy fails.
+    // Exactly one destination can redeem an invitation; the copy fails. The
+    // host peeks the invitation before the handshake, so the copy is refused
+    // without burning anything.
     let (_, stderr, ok) = run(
         client_dir.path(),
         &[
@@ -392,7 +674,6 @@ fn a_revoked_device_is_refused_even_with_a_fresh_invitation() {
     let (stdout, stderr, ok) = first.wait_output();
     assert!(ok, "the first claim must pair: {stderr}");
     assert!(stdout.contains("paired with Studio"), "{stdout}");
-    host.kill();
 
     // Revoke the client on the host.
     let revoked = run_ok(host_dir.path(), &["revoke", client_device.as_str()]);
@@ -421,4 +702,5 @@ fn a_revoked_device_is_refused_even_with_a_fresh_invitation() {
     let refused = host2.read_until("claim refused: ");
     assert!(refused.contains("access revoked"), "{refused}");
     host2.kill();
+    host.kill();
 }

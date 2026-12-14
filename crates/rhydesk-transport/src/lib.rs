@@ -1,11 +1,13 @@
 //! Mutually authenticated encrypted transport for rhYdesk (design section 03).
 //!
-//! Two installs pair through an invitation, then talk over a Noise XX handshake
-//! ([`snow`], never a hand-rolled one). Each install's static X25519 key is
-//! signed by its Ed25519 identity, so the pinned device ID pins the static key
-//! too. The handshake is bound to the invitation ID through the prologue; after
-//! it, both ends exchange identity-signed proofs and check the peer against the
-//! pinned key before any application data, closing with
+//! Two installs pair through an invitation, then talk over a Noise XK handshake
+//! ([`snow`], never a hand-rolled one). The initiator pins the host's static
+//! X25519 key from the invitation before connecting, so the handshake
+//! authenticates that exact host and a different host fails. Each install's
+//! static X25519 key is signed by its Ed25519 identity, so the pinned device ID
+//! pins the static key too. The handshake is bound to the invitation ID through
+//! the prologue; after it, both ends exchange identity-signed proofs and check
+//! the peer against the pinned key before any application data, closing with
 //! [`TransportError::IdentityMismatch`] on a mismatch.
 //!
 //! Both people derive the same five-word [`verification_phrase`] from the

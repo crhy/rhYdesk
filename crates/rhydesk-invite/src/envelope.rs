@@ -31,6 +31,12 @@ pub const NONCE_LEN: usize = 24;
 /// anything else).
 pub const MAX_ENVELOPE_BYTES: usize = 1024;
 
+/// The envelope QR text is bounded: the prefix plus the URL-safe base64 of
+/// at most [`MAX_ENVELOPE_BYTES`] bytes. Checked before any decoding, like
+/// every untrusted input (design section 03).
+pub const MAX_ENVELOPE_QR_TEXT: usize =
+    ENVELOPE_QR_PREFIX.len() + 4 * MAX_ENVELOPE_BYTES.div_ceil(3);
+
 /// HKDF info context, dedicated to this envelope (design section 03).
 const HKDF_INFO: &[u8] = b"rhYdesk invitation envelope v1";
 
@@ -168,6 +174,42 @@ fn derive_key(salt: &[u8], words: &InvitationWords, out: &mut [u8; KEY_LEN]) {
         .expect("32 bytes is a valid HKDF-SHA-256 output length");
 }
 
+/// Errors while decoding a protected-envelope QR text.
+#[derive(Clone, Debug, Eq, PartialEq, Error)]
+pub enum EnvelopeQrError {
+    /// The QR text is over the size limit, checked before anything else.
+    #[error("envelope QR text is {0} bytes, over the {MAX_ENVELOPE_QR_TEXT}-byte limit")]
+    InputTooLong(usize),
+    /// The text does not carry the protected prefix.
+    #[error("envelope QR text does not start with the rhYdesk protected prefix")]
+    UnknownPrefix,
+    /// The payload is not URL-safe base64.
+    #[error("envelope QR payload is not valid URL-safe base64")]
+    InvalidBase64,
+    /// The envelope itself cannot be opened: wrong words or a flipped bit
+    /// anywhere ([`OpenError::CannotOpen`], the one generic error).
+    #[error(transparent)]
+    Open(#[from] OpenError),
+}
+
+/// Open a protected-envelope QR text with the twelve invitation words.
+///
+/// Order of checks: the size limit first (before any decoding), then the
+/// prefix, base64, and the envelope itself. Wrong words, a flipped bit or a
+/// changed version byte all fail with [`OpenError::CannotOpen`], the one
+/// generic error. Returns the decrypted signed invitation bytes; the caller
+/// parses and verifies them with [`crate::parse_signed`].
+pub fn open_envelope_qr(text: &str, words: &InvitationWords) -> Result<Vec<u8>, EnvelopeQrError> {
+    if text.len() > MAX_ENVELOPE_QR_TEXT {
+        return Err(EnvelopeQrError::InputTooLong(text.len()));
+    }
+    let body = text
+        .strip_prefix(ENVELOPE_QR_PREFIX)
+        .ok_or(EnvelopeQrError::UnknownPrefix)?;
+    let bytes = Base64UrlUnpadded::decode_vec(body).map_err(|_| EnvelopeQrError::InvalidBase64)?;
+    open(&bytes, words).map_err(EnvelopeQrError::Open)
+}
+
 #[cfg(test)]
 mod tests {
     use std::net::IpAddr;
@@ -178,7 +220,7 @@ mod tests {
     use super::*;
     use crate::book::InvitationBook;
     use crate::clock::FakeClock;
-    use crate::invitation::{EndpointHint, IssueSpec, Permissions};
+    use crate::invitation::{EndpointHint, IssueSpec, Permissions, STATIC_KEY_LEN};
 
     fn sample() -> (Identity, Invitation) {
         let identity = Identity::generate();
@@ -191,7 +233,9 @@ mod tests {
             expires_in_secs: 300,
             permissions: Permissions::VIEW | Permissions::CONTROL,
         };
-        let invitation = book.issue(&identity, &clock, &spec).unwrap();
+        let invitation = book
+            .issue(&identity, &[0x5a; STATIC_KEY_LEN], &clock, &spec)
+            .unwrap();
         (identity, invitation)
     }
 
@@ -308,5 +352,47 @@ mod tests {
         let words = InvitationWords::generate();
         assert_eq!(open(&[], &words), Err(OpenError::CannotOpen));
         assert_eq!(open(&[0u8; 10], &words), Err(OpenError::CannotOpen));
+    }
+
+    #[test]
+    fn envelope_qr_text_round_trips_with_the_words() {
+        let (identity, invitation) = sample();
+        let words = InvitationWords::generate();
+        let sealed = seal(&invitation, &identity, &words);
+        assert!(sealed.qr_text().starts_with(ENVELOPE_QR_PREFIX));
+        let opened = open_envelope_qr(sealed.qr_text(), &words).unwrap();
+        assert_eq!(opened, signed_bytes(&invitation, &identity));
+    }
+
+    #[test]
+    fn envelope_qr_text_rejects_bad_prefix_base64_and_length() {
+        let words = InvitationWords::generate();
+        assert_eq!(
+            open_envelope_qr("RHYD1:AA", &words),
+            Err(EnvelopeQrError::UnknownPrefix)
+        );
+        assert_eq!(
+            open_envelope_qr(&format!("{ENVELOPE_QR_PREFIX}!!!!"), &words),
+            Err(EnvelopeQrError::InvalidBase64)
+        );
+        let too_long = format!(
+            "{ENVELOPE_QR_PREFIX}{}",
+            "A".repeat(MAX_ENVELOPE_QR_TEXT + 1 - ENVELOPE_QR_PREFIX.len())
+        );
+        assert_eq!(
+            open_envelope_qr(&too_long, &words),
+            Err(EnvelopeQrError::InputTooLong(too_long.len()))
+        );
+    }
+
+    #[test]
+    fn envelope_qr_text_with_wrong_words_fails_generically() {
+        let (identity, invitation) = sample();
+        let words = InvitationWords::generate();
+        let sealed = seal(&invitation, &identity, &words);
+        assert_eq!(
+            open_envelope_qr(sealed.qr_text(), &InvitationWords::generate()),
+            Err(EnvelopeQrError::Open(OpenError::CannotOpen))
+        );
     }
 }

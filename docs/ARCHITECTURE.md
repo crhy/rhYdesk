@@ -24,6 +24,10 @@ The security and networking core is plain Rust libraries with tests and no UI, s
 Boundary rule from the design: the session engine only ever receives a verified peer identity, the allowed capabilities and an
 authenticated stream. Mesh membership never authorizes control. Directory, pairing and transport never depend on the mesh.
 
+The [Tailremote assessment](research/tailremote.md) (2026-12-13) records possible encoder and latency-test references for the
+session milestone. No code is adopted; the X11 target, authentication boundary and direct-only networking requirements remain
+the criteria for any reuse.
+
 ## Licensing
 
 Code copied from RustDesk is AGPL-3.0, so rhYdesk is AGPL-3.0 (see LICENSE). Every copied file keeps its original copyright

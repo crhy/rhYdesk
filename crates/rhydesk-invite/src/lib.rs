@@ -1,34 +1,41 @@
 //! Signed invitations for rhYdesk (design sections 02 and 03).
 //!
 //! An invitation lets one PC add another. It arrives as untrusted input from
-//! a camera, so [`decode_qr`] parses strictly: a size limit first, then the
-//! prefix, base64, canonical structure, versions, limits and the host
-//! signature. Content is never interpreted as a URL or a command.
+//! a camera, so [`decode_qr`] and [`open_envelope_qr`] parse strictly: a size
+//! limit first, then the prefix, base64, canonical structure, versions,
+//! limits and the host signature, all through [`parse_signed`]. Content is
+//! never interpreted as a URL or a command.
 //!
 //! The canonical byte encoding is hand-written, big-endian, fixed field
 //! order; the host signs exactly those bytes with its [`rhydesk_identity`]
-//! identity. [`InvitationBook`] keeps the host's live invitations on an
-//! injected monotonic [`Clock`]; [`InvitationBook::regenerate`] cancels every
-//! outstanding invitation at once (design section 08, "Instant revoke and
-//! new QR").
+//! identity. The invitation carries the host's static X25519 key beside its
+//! Ed25519 key, so the client pins the host before connecting. The pairing
+//! secret is proved inside the encrypted session with [`seal_proof`] /
+//! [`open_proof`], never in the clear. [`InvitationBook`] keeps the host's
+//! live invitations on an injected monotonic [`Clock`]; [`InvitationBook::peek`]
+//! checks without consuming and [`InvitationBook::consume`] is atomic, so a
+//! refused claimant leaves the invitation usable (design section 08,
+//! "Instant revoke and new QR").
 
 mod book;
 mod clock;
 mod envelope;
 mod invitation;
+mod proof;
 mod qr;
 mod words;
 
 pub use book::{InvitationBook, IssueError, RedeemError};
 pub use clock::{Clock, FakeClock, MonotonicClock};
 pub use envelope::{
-    open, seal, OpenError, SealedEnvelope, ENVELOPE_QR_PREFIX, ENVELOPE_VERSION,
-    MAX_ENVELOPE_BYTES, NONCE_LEN, SALT_LEN,
+    open, open_envelope_qr, seal, EnvelopeQrError, OpenError, SealedEnvelope, ENVELOPE_QR_PREFIX,
+    ENVELOPE_VERSION, MAX_ENVELOPE_BYTES, MAX_ENVELOPE_QR_TEXT, NONCE_LEN, SALT_LEN,
 };
 pub use invitation::{
-    canonical_bytes, signed_bytes, DecodeError, EndpointHint, Invitation, InvitationId, IssueSpec,
-    Mode, Permissions, ID_LEN, INVITE_VERSION, MAX_EXPIRY_SECS, MAX_HINTS, MAX_INPUT_BYTES,
-    MAX_NAME_CHARS, PUBLIC_KEY_LEN, SECRET_LEN, SIGNATURE_LEN,
+    canonical_bytes, parse_signed, signed_bytes, DecodeError, EndpointHint, Invitation,
+    InvitationId, IssueSpec, Mode, Permissions, ID_LEN, INVITE_VERSION, MAX_EXPIRY_SECS, MAX_HINTS,
+    MAX_INPUT_BYTES, MAX_NAME_CHARS, PUBLIC_KEY_LEN, SECRET_LEN, SIGNATURE_LEN, STATIC_KEY_LEN,
 };
+pub use proof::{open_proof, seal_proof, ProofError};
 pub use qr::{decode_qr, encode_qr, QR_PREFIX};
 pub use words::{parse_words, InvitationWords, WordsError, WORD_COUNT};

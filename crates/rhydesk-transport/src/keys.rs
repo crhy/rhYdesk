@@ -46,9 +46,10 @@ impl StaticKeys {
         &self.public
     }
 
-    /// The private scalar bytes, for the Noise builder. Crate-private: nothing
-    /// outside this crate should see the secret.
-    pub(crate) fn secret(&self) -> &[u8; STATIC_KEY_LEN] {
+    /// The private scalar bytes, for the Noise builder and vault persistence.
+    /// The caller owns them and must zeroize after use; never log or display
+    /// them.
+    pub fn secret(&self) -> &[u8; STATIC_KEY_LEN] {
         &self.secret
     }
 }
