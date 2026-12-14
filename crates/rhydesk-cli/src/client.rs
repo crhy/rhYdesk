@@ -1,5 +1,8 @@
 //! Client side of pairing: `rhydesk add` redeems an invitation over the real
-//! transport, and `rhydesk receipt` re-fetches a lost grant receipt.
+//! transport, and `rhydesk receipt` re-fetches a lost grant receipt. `add`
+//! also imports a wallet bundle (task rd25): a signed card list that lands in
+//! the outgoing list as Pending desktops, with its endpoint hints remembered
+//! as route candidates.
 //!
 //! A Quick QR carries the signed invitation directly; a protected QR carries
 //! the encrypted envelope that the twelve words unlock. Both yield the same
@@ -34,6 +37,7 @@ use rhydesk_invite::{
     ENVELOPE_QR_PREFIX,
 };
 use rhydesk_transport::{connect, SessionConfig, StaticKeys, TransportError};
+use rhydesk_wallet::{import_qr_text, BUNDLE_QR_PREFIX};
 use zeroize::Zeroize;
 
 use crate::discovery::{discovered_host, DISCOVER_TIMEOUT};
@@ -77,6 +81,16 @@ pub fn run_add(
     options: &AddOptions,
     out: &mut impl Write,
 ) -> Result<(), CliError> {
+    // A wallet bundle (task rd25) is a signed card list, not a pairing
+    // invitation: it needs no endpoint and no words, and importing it only
+    // adds the desktops to the outgoing list as Pending, with the bundle's
+    // endpoint hints remembered as route candidates.
+    if let Some(qr) = options.qr.as_deref() {
+        if qr.starts_with(BUNDLE_QR_PREFIX) {
+            return import_wallet_bundle(qr, options, data_dir, out);
+        }
+    }
+
     let (identity, mut static_secret) = load_identity(data_dir)?;
     let keys = StaticKeys::from_secret_bytes(static_secret);
     static_secret.zeroize();
@@ -134,6 +148,42 @@ pub fn run_add(
     Err(last_error.unwrap_or_else(|| {
         CliError::Argument("no endpoint: pass --host ip:port or --discover".into())
     }))
+}
+
+/// Import a wallet bundle QR (task rd25): the signed card list lands in the
+/// outgoing list as Pending desktops with the bundle's endpoint hints as
+/// route candidates. No endpoint is dialed and no identity is needed - the
+/// bundle is verified by the phone's signature alone.
+fn import_wallet_bundle(
+    qr: &str,
+    options: &AddOptions,
+    data_dir: &Path,
+    out: &mut impl Write,
+) -> Result<(), CliError> {
+    if options.words.is_some() {
+        return Err(CliError::Argument(
+            "--words belongs to a protected invitation QR, not a wallet bundle".into(),
+        ));
+    }
+    if options.host.is_some() || options.discover {
+        return Err(CliError::Argument(
+            "a wallet bundle carries its own endpoint hints; it needs no --host or --discover"
+                .into(),
+        ));
+    }
+    let mut computers = Computers::open(data_dir)?;
+    let summary = import_qr_text(qr, &mut computers, &rhydesk_directory::SystemClock)?;
+    writeln!(
+        out,
+        "wallet bundle imported: {} added, {} already present",
+        summary.added(),
+        summary.already_present()
+    )?;
+    for device in summary.identity_changed() {
+        writeln!(out, "identity changed: {device} (not overwritten)")?;
+    }
+    out.flush()?;
+    Ok(())
 }
 
 /// Run `rhydesk receipt`: re-fetch the grant receipt for an already-approved

@@ -426,6 +426,19 @@ mod tests {
         host_static: &[u8; 32],
         scope: &[&str],
     ) -> Result<(Session<TcpStream>, ConsentResult), String> {
+        establish_named(addr, controller, host_key, host_static, scope, None)
+    }
+
+    /// Like [`establish`], but the session request carries this machine's
+    /// display name (task rd25: the host's first-contact prompt shows it).
+    fn establish_named(
+        addr: &SocketAddr,
+        controller: &Identity,
+        host_key: VerifyingKey,
+        host_static: &[u8; 32],
+        scope: &[&str],
+        name: Option<&str>,
+    ) -> Result<(Session<TcpStream>, ConsentResult), String> {
         let mut stream = TcpStream::connect(addr).map_err(|error| error.to_string())?;
         stream
             .set_read_timeout(Some(Duration::from_secs(30)))
@@ -448,12 +461,13 @@ mod tests {
             stream,
         )
         .map_err(|error| error.to_string())?;
-        let request = SessionRequest::new(
+        let mut request = SessionRequest::new(
             &scope
                 .iter()
                 .map(|name| name.to_string())
                 .collect::<Vec<_>>(),
         );
+        request.name = name.map(str::to_string);
         let mut message = vec![KIND_REQUEST];
         message.extend_from_slice(&serde_json::to_vec(&request).map_err(|e| e.to_string())?);
         session.send(&message).map_err(|error| error.to_string())?;
@@ -1121,6 +1135,208 @@ mod tests {
         let access = Access::open(&dir).unwrap();
         assert!(access.get(&controller_id).unwrap().is_revoked());
 
+        hub.stop();
+        testutil::cleanup(&dir);
+    }
+
+    #[test]
+    fn first_contact_approval_creates_the_grant_and_input_applies() {
+        // Task rd25: a controller with no grant yet is first contact - the
+        // host asks, approval creates the grant through rd21's store, the
+        // session runs with the granted scopes, and Control applies input.
+        let dir = testutil::temp_dir("first-contact");
+        let host = Identity::generate();
+        let host_key = host.public_key();
+        let host_keys = StaticKeys::generate();
+        let controller = Identity::generate();
+        let controller_id = *controller.device_id();
+
+        // No grant is issued: this is the wallet first-connection case.
+        let (tx, rx) = mpsc::channel();
+        let sink = Arc::new(ChannelSink { tx });
+        let ui = Arc::new(FixedHostUi::new(ConsentDecision::approved(
+            view_and_control(),
+        )));
+        let (hub, addr) = spawn_hub(&dir, host, &host_keys, ui, Arc::new(NullFrameSource), sink);
+
+        let (mut session, consent) = establish_named(
+            &addr,
+            &controller,
+            host_key,
+            host_keys.public(),
+            &["view", "control"],
+            Some("Road phone"),
+        )
+        .unwrap();
+        assert!(consent.is_approved());
+        assert_eq!(
+            consent.granted,
+            vec!["view".to_string(), "control".to_string()]
+        );
+
+        // The approval created the grant: the device is authorized, labelled
+        // with the name the request carried, and the next connection is an
+        // ordinary approved session.
+        let access = Access::open_with(&dir, Arc::new(SystemClock)).unwrap();
+        let grant = access.get(&controller_id).unwrap();
+        assert!(!grant.is_revoked());
+        assert_eq!(grant.subject_name(), "Road phone");
+        assert_eq!(grant.scope(), view_and_control());
+        assert!(access.authorize(&controller_id).is_ok());
+
+        // Control holds on first contact: input is applied.
+        send_input(
+            &mut session,
+            &InputEvent::Button {
+                button: MouseButton::Left,
+                down: true,
+            },
+        );
+        assert!(
+            rx.recv_timeout(Duration::from_secs(1)).is_ok(),
+            "a first-contact control session must apply input"
+        );
+
+        let _ = session.close();
+        hub.stop();
+        testutil::cleanup(&dir);
+    }
+
+    #[test]
+    fn first_contact_denial_creates_no_grant() {
+        // Task rd25: a denial on first contact writes nothing - the access
+        // list stays empty and the next connection asks again.
+        let dir = testutil::temp_dir("first-contact-denied");
+        let host = Identity::generate();
+        let host_key = host.public_key();
+        let host_keys = StaticKeys::generate();
+        let controller = Identity::generate();
+        let controller_id = *controller.device_id();
+
+        let sink = Arc::new(RecordingSink::new());
+        let ui = Arc::new(FixedHostUi::new(ConsentDecision::denied("not now")));
+        let (hub, addr) = spawn_hub(&dir, host, &host_keys, ui, Arc::new(NullFrameSource), sink);
+
+        let (mut session, consent) = establish_named(
+            &addr,
+            &controller,
+            host_key,
+            host_keys.public(),
+            &["view", "control"],
+            Some("Road phone"),
+        )
+        .unwrap();
+        assert!(!consent.is_approved());
+        assert_eq!(consent.reason.as_deref(), Some("not now"));
+
+        let access = Access::open_with(&dir, Arc::new(SystemClock)).unwrap();
+        assert!(access.list().is_empty());
+        assert!(matches!(
+            access.authorize(&controller_id),
+            Err(AccessError::NoGrant(_))
+        ));
+
+        let _ = session.close();
+        hub.stop();
+        testutil::cleanup(&dir);
+    }
+
+    /// A UI that records the name the host asked about (task rd25).
+    struct CapturingUi {
+        asked: std::sync::Mutex<Option<String>>,
+    }
+
+    impl HostUi for CapturingUi {
+        fn ask_consent(&self, request: &ConsentRequest) -> ConsentDecision {
+            *self.asked.lock().unwrap() = Some(request.name.clone());
+            ConsentDecision::approved(ScopeFlags::VIEW)
+        }
+
+        fn show_strip(&self, _name: &str, _scope: &[String]) {}
+
+        fn hide_strip(&self) {}
+    }
+
+    #[test]
+    fn first_contact_without_a_name_is_prompted_by_its_device_id() {
+        // Task rd25: a request without a name is shown by its device ID, and
+        // the grant the approval creates carries that label too.
+        let dir = testutil::temp_dir("first-contact-anon");
+        let host = Identity::generate();
+        let host_key = host.public_key();
+        let host_keys = StaticKeys::generate();
+        let controller = Identity::generate();
+        let controller_id = *controller.device_id();
+
+        let ui = Arc::new(CapturingUi {
+            asked: std::sync::Mutex::new(None),
+        });
+        let sink = Arc::new(RecordingSink::new());
+        let (hub, addr) = spawn_hub(
+            &dir,
+            host,
+            &host_keys,
+            ui.clone(),
+            Arc::new(NullFrameSource),
+            sink,
+        );
+
+        let (mut session, consent) =
+            establish(&addr, &controller, host_key, host_keys.public(), &["view"]).unwrap();
+        assert!(consent.is_approved());
+
+        let asked = ui.asked.lock().unwrap().clone();
+        assert_eq!(asked.as_deref(), Some(controller_id.to_string().as_str()));
+
+        let access = Access::open_with(&dir, Arc::new(SystemClock)).unwrap();
+        assert_eq!(
+            access.get(&controller_id).unwrap().subject_name(),
+            controller_id.to_string()
+        );
+
+        let _ = session.close();
+        hub.stop();
+        testutil::cleanup(&dir);
+    }
+
+    #[test]
+    fn a_first_contact_with_a_malformed_name_is_denied() {
+        // Task rd25: a name that fails validation is a protocol error - the
+        // session is denied and no grant is written.
+        let dir = testutil::temp_dir("first-contact-bad-name");
+        let host = Identity::generate();
+        let host_key = host.public_key();
+        let host_keys = StaticKeys::generate();
+        let controller = Identity::generate();
+        let controller_id = *controller.device_id();
+
+        let ui = Arc::new(FixedHostUi::new(ConsentDecision::approved(
+            view_and_control(),
+        )));
+        let sink = Arc::new(RecordingSink::new());
+        let (hub, addr) = spawn_hub(&dir, host, &host_keys, ui, Arc::new(NullFrameSource), sink);
+
+        // A name that trims to empty fails validation.
+        let (mut session, consent) = establish_named(
+            &addr,
+            &controller,
+            host_key,
+            host_keys.public(),
+            &["view"],
+            Some("   "),
+        )
+        .unwrap();
+        assert!(!consent.is_approved());
+        assert_eq!(consent.reason.as_deref(), Some("malformed session request"));
+
+        let access = Access::open_with(&dir, Arc::new(SystemClock)).unwrap();
+        assert!(access.list().is_empty());
+        assert!(matches!(
+            access.authorize(&controller_id),
+            Err(AccessError::NoGrant(_))
+        ));
+
+        let _ = session.close();
         hub.stop();
         testutil::cleanup(&dir);
     }

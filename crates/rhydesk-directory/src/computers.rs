@@ -189,6 +189,19 @@ impl Computers {
         self.persist()
     }
 
+    /// Note the peer's static X25519 public key, learned from an attested
+    /// handshake (task rd25): a wallet-imported desktop starts with no pinned
+    /// static key, and its first session proves one before it is remembered.
+    pub fn note_static_key(
+        &mut self,
+        device_id: &DeviceId,
+        static_key: [u8; 32],
+    ) -> Result<(), ComputersError> {
+        let record = self.find_mut(device_id)?;
+        record.static_key = static_key;
+        self.persist()
+    }
+
     /// Note that the peer authenticated successfully, stamped with the
     /// injected clock.
     pub fn note_authenticated(&mut self, device_id: &DeviceId) -> Result<(), ComputersError> {
@@ -525,6 +538,33 @@ mod tests {
             computers.forget(&device_id(7)),
             Err(ComputersError::NotFound(_))
         ));
+        testutil::cleanup(&dir);
+    }
+
+    #[test]
+    fn note_static_key_records_the_key_the_first_session_proved() {
+        let dir = testutil::temp_dir("static-key");
+        let mut computers = open(&dir);
+        let studio = device_id(1);
+        // A wallet import starts with no pinned static key (task rd25).
+        computers
+            .add(PeerRecord::new(
+                studio,
+                [1u8; 32],
+                [0u8; 32],
+                "Studio",
+                "Studio",
+                Platform::Linux,
+            ))
+            .unwrap();
+        assert_eq!(computers.get(&studio).unwrap().static_key(), &[0u8; 32]);
+
+        computers.note_static_key(&studio, [9u8; 32]).unwrap();
+        assert_eq!(computers.get(&studio).unwrap().static_key(), &[9u8; 32]);
+
+        // The key persists: a reopened directory sees it.
+        let reloaded = open(&dir);
+        assert_eq!(reloaded.get(&studio).unwrap().static_key(), &[9u8; 32]);
         testutil::cleanup(&dir);
     }
 

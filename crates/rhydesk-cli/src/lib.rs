@@ -73,6 +73,8 @@ pub enum CliError {
     #[error(transparent)]
     Computers(#[from] rhydesk_directory::ComputersError),
     #[error(transparent)]
+    Wallet(#[from] rhydesk_wallet::ImportError),
+    #[error(transparent)]
     Access(#[from] rhydesk_directory::AccessError),
     #[error(transparent)]
     Grant(#[from] rhydesk_directory::GrantStoreError),

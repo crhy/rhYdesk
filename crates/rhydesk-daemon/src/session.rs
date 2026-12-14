@@ -5,12 +5,17 @@
 //! the Noise handshake; the daemon pins exactly the claimed key, checks the
 //! inbound grant, and only then runs the handshake — Noise XK over the
 //! install's persistent static keys, whose identity attestation proves the
-//! controller holds that key (task rd20). Inside the session the
-//! controller requests scopes once; the host UI decides (Deny / View only /
-//! Allow control, no answer within the window denies). Consent never writes a
-//! grant: it records only this session's decision, and the grant is re-checked
+//! controller holds that key (task rd20). The ack carries the daemon's public
+//! static key, so a wallet-imported controller with no pinned key can pin it
+//! (task rd25). Inside the session the controller requests scopes once; the
+//! host UI decides (Deny / View only / Allow control, no answer within the
+//! window denies). Consent never writes a grant for a device that already has
+//! one: it records only this session's decision, and the grant is re-checked
 //! after the prompt returns, so a revoke or expiry that landed during the
-//! prompt refuses the session (task rd21). A running session's rights are the
+//! prompt refuses the session (task rd21). A device with no grant yet is
+//! first contact (design 08): the host still asks, and approval creates the
+//! grant through rd21's store, so the next connection is an ordinary approved
+//! session (task rd25). A running session's rights are the
 //! intersection of the current grant, the client's request and the host's
 //! decision, re-evaluated on every grant change and on the hub's timer for
 //! expiry. Frames stream while View holds and input is applied only while
@@ -23,15 +28,17 @@ use std::sync::mpsc;
 use std::sync::Arc;
 use std::time::Duration;
 
-use rhydesk_directory::{AccessError, ScopeFlag, ScopeFlags};
+use rhydesk_directory::{
+    validate_name, AccessError, GrantStore, GrantStoreError, ScopeFlag, ScopeFlags,
+};
 use rhydesk_identity::{DeviceId, VerifyingKey};
 use rhydesk_transport::{accept, Session, SessionConfig, TransportError};
 
 use crate::consent::{parse_scope_names, scope_names, ConsentRequest};
 use crate::hub::DaemonHub;
 use crate::protocol::{
-    hex_decode, message_kind, read_bounded, write_bounded, ConsentResult, Hello, HelloAck,
-    InputEvent, SessionRequest, HELLO_MAX_BYTES, HELLO_VERSION, KIND_CONSENT, KIND_FRAME,
+    hex_decode, hex_encode, message_kind, read_bounded, write_bounded, ConsentResult, Hello,
+    HelloAck, InputEvent, SessionRequest, HELLO_MAX_BYTES, HELLO_VERSION, KIND_CONSENT, KIND_FRAME,
     KIND_INPUT, KIND_REQUEST,
 };
 use crate::source::{FrameSource, InputSink};
@@ -80,29 +87,35 @@ pub fn handle_connection(
         return refuse(&mut stream, "another controller is connected");
     }
 
-    // The inbound grant is checked on every new session (design 06): no
-    // grant, revoked or expired is refused before the handshake. The hub's
-    // clock decides expiry, so injected-clock tests are consistent (rd21).
+    // The inbound grant is checked on every new session (design 06): revoked
+    // or expired is refused before the handshake, and the hub's clock decides
+    // expiry, so injected-clock tests are consistent (rd21). No grant yet is
+    // first contact (design 08, task rd25): a wallet-delivered signed card
+    // needs no prior grant - the host still asks, and approval creates the
+    // grant inside the consent phase.
     let grant = match hub.authorize_fresh(&device) {
-        Ok(grant) => grant,
+        Ok(grant) => Some(grant),
+        Err(AccessError::NoGrant(_)) => None,
         Err(AccessError::Directory(error)) => {
             return refuse(&mut stream, &format!("access list unavailable: {error}"))
         }
         Err(error) => return refuse(&mut stream, &grant_reason(&error)),
     };
-    let name = grant.subject_name().to_string();
 
-    // Ack, then the handshake pinning exactly the claimed key. Noise XK runs
-    // with the install's persistent static keys — the ones the pairing
-    // invitation and the directory records pin — and the identity attestation
-    // proves the controller holds the claimed key (task rd20). A duplicate of
-    // the stream is kept for the hub: shutting it down unblocks the pump at
-    // once, so a stop, a revoke or an expiry lands in well under 300 ms even
-    // while the pump is blocked on a send over a slow link (task rd22).
+    // Ack, then the handshake pinning exactly the claimed key. The ack carries
+    // the daemon's public static key, so a controller that never pinned it
+    // (a wallet import) can pin it here; the attestation below proves the
+    // daemon holds it, so pinning it is sound (task rd25). Noise XK runs with
+    // the install's persistent static keys — the ones the pairing invitation
+    // and the directory records pin — and the identity attestation proves the
+    // controller holds the claimed key (task rd20). A duplicate of the stream
+    // is kept for the hub: shutting it down unblocks the pump at once, so a
+    // stop, a revoke or an expiry lands in well under 300 ms even while the
+    // pump is blocked on a send over a slow link (task rd22).
     let control = stream.try_clone()?;
     write_bounded(
         &mut stream,
-        &serde_json::to_vec(&HelloAck::ok())?,
+        &serde_json::to_vec(&HelloAck::ok(Some(hex_encode(hub.static_keys().public()))))?,
         HELLO_MAX_BYTES,
     )?;
     let mut session = accept(
@@ -121,10 +134,10 @@ pub fn handle_connection(
     let request: SessionRequest = serde_json::from_slice(&buffer[1..])
         .map_err(|_| DaemonError::Protocol("malformed session request".into()))?;
 
-    let (granted, rights, stop_rx) = match consent_phase(
+    let (granted, name, rights, stop_rx) = match consent_phase(
         &mut session,
         &request,
-        &name,
+        grant.map(|grant| grant.subject_name().to_string()),
         device,
         &hub,
         ui.as_ref(),
@@ -193,21 +206,30 @@ impl SessionRights {
     }
 }
 
+/// What a consented session carries: the granted scopes, the display name,
+/// the session rights and the hub's stop signal.
+type Negotiated = (ScopeFlags, String, SessionRights, mpsc::Receiver<()>);
+
 /// Ask for consent and, on approval, register the session as the one active
-/// controller. Consent never writes a grant: it records only this session's
+/// controller. `grant_name` is the granted device's name, or `None` for first
+/// contact (task rd25), where the controller's own name in the request labels
+/// the prompt and approval creates the grant. Consent never writes a grant
+/// for a device that already has one: it records only this session's
 /// decision, and the grant is re-checked after the prompt returns, so a
 /// revoke or expiry that landed during the prompt refuses the session
 /// (task rd21). `None` means denied: the result was sent and the session
-/// closed inside.
+/// closed inside; [`Negotiated`] carries the granted scopes, the display
+/// name, the session rights and the hub's stop signal.
+#[allow(clippy::too_many_arguments)]
 fn consent_phase(
     session: &mut Session<TcpStream>,
     request: &SessionRequest,
-    name: &str,
+    grant_name: Option<String>,
     device: DeviceId,
     hub: &DaemonHub,
     ui: &dyn HostUi,
     stream: TcpStream,
-) -> Result<Option<(ScopeFlags, SessionRights, mpsc::Receiver<()>)>, DaemonError> {
+) -> Result<Option<Negotiated>, DaemonError> {
     let requested = match parse_scope_names(&request.scope) {
         Ok(flags) => flags,
         Err(error) => {
@@ -227,9 +249,29 @@ fn consent_phase(
         return Ok(None);
     }
 
+    // The host's label for this controller (task rd25): a granted device
+    // keeps its grant's name; a first-contact controller carries its own name
+    // in the request, which is validated like every other name in the product;
+    // a request without one is shown by its device ID. A malformed name is a
+    // protocol error: the session is denied, never labelled silently.
+    let first_contact = grant_name.is_none();
+    let name = match grant_name {
+        Some(name) => name,
+        None => match request.name.as_deref().map(validate_name) {
+            Some(Ok(name)) => name,
+            Some(Err(_)) => {
+                send_consent(session, &ConsentResult::denied("malformed session request"))?;
+                let _ = session.close();
+                println!("denied {device}: malformed session request");
+                return Ok(None);
+            }
+            None => device.to_string(),
+        },
+    };
+
     // The host UI asks; no answer within the window denies (task rd12).
     let decision = ui.ask_consent(&ConsentRequest {
-        name: name.to_string(),
+        name: name.clone(),
         fingerprint: device.short_fingerprint(),
         requested: scope_names(requested),
     });
@@ -239,6 +281,32 @@ fn consent_phase(
         let _ = session.close();
         println!("denied {name} ({device}): {reason}");
         return Ok(None);
+    }
+
+    // First contact (task rd25): approval creates the grant through rd21's
+    // store, so the next connection is an ordinary approved session. A denial
+    // above wrote nothing. A conflict means another writer landed a grant for
+    // this device while the prompt was open; the re-check below reads the
+    // live list and decides.
+    if first_contact {
+        let issued = GrantStore::open(hub.data_dir()).and_then(|store| {
+            store.issue(
+                *hub.identity().device_id(),
+                device,
+                &name,
+                decision.scope,
+                None,
+            )
+        });
+        if let Err(error) = issued {
+            if !matches!(error, GrantStoreError::Conflict { .. }) {
+                let reason = format!("could not record the grant: {error}");
+                send_consent(session, &ConsentResult::denied(reason.clone()))?;
+                let _ = session.close();
+                println!("denied {name} ({device}): {reason}");
+                return Ok(None);
+            }
+        }
     }
 
     // Re-check the grant AFTER the prompt returns (task rd21): a revoke or an
@@ -285,7 +353,7 @@ fn consent_phase(
     }
 
     send_consent(session, &ConsentResult::approved(&scope_names(effective)))?;
-    Ok(Some((effective, rights, stop_rx)))
+    Ok(Some((effective, name, rights, stop_rx)))
 }
 
 /// Stream frames while View holds, apply granted input while Control holds,

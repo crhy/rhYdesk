@@ -271,9 +271,12 @@ mod tests {
                 Ok(key) => key,
                 Err(_) => return Err("malformed public key".into()),
             };
+            // The real daemon's ack carries its public static key (task
+            // rd25); the fake speaks the same protocol.
+            let static_key = crate::hex_encode(host_keys.public());
             write_bounded(
                 &mut stream,
-                &serde_json::to_vec(&HelloAck::ok()).unwrap(),
+                &serde_json::to_vec(&HelloAck::ok(Some(static_key))).unwrap(),
                 HELLO_MAX_BYTES,
             )
             .map_err(|error| error.to_string())?;

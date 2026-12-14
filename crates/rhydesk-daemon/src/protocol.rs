@@ -31,7 +31,10 @@ use serde::{Deserialize, Serialize};
 use crate::DaemonError;
 
 /// Version of the plaintext hello exchange this daemon writes and accepts.
-pub const HELLO_VERSION: u8 = 1;
+/// Version 2 (task rd25) carries the daemon's public static key in the ack,
+/// so a first-contact client with no pinned static key can pin it; a version
+/// 1 peer is refused loudly rather than pinning nothing.
+pub const HELLO_VERSION: u8 = 2;
 
 /// Largest accepted hello (or hello-ack) frame, in bytes.
 pub const HELLO_MAX_BYTES: usize = 512;
@@ -88,7 +91,10 @@ pub struct Hello {
 }
 
 /// The daemon's answer to a hello, sent before the handshake: `ok` starts it,
-/// `refused` closes the connection with a reason.
+/// `refused` closes the connection with a reason. An `ok` ack carries the
+/// daemon's public static X25519 key (lowercase hex), so a client that has
+/// never pinned it - a wallet-imported desktop, design 08 - can pin it before
+/// the handshake; the identity attestation then proves the daemon holds it.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct HelloAck {
@@ -96,15 +102,19 @@ pub struct HelloAck {
     pub status: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub static_key: Option<String>,
 }
 
 impl HelloAck {
-    /// An ack that starts the handshake.
-    pub fn ok() -> Self {
+    /// An ack that starts the handshake, carrying the daemon's public static
+    /// key as lowercase hex.
+    pub fn ok(static_key: Option<String>) -> Self {
         Self {
             v: HELLO_VERSION,
             status: HELLO_STATUS_OK.to_string(),
             reason: None,
+            static_key,
         }
     }
 
@@ -114,6 +124,7 @@ impl HelloAck {
             v: HELLO_VERSION,
             status: HELLO_STATUS_REFUSED.to_string(),
             reason: Some(reason.into()),
+            static_key: None,
         }
     }
 
@@ -124,11 +135,16 @@ impl HelloAck {
 }
 
 /// The controller's request inside the session: the capabilities it wants.
-/// Scope names are the canonical ones: `view`, `control`, `clipboard`.
+/// Scope names are the canonical ones: `view`, `control`, `clipboard`. The
+/// optional name is this machine's display name for the host's first-contact
+/// prompt (task rd25); the host validates it and falls back to the device ID
+/// when it is absent.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct SessionRequest {
     pub scope: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
 }
 
 impl SessionRequest {
@@ -136,6 +152,7 @@ impl SessionRequest {
     pub fn new(scope: &[String]) -> Self {
         Self {
             scope: scope.to_vec(),
+            name: None,
         }
     }
 }
@@ -567,9 +584,15 @@ mod tests {
 
     #[test]
     fn hello_acks_round_trip_and_reject_unknown_fields() {
-        let ok = serde_json::to_vec(&HelloAck::ok()).unwrap();
+        let ok = serde_json::to_vec(&HelloAck::ok(Some("00".repeat(32)))).unwrap();
         let parsed: HelloAck = serde_json::from_slice(&ok).unwrap();
         assert!(parsed.is_ok());
+        assert_eq!(parsed.static_key.as_deref(), Some("00".repeat(32).as_str()));
+
+        // A version 1 ack no longer starts a handshake (task rd25).
+        let old = br#"{"v":1,"status":"ok"}"#;
+        let parsed: HelloAck = serde_json::from_slice(old).unwrap();
+        assert!(!parsed.is_ok());
 
         let refused = serde_json::to_vec(&HelloAck::refused("access revoked")).unwrap();
         let parsed: HelloAck = serde_json::from_slice(&refused).unwrap();

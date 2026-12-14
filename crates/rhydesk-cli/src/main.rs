@@ -148,6 +148,7 @@ fn parse_connect_args(args: &[String]) -> Result<ConnectOptions, CliError> {
     let mut host = None;
     let mut port = None;
     let mut save_frame = None;
+    let mut self_name = local_hostname();
     let mut index = 0;
     while index < args.len() {
         let arg = args[index].as_str();
@@ -166,6 +167,10 @@ fn parse_connect_args(args: &[String]) -> Result<ConnectOptions, CliError> {
             );
         } else if arg == "--save-frame" {
             save_frame = Some(PathBuf::from(flag_value(args, &mut index, "--save-frame")?));
+        } else if arg == "--name" {
+            // This machine's display name for the host's first-contact
+            // prompt (task rd25); the positional name is the peer.
+            self_name = flag_value(args, &mut index, "--name")?;
         } else if arg.starts_with('-') {
             return Err(CliError::Argument(format!("unknown connect option: {arg}")));
         } else if name.is_none() {
@@ -181,6 +186,7 @@ fn parse_connect_args(args: &[String]) -> Result<ConnectOptions, CliError> {
         host,
         port,
         save_frame,
+        self_name,
     })
 }
 

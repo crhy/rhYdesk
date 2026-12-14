@@ -1313,6 +1313,7 @@ dependencies = [
  "rhydesk-session",
  "rhydesk-status",
  "rhydesk-transport",
+ "rhydesk-wallet",
  "serde",
  "serde_json",
  "subtle",

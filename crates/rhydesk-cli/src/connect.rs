@@ -23,9 +23,9 @@ use std::time::{Duration, Instant};
 
 use rhydesk_daemon::consent::CONSENT_TIMEOUT_SECS;
 use rhydesk_daemon::protocol::{
-    message_kind, read_bounded, write_bounded, ConsentResult, Frame, Hello, HelloAck, InputEvent,
-    SessionRequest, HELLO_MAX_BYTES, HELLO_VERSION, KIND_CONSENT, KIND_FRAME, KIND_INPUT,
-    KIND_REQUEST,
+    hex_decode, message_kind, read_bounded, write_bounded, ConsentResult, Frame, Hello, HelloAck,
+    InputEvent, SessionRequest, HELLO_MAX_BYTES, HELLO_VERSION, KIND_CONSENT, KIND_FRAME,
+    KIND_INPUT, KIND_REQUEST,
 };
 use rhydesk_daemon::{hub::DEFAULT_PORT, DaemonError};
 use rhydesk_directory::{Computers, PeerRecord};
@@ -56,6 +56,9 @@ pub struct ConnectOptions {
     /// When set, the window viewer writes every decoded frame to this path as
     /// a PPM image; the file always holds the newest complete frame.
     pub save_frame: Option<PathBuf>,
+    /// This machine's display name, sent to the host so its first-contact
+    /// prompt can name us (task rd25).
+    pub self_name: String,
 }
 
 /// Run `rhydesk connect`: resolve the peer, race its routes, handshake, request,
@@ -87,25 +90,35 @@ pub fn run_connect(
     let mut last_error = None;
     for addr in &candidates {
         match handshake_candidate(*addr, &identity, &keys, &pinned_key, record.static_key()) {
-            Ok((session, viewer_stream)) => {
-                established = Some((session, viewer_stream, *addr));
+            Ok((session, viewer_stream, remote_static)) => {
+                established = Some((session, viewer_stream, *addr, remote_static));
                 break;
             }
             Err(error) => last_error = Some(error),
         }
     }
-    let (mut session, viewer_stream, addr) = established.ok_or_else(|| {
+    let (mut session, viewer_stream, addr, remote_static) = established.ok_or_else(|| {
         last_error.unwrap_or_else(|| {
             CliError::Argument(format!("no route for {}: pair it first", record.alias()))
         })
     })?;
     computers.add_route(&record.device_id(), &addr.to_string())?;
+    if *record.static_key() == [0u8; 32] {
+        // First contact (design 08, task rd25): a wallet-imported desktop has
+        // no pinned static key; the host's hello-ack carried its public key
+        // and the handshake attestation proved the host holds it, so remember
+        // it now that the session is established.
+        computers.note_static_key(&record.device_id(), remote_static)?;
+    }
     computers.note_authenticated(&record.device_id())?;
 
-    // Request view and control inside the session.
+    // Request view and control inside the session, naming this machine so the
+    // host's first-contact prompt can show it (task rd25).
     let scope = vec!["view".to_string(), "control".to_string()];
+    let mut request_message = SessionRequest::new(&scope);
+    request_message.name = Some(options.self_name.clone());
     let mut request = vec![KIND_REQUEST];
-    request.extend_from_slice(&serde_json::to_vec(&SessionRequest::new(&scope))?);
+    request.extend_from_slice(&serde_json::to_vec(&request_message)?);
     session.send(&request)?;
 
     // The host's consent decision; the host may prompt a human for up to
@@ -295,16 +308,20 @@ fn connect_candidates(
 
 /// Introduce and authenticate against one candidate route: the bounded
 /// plaintext hello, then the Noise XK handshake pinning exactly the stored host
-/// static key (task rd20). Returns the session plus a duplicate of the stream
-/// for the viewer's poll loop. Any failure here means this candidate lost the
-/// race; the caller moves to the next candidate.
+/// static key (task rd20). A wallet-imported desktop has no pinned static key
+/// yet (all zeros): the host's hello-ack carries its public key, and pinning
+/// that key is sound because the handshake attestation proves the host holds
+/// it (task rd25). Returns the session, a duplicate of the stream for the
+/// viewer's poll loop, and the host static key the handshake proved. Any
+/// failure here means this candidate lost the race; the caller moves to the
+/// next candidate.
 fn handshake_candidate(
     addr: SocketAddr,
     identity: &Identity,
     keys: &StaticKeys,
     pinned_key: &VerifyingKey,
     pinned_static: &[u8; 32],
-) -> Result<(Session<TcpStream>, TcpStream), CliError> {
+) -> Result<(Session<TcpStream>, TcpStream, [u8; 32]), CliError> {
     let mut stream = connect_bounded(addr, Duration::from_secs(CONNECT_TIMEOUT_SECS))?;
     stream.set_read_timeout(Some(POLL))?;
     // A duplicate of the stream for the viewer's poll loop. The session keeps
@@ -326,11 +343,26 @@ fn handshake_candidate(
         return Err(CliError::Protocol(format!("host refused: {reason}")));
     }
 
+    // Pin exactly the stored host static key; a record with none yet (a wallet
+    // import) pins the key the ack carries, which the attestation below proves.
+    let remote_static = if *pinned_static == [0u8; 32] {
+        let bytes = ack
+            .static_key
+            .as_deref()
+            .and_then(hex_decode)
+            .filter(|bytes| bytes.len() == 32)
+            .and_then(|bytes| bytes.try_into().ok())
+            .ok_or_else(|| CliError::Protocol("the host sent no usable static key".into()))?;
+        bytes
+    } else {
+        *pinned_static
+    };
+
     // Handshake over Noise XK, pinning exactly the stored host static key:
     // the handshake authenticates that exact host and a different one fails.
-    let config = SessionConfig::new(*pinned_key).with_remote_static_key(pinned_static);
+    let config = SessionConfig::new(*pinned_key).with_remote_static_key(&remote_static);
     let session = connect(identity, keys, &config, stream)?;
-    Ok((session, viewer_stream))
+    Ok((session, viewer_stream, remote_static))
 }
 
 /// Map a daemon protocol error into a CLI error.
@@ -445,6 +477,7 @@ mod tests {
             host: Some(addr("10.9.0.1:22000")),
             port: None,
             save_frame: None,
+            self_name: "This machine".into(),
         };
         assert_eq!(
             connect_candidates(&record, &options).unwrap(),
@@ -461,6 +494,7 @@ mod tests {
             host: Some(addr("10.9.0.1:22000")),
             port: Some(3000),
             save_frame: None,
+            self_name: "This machine".into(),
         };
         let candidates = connect_candidates(&record, &options).unwrap();
         assert!(candidates.contains(&addr("10.0.0.5:3000")));
@@ -472,6 +506,7 @@ mod tests {
             host: None,
             port: None,
             save_frame: None,
+            self_name: "This machine".into(),
         };
         assert_eq!(
             connect_candidates(&record, &options).unwrap(),
@@ -490,6 +525,7 @@ mod tests {
             host: None,
             port: None,
             save_frame: None,
+            self_name: "This machine".into(),
         };
         assert!(matches!(
             connect_candidates(&record, &options),
