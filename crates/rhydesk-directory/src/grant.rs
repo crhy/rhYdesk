@@ -38,6 +38,13 @@ impl ScopeFlags {
         Self(bits)
     }
 
+    /// The flags carried by both `self` and `other`: the intersection of two
+    /// scopes. A running session's rights are the intersection of the current
+    /// grant, the client's request and the host's decision (task rd21).
+    pub fn intersect(self, other: Self) -> Self {
+        Self(self.0 & other.0)
+    }
+
     /// Whether `flag` is part of the scope.
     pub fn has(&self, flag: ScopeFlag) -> bool {
         let bit = match flag {
@@ -143,6 +150,22 @@ mod tests {
 
         assert!(ScopeFlags::EMPTY.is_empty());
         assert!(!ScopeFlags::VIEW.is_empty());
+    }
+
+    #[test]
+    fn intersect_keeps_only_the_shared_flags() {
+        let grant = ScopeFlags::from_flags([ScopeFlag::View, ScopeFlag::Control]);
+        let request = ScopeFlags::from_flags([ScopeFlag::View, ScopeFlag::Control]);
+        let decision = ScopeFlags::from_flags([ScopeFlag::View]);
+        let rights = grant.intersect(request).intersect(decision);
+        assert_eq!(rights, ScopeFlags::VIEW);
+        assert!(!rights.has(ScopeFlag::Control));
+        // A scope the decision withheld shrinks the rights to nothing.
+        let withheld = grant
+            .intersect(request)
+            .intersect(ScopeFlags::from_flags([ScopeFlag::Clipboard]));
+        assert_eq!(withheld, ScopeFlags::EMPTY);
+        assert_eq!(ScopeFlags::VIEW.intersect(ScopeFlags::EMPTY), ScopeFlags::EMPTY);
     }
 
     #[test]

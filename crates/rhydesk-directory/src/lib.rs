@@ -8,11 +8,14 @@
 //!   issuer, subject, scope flags, expiry and revocation state.
 //!
 //! Sharing a computer with a peer never grants that peer access: the lists are
-//! separate and one list never reads the other. [`Access::revoke`] and
-//! [`Access::revoke_all`] take effect immediately, return the device IDs whose
-//! sessions must be closed, and make the next [`Access::authorize`] check fail;
-//! [`Access::revoke_plan`] and [`Access::revoke_all_plan`] describe exactly
-//! what changes so the "Are you sure?" dialog can name the affected clients.
+//! separate and one list never reads the other. [`GrantStore`] is the single
+//! writer of `access.json` and compare-and-swaps on a persisted generation, so
+//! concurrent writes keep the newest revocation; its [`GrantStore::revoke`] and
+//! [`GrantStore::revoke_all`] take effect immediately, return the device IDs
+//! whose sessions must be closed, and make the next [`Access::authorize`] check
+//! fail. [`Access::revoke_plan`] and [`Access::revoke_all_plan`] describe
+//! exactly what changes so the "Are you sure?" dialog can name the affected
+//! clients.
 //!
 //! An address book export ([`AddressBook`]) carries names and public
 //! fingerprints only - never grants or keys that authorize anything - so
@@ -26,6 +29,7 @@ mod clock;
 mod computers;
 mod export;
 mod grant;
+mod grant_store;
 mod hex;
 mod peer;
 mod plan;
@@ -37,6 +41,7 @@ pub use clock::{Clock, FixedClock, SystemClock};
 pub use computers::{Computers, ComputersError};
 pub use export::{AddressBook, AddressBookEntry};
 pub use grant::{Grant, ScopeFlag, ScopeFlags};
+pub use grant_store::{GrantStore, GrantStoreError};
 pub use peer::{PeerRecord, Platform};
 pub use plan::{PlannedClient, RevokePlan};
 pub use rename::{validate_name, RenameError};

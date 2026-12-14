@@ -326,7 +326,7 @@ mod tests {
 
     use super::*;
     use crate::testutil;
-    use crate::{Access, FixedClock, Platform, ScopeFlag, ScopeFlags};
+    use crate::{Access, FixedClock, GrantStore, Platform, ScopeFlag, ScopeFlags};
 
     fn device_id(seed: u8) -> DeviceId {
         DeviceId::from_public_key(&[seed; 32])
@@ -450,10 +450,10 @@ mod tests {
     fn rename_never_changes_the_key_or_any_grant() {
         let dir = testutil::temp_dir("rename");
         let mut computers = open(&dir);
-        let mut access = Access::open_with(&dir, Arc::new(FixedClock::new(1000))).unwrap();
+        let store = GrantStore::open(&dir).unwrap();
         let studio = device_id(1);
         computers.add(record(1, "Studio")).unwrap();
-        access
+        store
             .issue(device_id(9), studio, "Studio", ScopeFlags::VIEW, None)
             .unwrap();
 
@@ -464,6 +464,7 @@ mod tests {
         assert_eq!(*after.public_key(), [1u8; 32]);
         assert!(!after.is_pinned());
 
+        let access = Access::open_with(&dir, Arc::new(FixedClock::new(1000))).unwrap();
         let grant = access.get(&studio).unwrap();
         assert_eq!(grant.scope(), ScopeFlags::VIEW);
         assert!(!grant.is_revoked());
@@ -482,12 +483,12 @@ mod tests {
     fn forget_removes_only_the_outgoing_record_and_returns_the_device_id() {
         let dir = testutil::temp_dir("forget");
         let mut computers = open(&dir);
-        let mut access = Access::open_with(&dir, Arc::new(FixedClock::new(1000))).unwrap();
+        let store = GrantStore::open(&dir).unwrap();
         let studio = device_id(1);
         let road = device_id(2);
         computers.add(record(1, "Studio")).unwrap();
         computers.add(record(2, "Road")).unwrap();
-        access
+        store
             .issue(
                 device_id(9),
                 road,
@@ -503,6 +504,7 @@ mod tests {
         assert!(computers.get(&road).is_some());
 
         // Inbound grants are never touched by forgetting.
+        let access = Access::open_with(&dir, Arc::new(FixedClock::new(1000))).unwrap();
         assert!(access.authorize(&road).is_ok());
         assert_eq!(access.list().len(), 1);
 

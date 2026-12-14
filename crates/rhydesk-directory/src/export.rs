@@ -110,7 +110,9 @@ mod tests {
 
     use super::*;
     use crate::testutil;
-    use crate::{Access, Computers, ComputersError, FixedClock, PeerRecord, Platform, ScopeFlags};
+    use crate::{
+        Access, Computers, ComputersError, FixedClock, GrantStore, PeerRecord, Platform, ScopeFlags,
+    };
 
     fn device_id(seed: u8) -> DeviceId {
         DeviceId::from_public_key(&[seed; 32])
@@ -163,7 +165,7 @@ mod tests {
     fn address_book_import_restores_names_but_cannot_restore_access() {
         let dir = testutil::temp_dir("import");
         let mut computers = Computers::open_with(&dir, Arc::new(FixedClock::new(1000))).unwrap();
-        let mut access = Access::open_with(&dir, Arc::new(FixedClock::new(1000))).unwrap();
+        let store = GrantStore::open(&dir).unwrap();
         let studio = device_id(1);
         let road = device_id(2);
         computers
@@ -175,7 +177,7 @@ mod tests {
                 Platform::Linux,
             ))
             .unwrap();
-        access
+        store
             .issue(device_id(9), road, "Road laptop", ScopeFlags::VIEW, None)
             .unwrap();
 
@@ -183,6 +185,7 @@ mod tests {
         computers.rename(&studio, "scratch").unwrap();
         assert_eq!(computers.get(&studio).unwrap().alias(), "scratch");
 
+        let access = Access::open_with(&dir, Arc::new(FixedClock::new(1000))).unwrap();
         let access_before = std::fs::read_to_string(access.path()).unwrap();
         let updated = computers.import_address_book(&book).unwrap();
         assert_eq!(updated, 1);
