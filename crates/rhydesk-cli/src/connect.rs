@@ -20,9 +20,9 @@ use std::time::{Duration, Instant};
 
 use rhydesk_daemon::consent::CONSENT_TIMEOUT_SECS;
 use rhydesk_daemon::protocol::{
-    message_kind, read_bounded, write_bounded, ConsentResult, Frame, Hello, HelloAck, InputEvent,
-    MouseButton, SessionRequest, HELLO_MAX_BYTES, HELLO_VERSION, KIND_CONSENT, KIND_FRAME,
-    KIND_INPUT, KIND_REQUEST,
+    message_kind, read_bounded, write_bounded, ConsentResult, Frame, FrameAssembler, Hello,
+    HelloAck, InputEvent, MouseButton, SessionRequest, HELLO_MAX_BYTES, HELLO_VERSION,
+    KIND_CONSENT, KIND_FRAME, KIND_INPUT, KIND_REQUEST,
 };
 use rhydesk_daemon::{hub::DEFAULT_PORT, DaemonError};
 use rhydesk_directory::{Computers, PeerRecord};
@@ -299,6 +299,7 @@ pub fn run_connect(
 
     let mut frames = 0u64;
     let mut quit = false;
+    let mut assembler = FrameAssembler::new();
     loop {
         while let Ok(line) = rx.try_recv() {
             if line.is_empty() {
@@ -337,19 +338,21 @@ pub fn run_connect(
             Ok(()) => {
                 let kind = message_kind(&message).map_err(session_error)?;
                 if kind == KIND_FRAME {
-                    let frame = Frame::decode(&message).map_err(session_error)?;
-                    frames += 1;
-                    writeln!(
-                        out,
-                        "frame {} ({}x{}, {} bytes)",
-                        frame.seq,
-                        frame.width,
-                        frame.height,
-                        frame.bytes.len()
-                    )?;
-                    out.flush()?;
-                    if let Some(active) = writer.as_mut() {
-                        active.write(&frame)?;
+                    let chunk = Frame::decode(&message).map_err(session_error)?;
+                    if let Some(frame) = assembler.push(&chunk).map_err(session_error)? {
+                        frames += 1;
+                        writeln!(
+                            out,
+                            "frame {} ({}x{}, {} bytes)",
+                            frame.seq,
+                            frame.width,
+                            frame.height,
+                            frame.bytes.len()
+                        )?;
+                        out.flush()?;
+                        if let Some(active) = writer.as_mut() {
+                            active.write(&frame)?;
+                        }
                     }
                 }
             }

@@ -8,12 +8,13 @@
 //! session pump; [`X11InputSink`] owns one [`InputController`] on the session
 //! thread (Xlib connections are not thread-safe, and the controller is too).
 //!
-//! A packet larger than [`MAX_FRAME_BODY`] can never cross the transport, so
-//! the source drops it and says so on stderr rather than pretending to stream
-//! it. The bitrate and frame rate are start-up arguments; the first frame is
-//! the keyframe, and keyframes are disabled afterwards (the rd10 encoder's
-//! bandwidth setting), so a stream that loses its keyframe recovers only by
-//! restarting the session.
+//! A packet larger than one transport message can never cross in a single
+//! frame, so the source splits it into chunks that share one seq and the
+//! controller reassembles them. Dropping the keyframe instead would leave the
+//! session starting on a delta it cannot decode. The bitrate and frame rate are
+//! start-up arguments; the first frame is the keyframe, and keyframes are
+//! disabled afterwards (the rd10 encoder's bandwidth setting), so a stream that
+//! loses its keyframe recovers only by restarting the session.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -25,7 +26,7 @@ use rhydesk_session::{
     SessionError, X11Backend,
 };
 
-use crate::protocol::{Frame, InputEvent, MouseButton, MAX_FRAME_BODY};
+use crate::protocol::{Frame, InputEvent, MouseButton};
 use crate::source::{FrameQueue, FrameSource, InputSink};
 use crate::DaemonError;
 
@@ -99,22 +100,11 @@ impl X11FrameSource {
                 match encoder.encode(frame.pts_ms as i64, frame.data) {
                     Ok(packets) => {
                         for packet in packets {
-                            if packet.data.len() > MAX_FRAME_BODY {
-                                eprintln!(
-                                    "frame {} is {} bytes, over the {} byte transport limit; dropped",
-                                    seq,
-                                    packet.data.len(),
-                                    MAX_FRAME_BODY
-                                );
-                                continue;
+                            for piece in
+                                Frame::split(seq, packet.pts as u64, width, height, &packet.data)
+                            {
+                                worker_queue.push(piece);
                             }
-                            worker_queue.push(Frame::new(
-                                seq,
-                                packet.pts as u64,
-                                width,
-                                height,
-                                packet.data,
-                            ));
                             seq = seq.wrapping_add(1);
                         }
                     }
