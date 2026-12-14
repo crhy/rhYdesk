@@ -15,7 +15,7 @@
 //! forwards typed text so a headless client still works.
 
 use std::io::{BufRead, Write};
-use std::net::{SocketAddr, TcpStream};
+use std::net::{IpAddr, SocketAddr, TcpStream};
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
@@ -34,7 +34,8 @@ use rhydesk_transport::{connect, Session, SessionConfig, StaticKeys, TransportEr
 use zeroize::Zeroize;
 
 use crate::routes::{
-    connect_bounded, manual_route_candidates, RouteResolver, CONNECT_TIMEOUT_SECS,
+    connect_bounded, interface_addresses, manual_route_candidates, RouteResolver,
+    CONNECT_TIMEOUT_SECS,
 };
 use crate::viewer;
 use crate::{hex_encode, load_identity, CliError};
@@ -144,9 +145,12 @@ pub fn run_connect(
     // design 04: an address change is re-learned on the next authenticated
     // contact — the host's hints become remembered routes for the next connect,
     // newest first, after the route this session dialled.
-    for hint in &hints {
-        computers.add_route(&record.device_id(), &hint.to_string())?;
-    }
+    remember_hints(
+        &mut computers,
+        &record.device_id(),
+        &hints,
+        &interface_addresses(),
+    )?;
 
     if message_kind(&buffer).map_err(session_error)? != KIND_CONSENT {
         return Err(CliError::Protocol("expected a consent result".into()));
@@ -335,6 +339,29 @@ fn connect_candidates(
         )));
     }
     Ok(candidates)
+}
+
+/// Store the host's endpoint hints as remembered routes for the next connect,
+/// newest first, after the route this session dialled. A hint carrying one of
+/// `own` — this machine's interface addresses — is not a route to the host and
+/// is dropped: it is either a NAT collision, where the address is this machine's
+/// inside the host's namespace, or the host on this same machine, which pairing
+/// already routes. Stored, it would race this machine's own daemon on every
+/// later connect, and that daemon's "no access grant" refusal would mask the
+/// host's real verdict.
+fn remember_hints(
+    computers: &mut Computers,
+    device_id: &DeviceId,
+    hints: &[SocketAddr],
+    own: &[IpAddr],
+) -> Result<(), CliError> {
+    for hint in hints {
+        if own.contains(&hint.ip()) {
+            continue;
+        }
+        computers.add_route(device_id, &hint.to_string())?;
+    }
+    Ok(())
 }
 
 /// Introduce and authenticate against one candidate route: the bounded
@@ -577,6 +604,38 @@ mod tests {
                 addr("10.5.0.1:22000"), // manual route IP at the service port
             ]
         );
+        cleanup(&dir);
+    }
+
+    #[test]
+    fn a_hint_carrying_one_of_our_own_addresses_is_not_stored_as_a_route() {
+        // The two-VM gate's S4: the host advertises its NAT address, which is
+        // also the viewer's own — both VMs answer as 10.0.2.15 inside their own
+        // namespace. Stored as a route, every later connect races this machine's
+        // own daemon, whose "no access grant" masks the host's real "access
+        // revoked" verdict.
+        let key = [6u8; 32];
+        let device_id = DeviceId::from_public_key(&key);
+        let dir = temp_dir("hint-own");
+        let mut computers = Computers::open(&dir).unwrap();
+        computers
+            .add(PeerRecord::new(
+                device_id,
+                key,
+                [8u8; 32],
+                "Road",
+                "Road",
+                Platform::Linux,
+            ))
+            .unwrap();
+        let hints = vec![addr("10.0.2.15:21001"), addr("192.168.77.11:21001")];
+        let own: Vec<IpAddr> = vec![
+            "10.0.2.15".parse().unwrap(),
+            "192.168.77.10".parse().unwrap(),
+        ];
+        remember_hints(&mut computers, &device_id, &hints, &own).unwrap();
+        let record = computers.get(&device_id).unwrap().clone();
+        assert_eq!(record.routes(), ["192.168.77.11:21001"]);
         cleanup(&dir);
     }
 
