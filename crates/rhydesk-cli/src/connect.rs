@@ -13,7 +13,7 @@
 use std::io::{BufRead, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::os::fd::AsRawFd;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -48,6 +48,9 @@ pub struct ConnectOptions {
     pub host: Option<SocketAddr>,
     /// Daemon port override; otherwise the daemon's default.
     pub port: Option<u16>,
+    /// When set, the window viewer writes every decoded frame to this path as
+    /// a PPM image; the file always holds the newest complete frame.
+    pub save_frame: Option<PathBuf>,
 }
 
 /// Run `rhydesk connect`: resolve the peer, handshake, request, and pump.
@@ -145,8 +148,19 @@ pub fn run_connect(
     // display answers so a headless client still works.
     let control = result.granted.iter().any(|scope| scope == "control");
     let frames = if let Ok(mut window) = viewer::Window::open(None) {
-        window.pump(&mut session, viewer_stream.as_raw_fd(), control)?
+        window.pump(
+            &mut session,
+            viewer_stream.as_raw_fd(),
+            control,
+            options.save_frame.as_deref(),
+        )?
     } else {
+        if options.save_frame.is_some() {
+            writeln!(
+                out,
+                "--save-frame needs the window viewer; no frames were saved"
+            )?;
+        }
         writeln!(
             out,
             "no X display for the window viewer; using the terminal viewer"
@@ -374,6 +388,7 @@ mod tests {
             name: "Road".into(),
             host: Some("10.9.0.1:22000".parse().unwrap()),
             port: None,
+            save_frame: None,
         };
         let addr = resolve_addr(&record, &options).unwrap();
         assert_eq!(addr.ip().to_string(), "10.9.0.1");
@@ -384,6 +399,7 @@ mod tests {
             name: "Road".into(),
             host: Some("10.9.0.1:22000".parse().unwrap()),
             port: Some(3000),
+            save_frame: None,
         };
         assert_eq!(resolve_addr(&record, &options).unwrap().port(), 3000);
 
@@ -392,6 +408,7 @@ mod tests {
             name: "Road".into(),
             host: None,
             port: None,
+            save_frame: None,
         };
         let addr = resolve_addr(&record, &options).unwrap();
         assert_eq!(addr.ip().to_string(), "10.0.0.5");
@@ -408,6 +425,7 @@ mod tests {
             name: "Road".into(),
             host: None,
             port: None,
+            save_frame: None,
         };
         assert!(matches!(
             resolve_addr(&record, &options),

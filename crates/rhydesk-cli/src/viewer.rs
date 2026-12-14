@@ -28,6 +28,7 @@
 use std::ffi::CString;
 use std::net::TcpStream;
 use std::os::raw;
+use std::path::Path;
 use std::ptr;
 
 use rhydesk_daemon::protocol::{
@@ -489,12 +490,14 @@ impl Window {
 
     /// Run the viewer until the window closes, the session ends or the display
     /// drops. Returns how many frames were blitted. `session_fd` is a duplicate
-    /// of the session socket the poll loop waits on; `control` gates input.
+    /// of the session socket the poll loop waits on; `control` gates input;
+    /// `save` names a path that receives every decoded frame as a PPM image.
     pub fn pump(
         &mut self,
         session: &mut Session<TcpStream>,
         session_fd: raw::c_int,
         control: bool,
+        save: Option<&Path>,
     ) -> Result<u64, CliError> {
         let mut assembler = FrameAssembler::new();
         let mut decoder: Option<Decoder> = None;
@@ -593,6 +596,9 @@ impl Window {
                             {
                                 if let Some(screen) = decoded.last() {
                                     self.blit(screen)?;
+                                    if let Some(path) = save {
+                                        save_frame(path, screen)?;
+                                    }
                                 }
                             }
                         }
@@ -767,6 +773,29 @@ impl Drop for Window {
             }
         }
     }
+}
+
+/// Encode one decoded frame as PPM (P6) bytes: the header, then RGB pixels in
+/// row order with each pixel's alpha byte dropped.
+fn frame_to_ppm(screen: &DecodedFrame) -> Vec<u8> {
+    let bgra = screen.to_bgra();
+    let mut out = Vec::with_capacity(screen.width as usize * screen.height as usize * 3 + 16);
+    out.extend_from_slice(format!("P6\n{} {}\n255\n", screen.width, screen.height).as_bytes());
+    let (pixels, _) = bgra.as_chunks::<4>();
+    for pixel in pixels {
+        out.extend_from_slice(&pixel[..3]);
+    }
+    out
+}
+
+/// Save one decoded frame to `path` as a PPM image. The bytes go to a
+/// temporary file first and are renamed into place, so `path` always holds a
+/// complete frame even when the viewer is killed mid-write.
+fn save_frame(path: &Path, screen: &DecodedFrame) -> Result<(), CliError> {
+    let tmp = path.with_extension("tmp");
+    std::fs::write(&tmp, frame_to_ppm(screen))?;
+    std::fs::rename(&tmp, path)?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1136,6 +1165,41 @@ mod tests {
         // SAFETY: the window is valid on this display.
         unsafe { XGetWindowAttributes(window.display, window.window, &mut attrs) };
         assert_eq!((attrs.width, attrs.height), (40, 30));
+    }
+
+    #[test]
+    fn the_saved_frame_is_a_ppm_with_rgb_pixels() {
+        // One BT.601 black pixel (Y=16, U=V=128): the PPM carries the header
+        // and three zero bytes, with no alpha channel.
+        let screen = DecodedFrame {
+            width: 1,
+            height: 1,
+            yuv: vec![16, 128, 128],
+        };
+        let ppm = frame_to_ppm(&screen);
+        assert_eq!(&ppm[..11], b"P6\n1 1\n255\n");
+        assert_eq!(&ppm[11..], &[0u8; 3]);
+    }
+
+    #[test]
+    fn saving_a_frame_leaves_a_complete_ppm_and_no_temporary_file() {
+        let dir = std::env::temp_dir().join(format!("rhydesk-ppm-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("the temp dir is created");
+        let path = dir.join("frame.ppm");
+        let screen = DecodedFrame {
+            width: 1,
+            height: 1,
+            yuv: vec![16, 128, 128],
+        };
+        save_frame(&path, &screen).expect("the frame is saved");
+        let bytes = std::fs::read(&path).expect("the saved frame reads back");
+        assert_eq!(&bytes[..11], b"P6\n1 1\n255\n");
+        assert_eq!(&bytes[11..], &[0u8; 3]);
+        assert!(
+            !path.with_extension("tmp").exists(),
+            "the temporary file was renamed into place"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A fixed host UI answering every consent with one decision. The daemon's
