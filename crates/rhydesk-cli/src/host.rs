@@ -26,6 +26,7 @@ use rhydesk_invite::{
 };
 use rhydesk_transport::{accept, SessionConfig, StaticKeys};
 use subtle::ConstantTimeEq;
+use zeroize::Zeroize;
 
 use crate::messages::{SessionMessage, SessionOutcome};
 use crate::preface::{
@@ -73,7 +74,9 @@ pub fn run_share(
     options: &ShareOptions,
     out: &mut impl Write,
 ) -> Result<(), CliError> {
-    let identity = load_identity(data_dir)?;
+    let (identity, mut static_secret) = load_identity(data_dir)?;
+    let keys = StaticKeys::from_secret_bytes(static_secret);
+    static_secret.zeroize();
     let clock = MonotonicClock::new();
     let book = InvitationBook::new();
     let listener = TcpListener::bind(("0.0.0.0", options.port))?;
@@ -151,6 +154,7 @@ pub fn run_share(
             stream,
             peer_addr,
             &identity,
+            &keys,
             &invitation,
             &book,
             &clock,
@@ -174,6 +178,7 @@ fn handle_claim(
     mut stream: TcpStream,
     peer_addr: SocketAddr,
     identity: &Identity,
+    keys: &StaticKeys,
     invitation: &Invitation,
     book: &InvitationBook,
     clock: &MonotonicClock,
@@ -247,7 +252,7 @@ fn handle_claim(
 
     let mut config = SessionConfig::new(claimed.public_key);
     config.invitation_id = invitation_id;
-    let mut session = accept(identity, &StaticKeys::generate(), &config, stream)?;
+    let mut session = accept(identity, keys, &config, stream)?;
     writeln!(out, "verification phrase: {}", session.phrase())?;
     out.flush()?;
 

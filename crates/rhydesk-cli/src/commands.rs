@@ -6,6 +6,7 @@ use std::path::Path;
 
 use rhydesk_directory::{Access, Computers};
 use rhydesk_identity::{DeviceId, Identity, Vault, VaultError};
+use rhydesk_transport::StaticKeys;
 
 use crate::CliError;
 
@@ -14,7 +15,7 @@ use crate::CliError;
 pub fn run_init(data_dir: &Path, out: &mut impl Write) -> Result<(), CliError> {
     let vault = Vault::new(data_dir);
     match vault.load() {
-        Ok(identity) => {
+        Ok((identity, _static_secret)) => {
             writeln!(out, "identity exists: {}", identity.device_id())?;
             writeln!(
                 out,
@@ -24,7 +25,8 @@ pub fn run_init(data_dir: &Path, out: &mut impl Write) -> Result<(), CliError> {
         }
         Err(VaultError::Missing) => {
             let identity = Identity::generate();
-            vault.save(&identity)?;
+            let keys = StaticKeys::generate();
+            vault.save(&identity, keys.secret())?;
             writeln!(out, "initialized {}", identity.device_id())?;
             writeln!(
                 out,
@@ -145,7 +147,7 @@ mod tests {
         assert!(again.contains("identity exists"), "{again}");
 
         // The identity is persisted and loadable.
-        let identity = load_identity(&dir).unwrap();
+        let (identity, _static_secret) = load_identity(&dir).unwrap();
         assert!(!identity.device_id().to_string().is_empty());
 
         let _ = std::fs::remove_dir_all(&dir);

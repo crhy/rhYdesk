@@ -12,21 +12,28 @@ use crate::identity::Identity;
 /// File name of the stored identity inside the vault directory.
 const VAULT_FILE_NAME: &str = "identity.bin";
 
-/// Format version of the stored identity file.
-const VAULT_FORMAT_VERSION: u8 = 1;
+/// Format version of the stored identity file. Version 2 stores the
+/// Ed25519 secret beside the Noise static secret; version 1 files (identity
+/// only) are rejected so an install re-initializes instead of pairing with a
+/// host key it cannot reproduce.
+const VAULT_FORMAT_VERSION: u8 = 2;
 
 /// Length of the Ed25519 secret key.
 const SECRET_LEN: usize = 32;
 
-/// Total file length: version byte + secret key.
-const FILE_LEN: usize = 1 + SECRET_LEN;
+/// Length of the Noise static X25519 secret key.
+const STATIC_SECRET_LEN: usize = 32;
+
+/// Total file length: version byte + Ed25519 secret + static secret.
+const FILE_LEN: usize = 1 + SECRET_LEN + STATIC_SECRET_LEN;
 
 /// Plain-file backend for the install identity.
 ///
-/// The identity file is written atomically (temp file in the same directory,
-/// then rename) with mode 0600 and a leading format version byte. Corrupt,
-/// truncated or wrong-version files are errors; the vault never silently
-/// regenerates an identity.
+/// The file holds the Ed25519 secret and the Noise static secret side by side
+/// (format version 2). It is written atomically (temp file in the same
+/// directory, then rename) with mode 0600 and a leading format version byte.
+/// Corrupt, truncated or wrong-version files are errors; the vault never
+/// silently regenerates an identity.
 ///
 /// `secure_storage()` is `false` for this backend: the design disables
 /// persistent unattended access without secure storage, and an OS key store
@@ -65,9 +72,14 @@ impl Vault {
         self.directory.join(VAULT_FILE_NAME)
     }
 
-    /// Store the identity, creating the directory if needed. Atomic: a temp
-    /// file with mode 0600 is written and renamed over the target.
-    pub fn save(&self, identity: &Identity) -> Result<(), VaultError> {
+    /// Store the identity and its Noise static secret, creating the directory
+    /// if needed. Atomic: a temp file with mode 0600 is written and renamed
+    /// over the target.
+    pub fn save(
+        &self,
+        identity: &Identity,
+        static_secret: &[u8; STATIC_SECRET_LEN],
+    ) -> Result<(), VaultError> {
         fs::DirBuilder::new()
             .recursive(true)
             .mode(0o700)
@@ -77,6 +89,7 @@ impl Vault {
         let mut contents = Vec::with_capacity(FILE_LEN);
         contents.push(VAULT_FORMAT_VERSION);
         contents.extend_from_slice(&secret);
+        contents.extend_from_slice(static_secret);
         secret.zeroize();
 
         let temp_path = self.temp_path();
@@ -93,9 +106,11 @@ impl Vault {
         Ok(())
     }
 
-    /// Load the stored identity. Corrupt, truncated or wrong-version files
-    /// are errors; nothing is regenerated or rewritten.
-    pub fn load(&self) -> Result<Identity, VaultError> {
+    /// Load the stored identity and its Noise static secret. Corrupt,
+    /// truncated or wrong-version files are errors; nothing is regenerated or
+    /// rewritten. The version byte is checked before the length, so a version
+    /// 1 file reports its version rather than a length mismatch.
+    pub fn load(&self) -> Result<(Identity, [u8; STATIC_SECRET_LEN]), VaultError> {
         let mut contents = match fs::read(self.path()) {
             Ok(contents) => contents,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
@@ -103,23 +118,30 @@ impl Vault {
             }
             Err(error) => return Err(VaultError::Io(error)),
         };
-        if contents.len() != FILE_LEN {
-            let actual_length = contents.len();
+        if contents.is_empty() {
             contents.zeroize();
-            return Err(VaultError::UnexpectedLength(actual_length));
+            return Err(VaultError::UnexpectedLength(0));
         }
         if contents[0] != VAULT_FORMAT_VERSION {
             let version = contents[0];
             contents.zeroize();
             return Err(VaultError::UnsupportedVersion(version));
         }
-        let mut secret: [u8; SECRET_LEN] = contents[1..]
+        if contents.len() != FILE_LEN {
+            let actual_length = contents.len();
+            contents.zeroize();
+            return Err(VaultError::UnexpectedLength(actual_length));
+        }
+        let mut secret: [u8; SECRET_LEN] = contents[1..1 + SECRET_LEN]
+            .try_into()
+            .map_err(|_| VaultError::UnexpectedLength(contents.len()))?;
+        let static_secret: [u8; STATIC_SECRET_LEN] = contents[1 + SECRET_LEN..]
             .try_into()
             .map_err(|_| VaultError::UnexpectedLength(contents.len()))?;
         contents.zeroize();
         let identity = Identity::from_secret_bytes(&secret);
         secret.zeroize();
-        Ok(identity)
+        Ok((identity, static_secret))
     }
 
     fn write_temp(&self, path: &Path, contents: &[u8]) -> io::Result<()> {
@@ -171,13 +193,15 @@ mod tests {
         let device_id = *identity.device_id();
         let message = b"stable across save and load";
         let signature = identity.sign(message);
+        let static_secret = [0x5a; STATIC_SECRET_LEN];
 
-        vault.save(&identity).unwrap();
-        let loaded = vault.load().unwrap();
+        vault.save(&identity, &static_secret).unwrap();
+        let (loaded, loaded_static) = vault.load().unwrap();
 
         assert_eq!(loaded.device_id(), &device_id);
         assert_eq!(loaded.public_key(), identity.public_key());
         assert!(Identity::verify(&loaded.public_key(), message, &signature));
+        assert_eq!(loaded_static, static_secret);
         cleanup(&dir);
     }
 
@@ -188,7 +212,9 @@ mod tests {
 
         let dir = temp_vault_dir("mode");
         let vault = Vault::new(&dir);
-        vault.save(&Identity::generate()).unwrap();
+        vault
+            .save(&Identity::generate(), &[0x5a; STATIC_SECRET_LEN])
+            .unwrap();
 
         let metadata = fs::metadata(vault.path()).unwrap();
         assert_eq!(metadata.permissions().mode() & 0o777, 0o600);
@@ -199,7 +225,9 @@ mod tests {
     fn vault_save_leaves_only_the_identity_file() {
         let dir = temp_vault_dir("atomic");
         let vault = Vault::new(&dir);
-        vault.save(&Identity::generate()).unwrap();
+        vault
+            .save(&Identity::generate(), &[0x5a; STATIC_SECRET_LEN])
+            .unwrap();
 
         let mut entries: Vec<String> = fs::read_dir(&dir)
             .unwrap()
@@ -215,17 +243,27 @@ mod tests {
         let dir = temp_vault_dir("corrupt");
         let vault = Vault::new(&dir);
 
-        // Truncated file.
+        // Truncated file: the version byte is valid, so the length check fires.
         fs::write(vault.path(), [VAULT_FORMAT_VERSION]).unwrap();
         assert!(matches!(vault.load(), Err(VaultError::UnexpectedLength(1))));
 
+        // A version 1 file reports its version, not a length mismatch: the
+        // install must re-initialize rather than pair without a static key.
+        let mut v1 = vec![1u8];
+        v1.extend_from_slice(&[0u8; SECRET_LEN]);
+        fs::write(vault.path(), &v1).unwrap();
+        assert!(matches!(
+            vault.load(),
+            Err(VaultError::UnsupportedVersion(1))
+        ));
+
         // Wrong version byte.
         let mut wrong_version = vec![VAULT_FORMAT_VERSION + 1];
-        wrong_version.extend_from_slice(&[0u8; SECRET_LEN]);
+        wrong_version.extend_from_slice(&[0u8; FILE_LEN - 1]);
         fs::write(vault.path(), &wrong_version).unwrap();
         assert!(matches!(
             vault.load(),
-            Err(VaultError::UnsupportedVersion(2))
+            Err(VaultError::UnsupportedVersion(3))
         ));
 
         // Garbage of the right shape but unknown version.

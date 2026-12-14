@@ -19,6 +19,7 @@ use rhydesk_discovery::{MdnsWire, SystemClock, SECRET_LEN};
 use rhydesk_identity::{DeviceId, VerifyingKey};
 use rhydesk_invite::{decode_qr, parse_words, Invitation};
 use rhydesk_transport::{connect, SessionConfig, StaticKeys};
+use zeroize::Zeroize;
 
 use crate::discovery::{discovered_host, DISCOVER_TIMEOUT};
 use crate::messages::{SessionMessage, SessionOutcome};
@@ -51,7 +52,9 @@ pub fn run_add(
     options: &AddOptions,
     out: &mut impl Write,
 ) -> Result<(), CliError> {
-    let identity = load_identity(data_dir)?;
+    let (identity, mut static_secret) = load_identity(data_dir)?;
+    let keys = StaticKeys::from_secret_bytes(static_secret);
+    static_secret.zeroize();
 
     // Resolve the invitation: a QR carries the host key and an ID; words carry
     // only the secret, and the host key comes from the host's reply.
@@ -113,7 +116,7 @@ pub fn run_add(
 
     let mut config = SessionConfig::new(pinned_key);
     config.invitation_id = invitation.as_ref().map(|inv| *inv.id());
-    let mut session = connect(&identity, &StaticKeys::generate(), &config, stream)?;
+    let mut session = connect(&identity, &keys, &config, stream)?;
     writeln!(out, "verification phrase: {}", session.phrase())?;
     out.flush()?;
 

@@ -882,6 +882,7 @@ dependencies = [
  "serde_json",
  "subtle",
  "thiserror",
+ "zeroize",
 ]
 
 [[package]]

@@ -89,12 +89,14 @@ pub fn data_dir() -> Result<PathBuf, CliError> {
     Ok(base.join("rhydesk"))
 }
 
-/// Load this install's identity from the vault; a missing vault is the
-/// "run `rhydesk init` first" error.
-pub(crate) fn load_identity(data_dir: &Path) -> Result<Identity, CliError> {
+/// Load this install's identity and its Noise static secret from the vault;
+/// a missing vault is the "run `rhydesk init` first" error. The static secret
+/// rebuilds the install's persistent [`StaticKeys`], so invitations signed by
+/// this install carry a key it can reproduce.
+pub(crate) fn load_identity(data_dir: &Path) -> Result<(Identity, [u8; 32]), CliError> {
     let vault = Vault::new(data_dir);
     match vault.load() {
-        Ok(identity) => Ok(identity),
+        Ok(pair) => Ok(pair),
         Err(VaultError::Missing) => Err(CliError::NotInitialized),
         Err(VaultError::Io(error)) => Err(CliError::Io(error)),
         Err(other) => Err(CliError::Argument(other.to_string())),
