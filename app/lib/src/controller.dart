@@ -5,6 +5,7 @@ import 'package:flutter/foundation.dart';
 import 'backend.dart';
 import 'native/api.dart';
 import 'native/flows.dart';
+import 'native/wallet.dart';
 
 /// The share window phases the Rust FFI reports (flows.rs `PHASE_*` words).
 abstract final class SharePhase {
@@ -45,6 +46,26 @@ abstract final class PairPhase {
   static const String failed = 'failed';
 }
 
+/// The one-time link phases the Rust FFI reports (wallet.rs `LINK_PHASE_*`
+/// words).
+abstract final class LinkPhase {
+  /// The link is not running.
+  static const String idle = 'idle';
+
+  /// The computer listens and shows its code; the phone has not claimed yet.
+  static const String waiting = 'waiting';
+
+  /// A claimant is in the session; both devices show the phrase and the
+  /// computer waits for the local answer.
+  static const String phrase = 'phrase';
+
+  /// The computer approved; the phone is linked and may deliver bundles.
+  static const String linked = 'linked';
+
+  /// The link failed; `error` says why.
+  static const String failed = 'failed';
+}
+
 /// The state the screens read and the calls they make. Every operation goes
 /// through the [Backend] into the same crates the CLI and the gate use; no
 /// business logic lives here. Failures become [error], which the UI shows
@@ -67,7 +88,14 @@ class Controller extends ChangeNotifier {
   String? _renaming;
   String? _selected;
   bool _accessTab = false;
+  bool _walletTab = false;
   bool _firstRun = true;
+
+  // The rd16 wallet: the desktop cards, the ticked rows for a selection
+  // send, and the one-time phone link (design 08).
+  List<WalletRow> _wallet = const [];
+  final Set<String> _walletSelection = {};
+  LinkState? _link;
 
   // The rd15 flows: the share window, the pairing flow and the daemon UI.
   // The backend is the source of truth; the app polls it once a second while
@@ -109,6 +137,20 @@ class Controller extends ChangeNotifier {
 
   /// Whether the Access tab is showing.
   bool get accessTab => _accessTab;
+
+  /// Whether the Wallet tab is showing.
+  bool get walletTab => _walletTab;
+
+  /// The desktops in the wallet: their public cards (design 08).
+  List<WalletRow> get wallet => _wallet;
+
+  /// The ticked wallet rows: a non-empty set sends the selection, an empty
+  /// one sends every desktop.
+  Set<String> get walletSelection => _walletSelection;
+
+  /// The one-time phone link's state, null before it has been started
+  /// (design 08).
+  LinkState? get link => _link;
 
   /// True until first run has created the identity.
   bool get firstRunNeeded => _firstRun;
@@ -176,6 +218,21 @@ class Controller extends ChangeNotifier {
   /// Switch to the Access tab or back.
   void showAccessTab(bool value) {
     _accessTab = value;
+    if (value) _walletTab = false;
+    notifyListeners();
+  }
+
+  /// Switch to the Wallet tab or back.
+  void showWalletTab(bool value) {
+    _walletTab = value;
+    if (value) _accessTab = false;
+    notifyListeners();
+  }
+
+  /// Show one of the three tabs: 0 Computers, 1 Access, 2 Wallet.
+  void showTab(int index) {
+    _accessTab = index == 1;
+    _walletTab = index == 2;
     notifyListeners();
   }
 
@@ -298,6 +355,79 @@ class Controller extends ChangeNotifier {
     backend.stopDaemon();
   });
 
+  /// "Add desktop" (design 08): the wallet keeps the public card only.
+  void walletAddQr({required String qrText, String? words}) => _apply(() {
+    backend.walletAddQr(qrText: qrText, words: words);
+  });
+
+  /// "Add desktop" from an invitation file (design 08).
+  void walletAddFile({required String path, String? words}) => _apply(() {
+    backend.walletAddFile(path: path, words: words);
+  });
+
+  /// Rename a desktop in the wallet.
+  void walletRenameDevice({required String deviceId, required String name}) =>
+      _apply(() {
+        backend.walletRename(deviceId: deviceId, name: name);
+      });
+
+  /// Remove one desktop from the wallet.
+  void walletRemoveDevice(String deviceId) => _apply(() {
+    backend.walletRemove(deviceId: deviceId);
+    _walletSelection.remove(deviceId);
+  });
+
+  /// Wipe the wallet: every desktop card is gone (design 08).
+  void walletWipeDevices() => _apply(() {
+    backend.walletWipe();
+    _walletSelection.clear();
+  });
+
+  /// Tick a wallet row for the selection send.
+  void toggleWalletSelection(String deviceId) {
+    if (!_walletSelection.remove(deviceId)) _walletSelection.add(deviceId);
+    notifyListeners();
+  }
+
+  /// Send the ticked desktops, or all of them when nothing is ticked, to a
+  /// QR, a file or the linked computer (design 08). Returns what the send
+  /// produced, null when it failed.
+  SendInfo? sendWallet({required String targetKind, String? path}) {
+    SendInfo? info;
+    _apply(() {
+      info = backend.walletSend(request: WalletSendRequest(
+        deviceIds:
+            _walletSelection.isEmpty ? null : (_walletSelection.toList()..sort()),
+        targetKind: targetKind,
+        targetDeviceId: null,
+        targetPath: path,
+      ));
+    });
+    return info;
+  }
+
+  /// "Link this computer" (design 08): start the one-time link.
+  void startLink() => _apply(() {
+    _link = backend.walletLinkStart();
+  });
+
+  /// "Join a computer" (design 08): scan the computer's link QR and prove
+  /// the invitation secret inside the session.
+  void joinLink({required String qrText, String? words}) => _apply(() {
+    _link = backend.walletLinkJoin(qrText: qrText, words: words);
+  });
+
+  /// Answer the computer's pending link prompt: "yes" links, anything else
+  /// denies.
+  void approveLink({required String answer}) => _apply(() {
+    backend.walletLinkApprove(answer: answer);
+  });
+
+  /// Cancel the link; the state goes back to idle.
+  void cancelLink() => _apply(() {
+    backend.walletLinkCancel();
+  });
+
   /// Show a guidance message the UI displays (flow guidance only).
   void notice(String message) {
     _error = message;
@@ -367,6 +497,8 @@ class Controller extends ChangeNotifier {
     _share = backend.shareStatus();
     _pair = backend.pairStatus();
     _daemonUi = backend.daemonUiState();
+    _wallet = backend.walletList();
+    _link = backend.walletLinkStatus();
     _trackShareDeadline();
     _trackConsent();
   }
@@ -394,8 +526,11 @@ class Controller extends ChangeNotifier {
     final pairLive = pair.isNotEmpty &&
         pair != PairPhase.paired &&
         pair != PairPhase.failed;
+    final linkPhase = _link?.phase ?? '';
+    final linkLive = linkPhase != LinkPhase.idle && linkPhase != LinkPhase.failed;
     return shareLive ||
         pairLive ||
+        linkLive ||
         _daemonUi?.consent != null ||
         (_daemon?.running ?? false);
   }
@@ -404,10 +539,13 @@ class Controller extends ChangeNotifier {
     final share = backend.shareStatus();
     final pair = backend.pairStatus();
     final ui = backend.daemonUiState();
-    final changed = _share != share || _pair != pair || _daemonUi != ui;
+    final link = backend.walletLinkStatus();
+    final changed =
+        _share != share || _pair != pair || _daemonUi != ui || _link != link;
     _share = share;
     _pair = pair;
     _daemonUi = ui;
+    _link = link;
     _trackShareDeadline();
     _trackConsent();
     final shareRemaining = _shareRemainingSecs();

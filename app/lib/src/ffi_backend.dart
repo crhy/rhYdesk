@@ -6,6 +6,9 @@ import 'native/flows.dart' as flows;
 import 'native/flows.dart'
     show PairState, ShareState, UiState;
 import 'native/frb_generated.dart';
+import 'native/wallet.dart' as wallet;
+import 'native/wallet.dart'
+    show ImportInfo, LinkState, SendInfo, WalletAdded, WalletRow, WalletSendRequest;
 
 /// The real bridge: loads `librhydesk_ffi.so` and calls the generated code.
 ///
@@ -118,4 +121,55 @@ class FfiBackend implements Backend {
 
   @override
   void daemonUiStopSharing() => flows.daemonUiStopSharing();
+
+  @override
+  List<WalletRow> walletList() => wallet.walletList();
+
+  @override
+  WalletAdded walletAddQr({required String qrText, String? words}) =>
+      wallet.walletAddQr(qrText: qrText, words: words);
+
+  @override
+  WalletAdded walletAddFile({required String path, String? words}) =>
+      wallet.walletAddFile(path: path, words: words);
+
+  @override
+  void walletRename({required String deviceId, required String name}) =>
+      wallet.walletRename(deviceId: deviceId, name: name);
+
+  @override
+  void walletRemove({required String deviceId}) =>
+      wallet.walletRemove(deviceId: deviceId);
+
+  @override
+  void walletWipe() => wallet.walletWipe();
+
+  @override
+  SendInfo walletSend({required WalletSendRequest request}) =>
+      wallet.walletSend(request: request);
+
+  @override
+  ImportInfo walletImportQr({required String qrText}) =>
+      wallet.walletImportQr(qrText: qrText);
+
+  @override
+  ImportInfo walletImportFile({required String path}) =>
+      wallet.walletImportFile(path: path);
+
+  @override
+  LinkState walletLinkStart() => wallet.walletLinkStart();
+
+  @override
+  LinkState walletLinkJoin({required String qrText, String? words}) =>
+      wallet.walletLinkJoin(qrText: qrText, words: words);
+
+  @override
+  LinkState walletLinkStatus() => wallet.walletLinkStatus();
+
+  @override
+  void walletLinkApprove({required String answer}) =>
+      wallet.walletLinkApprove(answer: answer);
+
+  @override
+  void walletLinkCancel() => wallet.walletLinkCancel();
 }

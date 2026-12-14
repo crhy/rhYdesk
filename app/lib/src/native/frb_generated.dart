@@ -15,6 +15,8 @@ import 'frb_generated.io.dart'
 
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
+import 'wallet.dart';
+
 /// Main entrypoint of the Rust API
 class RustLib extends BaseEntrypoint<RustLibApi, RustLibApiImpl, RustLibWire> {
   @internal
@@ -68,7 +70,7 @@ class RustLib extends BaseEntrypoint<RustLibApi, RustLibApiImpl, RustLibWire> {
   String get codegenVersion => '2.13.0';
 
   @override
-  int get rustContentHash => -1911259456;
+  int get rustContentHash => -371672840;
 
   static const kDefaultExternalLibraryLoaderConfig =
       ExternalLibraryLoaderConfig(
@@ -101,6 +103,10 @@ abstract class RustLibApi extends BaseApi {
   bool crateApiFirstRunNeeded();
 
   void crateApiForgetComputer({required String deviceId});
+
+  Future<ImportInfo> crateWalletImportInfoDefault();
+
+  Future<LinkState> crateWalletLinkStateDefault();
 
   List<AccessRow> crateApiListAccess();
 
@@ -145,6 +151,37 @@ abstract class RustLibApi extends BaseApi {
   void crateFlowsStopSharing();
 
   Future<UiState> crateFlowsUiStateDefault();
+
+  WalletAdded crateWalletWalletAddFile({required String path, String? words});
+
+  WalletAdded crateWalletWalletAddQr({required String qrText, String? words});
+
+  ImportInfo crateWalletWalletImportFile({required String path});
+
+  ImportInfo crateWalletWalletImportQr({required String qrText});
+
+  void crateWalletWalletLinkApprove({required String answer});
+
+  void crateWalletWalletLinkCancel();
+
+  LinkState crateWalletWalletLinkJoin({required String qrText, String? words});
+
+  LinkState crateWalletWalletLinkStart();
+
+  LinkState crateWalletWalletLinkStatus();
+
+  List<WalletRow> crateWalletWalletList();
+
+  void crateWalletWalletRemove({required String deviceId});
+
+  void crateWalletWalletRename({
+    required String deviceId,
+    required String name,
+  });
+
+  SendInfo crateWalletWalletSend({required WalletSendRequest request});
+
+  void crateWalletWalletWipe();
 }
 
 class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
@@ -412,12 +449,66 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       const TaskConstMeta(debugName: "forget_computer", argNames: ["deviceId"]);
 
   @override
+  Future<ImportInfo> crateWalletImportInfoDefault() {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 12,
+            port: port_,
+          );
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_import_info,
+          decodeErrorData: null,
+        ),
+        constMeta: kCrateWalletImportInfoDefaultConstMeta,
+        argValues: [],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateWalletImportInfoDefaultConstMeta =>
+      const TaskConstMeta(debugName: "import_info_default", argNames: []);
+
+  @override
+  Future<LinkState> crateWalletLinkStateDefault() {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 13,
+            port: port_,
+          );
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_link_state,
+          decodeErrorData: null,
+        ),
+        constMeta: kCrateWalletLinkStateDefaultConstMeta,
+        argValues: [],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateWalletLinkStateDefaultConstMeta =>
+      const TaskConstMeta(debugName: "link_state_default", argNames: []);
+
+  @override
   List<AccessRow> crateApiListAccess() {
     return handler.executeSync(
       SyncTask(
         callFfi: () {
           final serializer = SseSerializer(generalizedFrbRustBinding);
-          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 12)!;
+          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 14)!;
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_list_access_row,
@@ -439,7 +530,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       SyncTask(
         callFfi: () {
           final serializer = SseSerializer(generalizedFrbRustBinding);
-          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 13)!;
+          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 15)!;
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_list_computer_row,
@@ -461,7 +552,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       SyncTask(
         callFfi: () {
           final serializer = SseSerializer(generalizedFrbRustBinding);
-          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 14)!;
+          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 16)!;
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_opt_box_autoadd_machine_info,
@@ -483,7 +574,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       SyncTask(
         callFfi: () {
           final serializer = SseSerializer(generalizedFrbRustBinding);
-          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 15)!;
+          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 17)!;
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_invitation_info,
@@ -508,7 +599,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 16,
+            funcId: 18,
             port: port_,
           );
         },
@@ -532,7 +623,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       SyncTask(
         callFfi: () {
           final serializer = SseSerializer(generalizedFrbRustBinding);
-          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 17)!;
+          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 19)!;
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_pair_state,
@@ -559,7 +650,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           final serializer = SseSerializer(generalizedFrbRustBinding);
           sse_encode_String(deviceId, serializer);
           sse_encode_String(name, serializer);
-          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 18)!;
+          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 20)!;
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_unit,
@@ -584,7 +675,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
         callFfi: () {
           final serializer = SseSerializer(generalizedFrbRustBinding);
           sse_encode_String(deviceId, serializer);
-          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 19)!;
+          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 21)!;
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_list_String,
@@ -606,7 +697,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       SyncTask(
         callFfi: () {
           final serializer = SseSerializer(generalizedFrbRustBinding);
-          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 20)!;
+          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 22)!;
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_list_String,
@@ -629,7 +720,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
         callFfi: () {
           final serializer = SseSerializer(generalizedFrbRustBinding);
           sse_encode_String(query, serializer);
-          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 21)!;
+          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 23)!;
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_list_computer_row,
@@ -652,7 +743,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
         callFfi: () {
           final serializer = SseSerializer(generalizedFrbRustBinding);
           sse_encode_bool(enabled, serializer);
-          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 22)!;
+          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 24)!;
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_unit,
@@ -678,7 +769,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           final serializer = SseSerializer(generalizedFrbRustBinding);
           sse_encode_String(deviceId, serializer);
           sse_encode_bool(pinned, serializer);
-          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 23)!;
+          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 25)!;
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_unit,
@@ -703,7 +794,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
         callFfi: () {
           final serializer = SseSerializer(generalizedFrbRustBinding);
           sse_encode_String(theme, serializer);
-          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 24)!;
+          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 26)!;
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_unit,
@@ -726,7 +817,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
         callFfi: () {
           final serializer = SseSerializer(generalizedFrbRustBinding);
           sse_encode_bool(protected, serializer);
-          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 25)!;
+          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 27)!;
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_invitation_info,
@@ -751,7 +842,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 26,
+            funcId: 28,
             port: port_,
           );
         },
@@ -775,7 +866,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       SyncTask(
         callFfi: () {
           final serializer = SseSerializer(generalizedFrbRustBinding);
-          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 27)!;
+          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 29)!;
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_share_state,
@@ -797,7 +888,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       SyncTask(
         callFfi: () {
           final serializer = SseSerializer(generalizedFrbRustBinding);
-          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 28)!;
+          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 30)!;
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_unit,
@@ -824,7 +915,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           final serializer = SseSerializer(generalizedFrbRustBinding);
           sse_encode_String(invitation, serializer);
           sse_encode_opt_String(words, serializer);
-          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 29)!;
+          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 31)!;
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_pair_state,
@@ -849,7 +940,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
         callFfi: () {
           final serializer = SseSerializer(generalizedFrbRustBinding);
           sse_encode_bool(protected, serializer);
-          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 30)!;
+          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 32)!;
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_share_state,
@@ -871,7 +962,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       SyncTask(
         callFfi: () {
           final serializer = SseSerializer(generalizedFrbRustBinding);
-          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 31)!;
+          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 33)!;
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_unit,
@@ -893,7 +984,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       SyncTask(
         callFfi: () {
           final serializer = SseSerializer(generalizedFrbRustBinding);
-          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 32)!;
+          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 34)!;
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_unit,
@@ -918,7 +1009,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 33,
+            funcId: 35,
             port: port_,
           );
         },
@@ -935,6 +1026,341 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
 
   TaskConstMeta get kCrateFlowsUiStateDefaultConstMeta =>
       const TaskConstMeta(debugName: "ui_state_default", argNames: []);
+
+  @override
+  WalletAdded crateWalletWalletAddFile({required String path, String? words}) {
+    return handler.executeSync(
+      SyncTask(
+        callFfi: () {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_String(path, serializer);
+          sse_encode_opt_String(words, serializer);
+          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 36)!;
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_wallet_added,
+          decodeErrorData: sse_decode_ffi_error,
+        ),
+        constMeta: kCrateWalletWalletAddFileConstMeta,
+        argValues: [path, words],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateWalletWalletAddFileConstMeta => const TaskConstMeta(
+    debugName: "wallet_add_file",
+    argNames: ["path", "words"],
+  );
+
+  @override
+  WalletAdded crateWalletWalletAddQr({required String qrText, String? words}) {
+    return handler.executeSync(
+      SyncTask(
+        callFfi: () {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_String(qrText, serializer);
+          sse_encode_opt_String(words, serializer);
+          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 37)!;
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_wallet_added,
+          decodeErrorData: sse_decode_ffi_error,
+        ),
+        constMeta: kCrateWalletWalletAddQrConstMeta,
+        argValues: [qrText, words],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateWalletWalletAddQrConstMeta => const TaskConstMeta(
+    debugName: "wallet_add_qr",
+    argNames: ["qrText", "words"],
+  );
+
+  @override
+  ImportInfo crateWalletWalletImportFile({required String path}) {
+    return handler.executeSync(
+      SyncTask(
+        callFfi: () {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_String(path, serializer);
+          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 38)!;
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_import_info,
+          decodeErrorData: sse_decode_ffi_error,
+        ),
+        constMeta: kCrateWalletWalletImportFileConstMeta,
+        argValues: [path],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateWalletWalletImportFileConstMeta =>
+      const TaskConstMeta(debugName: "wallet_import_file", argNames: ["path"]);
+
+  @override
+  ImportInfo crateWalletWalletImportQr({required String qrText}) {
+    return handler.executeSync(
+      SyncTask(
+        callFfi: () {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_String(qrText, serializer);
+          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 39)!;
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_import_info,
+          decodeErrorData: sse_decode_ffi_error,
+        ),
+        constMeta: kCrateWalletWalletImportQrConstMeta,
+        argValues: [qrText],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateWalletWalletImportQrConstMeta =>
+      const TaskConstMeta(debugName: "wallet_import_qr", argNames: ["qrText"]);
+
+  @override
+  void crateWalletWalletLinkApprove({required String answer}) {
+    return handler.executeSync(
+      SyncTask(
+        callFfi: () {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_String(answer, serializer);
+          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 40)!;
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_unit,
+          decodeErrorData: sse_decode_ffi_error,
+        ),
+        constMeta: kCrateWalletWalletLinkApproveConstMeta,
+        argValues: [answer],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateWalletWalletLinkApproveConstMeta =>
+      const TaskConstMeta(
+        debugName: "wallet_link_approve",
+        argNames: ["answer"],
+      );
+
+  @override
+  void crateWalletWalletLinkCancel() {
+    return handler.executeSync(
+      SyncTask(
+        callFfi: () {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 41)!;
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_unit,
+          decodeErrorData: sse_decode_ffi_error,
+        ),
+        constMeta: kCrateWalletWalletLinkCancelConstMeta,
+        argValues: [],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateWalletWalletLinkCancelConstMeta =>
+      const TaskConstMeta(debugName: "wallet_link_cancel", argNames: []);
+
+  @override
+  LinkState crateWalletWalletLinkJoin({required String qrText, String? words}) {
+    return handler.executeSync(
+      SyncTask(
+        callFfi: () {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_String(qrText, serializer);
+          sse_encode_opt_String(words, serializer);
+          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 42)!;
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_link_state,
+          decodeErrorData: sse_decode_ffi_error,
+        ),
+        constMeta: kCrateWalletWalletLinkJoinConstMeta,
+        argValues: [qrText, words],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateWalletWalletLinkJoinConstMeta => const TaskConstMeta(
+    debugName: "wallet_link_join",
+    argNames: ["qrText", "words"],
+  );
+
+  @override
+  LinkState crateWalletWalletLinkStart() {
+    return handler.executeSync(
+      SyncTask(
+        callFfi: () {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 43)!;
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_link_state,
+          decodeErrorData: sse_decode_ffi_error,
+        ),
+        constMeta: kCrateWalletWalletLinkStartConstMeta,
+        argValues: [],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateWalletWalletLinkStartConstMeta =>
+      const TaskConstMeta(debugName: "wallet_link_start", argNames: []);
+
+  @override
+  LinkState crateWalletWalletLinkStatus() {
+    return handler.executeSync(
+      SyncTask(
+        callFfi: () {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 44)!;
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_link_state,
+          decodeErrorData: sse_decode_ffi_error,
+        ),
+        constMeta: kCrateWalletWalletLinkStatusConstMeta,
+        argValues: [],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateWalletWalletLinkStatusConstMeta =>
+      const TaskConstMeta(debugName: "wallet_link_status", argNames: []);
+
+  @override
+  List<WalletRow> crateWalletWalletList() {
+    return handler.executeSync(
+      SyncTask(
+        callFfi: () {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 45)!;
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_list_wallet_row,
+          decodeErrorData: sse_decode_ffi_error,
+        ),
+        constMeta: kCrateWalletWalletListConstMeta,
+        argValues: [],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateWalletWalletListConstMeta =>
+      const TaskConstMeta(debugName: "wallet_list", argNames: []);
+
+  @override
+  void crateWalletWalletRemove({required String deviceId}) {
+    return handler.executeSync(
+      SyncTask(
+        callFfi: () {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_String(deviceId, serializer);
+          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 46)!;
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_unit,
+          decodeErrorData: sse_decode_ffi_error,
+        ),
+        constMeta: kCrateWalletWalletRemoveConstMeta,
+        argValues: [deviceId],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateWalletWalletRemoveConstMeta =>
+      const TaskConstMeta(debugName: "wallet_remove", argNames: ["deviceId"]);
+
+  @override
+  void crateWalletWalletRename({
+    required String deviceId,
+    required String name,
+  }) {
+    return handler.executeSync(
+      SyncTask(
+        callFfi: () {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_String(deviceId, serializer);
+          sse_encode_String(name, serializer);
+          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 47)!;
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_unit,
+          decodeErrorData: sse_decode_ffi_error,
+        ),
+        constMeta: kCrateWalletWalletRenameConstMeta,
+        argValues: [deviceId, name],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateWalletWalletRenameConstMeta => const TaskConstMeta(
+    debugName: "wallet_rename",
+    argNames: ["deviceId", "name"],
+  );
+
+  @override
+  SendInfo crateWalletWalletSend({required WalletSendRequest request}) {
+    return handler.executeSync(
+      SyncTask(
+        callFfi: () {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_box_autoadd_wallet_send_request(request, serializer);
+          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 48)!;
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_send_info,
+          decodeErrorData: sse_decode_ffi_error,
+        ),
+        constMeta: kCrateWalletWalletSendConstMeta,
+        argValues: [request],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateWalletWalletSendConstMeta =>
+      const TaskConstMeta(debugName: "wallet_send", argNames: ["request"]);
+
+  @override
+  void crateWalletWalletWipe() {
+    return handler.executeSync(
+      SyncTask(
+        callFfi: () {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 49)!;
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_unit,
+          decodeErrorData: sse_decode_ffi_error,
+        ),
+        constMeta: kCrateWalletWalletWipeConstMeta,
+        argValues: [],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateWalletWalletWipeConstMeta =>
+      const TaskConstMeta(debugName: "wallet_wipe", argNames: []);
 
   @protected
   String dco_decode_String(dynamic raw) {
@@ -977,6 +1403,12 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
+  ImportInfo dco_decode_box_autoadd_import_info(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    return dco_decode_import_info(raw);
+  }
+
+  @protected
   MachineInfo dco_decode_box_autoadd_machine_info(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     return dco_decode_machine_info(raw);
@@ -998,6 +1430,12 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   BigInt dco_decode_box_autoadd_u_64(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     return dco_decode_u_64(raw);
+  }
+
+  @protected
+  WalletSendRequest dco_decode_box_autoadd_wallet_send_request(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    return dco_decode_wallet_send_request(raw);
   }
 
   @protected
@@ -1067,6 +1505,19 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
+  ImportInfo dco_decode_import_info(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    final arr = raw as List<dynamic>;
+    if (arr.length != 3)
+      throw Exception('unexpected arr length: expect 3 but see ${arr.length}');
+    return ImportInfo(
+      added: dco_decode_u_64(arr[0]),
+      alreadyPresent: dco_decode_u_64(arr[1]),
+      identityChanged: dco_decode_list_String(arr[2]),
+    );
+  }
+
+  @protected
   InvitationInfo dco_decode_invitation_info(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     final arr = raw as List<dynamic>;
@@ -1078,6 +1529,25 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       qrText: dco_decode_String(arr[2]),
       words: dco_decode_opt_String(arr[3]),
       expiresInSecs: dco_decode_u_16(arr[4]),
+    );
+  }
+
+  @protected
+  LinkState dco_decode_link_state(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    final arr = raw as List<dynamic>;
+    if (arr.length != 9)
+      throw Exception('unexpected arr length: expect 9 but see ${arr.length}');
+    return LinkState(
+      phase: dco_decode_String(arr[0]),
+      code: dco_decode_opt_String(arr[1]),
+      qrText: dco_decode_opt_String(arr[2]),
+      hostDeviceId: dco_decode_opt_String(arr[3]),
+      hostName: dco_decode_opt_String(arr[4]),
+      phrase: dco_decode_opt_String(arr[5]),
+      peerName: dco_decode_opt_String(arr[6]),
+      error: dco_decode_opt_String(arr[7]),
+      lastDelivery: dco_decode_opt_box_autoadd_import_info(arr[8]),
     );
   }
 
@@ -1103,6 +1573,12 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   Uint8List dco_decode_list_prim_u_8_strict(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     return raw as Uint8List;
+  }
+
+  @protected
+  List<WalletRow> dco_decode_list_wallet_row(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    return (raw as List<dynamic>).map(dco_decode_wallet_row).toList();
   }
 
   @protected
@@ -1139,6 +1615,12 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
+  ImportInfo? dco_decode_opt_box_autoadd_import_info(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    return raw == null ? null : dco_decode_box_autoadd_import_info(raw);
+  }
+
+  @protected
   MachineInfo? dco_decode_opt_box_autoadd_machine_info(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     return raw == null ? null : dco_decode_box_autoadd_machine_info(raw);
@@ -1163,6 +1645,12 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
+  List<String>? dco_decode_opt_list_String(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    return raw == null ? null : dco_decode_list_String(raw);
+  }
+
+  @protected
   PairState dco_decode_pair_state(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     final arr = raw as List<dynamic>;
@@ -1175,6 +1663,21 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       deviceId: dco_decode_opt_String(arr[3]),
       scope: dco_decode_list_String(arr[4]),
       error: dco_decode_opt_String(arr[5]),
+    );
+  }
+
+  @protected
+  SendInfo dco_decode_send_info(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    final arr = raw as List<dynamic>;
+    if (arr.length != 5)
+      throw Exception('unexpected arr length: expect 5 but see ${arr.length}');
+    return SendInfo(
+      bundleId: dco_decode_String(arr[0]),
+      entryCount: dco_decode_u_64(arr[1]),
+      qrText: dco_decode_opt_String(arr[2]),
+      expiresInSecs: dco_decode_u_64(arr[3]),
+      deliveredTo: dco_decode_String(arr[4]),
     );
   }
 
@@ -1252,6 +1755,48 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
+  WalletAdded dco_decode_wallet_added(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    final arr = raw as List<dynamic>;
+    if (arr.length != 3)
+      throw Exception('unexpected arr length: expect 3 but see ${arr.length}');
+    return WalletAdded(
+      deviceId: dco_decode_String(arr[0]),
+      fingerprint: dco_decode_String(arr[1]),
+      displayName: dco_decode_String(arr[2]),
+    );
+  }
+
+  @protected
+  WalletRow dco_decode_wallet_row(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    final arr = raw as List<dynamic>;
+    if (arr.length != 5)
+      throw Exception('unexpected arr length: expect 5 but see ${arr.length}');
+    return WalletRow(
+      deviceId: dco_decode_String(arr[0]),
+      fingerprint: dco_decode_String(arr[1]),
+      displayName: dco_decode_String(arr[2]),
+      platform: dco_decode_String(arr[3]),
+      hints: dco_decode_list_String(arr[4]),
+    );
+  }
+
+  @protected
+  WalletSendRequest dco_decode_wallet_send_request(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    final arr = raw as List<dynamic>;
+    if (arr.length != 4)
+      throw Exception('unexpected arr length: expect 4 but see ${arr.length}');
+    return WalletSendRequest(
+      deviceIds: dco_decode_opt_list_String(arr[0]),
+      targetKind: dco_decode_String(arr[1]),
+      targetDeviceId: dco_decode_opt_String(arr[2]),
+      targetPath: dco_decode_opt_String(arr[3]),
+    );
+  }
+
+  @protected
   String sse_decode_String(SseDeserializer deserializer) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     var inner = sse_decode_list_prim_u_8_strict(deserializer);
@@ -1298,6 +1843,12 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
+  ImportInfo sse_decode_box_autoadd_import_info(SseDeserializer deserializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    return (sse_decode_import_info(deserializer));
+  }
+
+  @protected
   MachineInfo sse_decode_box_autoadd_machine_info(
     SseDeserializer deserializer,
   ) {
@@ -1321,6 +1872,14 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   BigInt sse_decode_box_autoadd_u_64(SseDeserializer deserializer) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     return (sse_decode_u_64(deserializer));
+  }
+
+  @protected
+  WalletSendRequest sse_decode_box_autoadd_wallet_send_request(
+    SseDeserializer deserializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    return (sse_decode_wallet_send_request(deserializer));
   }
 
   @protected
@@ -1394,6 +1953,19 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
+  ImportInfo sse_decode_import_info(SseDeserializer deserializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    var var_added = sse_decode_u_64(deserializer);
+    var var_alreadyPresent = sse_decode_u_64(deserializer);
+    var var_identityChanged = sse_decode_list_String(deserializer);
+    return ImportInfo(
+      added: var_added,
+      alreadyPresent: var_alreadyPresent,
+      identityChanged: var_identityChanged,
+    );
+  }
+
+  @protected
   InvitationInfo sse_decode_invitation_info(SseDeserializer deserializer) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     var var_deviceId = sse_decode_String(deserializer);
@@ -1407,6 +1979,31 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       qrText: var_qrText,
       words: var_words,
       expiresInSecs: var_expiresInSecs,
+    );
+  }
+
+  @protected
+  LinkState sse_decode_link_state(SseDeserializer deserializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    var var_phase = sse_decode_String(deserializer);
+    var var_code = sse_decode_opt_String(deserializer);
+    var var_qrText = sse_decode_opt_String(deserializer);
+    var var_hostDeviceId = sse_decode_opt_String(deserializer);
+    var var_hostName = sse_decode_opt_String(deserializer);
+    var var_phrase = sse_decode_opt_String(deserializer);
+    var var_peerName = sse_decode_opt_String(deserializer);
+    var var_error = sse_decode_opt_String(deserializer);
+    var var_lastDelivery = sse_decode_opt_box_autoadd_import_info(deserializer);
+    return LinkState(
+      phase: var_phase,
+      code: var_code,
+      qrText: var_qrText,
+      hostDeviceId: var_hostDeviceId,
+      hostName: var_hostName,
+      phrase: var_phrase,
+      peerName: var_peerName,
+      error: var_error,
+      lastDelivery: var_lastDelivery,
     );
   }
 
@@ -1451,6 +2048,18 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     // Codec=Sse (Serialization based), see doc to use other codecs
     var len_ = sse_decode_i_32(deserializer);
     return deserializer.buffer.getUint8List(len_);
+  }
+
+  @protected
+  List<WalletRow> sse_decode_list_wallet_row(SseDeserializer deserializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+
+    var len_ = sse_decode_i_32(deserializer);
+    var ans_ = <WalletRow>[];
+    for (var idx_ = 0; idx_ < len_; ++idx_) {
+      ans_.add(sse_decode_wallet_row(deserializer));
+    }
+    return ans_;
   }
 
   @protected
@@ -1508,6 +2117,19 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
+  ImportInfo? sse_decode_opt_box_autoadd_import_info(
+    SseDeserializer deserializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+
+    if (sse_decode_bool(deserializer)) {
+      return (sse_decode_box_autoadd_import_info(deserializer));
+    } else {
+      return null;
+    }
+  }
+
+  @protected
   MachineInfo? sse_decode_opt_box_autoadd_machine_info(
     SseDeserializer deserializer,
   ) {
@@ -1556,6 +2178,17 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
+  List<String>? sse_decode_opt_list_String(SseDeserializer deserializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+
+    if (sse_decode_bool(deserializer)) {
+      return (sse_decode_list_String(deserializer));
+    } else {
+      return null;
+    }
+  }
+
+  @protected
   PairState sse_decode_pair_state(SseDeserializer deserializer) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     var var_phase = sse_decode_String(deserializer);
@@ -1571,6 +2204,23 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       deviceId: var_deviceId,
       scope: var_scope,
       error: var_error,
+    );
+  }
+
+  @protected
+  SendInfo sse_decode_send_info(SseDeserializer deserializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    var var_bundleId = sse_decode_String(deserializer);
+    var var_entryCount = sse_decode_u_64(deserializer);
+    var var_qrText = sse_decode_opt_String(deserializer);
+    var var_expiresInSecs = sse_decode_u_64(deserializer);
+    var var_deliveredTo = sse_decode_String(deserializer);
+    return SendInfo(
+      bundleId: var_bundleId,
+      entryCount: var_entryCount,
+      qrText: var_qrText,
+      expiresInSecs: var_expiresInSecs,
+      deliveredTo: var_deliveredTo,
     );
   }
 
@@ -1648,6 +2298,53 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
+  WalletAdded sse_decode_wallet_added(SseDeserializer deserializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    var var_deviceId = sse_decode_String(deserializer);
+    var var_fingerprint = sse_decode_String(deserializer);
+    var var_displayName = sse_decode_String(deserializer);
+    return WalletAdded(
+      deviceId: var_deviceId,
+      fingerprint: var_fingerprint,
+      displayName: var_displayName,
+    );
+  }
+
+  @protected
+  WalletRow sse_decode_wallet_row(SseDeserializer deserializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    var var_deviceId = sse_decode_String(deserializer);
+    var var_fingerprint = sse_decode_String(deserializer);
+    var var_displayName = sse_decode_String(deserializer);
+    var var_platform = sse_decode_String(deserializer);
+    var var_hints = sse_decode_list_String(deserializer);
+    return WalletRow(
+      deviceId: var_deviceId,
+      fingerprint: var_fingerprint,
+      displayName: var_displayName,
+      platform: var_platform,
+      hints: var_hints,
+    );
+  }
+
+  @protected
+  WalletSendRequest sse_decode_wallet_send_request(
+    SseDeserializer deserializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    var var_deviceIds = sse_decode_opt_list_String(deserializer);
+    var var_targetKind = sse_decode_String(deserializer);
+    var var_targetDeviceId = sse_decode_opt_String(deserializer);
+    var var_targetPath = sse_decode_opt_String(deserializer);
+    return WalletSendRequest(
+      deviceIds: var_deviceIds,
+      targetKind: var_targetKind,
+      targetDeviceId: var_targetDeviceId,
+      targetPath: var_targetPath,
+    );
+  }
+
+  @protected
   int sse_decode_i_32(SseDeserializer deserializer) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     return deserializer.buffer.getInt32();
@@ -1695,6 +2392,15 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
+  void sse_encode_box_autoadd_import_info(
+    ImportInfo self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_import_info(self, serializer);
+  }
+
+  @protected
   void sse_encode_box_autoadd_machine_info(
     MachineInfo self,
     SseSerializer serializer,
@@ -1722,6 +2428,15 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   void sse_encode_box_autoadd_u_64(BigInt self, SseSerializer serializer) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     sse_encode_u_64(self, serializer);
+  }
+
+  @protected
+  void sse_encode_box_autoadd_wallet_send_request(
+    WalletSendRequest self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_wallet_send_request(self, serializer);
   }
 
   @protected
@@ -1770,6 +2485,14 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
+  void sse_encode_import_info(ImportInfo self, SseSerializer serializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_u_64(self.added, serializer);
+    sse_encode_u_64(self.alreadyPresent, serializer);
+    sse_encode_list_String(self.identityChanged, serializer);
+  }
+
+  @protected
   void sse_encode_invitation_info(
     InvitationInfo self,
     SseSerializer serializer,
@@ -1780,6 +2503,20 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     sse_encode_String(self.qrText, serializer);
     sse_encode_opt_String(self.words, serializer);
     sse_encode_u_16(self.expiresInSecs, serializer);
+  }
+
+  @protected
+  void sse_encode_link_state(LinkState self, SseSerializer serializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_String(self.phase, serializer);
+    sse_encode_opt_String(self.code, serializer);
+    sse_encode_opt_String(self.qrText, serializer);
+    sse_encode_opt_String(self.hostDeviceId, serializer);
+    sse_encode_opt_String(self.hostName, serializer);
+    sse_encode_opt_String(self.phrase, serializer);
+    sse_encode_opt_String(self.peerName, serializer);
+    sse_encode_opt_String(self.error, serializer);
+    sse_encode_opt_box_autoadd_import_info(self.lastDelivery, serializer);
   }
 
   @protected
@@ -1826,6 +2563,18 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
+  void sse_encode_list_wallet_row(
+    List<WalletRow> self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_i_32(self.length, serializer);
+    for (final item in self) {
+      sse_encode_wallet_row(item, serializer);
+    }
+  }
+
+  @protected
   void sse_encode_machine_info(MachineInfo self, SseSerializer serializer) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     sse_encode_String(self.deviceId, serializer);
@@ -1868,6 +2617,19 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     sse_encode_bool(self != null, serializer);
     if (self != null) {
       sse_encode_box_autoadd_consent_prompt(self, serializer);
+    }
+  }
+
+  @protected
+  void sse_encode_opt_box_autoadd_import_info(
+    ImportInfo? self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+
+    sse_encode_bool(self != null, serializer);
+    if (self != null) {
+      sse_encode_box_autoadd_import_info(self, serializer);
     }
   }
 
@@ -1918,6 +2680,19 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
+  void sse_encode_opt_list_String(
+    List<String>? self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+
+    sse_encode_bool(self != null, serializer);
+    if (self != null) {
+      sse_encode_list_String(self, serializer);
+    }
+  }
+
+  @protected
   void sse_encode_pair_state(PairState self, SseSerializer serializer) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     sse_encode_String(self.phase, serializer);
@@ -1926,6 +2701,16 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     sse_encode_opt_String(self.deviceId, serializer);
     sse_encode_list_String(self.scope, serializer);
     sse_encode_opt_String(self.error, serializer);
+  }
+
+  @protected
+  void sse_encode_send_info(SendInfo self, SseSerializer serializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_String(self.bundleId, serializer);
+    sse_encode_u_64(self.entryCount, serializer);
+    sse_encode_opt_String(self.qrText, serializer);
+    sse_encode_u_64(self.expiresInSecs, serializer);
+    sse_encode_String(self.deliveredTo, serializer);
   }
 
   @protected
@@ -1983,6 +2768,36 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   @protected
   void sse_encode_unit(void self, SseSerializer serializer) {
     // Codec=Sse (Serialization based), see doc to use other codecs
+  }
+
+  @protected
+  void sse_encode_wallet_added(WalletAdded self, SseSerializer serializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_String(self.deviceId, serializer);
+    sse_encode_String(self.fingerprint, serializer);
+    sse_encode_String(self.displayName, serializer);
+  }
+
+  @protected
+  void sse_encode_wallet_row(WalletRow self, SseSerializer serializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_String(self.deviceId, serializer);
+    sse_encode_String(self.fingerprint, serializer);
+    sse_encode_String(self.displayName, serializer);
+    sse_encode_String(self.platform, serializer);
+    sse_encode_list_String(self.hints, serializer);
+  }
+
+  @protected
+  void sse_encode_wallet_send_request(
+    WalletSendRequest self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_opt_list_String(self.deviceIds, serializer);
+    sse_encode_String(self.targetKind, serializer);
+    sse_encode_opt_String(self.targetDeviceId, serializer);
+    sse_encode_opt_String(self.targetPath, serializer);
   }
 
   @protected

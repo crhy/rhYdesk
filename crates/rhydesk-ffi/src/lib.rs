@@ -13,6 +13,7 @@ mod flows;
 mod frb_generated; /* AUTO INJECTED BY flutter_rust_bridge. */
 mod machine;
 mod spawn;
+mod wallet;
 
 pub use api::{
     add_computer, complete_first_run, connect_computer, daemon_status, first_run_needed,
@@ -27,6 +28,12 @@ pub use flows::{
     ShareState, StripInfo, UiState,
 };
 pub use machine::{MachineConfig, ThemeChoice};
+pub use wallet::{
+    wallet_add_file, wallet_add_qr, wallet_import_file, wallet_import_qr, wallet_link_approve,
+    wallet_link_cancel, wallet_link_join, wallet_link_start, wallet_link_status, wallet_list,
+    wallet_remove, wallet_rename, wallet_send, wallet_wipe, ImportInfo, LinkState, SendInfo,
+    WalletAdded, WalletRow, WalletSendRequest,
+};
 
 /// Tests only: point every data-directory call at a throwaway directory.
 #[doc(hidden)]

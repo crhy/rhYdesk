@@ -1,6 +1,7 @@
 import 'backend.dart';
 import 'native/api.dart';
 import 'native/flows.dart';
+import 'native/wallet.dart';
 
 /// The in-memory backend widget tests and screenshots run against: the same
 /// shapes the Rust bridge returns, seeded by the test, and it records every
@@ -11,13 +12,16 @@ class FakeBackend implements Backend {
     this.machine,
     List<ComputerRow> computers = const [],
     List<AccessRow> access = const [],
+    List<WalletRow> wallet = const [],
     this.daemonRunning = false,
     this.share = const ShareState(phase: ''),
     this.pair = const PairState(phase: '', scope: []),
     this.daemonUi = const UiState(connected: false),
+    this.link = const LinkState(phase: 'idle'),
     DateTime Function()? clock,
   })  : _computers = List.of(computers),
         _access = List.of(access),
+        _wallet = List.of(wallet),
         _clock = clock ?? DateTime.now;
 
   /// This machine's record, null before first run.
@@ -35,6 +39,11 @@ class FakeBackend implements Backend {
   ShareState share;
   PairState pair;
   UiState daemonUi;
+
+  /// The wallet's desktops and the link's state; tests set the link's phase
+  /// directly to drive the phrase and linked screens.
+  final List<WalletRow> _wallet;
+  LinkState link;
   final DateTime Function() _clock;
   DateTime? _consentShownAt;
 
@@ -304,6 +313,133 @@ class FakeBackend implements Backend {
     spawned.add(['daemon-stop-sharing']);
     daemonUi = UiState(connected: daemonUi.connected);
   }
+
+  @override
+  List<WalletRow> walletList() => List.unmodifiable(_wallet);
+
+  @override
+  WalletAdded walletAddQr({required String qrText, String? words}) {
+    spawned.add(
+        words == null ? ['wallet-add-qr', qrText] : ['wallet-add-qr', qrText, '--words', words]);
+    return _addFakeWalletRow();
+  }
+
+  @override
+  WalletAdded walletAddFile({required String path, String? words}) {
+    spawned.add(
+        words == null ? ['wallet-add-file', path] : ['wallet-add-file', path, '--words', words]);
+    return _addFakeWalletRow();
+  }
+
+  WalletAdded _addFakeWalletRow() {
+    final number = _wallet.length + 1;
+    final row = WalletRow(
+      deviceId: 'fake-wallet-device-$number',
+      fingerprint: 'FAKEW${number.toString().padLeft(2, '0')}',
+      displayName: 'Desktop $number',
+      platform: 'Linux',
+      hints: const [],
+    );
+    _wallet.add(row);
+    return WalletAdded(
+      deviceId: row.deviceId,
+      fingerprint: row.fingerprint,
+      displayName: row.displayName,
+    );
+  }
+
+  @override
+  void walletRename({required String deviceId, required String name}) {
+    spawned.add(['wallet-rename', deviceId, name]);
+    final index = _wallet.indexWhere((row) => row.deviceId == deviceId);
+    if (index < 0) return;
+    final row = _wallet[index];
+    _wallet[index] = WalletRow(
+      deviceId: row.deviceId,
+      fingerprint: row.fingerprint,
+      displayName: name,
+      platform: row.platform,
+      hints: row.hints,
+    );
+  }
+
+  @override
+  void walletRemove({required String deviceId}) {
+    spawned.add(['wallet-remove', deviceId]);
+    _wallet.removeWhere((row) => row.deviceId == deviceId);
+  }
+
+  @override
+  void walletWipe() {
+    spawned.add(['wallet-wipe']);
+    _wallet.clear();
+  }
+
+  @override
+  SendInfo walletSend({required WalletSendRequest request}) {
+    spawned.add([
+      'wallet-send',
+      request.targetKind,
+      request.deviceIds?.join(',') ?? 'all',
+    ]);
+    final count = request.deviceIds?.length ?? _wallet.length;
+    return SendInfo(
+      bundleId: 'fake-bundle-id',
+      entryCount: BigInt.from(count),
+      qrText: request.targetKind == 'qr' ? 'rhYdesk-bundle:fake' : null,
+      expiresInSecs: BigInt.from(300),
+      deliveredTo: request.targetKind,
+    );
+  }
+
+  @override
+  ImportInfo walletImportQr({required String qrText}) {
+    spawned.add(['wallet-import-qr', qrText]);
+    return ImportInfo(
+        added: BigInt.one, alreadyPresent: BigInt.zero, identityChanged: const []);
+  }
+
+  @override
+  ImportInfo walletImportFile({required String path}) {
+    spawned.add(['wallet-import-file', path]);
+    return ImportInfo(
+        added: BigInt.one, alreadyPresent: BigInt.zero, identityChanged: const []);
+  }
+
+  @override
+  LinkState walletLinkStart() {
+    spawned.add(['wallet-link-start']);
+    link = const LinkState(phase: 'waiting', code: 'FAKE01', qrText: 'rhYdesk:fake-link');
+    return link;
+  }
+
+  @override
+  LinkState walletLinkJoin({required String qrText, String? words}) {
+    spawned.add(['wallet-link-join', qrText]);
+    link = const LinkState(phase: 'linked', hostName: 'Office PC');
+    return link;
+  }
+
+  @override
+  LinkState walletLinkStatus() => link;
+
+  @override
+  void walletLinkApprove({required String answer}) {
+    spawned.add(['wallet-link-approve', answer]);
+    if (link.phase != 'phrase') return;
+    // The computer links on "yes" and denies anything else, as the Rust side
+    // does; the fake keeps the prompt open on a denial.
+    final approved = answer == 'yes' || answer == 'y' || answer == 'approved';
+    link = approved
+        ? const LinkState(phase: 'linked', peerName: 'Pixel')
+        : LinkState(phase: 'phrase', phrase: link.phrase, error: 'the request was denied');
+  }
+
+  @override
+  void walletLinkCancel() {
+    spawned.add(['wallet-link-cancel']);
+    link = const LinkState(phase: 'idle');
+  }
 }
 
 /// A Computers row for tests: everything the UI shows, with defaults.
@@ -331,6 +467,21 @@ ComputerRow testRow({
       identityChanged: identityChanged,
       status: status,
       statusHint: statusHint,
+    );
+
+/// A Wallet row for tests: a desktop card with defaults.
+WalletRow testWalletRow({
+  required String deviceId,
+  required String displayName,
+  String platform = 'Linux',
+  List<String> hints = const [],
+}) =>
+    WalletRow(
+      deviceId: deviceId,
+      fingerprint: 'FP${deviceId.hashCode.abs() % 100000}',
+      displayName: displayName,
+      platform: platform,
+      hints: hints,
     );
 
 /// An Access row for tests.

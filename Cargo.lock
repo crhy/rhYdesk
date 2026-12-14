@@ -1734,6 +1734,7 @@ dependencies = [
  "rhydesk-invite",
  "rhydesk-status",
  "rhydesk-transport",
+ "rhydesk-wallet",
  "serde",
  "serde_json",
  "thiserror",

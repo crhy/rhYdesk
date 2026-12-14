@@ -1,6 +1,7 @@
 target/
 target
 build/
+app/build
 app/test/failures/
 *.swp
 __pycache__/

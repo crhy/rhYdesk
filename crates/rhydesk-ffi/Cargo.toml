@@ -18,6 +18,7 @@ rhydesk-identity = { path = "../rhydesk-identity" }
 rhydesk-invite = { path = "../rhydesk-invite" }
 rhydesk-status = { path = "../rhydesk-status" }
 rhydesk-transport = { path = "../rhydesk-transport" }
+rhydesk-wallet = { path = "../rhydesk-wallet" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"

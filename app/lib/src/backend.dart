@@ -1,5 +1,6 @@
 import 'native/api.dart';
 import 'native/flows.dart';
+import 'native/wallet.dart';
 
 /// The bridge the UI talks to. The real implementation loads the Rust library
 /// ([FfiBackend]); widget tests and screenshots use the in-memory [FakeBackend].
@@ -99,4 +100,48 @@ abstract class Backend {
 
   /// Press the host strip's "Stop sharing": close the active session now.
   void daemonUiStopSharing();
+
+  /// The desktops in the wallet: their public cards only (design 08).
+  List<WalletRow> walletList();
+
+  /// Add a desktop from its Show QR, a transfer QR or a protected envelope.
+  WalletAdded walletAddQr({required String qrText, String? words});
+
+  /// Add a desktop from an invitation file (design 08).
+  WalletAdded walletAddFile({required String path, String? words});
+
+  /// Rename a desktop in the wallet.
+  void walletRename({required String deviceId, required String name});
+
+  /// Remove one desktop from the wallet.
+  void walletRemove({required String deviceId});
+
+  /// Wipe the wallet: every desktop card is gone (design 08).
+  void walletWipe();
+
+  /// Send one, a selection or all desktops to any rhYdesk client (design 08).
+  SendInfo walletSend({required WalletSendRequest request});
+
+  /// Import a bundle QR on this machine: Pending, never approved (design 08).
+  ImportInfo walletImportQr({required String qrText});
+
+  /// Import a bundle file on this machine.
+  ImportInfo walletImportFile({required String path});
+
+  /// Start the one-time link to a phone (design 08): a single-use
+  /// invitation, a temporary code and a QR, and the local approval prompt.
+  LinkState walletLinkStart();
+
+  /// Join a link: the phone scans the computer's QR and proves the secret.
+  LinkState walletLinkJoin({required String qrText, String? words});
+
+  /// The link's current state (the app polls this while it is live).
+  LinkState walletLinkStatus();
+
+  /// Answer the computer's pending link prompt: "yes" links, anything else
+  /// denies.
+  void walletLinkApprove({required String answer});
+
+  /// Cancel the link; the state goes back to idle.
+  void walletLinkCancel();
 }

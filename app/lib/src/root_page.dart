@@ -8,10 +8,12 @@ import 'dialogs.dart';
 import 'first_run_page.dart';
 import 'native/api.dart';
 import 'theme.dart';
+import 'wallet_tab.dart';
 
-/// The window: first run, or the two independent lists with the navigation
-/// rail, the details column above 1360 px, and the bottom strip that always
-/// identifies this machine (design 01). Two columns above 900 px, one below.
+/// The window: first run, or the three tabs — Computers, Access and the
+/// Wallet (design 08) — with the navigation rail, the details column above
+/// 1360 px, and the bottom strip that always identifies this machine
+/// (design 01). Two columns above 900 px, one below.
 class RootPage extends StatefulWidget {
   const RootPage({super.key, required this.controller});
 
@@ -77,9 +79,12 @@ class _RootPageState extends State<RootPage> {
               return Row(
                 children: [
                   NavigationRail(
-                    selectedIndex: controller.accessTab ? 1 : 0,
-                    onDestinationSelected: (index) =>
-                        controller.showAccessTab(index == 1),
+                    selectedIndex: controller.walletTab
+                        ? 2
+                        : controller.accessTab
+                            ? 1
+                            : 0,
+                    onDestinationSelected: controller.showTab,
                     destinations: const [
                       NavigationRailDestination(
                         icon: Icon(Icons.computer),
@@ -88,6 +93,10 @@ class _RootPageState extends State<RootPage> {
                       NavigationRailDestination(
                         icon: Icon(Icons.people_outline),
                         label: Text('Access'),
+                      ),
+                      NavigationRailDestination(
+                        icon: Icon(Icons.wallet),
+                        label: Text('Wallet'),
                       ),
                     ],
                   ),
@@ -104,14 +113,16 @@ class _RootPageState extends State<RootPage> {
               children: [
                 Padding(
                   padding: const EdgeInsets.all(8),
-                  child: SegmentedButton<bool>(
+                  child: SegmentedButton<int>(
                     segments: const [
-                      ButtonSegment(value: false, label: Text('Computers')),
-                      ButtonSegment(value: true, label: Text('Access')),
+                      ButtonSegment(value: 0, label: Text('Computers')),
+                      ButtonSegment(value: 1, label: Text('Access')),
+                      ButtonSegment(value: 2, label: Text('Wallet')),
                     ],
-                    selected: {controller.accessTab},
-                    onSelectionChanged: (values) =>
-                        controller.showAccessTab(values.first),
+                    selected: {
+                      controller.walletTab ? 2 : controller.accessTab ? 1 : 0
+                    },
+                    onSelectionChanged: (values) => controller.showTab(values.first),
                   ),
                 ),
                 const Divider(height: 1),
@@ -128,9 +139,11 @@ class _RootPageState extends State<RootPage> {
     );
   }
 
-  Widget _content(Controller controller) => controller.accessTab
-      ? AccessTab(controller: controller)
-      : ComputersTab(controller: controller);
+  Widget _content(Controller controller) {
+    if (controller.walletTab) return WalletTab(controller: controller);
+    if (controller.accessTab) return AccessTab(controller: controller);
+    return ComputersTab(controller: controller);
+  }
 }
 
 /// The daemon's consent prompt over the whole window (design 06): the

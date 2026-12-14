@@ -6,6 +6,7 @@ import 'package:qr_flutter/qr_flutter.dart';
 
 import 'controller.dart';
 import 'native/flows.dart';
+import 'native/wallet.dart';
 import 'theme.dart';
 
 /// "Add computer" (Ctrl+N, design 01/02): paste, scan-from-file or type the
@@ -539,6 +540,403 @@ class _ShareDialogState extends State<_ShareDialog> {
           'The invitation is spent. The window keeps listening until it '
           'expires; close it or issue a new one.',
           style: Theme.of(context).textTheme.bodySmall,
+        ),
+      ],
+    );
+  }
+}
+
+/// "Add desktop" (design 08): paste the desktop's Show QR, a transfer QR or
+/// a protected envelope, or point at an invitation file. The wallet keeps the
+/// public card only; a protected invitation takes its twelve words.
+Future<void> showWalletAddDialog(BuildContext context, Controller controller) =>
+    showDialog<void>(
+      context: context,
+      builder: (context) => _WalletAddDialog(controller: controller),
+    );
+
+class _WalletAddDialog extends StatefulWidget {
+  const _WalletAddDialog({required this.controller});
+
+  final Controller controller;
+
+  @override
+  State<_WalletAddDialog> createState() => _WalletAddDialogState();
+}
+
+class _WalletAddDialogState extends State<_WalletAddDialog> {
+  final TextEditingController _qr = TextEditingController();
+  final TextEditingController _words = TextEditingController();
+  final TextEditingController _path = TextEditingController();
+
+  @override
+  void dispose() {
+    _qr.dispose();
+    _words.dispose();
+    _path.dispose();
+    super.dispose();
+  }
+
+  void _addFromQr() {
+    final words = _words.text.trim();
+    widget.controller
+        .walletAddQr(qrText: _qr.text.trim(), words: words.isEmpty ? null : words);
+    Navigator.of(context).pop();
+  }
+
+  // The Rust side reads the file with its own size limit before parsing, so
+  // the dialog passes the path through instead of reading it here.
+  void _addFromFile() {
+    final words = _words.text.trim();
+    widget.controller
+        .walletAddFile(path: _path.text.trim(), words: words.isEmpty ? null : words);
+    Navigator.of(context).pop();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      title: const Text('Add desktop'),
+      content: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(
+            'The wallet keeps the desktop\'s public card only: its device ID, '
+            'keys, name and address hints. It never grants access.',
+            style: Theme.of(context).textTheme.bodyMedium,
+          ),
+          const SizedBox(height: 16),
+          TextField(
+            controller: _qr,
+            autofocus: true,
+            maxLines: 2,
+            onChanged: (_) => setState(() {}),
+            decoration: const InputDecoration(
+              labelText: 'QR or invitation text',
+              hintText: 'rhYdesk:...',
+            ),
+          ),
+          const SizedBox(height: 12),
+          TextField(
+            controller: _path,
+            onChanged: (_) => setState(() {}),
+            decoration: const InputDecoration(labelText: 'Invitation file'),
+          ),
+          const SizedBox(height: 12),
+          TextField(
+            controller: _words,
+            decoration: const InputDecoration(
+              labelText: 'Words (protected invitations only)',
+            ),
+          ),
+        ],
+      ),
+      actions: [
+        TextButton(onPressed: () => Navigator.of(context).pop(), child: const Text('Cancel')),
+        OutlinedButton(
+          onPressed: _path.text.trim().isEmpty ? null : _addFromFile,
+          child: const Text('Add from file'),
+        ),
+        FilledButton(
+          onPressed: _qr.text.trim().isEmpty ? null : _addFromQr,
+          child: const Text('Add'),
+        ),
+      ],
+    );
+  }
+}
+
+/// Send the ticked desktops, or all of them, to a QR, a file or the linked
+/// computer (design 08). The host still asks on first connect; nothing here
+/// grants access.
+Future<void> showWalletSendDialog(BuildContext context, Controller controller) =>
+    showDialog<void>(
+      context: context,
+      builder: (context) => _WalletSendDialog(controller: controller),
+    );
+
+class _WalletSendDialog extends StatefulWidget {
+  const _WalletSendDialog({required this.controller});
+
+  final Controller controller;
+
+  @override
+  State<_WalletSendDialog> createState() => _WalletSendDialogState();
+}
+
+class _WalletSendDialogState extends State<_WalletSendDialog> {
+  String _target = 'qr';
+  final TextEditingController _path = TextEditingController();
+  SendInfo? _result;
+
+  @override
+  void dispose() {
+    _path.dispose();
+    super.dispose();
+  }
+
+  void _send() {
+    final info = widget.controller.sendWallet(
+      targetKind: _target,
+      path: _target == 'file' ? _path.text.trim() : null,
+    );
+    if (info != null) setState(() => _result = info);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final selection = widget.controller.walletSelection.length;
+    return AlertDialog(
+      title: Text(selection == 0
+          ? 'Send all desktops'
+          : 'Send $selection desktop${selection == 1 ? '' : 's'}'),
+      content: _result == null ? _form() : _done(_result!),
+      actions: [
+        if (_result == null) ...[
+          TextButton(onPressed: () => Navigator.of(context).pop(), child: const Text('Cancel')),
+          FilledButton(
+            onPressed: _target == 'file' && _path.text.trim().isEmpty ? null : _send,
+            child: const Text('Send'),
+          ),
+        ] else
+          FilledButton(
+            onPressed: () => Navigator.of(context).pop(),
+            child: const Text('Done'),
+          ),
+      ],
+    );
+  }
+
+  Widget _form() {
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Text(
+          'The bundle is signed and expires on its own; the receiving client '
+          'adds every desktop as Pending. The host still asks on first '
+          'connect.',
+          style: Theme.of(context).textTheme.bodyMedium,
+        ),
+        const SizedBox(height: 16),
+        SegmentedButton<String>(
+          segments: const [
+            ButtonSegment(value: 'qr', label: Text('Show QR')),
+            ButtonSegment(value: 'file', label: Text('File')),
+            ButtonSegment(value: 'computer', label: Text('Linked computer')),
+          ],
+          selected: {_target},
+          onSelectionChanged: (values) => setState(() => _target = values.first),
+        ),
+        if (_target == 'file') ...[
+          const SizedBox(height: 12),
+          TextField(
+            controller: _path,
+            onChanged: (_) => setState(() {}),
+            decoration: const InputDecoration(labelText: 'Write the bundle to'),
+          ),
+        ],
+      ],
+    );
+  }
+
+  Widget _done(SendInfo result) {
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Text('${result.entryCount} desktop${result.entryCount == BigInt.one ? '' : 's'} '
+            'sent, valid for ${result.expiresInSecs}s.'),
+        const SizedBox(height: 8),
+        switch (result.deliveredTo) {
+          'file' => Text('Written to ${_path.text.trim()}.'),
+          'computer' => const Text('Delivered to the linked computer; it '
+              'imported the desktops as Pending.'),
+          _ => result.qrText == null
+              ? const Text('The bundle is too large for one QR; send it as a '
+                  'file instead.')
+              : SizedBox(
+                  width: 180,
+                  height: 180,
+                  child: QrImageView(
+                    data: result.qrText!,
+                    size: 180,
+                    padding: const EdgeInsets.all(8),
+                    semanticsLabel: 'Wallet bundle QR code',
+                  ),
+                ),
+        },
+      ],
+    );
+  }
+}
+
+/// "Join a computer" (design 08): scan the computer's link QR, prove the
+/// invitation secret inside the session and wait for its approval.
+Future<void> showWalletJoinDialog(BuildContext context, Controller controller) =>
+    showDialog<void>(
+      context: context,
+      builder: (context) => _WalletJoinDialog(controller: controller),
+    );
+
+class _WalletJoinDialog extends StatefulWidget {
+  const _WalletJoinDialog({required this.controller});
+
+  final Controller controller;
+
+  @override
+  State<_WalletJoinDialog> createState() => _WalletJoinDialogState();
+}
+
+class _WalletJoinDialogState extends State<_WalletJoinDialog> {
+  final TextEditingController _qr = TextEditingController();
+  final TextEditingController _words = TextEditingController();
+
+  @override
+  void initState() {
+    super.initState();
+    widget.controller.addListener(_onChange);
+  }
+
+  @override
+  void dispose() {
+    widget.controller.removeListener(_onChange);
+    _qr.dispose();
+    _words.dispose();
+    super.dispose();
+  }
+
+  void _onChange() => setState(() {});
+
+  void _join() {
+    final words = _words.text.trim();
+    widget.controller
+        .joinLink(qrText: _qr.text.trim(), words: words.isEmpty ? null : words);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final phase = widget.controller.link?.phase ?? LinkPhase.idle;
+    return AlertDialog(
+      title: const Text('Join a computer'),
+      content: switch (phase) {
+        LinkPhase.waiting => const SizedBox(
+            height: 80,
+            child: Center(child: CircularProgressIndicator()),
+          ),
+        LinkPhase.phrase => _phraseContent(widget.controller.link!),
+        LinkPhase.linked => _linkedContent(widget.controller.link!),
+        LinkPhase.failed => _failedContent(widget.controller.link!),
+        _ => _formContent(),
+      },
+      actions: [
+        if (phase == LinkPhase.linked || phase == LinkPhase.failed)
+          FilledButton(
+            onPressed: () => Navigator.of(context).pop(),
+            child: const Text('Done'),
+          )
+        else
+          TextButton(
+            onPressed: () {
+              widget.controller.cancelLink();
+              Navigator.of(context).pop();
+            },
+            child: const Text('Cancel'),
+          ),
+      ],
+    );
+  }
+
+  Widget _formContent() {
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Text(
+          'Paste the computer\'s link QR text. The link delivers bundles '
+          'only; it grants nothing.',
+          style: Theme.of(context).textTheme.bodyMedium,
+        ),
+        const SizedBox(height: 16),
+        TextField(
+          controller: _qr,
+          autofocus: true,
+          maxLines: 2,
+          onChanged: (_) => setState(() {}),
+          decoration: const InputDecoration(
+            labelText: 'Link QR text',
+            hintText: 'rhYdesk:...',
+          ),
+        ),
+        const SizedBox(height: 12),
+        TextField(
+          controller: _words,
+          decoration: const InputDecoration(
+            labelText: 'Words (protected invitations only)',
+          ),
+        ),
+        const SizedBox(height: 12),
+        Align(
+          alignment: Alignment.centerRight,
+          child: FilledButton(
+            onPressed: _qr.text.trim().isEmpty ? null : _join,
+            child: const Text('Join'),
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _phraseContent(LinkState link) {
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        const Text('Verification phrase'),
+        const SizedBox(height: 8),
+        SelectableText(
+          link.phrase ?? '',
+          style: const TextStyle(
+            fontFamily: 'monospace',
+            fontSize: 20,
+            fontWeight: FontWeight.w600,
+          ),
+        ),
+        const SizedBox(height: 8),
+        Text(
+          'Confirm it matches on the computer, then wait for its approval.',
+          style: Theme.of(context).textTheme.bodySmall,
+        ),
+      ],
+    );
+  }
+
+  Widget _linkedContent(LinkState link) {
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Text('Linked with ${link.hostName ?? 'the computer'}.'),
+        const SizedBox(height: 8),
+        Text(
+          'You can now send the wallet\'s desktops to it.',
+          style: Theme.of(context).textTheme.bodySmall,
+        ),
+      ],
+    );
+  }
+
+  Widget _failedContent(LinkState link) {
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        const Text('The link failed.'),
+        const SizedBox(height: 8),
+        Text(
+          link.error ?? '',
+          style: TextStyle(color: Theme.of(context).colorScheme.error),
         ),
       ],
     );

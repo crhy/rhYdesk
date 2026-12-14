@@ -1,0 +1,1779 @@
+//! The Android wallet bridge (task rd16, design section 08): the app is a
+//! wallet of remote desktops. It adds a desktop from its Show QR, a transfer
+//! QR or an invitation file, sends one, a few selected, or all of them to any
+//! rhYdesk client, and links the phone once to a computer so it can deliver
+//! bundles over an authenticated link.
+//!
+//! Nothing here reimplements the wallet, the bundle, the import or the
+//! pairing protocol: every call is a thin wrapper over [`rhydesk_wallet`],
+//! the reviewed [`rhydesk_transport`] session and the `rhydesk-cli`
+//! preface/pairing wire types. The wallet holds public cards only - no
+//! invitation secret, password or grant - so a lost phone opens nothing.
+//!
+//! The link (design section 08, "the phone may deliver invitations only"):
+//! the computer issues a single-use [`Permissions::NONE`] invitation,
+//! listens, shows a temporary code and QR, and waits for local approval. The
+//! phone scans the QR, proves possession of the secret inside the Noise
+//! session and waits for the computer's decision. Only after approval the
+//! computer consumes the invitation and saves the phone's public card; the
+//! phone then delivers bundles over pinned sessions, and the computer imports
+//! each one as Pending - never approved. Both devices show the same
+//! verification phrase.
+
+use std::io::Read;
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
+
+use flutter_rust_bridge::frb;
+use rhydesk_cli::messages::{SessionMessage, SessionOutcome};
+use rhydesk_cli::preface::{
+    parse_client_preface, read_preface, write_preface, ClientPreface, HostError, HostPreface,
+    PREFACE_VERSION,
+};
+use rhydesk_cli::{connect_bounded, interface_addresses, RouteResolver, CONNECT_TIMEOUT_SECS};
+use rhydesk_directory::{validate_name, Computers, SystemClock};
+use rhydesk_identity::{DeviceId, Identity, Vault, VaultError, VerifyingKey};
+use rhydesk_invite::{
+    decode_qr, encode_qr, open_envelope_qr, open_proof, parse_signed, parse_words, seal_proof,
+    EndpointHint, Invitation, InvitationBook, IssueSpec, Mode, MonotonicClock, Permissions,
+    RedeemError, ENVELOPE_QR_PREFIX, MAX_ENVELOPE_QR_TEXT, MAX_EXPIRY_SECS,
+};
+use rhydesk_transport::{
+    accept, connect, Session, SessionConfig, StaticKeys, TransportError, MAX_PAYLOAD_BYTES,
+};
+use rhydesk_wallet::{
+    import as import_bundle, import_qr_text, ImportSummary, Selection, Wallet, WalletBundle,
+    WalletEntry, MAX_BUNDLE_BYTES,
+};
+use serde::{Deserialize, Serialize};
+use zeroize::Zeroize;
+
+use crate::api::FfiError;
+use crate::machine;
+
+/// The link window: how long the computer waits for the phone's claim, in
+/// seconds. It matches the invitation expiry exactly.
+pub const LINK_WINDOW_SECS: u64 = MAX_EXPIRY_SECS as u64;
+
+/// The link is not running.
+pub const LINK_PHASE_IDLE: &str = "idle";
+/// The computer listens and shows its code; the phone has not claimed yet.
+pub const LINK_PHASE_WAITING: &str = "waiting";
+/// A claimant is in the session; both devices show the verification phrase
+/// and the computer waits for the local answer.
+pub const LINK_PHASE_PHRASE: &str = "phrase";
+/// The computer approved; the phone is linked and may deliver bundles.
+pub const LINK_PHASE_LINKED: &str = "linked";
+/// The link failed; `error` says why.
+pub const LINK_PHASE_FAILED: &str = "failed";
+
+/// Deliver the bundle as a QR on this device's screen.
+pub const TARGET_QR: &str = "qr";
+/// Deliver the bundle as a file at `target_path`.
+pub const TARGET_FILE: &str = "file";
+/// Deliver the bundle over the link to a linked computer.
+pub const TARGET_COMPUTER: &str = "computer";
+
+/// The persisted linked-computer cards, beside the wallet and vault.
+const LINKS_FILE: &str = "links.json";
+/// The format version of the link card file.
+const LINKS_FORMAT_VERSION: u32 = 1;
+
+/// One desktop in the wallet: its public card only (design section 08).
+#[derive(Clone, Debug)]
+pub struct WalletRow {
+    /// The pinned device ID.
+    pub device_id: String,
+    /// The short fingerprint shown beside duplicate names.
+    pub fingerprint: String,
+    /// The display name the desktop advertises.
+    pub display_name: String,
+    /// The verified platform word.
+    pub platform: String,
+    /// Endpoint hints as "ip:port" strings.
+    pub hints: Vec<String>,
+}
+
+/// What was added to the wallet.
+#[derive(Clone, Debug)]
+pub struct WalletAdded {
+    /// The pinned device ID.
+    pub device_id: String,
+    /// The short fingerprint.
+    pub fingerprint: String,
+    /// The display name the desktop advertises.
+    pub display_name: String,
+}
+
+/// What one send produced (design section 08).
+#[derive(Clone, Debug)]
+pub struct SendInfo {
+    /// The random bundle ID (hex); clients remember it to reject replays.
+    pub bundle_id: String,
+    /// How many desktops the bundle carries.
+    pub entry_count: u64,
+    /// The bundle's QR text, when it fits in one QR.
+    pub qr_text: Option<String>,
+    /// Seconds until the bundle expires (at most 300).
+    pub expires_in_secs: u64,
+    /// Where it was delivered: "qr", "file" or "computer".
+    pub delivered_to: String,
+}
+
+/// What an import did on the receiving computer.
+#[derive(Clone, Debug, Default)]
+pub struct ImportInfo {
+    /// Desktops added as Pending - never approved.
+    pub added: u64,
+    /// Desktops already in the client's list.
+    pub already_present: u64,
+    /// Known device IDs whose key changed, reported without overwriting.
+    pub identity_changed: Vec<String>,
+}
+
+/// What the app asks [`wallet_send`] to do.
+#[derive(Clone, Debug)]
+pub struct WalletSendRequest {
+    /// The desktops to send; `None` sends all of them.
+    pub device_ids: Option<Vec<String>>,
+    /// One of the `TARGET_*` words.
+    pub target_kind: String,
+    /// The linked computer's device ID, when the target is a computer.
+    pub target_device_id: Option<String>,
+    /// The file path, when the target is a file.
+    pub target_path: Option<String>,
+}
+
+/// The state of the one-time phone link (design section 08).
+#[derive(Clone, Debug)]
+pub struct LinkState {
+    /// One of the `LINK_PHASE_*` words.
+    pub phase: String,
+    /// The temporary code both devices show (computer side).
+    pub code: Option<String>,
+    /// The QR text the phone scans (computer side).
+    pub qr_text: Option<String>,
+    /// The computer's device ID.
+    pub host_device_id: Option<String>,
+    /// The computer's display name the phone sees.
+    pub host_name: Option<String>,
+    /// The verification phrase both devices show.
+    pub phrase: Option<String>,
+    /// The phone's name the computer sees, once claimed (computer side).
+    pub peer_name: Option<String>,
+    /// The last failure, when the flow failed.
+    pub error: Option<String>,
+    /// The last delivery's result (computer side), once linked.
+    pub last_delivery: Option<ImportInfo>,
+}
+
+impl Default for LinkState {
+    fn default() -> Self {
+        Self {
+            phase: LINK_PHASE_IDLE.to_string(),
+            code: None,
+            qr_text: None,
+            host_device_id: None,
+            host_name: None,
+            phrase: None,
+            peer_name: None,
+            error: None,
+            last_delivery: None,
+        }
+    }
+}
+
+/// A linked computer's public card, as the phone stores it. Public values
+/// only: the device ID, both public keys, the name and the dialed address.
+#[derive(Clone, Serialize, Deserialize)]
+struct LinkCard {
+    device_id: String,
+    public_key: String,
+    static_key: String,
+    name: String,
+    addr: String,
+}
+
+/// The persisted link card file.
+#[derive(Serialize, Deserialize)]
+struct LinksFile {
+    version: u32,
+    links: Vec<LinkCard>,
+}
+
+/// The computer's decision on the phone's claim.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LinkAnswer {
+    Approved,
+    Denied,
+}
+
+/// What the computer's wait for an answer resolved to.
+enum WaitResult {
+    Answered(LinkAnswer),
+    Cancelled,
+    Expired,
+}
+
+/// The slot the UI answers into; the claim thread waits on it.
+struct ApprovalSlot {
+    answer: Mutex<Option<LinkAnswer>>,
+    cv: Condvar,
+}
+
+/// What one claim of the link invitation resolved to.
+enum ClaimResult {
+    /// Approved: the phone's identity key and its proved static key.
+    Linked(VerifyingKey, [u8; 32]),
+    /// Refused or failed; the window stays open for another claim.
+    Retry,
+    /// Cancelled or expired; the window closes with this reason.
+    Stop(String),
+}
+
+/// What one join candidate resolved to.
+enum JoinResult {
+    /// Approved and saved: the computer's card.
+    Linked(LinkCard),
+    /// The computer answered with a decision; the join stops.
+    Decided(String),
+    /// This candidate could not be reached or answered; try the next.
+    Failed(String),
+}
+
+/// The computer's answer to one delivered bundle.
+#[derive(Serialize, Deserialize)]
+struct DeliveryOutcome {
+    r#type: String,
+    added: usize,
+    already_present: usize,
+    identity_changed: Vec<String>,
+    detail: Option<String>,
+}
+
+/// A spawned link host: its state, the answer slot, the cancel flag and the
+/// thread handle.
+struct LinkRun {
+    state: Arc<Mutex<LinkState>>,
+    approval: Arc<ApprovalSlot>,
+    cancel: Arc<AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+/// A spawned link join: its state, the cancel flag and the thread handle.
+struct JoinRun {
+    state: Arc<Mutex<LinkState>>,
+    cancel: Arc<AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+static LINK_RUN: Mutex<Option<LinkRun>> = Mutex::new(None);
+static JOIN_RUN: Mutex<Option<JoinRun>> = Mutex::new(None);
+
+/// Serializes the link tests: they share the two run slots above.
+#[cfg(test)]
+pub(crate) static RUN_LOCK: Mutex<()> = Mutex::new(());
+
+const HEX: &[u8; 16] = b"0123456789abcdef";
+
+/// Lowercase hex display (the wallet crate keeps its own private hex).
+fn hex_encode(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &byte in bytes {
+        out.push(char::from(HEX[usize::from(byte >> 4)]));
+        out.push(char::from(HEX[usize::from(byte & 0x0f)]));
+    }
+    out
+}
+
+/// Parse lowercase or uppercase hex; `None` for an odd length or a bad digit.
+fn hex_decode(text: &str) -> Option<Vec<u8>> {
+    if !text.len().is_multiple_of(2) {
+        return None;
+    }
+    let mut out = Vec::with_capacity(text.len() / 2);
+    let bytes = text.as_bytes();
+    let mut index = 0;
+    while index < bytes.len() {
+        let high = (bytes[index] as char).to_digit(16)?;
+        let low = (bytes[index + 1] as char).to_digit(16)?;
+        out.push((high * 16 + low) as u8);
+        index += 2;
+    }
+    Some(out)
+}
+
+/// Decode hex into a fixed-size array, or fail with a UI message.
+fn hex_to_array<const N: usize>(text: &str) -> Result<[u8; N], FfiError> {
+    let bytes = hex_decode(text).ok_or_else(|| FfiError::new("the stored value is not hex"))?;
+    bytes
+        .try_into()
+        .map_err(|_| FfiError::new("the stored value has the wrong length"))
+}
+
+/// Load this device's identity and its Noise static secret from the vault.
+fn load_vault_identity(dir: &Path) -> Result<(Identity, [u8; 32]), FfiError> {
+    match Vault::new(dir).load() {
+        Ok(pair) => Ok(pair),
+        Err(VaultError::Missing) => {
+            Err(FfiError::new("complete first run before using the wallet"))
+        }
+        Err(error) => Err(FfiError::new(error)),
+    }
+}
+
+/// The display name stored at first run, for the pair message and the link.
+fn machine_name(dir: &Path) -> String {
+    machine::load_config(dir)
+        .ok()
+        .flatten()
+        .map(|config| config.display_name)
+        .unwrap_or_else(|| "this device".to_string())
+}
+
+/// One wallet entry as a UI row: the public card only.
+fn wallet_row(entry: &WalletEntry) -> WalletRow {
+    WalletRow {
+        device_id: entry.device_id().to_string(),
+        fingerprint: entry.device_id().short_fingerprint(),
+        display_name: entry.display_name().to_string(),
+        platform: entry.platform().to_string(),
+        hints: entry
+            .hints()
+            .iter()
+            .map(|hint| format!("{}:{}", hint.addr(), hint.port()))
+            .collect(),
+    }
+}
+
+/// What a decoded invitation added to the wallet.
+fn wallet_added_from(invitation: &Invitation) -> WalletAdded {
+    let device_id = DeviceId::from_public_key(invitation.host_public_key().as_bytes());
+    WalletAdded {
+        device_id: device_id.to_string(),
+        fingerprint: device_id.short_fingerprint(),
+        display_name: invitation.display_name().to_string(),
+    }
+}
+
+/// Parse a device ID text into the pinned ID.
+fn parse_device_id(text: &str) -> Result<DeviceId, FfiError> {
+    text.parse().map_err(FfiError::new)
+}
+
+/// The import summary as the UI info.
+fn import_info(summary: &ImportSummary) -> ImportInfo {
+    ImportInfo {
+        added: summary.added() as u64,
+        already_present: summary.already_present() as u64,
+        identity_changed: summary
+            .identity_changed()
+            .iter()
+            .map(ToString::to_string)
+            .collect(),
+    }
+}
+
+/// The request's selection: `None` sends all, one ID sends one, several send
+/// the selection.
+fn selection_from(request: &WalletSendRequest) -> Result<Selection, FfiError> {
+    match &request.device_ids {
+        None => Ok(Selection::All),
+        Some(ids) if ids.is_empty() => Err(FfiError::new("select at least one desktop")),
+        Some(ids) => {
+            let device_ids = ids
+                .iter()
+                .map(|text| parse_device_id(text))
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(match device_ids.len() {
+                1 => Selection::One(device_ids[0]),
+                _ => Selection::Some(device_ids),
+            })
+        }
+    }
+}
+
+/// Resolve the invitation from a QR text and optional words: a Quick QR
+/// carries the signed invitation, a protected envelope carries the encrypted
+/// form the words unlock (design section 03). The size limit is checked
+/// before any decoding.
+fn resolve_invitation(qr_text: &str, words: Option<&str>) -> Result<Invitation, FfiError> {
+    if qr_text.len() > MAX_ENVELOPE_QR_TEXT {
+        return Err(FfiError::new("the QR text is over the size limit"));
+    }
+    if qr_text.starts_with(ENVELOPE_QR_PREFIX) {
+        let words_text =
+            words.ok_or_else(|| FfiError::new("a protected invitation needs the twelve words"))?;
+        let invitation_words = parse_words(words_text).map_err(FfiError::new)?;
+        let signed = open_envelope_qr(qr_text, &invitation_words).map_err(FfiError::new)?;
+        parse_signed(&signed).map_err(FfiError::new)
+    } else {
+        if words.is_some() {
+            return Err(FfiError::new("the words belong to a protected invitation"));
+        }
+        decode_qr(qr_text).map_err(FfiError::new)
+    }
+}
+
+/// Read a file bounded by `limit`, one byte at a time; an overlong file is
+/// refused before any parsing (AGENTS.md).
+fn read_bounded_file(path: &Path, limit: usize) -> Result<Vec<u8>, FfiError> {
+    let mut file = std::fs::File::open(path)
+        .map_err(|_| FfiError::new(format!("cannot open {}", path.display())))?;
+    let mut out = Vec::new();
+    let mut byte = [0u8; 1];
+    loop {
+        match file.read(&mut byte) {
+            Ok(0) => return Ok(out),
+            Ok(_) => {
+                if out.len() >= limit {
+                    return Err(FfiError::new(format!(
+                        "the file is over the {limit}-byte limit"
+                    )));
+                }
+                out.push(byte[0]);
+            }
+            Err(error) => {
+                return Err(FfiError::new(format!(
+                    "cannot read {}: {error}",
+                    path.display()
+                )));
+            }
+        }
+    }
+}
+
+/// Whether a bundle fits in one link message: the transport frames at
+/// [`MAX_PAYLOAD_BYTES`] and the link's receive reads a single frame, so a
+/// bigger bundle cannot travel over the link.
+fn link_payload_fits(len: usize) -> bool {
+    len <= MAX_PAYLOAD_BYTES
+}
+
+/// Make a file owner-only (0600), like the wallet and vault stores.
+fn set_owner_only(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+}
+
+/// Save the linked-computer cards atomically, owner-only.
+fn save_links(dir: &Path, links: &[LinkCard]) -> Result<(), FfiError> {
+    let file = LinksFile {
+        version: LINKS_FORMAT_VERSION,
+        links: links.to_vec(),
+    };
+    let path = dir.join(LINKS_FILE);
+    let temp = dir.join(format!("{LINKS_FILE}.tmp"));
+    let json = serde_json::to_vec(&file).map_err(FfiError::new)?;
+    std::fs::write(&temp, json)
+        .map_err(|error| FfiError::new(format!("cannot write the link card: {error}")))?;
+    set_owner_only(&temp);
+    std::fs::rename(&temp, &path)
+        .map_err(|error| FfiError::new(format!("cannot save the link card: {error}")))?;
+    Ok(())
+}
+
+/// Load the linked-computer cards. A missing or corrupt card file reads as
+/// "no links yet": a corrupt card is not a route (design section 04).
+fn load_links(dir: &Path) -> Result<Vec<LinkCard>, FfiError> {
+    match std::fs::read(dir.join(LINKS_FILE)) {
+        Ok(raw) => match serde_json::from_slice::<LinksFile>(&raw) {
+            Ok(file) if file.version == LINKS_FORMAT_VERSION => Ok(file.links),
+            Ok(_) | Err(_) => Ok(Vec::new()),
+        },
+        Err(_) => Ok(Vec::new()),
+    }
+}
+
+/// Save one linked-computer card, replacing any card for the same device.
+fn save_link_card(dir: &Path, card: LinkCard) -> Result<(), FfiError> {
+    let mut links = load_links(dir)?;
+    links.retain(|existing| existing.device_id != card.device_id);
+    links.push(card);
+    save_links(dir, &links)
+}
+/// The desktops in the wallet (design section 08).
+#[frb(sync)]
+pub fn wallet_list() -> Result<Vec<WalletRow>, FfiError> {
+    wallet_list_in(&machine::data_dir()?)
+}
+
+/// List the wallet against an explicit directory (tests).
+pub(crate) fn wallet_list_in(dir: &Path) -> Result<Vec<WalletRow>, FfiError> {
+    let wallet = Wallet::open(dir).map_err(FfiError::new)?;
+    Ok(wallet.list().iter().map(wallet_row).collect())
+}
+
+/// Add a desktop from its Show QR, a transfer QR or a protected envelope.
+#[frb(sync)]
+pub fn wallet_add_qr(qr_text: &str, words: Option<String>) -> Result<WalletAdded, FfiError> {
+    wallet_add_qr_in(&machine::data_dir()?, qr_text, words.as_deref())
+}
+
+/// Add from a QR against an explicit directory (tests).
+pub(crate) fn wallet_add_qr_in(
+    dir: &Path,
+    qr_text: &str,
+    words: Option<&str>,
+) -> Result<WalletAdded, FfiError> {
+    let invitation = resolve_invitation(qr_text, words)?;
+    let mut wallet = Wallet::open(dir).map_err(FfiError::new)?;
+    wallet
+        .add_from_invitation(&invitation)
+        .map_err(FfiError::new)?;
+    Ok(wallet_added_from(&invitation))
+}
+
+/// Add a desktop from an invitation file (design section 08).
+#[frb(sync)]
+pub fn wallet_add_file(path: &str, words: Option<String>) -> Result<WalletAdded, FfiError> {
+    wallet_add_file_in(&machine::data_dir()?, Path::new(path), words.as_deref())
+}
+
+/// Add from a file against an explicit directory (tests).
+pub(crate) fn wallet_add_file_in(
+    dir: &Path,
+    path: &Path,
+    words: Option<&str>,
+) -> Result<WalletAdded, FfiError> {
+    let raw = read_bounded_file(path, MAX_ENVELOPE_QR_TEXT)?;
+    let text =
+        String::from_utf8(raw).map_err(|_| FfiError::new("the invitation file is not text"))?;
+    wallet_add_qr_in(dir, text.trim(), words)
+}
+
+/// Rename a desktop in the wallet.
+#[frb(sync)]
+pub fn wallet_rename(device_id: &str, name: &str) -> Result<(), FfiError> {
+    rename_wallet_in(&machine::data_dir()?, device_id, name)
+}
+
+/// Rename against an explicit directory (tests).
+pub(crate) fn rename_wallet_in(dir: &Path, device_id: &str, name: &str) -> Result<(), FfiError> {
+    let id = parse_device_id(device_id)?;
+    let mut wallet = Wallet::open(dir).map_err(FfiError::new)?;
+    wallet.rename(&id, name).map_err(FfiError::new)
+}
+
+/// Remove one desktop from the wallet.
+#[frb(sync)]
+pub fn wallet_remove(device_id: &str) -> Result<(), FfiError> {
+    remove_wallet_in(&machine::data_dir()?, device_id)
+}
+
+/// Remove against an explicit directory (tests).
+pub(crate) fn remove_wallet_in(dir: &Path, device_id: &str) -> Result<(), FfiError> {
+    let id = parse_device_id(device_id)?;
+    let mut wallet = Wallet::open(dir).map_err(FfiError::new)?;
+    wallet.remove(&id).map_err(FfiError::new)
+}
+
+/// Wipe the wallet: every desktop card is gone (design section 08).
+#[frb(sync)]
+pub fn wallet_wipe() -> Result<(), FfiError> {
+    wipe_wallet_in(&machine::data_dir()?)
+}
+
+/// Wipe against an explicit directory (tests).
+pub(crate) fn wipe_wallet_in(dir: &Path) -> Result<(), FfiError> {
+    let mut wallet = Wallet::open(dir).map_err(FfiError::new)?;
+    wallet.wipe().map_err(FfiError::new)
+}
+
+/// Send one, a selection or all desktops to any rhYdesk client (design
+/// section 08). The host still asks - a desktop the wallet sent needs the
+/// host's approval on first connect; nothing here grants access.
+#[frb(sync)]
+pub fn wallet_send(request: &WalletSendRequest) -> Result<SendInfo, FfiError> {
+    wallet_send_in(&machine::data_dir()?, request)
+}
+
+/// Send against an explicit directory (tests).
+pub(crate) fn wallet_send_in(
+    dir: &Path,
+    request: &WalletSendRequest,
+) -> Result<SendInfo, FfiError> {
+    let (identity, mut static_secret) = load_vault_identity(dir)?;
+    let keys = StaticKeys::from_secret_bytes(static_secret);
+    static_secret.zeroize();
+    let wallet = Wallet::open(dir).map_err(FfiError::new)?;
+    let selection = selection_from(request)?;
+    let bundle = wallet
+        .bundle(selection, &identity, &SystemClock)
+        .map_err(FfiError::new)?;
+    let delivered_to = match request.target_kind.as_str() {
+        TARGET_FILE => {
+            deliver_to_file(request, &bundle)?;
+            TARGET_FILE
+        }
+        TARGET_COMPUTER => {
+            deliver_to_computer(dir, &identity, &keys, request, &bundle)?;
+            TARGET_COMPUTER
+        }
+        TARGET_QR => {
+            if bundle.qr_text().is_none() {
+                return Err(FfiError::new(
+                    "the bundle does not fit in one QR; send it as a file",
+                ));
+            }
+            TARGET_QR
+        }
+        other => return Err(FfiError::new(format!("unknown delivery target: {other}"))),
+    };
+    Ok(SendInfo {
+        bundle_id: bundle.bundle_id().to_hex(),
+        entry_count: bundle.entries().len() as u64,
+        qr_text: bundle.qr_text(),
+        expires_in_secs: bundle.expires_secs().saturating_sub(bundle.issued_secs()),
+        delivered_to: delivered_to.to_string(),
+    })
+}
+
+/// Write the signed bundle to the requested file.
+fn deliver_to_file(request: &WalletSendRequest, bundle: &WalletBundle) -> Result<(), FfiError> {
+    let path = request
+        .target_path
+        .as_deref()
+        .ok_or_else(|| FfiError::new("pass the file path to write the bundle to"))?;
+    std::fs::write(path, bundle.signed_bytes())
+        .map_err(|error| FfiError::new(format!("cannot write the bundle: {error}")))
+}
+
+/// Deliver the bundle over the link to a linked computer, which imports it
+/// as Pending and answers. The link carries one message per session and the
+/// transport frames at [`MAX_PAYLOAD_BYTES`], so a bigger bundle cannot
+/// travel this way: the phone sends it by QR or file instead.
+fn deliver_to_computer(
+    dir: &Path,
+    identity: &Identity,
+    keys: &StaticKeys,
+    request: &WalletSendRequest,
+    bundle: &WalletBundle,
+) -> Result<(), FfiError> {
+    if !link_payload_fits(bundle.signed_bytes().len()) {
+        return Err(FfiError::new(format!(
+            "the bundle is over the {MAX_PAYLOAD_BYTES}-byte link limit; send it by QR or file"
+        )));
+    }
+    let links = load_links(dir)?;
+    let card = match &request.target_device_id {
+        Some(device_id) => links
+            .iter()
+            .find(|card| card.device_id == *device_id)
+            .ok_or_else(|| FfiError::new("no linked computer with that device ID"))?,
+        None => match links.as_slice() {
+            [only] => only,
+            [] => return Err(FfiError::new("no linked computer yet; link one first")),
+            _ => return Err(FfiError::new("pick a linked computer")),
+        },
+    };
+    let addr: SocketAddr = card
+        .addr
+        .parse()
+        .map_err(|_| FfiError::new("the linked computer's stored address is invalid"))?;
+    let host_key = VerifyingKey::from_bytes(&hex_to_array::<32>(&card.public_key)?)
+        .map_err(|_| FfiError::new("the linked computer's stored key is invalid"))?;
+    let static_key: [u8; 32] = hex_to_array(&card.static_key)?;
+    let stream = connect_bounded(addr, Duration::from_secs(CONNECT_TIMEOUT_SECS))
+        .map_err(|error| FfiError::new(format!("cannot reach the linked computer: {error}")))?;
+    stream
+        .set_read_timeout(Some(Duration::from_secs(LINK_WINDOW_SECS)))
+        .ok();
+    let config = SessionConfig::new(host_key).with_remote_static_key(&static_key);
+    let mut session = connect(identity, keys, &config, stream).map_err(|error| {
+        FfiError::new(format!("the linked computer refused the bundle: {error}"))
+    })?;
+    session.send(bundle.signed_bytes()).map_err(FfiError::new)?;
+    let mut buffer = Vec::new();
+    session.recv(&mut buffer).map_err(FfiError::new)?;
+    let outcome: DeliveryOutcome = serde_json::from_slice(&buffer)
+        .map_err(|_| FfiError::new("the linked computer sent a malformed answer"))?;
+    let _ = session.close();
+    if outcome.r#type != "imported" {
+        let detail = outcome
+            .detail
+            .unwrap_or_else(|| "the delivery failed".to_string());
+        return Err(FfiError::new(detail));
+    }
+    Ok(())
+}
+
+/// Import a bundle QR on this machine (design section 08): every desktop is
+/// added as Pending - never approved, no grant.
+#[frb(sync)]
+pub fn wallet_import_qr(qr_text: &str) -> Result<ImportInfo, FfiError> {
+    wallet_import_qr_in(&machine::data_dir()?, qr_text)
+}
+
+/// Import a bundle QR against an explicit directory (tests).
+pub(crate) fn wallet_import_qr_in(dir: &Path, qr_text: &str) -> Result<ImportInfo, FfiError> {
+    let mut computers = Computers::open(dir).map_err(FfiError::new)?;
+    let summary = import_qr_text(qr_text, &mut computers, &SystemClock).map_err(FfiError::new)?;
+    Ok(import_info(&summary))
+}
+
+/// Import a bundle file on this machine.
+#[frb(sync)]
+pub fn wallet_import_file(path: &str) -> Result<ImportInfo, FfiError> {
+    wallet_import_file_in(&machine::data_dir()?, Path::new(path))
+}
+
+/// Import a bundle file against an explicit directory (tests).
+pub(crate) fn wallet_import_file_in(dir: &Path, path: &Path) -> Result<ImportInfo, FfiError> {
+    let raw = read_bounded_file(path, MAX_BUNDLE_BYTES)?;
+    let mut computers = Computers::open(dir).map_err(FfiError::new)?;
+    let summary = import_bundle(&raw, &mut computers, &SystemClock).map_err(FfiError::new)?;
+    Ok(import_info(&summary))
+}
+/// Start the one-time link: this computer issues a single-use invitation
+/// with no permissions, listens, shows a temporary code and QR, and waits
+/// for the phone's claim and the local approval (design section 08).
+#[frb(sync)]
+pub fn wallet_link_start() -> Result<LinkState, FfiError> {
+    let dir = machine::data_dir()?;
+    let listener = TcpListener::bind(("0.0.0.0", 0)).map_err(FfiError::new)?;
+    let addr = listener.local_addr().map_err(FfiError::new)?;
+    let hints = interface_addresses()
+        .into_iter()
+        .map(|ip| EndpointHint::new(ip, addr.port()))
+        .collect();
+    start_link_in(&dir, listener, hints)
+}
+
+/// Start a link against an explicit listener and hints (tests).
+pub(crate) fn start_link_in(
+    dir: &Path,
+    listener: TcpListener,
+    hints: Vec<EndpointHint>,
+) -> Result<LinkState, FfiError> {
+    cancel_link_run()?;
+    let (identity, mut static_secret) = load_vault_identity(dir)?;
+    let keys = StaticKeys::from_secret_bytes(static_secret);
+    static_secret.zeroize();
+    let name = machine_name(dir);
+    let clock = MonotonicClock::new();
+    let book = InvitationBook::new();
+    let invitation = book
+        .issue(
+            &identity,
+            keys.public(),
+            &clock,
+            &IssueSpec {
+                mode: Mode::Quick,
+                display_name: name.clone(),
+                hints,
+                expires_in_secs: MAX_EXPIRY_SECS,
+                // The link delivers invitations only; it grants nothing.
+                permissions: Permissions::NONE,
+            },
+        )
+        .map_err(FfiError::new)?;
+    let state = Arc::new(Mutex::new(LinkState {
+        phase: LINK_PHASE_WAITING.to_string(),
+        code: Some(link_code(&invitation)),
+        qr_text: Some(encode_qr(&invitation, &identity)),
+        host_device_id: Some(identity.device_id().to_string()),
+        host_name: Some(name),
+        ..Default::default()
+    }));
+    let approval = Arc::new(ApprovalSlot {
+        answer: Mutex::new(None),
+        cv: Condvar::new(),
+    });
+    let cancel = Arc::new(AtomicBool::new(false));
+    let dir_owned = dir.to_path_buf();
+    let (thread_state, thread_approval, thread_cancel) = (
+        Arc::clone(&state),
+        Arc::clone(&approval),
+        Arc::clone(&cancel),
+    );
+    let handle = std::thread::spawn(move || {
+        run_link(
+            dir_owned,
+            listener,
+            Arc::new(identity),
+            Arc::new(keys),
+            book,
+            clock,
+            thread_state,
+            thread_approval,
+            thread_cancel,
+        )
+    });
+    let current = state.lock().unwrap().clone();
+    *LINK_RUN.lock().unwrap() = Some(LinkRun {
+        state,
+        approval,
+        cancel,
+        handle: Some(handle),
+    });
+    Ok(current)
+}
+
+/// Join a link: the phone scans the computer's QR, proves the invitation
+/// secret inside the session and waits for the computer's approval.
+#[frb(sync)]
+pub fn wallet_link_join(qr_text: &str, words: Option<String>) -> Result<LinkState, FfiError> {
+    let dir = machine::data_dir()?;
+    join_link_in(&dir, qr_text, words.as_deref())
+}
+
+/// Join a link against an explicit directory (tests).
+pub(crate) fn join_link_in(
+    dir: &Path,
+    qr_text: &str,
+    words: Option<&str>,
+) -> Result<LinkState, FfiError> {
+    cancel_join_run()?;
+    let invitation = resolve_invitation(qr_text, words)?;
+    let (identity, mut static_secret) = load_vault_identity(dir)?;
+    let keys = StaticKeys::from_secret_bytes(static_secret);
+    static_secret.zeroize();
+    let name = machine_name(dir);
+    let state = Arc::new(Mutex::new(LinkState {
+        phase: LINK_PHASE_WAITING.to_string(),
+        host_name: Some(invitation.display_name().to_string()),
+        ..Default::default()
+    }));
+    let cancel = Arc::new(AtomicBool::new(false));
+    let dir_owned = dir.to_path_buf();
+    let (thread_state, thread_cancel) = (Arc::clone(&state), Arc::clone(&cancel));
+    let handle = std::thread::spawn(move || {
+        run_join(
+            dir_owned,
+            Arc::new(identity),
+            Arc::new(keys),
+            invitation,
+            name,
+            thread_state,
+            thread_cancel,
+        )
+    });
+    let current = state.lock().unwrap().clone();
+    *JOIN_RUN.lock().unwrap() = Some(JoinRun {
+        state,
+        cancel,
+        handle: Some(handle),
+    });
+    Ok(current)
+}
+
+/// The link state: the join flow first (the phone), then the host flow.
+#[frb(sync)]
+pub fn wallet_link_status() -> Result<LinkState, FfiError> {
+    if let Some(run) = JOIN_RUN.lock().unwrap().as_ref() {
+        return Ok(run.state.lock().unwrap().clone());
+    }
+    if let Some(run) = LINK_RUN.lock().unwrap().as_ref() {
+        return Ok(run.state.lock().unwrap().clone());
+    }
+    Ok(LinkState::default())
+}
+
+/// The host's link state (tests).
+#[cfg(test)]
+pub(crate) fn link_status() -> LinkState {
+    LINK_RUN
+        .lock()
+        .unwrap()
+        .as_ref()
+        .map(|run| run.state.lock().unwrap().clone())
+        .unwrap_or_default()
+}
+
+/// The phone's join state (tests).
+#[cfg(test)]
+pub(crate) fn join_status() -> LinkState {
+    JOIN_RUN
+        .lock()
+        .unwrap()
+        .as_ref()
+        .map(|run| run.state.lock().unwrap().clone())
+        .unwrap_or_default()
+}
+
+/// Answer the computer's pending link prompt.
+#[frb(sync)]
+pub fn wallet_link_approve(answer: &str) -> Result<(), FfiError> {
+    let run = LINK_RUN.lock().unwrap();
+    let run = run
+        .as_ref()
+        .ok_or_else(|| FfiError::new("no link is waiting"))?;
+    if run.state.lock().unwrap().phase != LINK_PHASE_PHRASE {
+        return Err(FfiError::new("no link is waiting for an answer"));
+    }
+    let approved = matches!(
+        answer.trim().to_lowercase().as_str(),
+        "yes" | "y" | "approved" | "allow"
+    );
+    *run.approval.answer.lock().unwrap() = Some(if approved {
+        LinkAnswer::Approved
+    } else {
+        LinkAnswer::Denied
+    });
+    run.approval.cv.notify_all();
+    Ok(())
+}
+
+/// Cancel the link: the state goes back to idle and the threads notice the
+/// flag and exit on their own; joining here could block on a session
+/// mid-handshake, so the handles are detached.
+#[frb(sync)]
+pub fn wallet_link_cancel() -> Result<(), FfiError> {
+    cancel_link_run()?;
+    cancel_join_run()?;
+    Ok(())
+}
+
+fn cancel_link_run() -> Result<(), FfiError> {
+    if let Some(run) = LINK_RUN.lock().unwrap().as_mut() {
+        run.cancel.store(true, Ordering::Relaxed);
+        run.handle.take();
+        *run.state.lock().unwrap() = LinkState::default();
+    }
+    Ok(())
+}
+
+fn cancel_join_run() -> Result<(), FfiError> {
+    if let Some(run) = JOIN_RUN.lock().unwrap().as_mut() {
+        run.cancel.store(true, Ordering::Relaxed);
+        run.handle.take();
+        *run.state.lock().unwrap() = LinkState::default();
+    }
+    Ok(())
+}
+
+/// The temporary code both devices show: the first eight hex characters of
+/// the invitation ID, uppercased. It changes with every link and is only a
+/// human check beside the verification phrase - never a secret.
+fn link_code(invitation: &Invitation) -> String {
+    let hex = invitation.id().to_hex();
+    hex[..8].to_uppercase()
+}
+
+/// The computer's link thread: phase one claims the invitation, phase two
+/// delivers bundles over pinned sessions until cancelled.
+#[allow(clippy::too_many_arguments)]
+fn run_link(
+    dir: PathBuf,
+    listener: TcpListener,
+    identity: Arc<Identity>,
+    keys: Arc<StaticKeys>,
+    book: InvitationBook,
+    clock: MonotonicClock,
+    state: Arc<Mutex<LinkState>>,
+    approval: Arc<ApprovalSlot>,
+    cancel: Arc<AtomicBool>,
+) {
+    let deadline = Instant::now() + Duration::from_secs(LINK_WINDOW_SECS);
+    if listener.set_nonblocking(true).is_err() {
+        fail(&state, "the listener cannot accept");
+        return;
+    }
+    let phone: (VerifyingKey, [u8; 32]);
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            fail(&state, "link cancelled");
+            return;
+        }
+        if Instant::now() >= deadline {
+            fail(&state, "the link window expired");
+            return;
+        }
+        match listener.accept() {
+            Ok((stream, peer_addr)) => {
+                stream.set_nonblocking(false).ok();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(LINK_WINDOW_SECS)))
+                    .ok();
+                match handle_claim(
+                    stream, peer_addr, &identity, &keys, &book, &clock, &dir, &state, &approval,
+                    &cancel, deadline,
+                ) {
+                    ClaimResult::Linked(public_key, static_key) => {
+                        phone = (public_key, static_key);
+                        break;
+                    }
+                    ClaimResult::Retry => continue,
+                    ClaimResult::Stop(reason) => {
+                        fail(&state, &reason);
+                        return;
+                    }
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(_) => {
+                fail(&state, "the listener failed");
+                return;
+            }
+        }
+    }
+    let (phone_key, phone_static) = phone;
+    while !cancel.load(Ordering::Relaxed) {
+        match listener.accept() {
+            Ok((stream, _peer)) => {
+                stream.set_nonblocking(false).ok();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(LINK_WINDOW_SECS)))
+                    .ok();
+                let config = SessionConfig::new(phone_key).with_remote_static_key(&phone_static);
+                if let Ok(mut session) = accept(&identity, &keys, &config, stream) {
+                    let mut buffer = Vec::new();
+                    if session.recv(&mut buffer).is_ok() {
+                        let outcome = import_delivery(&dir, &buffer);
+                        if let Ok(reply) = serde_json::to_vec(&outcome) {
+                            let _ = session.send(&reply);
+                        }
+                        let mut guard = state.lock().unwrap();
+                        guard.last_delivery = Some(ImportInfo {
+                            added: outcome.added as u64,
+                            already_present: outcome.already_present as u64,
+                            identity_changed: outcome.identity_changed.clone(),
+                        });
+                    }
+                    let _ = session.close();
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(_) => break,
+        }
+    }
+}
+
+/// Handle one claim of the link invitation: peek without consuming, answer
+/// the preface, run the handshake, verify the in-session possession proof,
+/// then wait for the local answer. The invitation is consumed only after
+/// approval, so a refused claimant leaves it usable until expiry.
+#[allow(clippy::too_many_arguments)]
+fn handle_claim(
+    mut stream: TcpStream,
+    peer_addr: SocketAddr,
+    identity: &Identity,
+    keys: &StaticKeys,
+    book: &InvitationBook,
+    clock: &MonotonicClock,
+    dir: &Path,
+    state: &Arc<Mutex<LinkState>>,
+    approval: &Arc<ApprovalSlot>,
+    cancel: &AtomicBool,
+    deadline: Instant,
+) -> ClaimResult {
+    let bytes = match read_preface(&mut stream) {
+        Ok(bytes) => bytes,
+        Err(_) => return ClaimResult::Retry,
+    };
+    let claimed = match parse_client_preface(&bytes) {
+        Ok(claimed) => claimed,
+        Err(_) => {
+            refuse(&mut stream, "malformed claim");
+            return ClaimResult::Retry;
+        }
+    };
+    let invitation_id = match claimed.invitation_id {
+        Some(id) => id,
+        None => {
+            refuse(&mut stream, "malformed claim");
+            return ClaimResult::Retry;
+        }
+    };
+    let peeked = match book.peek(&invitation_id, clock) {
+        Ok(invitation) => invitation,
+        Err(error) => {
+            refuse(&mut stream, &redeem_reason(&error));
+            return ClaimResult::Retry;
+        }
+    };
+    let host_preface = HostPreface {
+        v: PREFACE_VERSION,
+        invitation: Some(invitation_id.to_hex()),
+    };
+    if write_preface(&mut stream, &host_preface).is_err() {
+        return ClaimResult::Retry;
+    }
+    let config = SessionConfig::new(claimed.public_key);
+    let mut session = match accept(identity, keys, &config, stream) {
+        Ok(session) => session,
+        Err(_) => return ClaimResult::Retry,
+    };
+    {
+        let mut guard = state.lock().unwrap();
+        guard.phrase = Some(session.phrase().to_string());
+        guard.phase = LINK_PHASE_PHRASE.to_string();
+    }
+    let mut buffer = Vec::new();
+    if session.recv(&mut buffer).is_err() {
+        return ClaimResult::Retry;
+    }
+    let message: SessionMessage = match serde_json::from_slice(&buffer) {
+        Ok(message) => message,
+        Err(_) => return ClaimResult::Retry,
+    };
+    if message.r#type != "pair" {
+        return ClaimResult::Retry;
+    }
+    let name = match message
+        .name
+        .as_deref()
+        .and_then(|name| validate_name(name).ok())
+    {
+        Some(name) => name.to_string(),
+        None => return ClaimResult::Retry,
+    };
+    let proof = match message.proof.as_deref().and_then(hex_decode) {
+        Some(proof) => proof,
+        None => return ClaimResult::Retry,
+    };
+    if open_proof(peeked.pairing_secret(), session.handshake_hash(), &proof).is_err() {
+        send_outcome(
+            &mut session,
+            &SessionOutcome::denied("possession proof does not verify"),
+        );
+        return ClaimResult::Retry;
+    }
+    {
+        let mut guard = state.lock().unwrap();
+        guard.peer_name = Some(name.clone());
+    }
+    match wait_for_answer(approval, cancel, deadline) {
+        WaitResult::Answered(LinkAnswer::Approved) => {
+            if book.consume(&invitation_id, clock).is_err() {
+                send_outcome(
+                    &mut session,
+                    &SessionOutcome::denied("the invitation is no longer usable"),
+                );
+                return ClaimResult::Retry;
+            }
+            let card = LinkCard {
+                device_id: DeviceId::from_public_key(claimed.public_key.as_bytes()).to_string(),
+                public_key: hex_encode(claimed.public_key.as_bytes()),
+                static_key: hex_encode(session.peer_static_key()),
+                name: name.clone(),
+                addr: peer_addr.to_string(),
+            };
+            if save_link_card(dir, card).is_err() {
+                send_outcome(
+                    &mut session,
+                    &SessionOutcome::denied("the link card could not be saved"),
+                );
+                return ClaimResult::Retry;
+            }
+            send_outcome(&mut session, &SessionOutcome::approved(&[]));
+            let _ = session.close();
+            {
+                let mut guard = state.lock().unwrap();
+                guard.phase = LINK_PHASE_LINKED.to_string();
+                guard.error = None;
+            }
+            ClaimResult::Linked(claimed.public_key, *session.peer_static_key())
+        }
+        WaitResult::Answered(LinkAnswer::Denied) => {
+            send_outcome(&mut session, &SessionOutcome::denied("not approved"));
+            let _ = session.close();
+            ClaimResult::Retry
+        }
+        WaitResult::Cancelled => ClaimResult::Stop("link cancelled".to_string()),
+        WaitResult::Expired => ClaimResult::Stop("the link window expired".to_string()),
+    }
+}
+
+/// Wait for the computer's answer, the cancel flag or the deadline, polling
+/// every 100 ms so a cancel is noticed promptly.
+fn wait_for_answer(approval: &ApprovalSlot, cancel: &AtomicBool, deadline: Instant) -> WaitResult {
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            return WaitResult::Cancelled;
+        }
+        if Instant::now() >= deadline {
+            return WaitResult::Expired;
+        }
+        let guard = approval.answer.lock().unwrap();
+        if let Some(answer) = *guard {
+            return WaitResult::Answered(answer);
+        }
+        let (waited, _) = approval
+            .cv
+            .wait_timeout(guard, Duration::from_millis(100))
+            .unwrap();
+        drop(waited);
+    }
+}
+
+/// The phone's join thread: race the invitation's hints, prove the secret
+/// and save the computer's card once it approves.
+fn run_join(
+    dir: PathBuf,
+    identity: Arc<Identity>,
+    keys: Arc<StaticKeys>,
+    invitation: Invitation,
+    name: String,
+    state: Arc<Mutex<LinkState>>,
+    cancel: Arc<AtomicBool>,
+) {
+    let candidates = {
+        let mut resolver = RouteResolver::new();
+        resolver.hints(invitation.hints());
+        resolver.build()
+    };
+    if candidates.is_empty() {
+        fail(&state, "the invitation carries no reachable address");
+        return;
+    }
+    let mut last_error = String::new();
+    for addr in candidates {
+        if cancel.load(Ordering::Relaxed) {
+            fail(&state, "link cancelled");
+            return;
+        }
+        match attempt_join(&identity, &keys, &invitation, &name, &state, addr) {
+            JoinResult::Linked(card) => {
+                if save_link_card(&dir, card).is_err() {
+                    fail(&state, "the link card could not be saved");
+                    return;
+                }
+                let mut guard = state.lock().unwrap();
+                guard.phase = LINK_PHASE_LINKED.to_string();
+                guard.error = None;
+                return;
+            }
+            JoinResult::Decided(reason) => {
+                fail(&state, &reason);
+                return;
+            }
+            JoinResult::Failed(reason) => last_error = reason,
+        }
+    }
+    let reason = if last_error.is_empty() {
+        "no candidate answered".to_string()
+    } else {
+        last_error
+    };
+    fail(&state, &reason);
+}
+
+/// One join candidate: connect pinning the invitation's host key, handshake,
+/// show the phrase, prove the invitation secret inside the session and read
+/// the computer's decision.
+fn attempt_join(
+    identity: &Identity,
+    keys: &StaticKeys,
+    invitation: &Invitation,
+    name: &str,
+    state: &Arc<Mutex<LinkState>>,
+    addr: SocketAddr,
+) -> JoinResult {
+    let mut stream = match connect_bounded(addr, Duration::from_secs(CONNECT_TIMEOUT_SECS)) {
+        Ok(stream) => stream,
+        Err(error) => return JoinResult::Failed(format!("cannot reach {addr}: {error}")),
+    };
+    stream
+        .set_read_timeout(Some(Duration::from_secs(LINK_WINDOW_SECS)))
+        .ok();
+    let preface = ClientPreface {
+        v: PREFACE_VERSION,
+        public_key: hex_encode(identity.public_key().as_bytes()),
+        invitation: Some(invitation.id().to_hex()),
+        receipt: None,
+    };
+    if write_preface(&mut stream, &preface).is_err() {
+        return JoinResult::Failed("cannot send the preface".to_string());
+    }
+    let bytes = match read_preface(&mut stream) {
+        Ok(bytes) => bytes,
+        Err(_) => return JoinResult::Failed("the computer did not answer".to_string()),
+    };
+    if let Ok(error) = serde_json::from_slice::<HostError>(&bytes) {
+        return JoinResult::Decided(error.error);
+    }
+    let host_preface: HostPreface = match serde_json::from_slice(&bytes) {
+        Ok(preface) => preface,
+        Err(_) => return JoinResult::Failed("malformed computer answer".to_string()),
+    };
+    if host_preface.invitation.as_deref() != Some(invitation.id().to_hex().as_str()) {
+        return JoinResult::Decided(
+            "the computer answered with a different invitation".to_string(),
+        );
+    }
+    let config = SessionConfig::new(*invitation.host_public_key())
+        .with_remote_static_key(invitation.host_static_key());
+    let mut session = match connect(identity, keys, &config, stream) {
+        Ok(session) => session,
+        Err(TransportError::IdentityMismatch) => {
+            return JoinResult::Decided(
+                "the computer's key does not match the invitation".to_string(),
+            );
+        }
+        Err(error) => return JoinResult::Failed(format!("handshake failed: {error}")),
+    };
+    {
+        let mut guard = state.lock().unwrap();
+        guard.phrase = Some(session.phrase().to_string());
+        guard.phase = LINK_PHASE_PHRASE.to_string();
+    }
+    let proof = seal_proof(invitation.pairing_secret(), session.handshake_hash());
+    let message = SessionMessage {
+        r#type: "pair".to_string(),
+        name: Some(name.to_string()),
+        proof: Some(hex_encode(&proof)),
+    };
+    if session
+        .send(&serde_json::to_vec(&message).unwrap_or_default())
+        .is_err()
+    {
+        return JoinResult::Failed("cannot send the pair message".to_string());
+    }
+    let mut buffer = Vec::new();
+    if session.recv(&mut buffer).is_err() {
+        return JoinResult::Failed("the computer did not answer".to_string());
+    }
+    let outcome: SessionOutcome = match serde_json::from_slice(&buffer) {
+        Ok(outcome) => outcome,
+        Err(_) => return JoinResult::Failed("malformed computer answer".to_string()),
+    };
+    match outcome.r#type.as_str() {
+        "approved" => JoinResult::Linked(LinkCard {
+            device_id: DeviceId::from_public_key(invitation.host_public_key().as_bytes())
+                .to_string(),
+            public_key: hex_encode(invitation.host_public_key().as_bytes()),
+            static_key: hex_encode(session.peer_static_key()),
+            name: invitation.display_name().to_string(),
+            addr: addr.to_string(),
+        }),
+        "denied" => JoinResult::Decided(
+            outcome
+                .reason
+                .unwrap_or_else(|| "the computer refused the link".to_string()),
+        ),
+        other => JoinResult::Decided(format!("unexpected answer: {other}")),
+    }
+}
+
+/// Refuse a claim before the handshake with one generic message, no oracle.
+fn refuse(stream: &mut TcpStream, reason: &str) {
+    let error = HostError {
+        v: PREFACE_VERSION,
+        error: reason.to_string(),
+    };
+    let _ = write_preface(stream, &error);
+}
+
+/// The UI reason for a redeem failure.
+fn redeem_reason(error: &RedeemError) -> String {
+    match error {
+        RedeemError::Cancelled => "invitation is unknown or was cancelled".to_string(),
+        RedeemError::AlreadyRedeemed => "invitation was already redeemed".to_string(),
+        RedeemError::Expired { .. } => "invitation expired".to_string(),
+    }
+}
+
+/// Mark the link failed with a reason.
+fn fail(state: &Arc<Mutex<LinkState>>, reason: &str) {
+    let mut guard = state.lock().unwrap();
+    guard.phase = LINK_PHASE_FAILED.to_string();
+    guard.error = Some(reason.to_string());
+}
+
+/// Send one JSON outcome over the session, ignoring a broken pipe.
+fn send_outcome(session: &mut Session<TcpStream>, outcome: &SessionOutcome) {
+    if let Ok(reply) = serde_json::to_vec(outcome) {
+        let _ = session.send(&reply);
+    }
+}
+
+/// Import one delivered bundle on the computer: added as Pending - never
+/// approved, no grant (design section 08).
+fn import_delivery(dir: &Path, raw: &[u8]) -> DeliveryOutcome {
+    let mut computers = match Computers::open(dir) {
+        Ok(computers) => computers,
+        Err(error) => {
+            return DeliveryOutcome {
+                r#type: "rejected".to_string(),
+                added: 0,
+                already_present: 0,
+                identity_changed: Vec::new(),
+                detail: Some(error.to_string()),
+            };
+        }
+    };
+    match import_bundle(raw, &mut computers, &SystemClock) {
+        Ok(summary) => DeliveryOutcome {
+            r#type: "imported".to_string(),
+            added: summary.added(),
+            already_present: summary.already_present(),
+            identity_changed: summary
+                .identity_changed()
+                .iter()
+                .map(ToString::to_string)
+                .collect(),
+            detail: None,
+        },
+        Err(error) => DeliveryOutcome {
+            r#type: "rejected".to_string(),
+            added: 0,
+            already_present: 0,
+            identity_changed: Vec::new(),
+            detail: Some(error.to_string()),
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rhydesk_directory::Access;
+    use std::net::{IpAddr, Ipv4Addr};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+    /// How long the tests wait for a link thread, bounded; never sleeps.
+    const TEST_DEADLINE: Duration = Duration::from_secs(10);
+
+    /// Hold the run lock across the link tests, tolerating a poison from an
+    /// earlier failed test so one failure does not cascade into the next.
+    fn run_lock() -> std::sync::MutexGuard<'static, ()> {
+        RUN_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "rhydesk-ffi-wallet-{name}-{}-{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn cleanup(dir: &Path) {
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Spin until `check` holds, bounded by [`TEST_DEADLINE`]; never sleeps.
+    fn spin_until(label: &str, mut check: impl FnMut() -> bool) {
+        let deadline = Instant::now() + TEST_DEADLINE;
+        while !check() {
+            assert!(Instant::now() < deadline, "timed out waiting for {label}");
+            std::thread::yield_now();
+        }
+    }
+
+    /// First-run a directory and issue a Quick invitation from its identity.
+    fn issue_host_invitation(
+        dir: &Path,
+        name: &str,
+        hints: Vec<EndpointHint>,
+    ) -> (Identity, Invitation) {
+        crate::api::complete_first_run_in(dir, name).unwrap();
+        let (identity, mut static_secret) = Vault::new(dir).load().unwrap();
+        let keys = StaticKeys::from_secret_bytes(static_secret);
+        static_secret.zeroize();
+        let invitation = InvitationBook::new()
+            .issue(
+                &identity,
+                keys.public(),
+                &MonotonicClock::new(),
+                &IssueSpec {
+                    mode: Mode::Quick,
+                    display_name: name.to_string(),
+                    hints,
+                    expires_in_secs: MAX_EXPIRY_SECS,
+                    permissions: Permissions::VIEW | Permissions::CONTROL,
+                },
+            )
+            .unwrap();
+        (identity, invitation)
+    }
+
+    fn file_request(path: &Path, device_ids: Option<Vec<String>>) -> WalletSendRequest {
+        WalletSendRequest {
+            device_ids,
+            target_kind: TARGET_FILE.to_string(),
+            target_device_id: None,
+            target_path: Some(path.to_string_lossy().into_owned()),
+        }
+    }
+
+    #[test]
+    fn wallet_add_from_qr_keeps_only_the_public_card() {
+        let host_dir = temp_dir("add-host");
+        let phone_dir = temp_dir("add-phone");
+        let (host_identity, invitation) = issue_host_invitation(&host_dir, "Studio PC", vec![]);
+        let qr_text = encode_qr(&invitation, &host_identity);
+
+        let added = wallet_add_qr_in(&phone_dir, &qr_text, None).unwrap();
+        let rows = wallet_list_in(&phone_dir).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].device_id, added.device_id);
+        assert_eq!(rows[0].display_name, "Studio PC");
+
+        // The pairing secret never appears in the persisted wallet file.
+        let secret_hex: String = invitation
+            .pairing_secret()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        let file_text = std::fs::read_to_string(phone_dir.join("wallet.json")).unwrap();
+        assert!(!file_text.contains(&secret_hex));
+        assert!(!file_text.contains(&secret_hex.to_uppercase()));
+
+        cleanup(&host_dir);
+        cleanup(&phone_dir);
+    }
+
+    #[test]
+    fn wallet_add_rejects_an_oversized_file_before_parsing() {
+        let dir = temp_dir("oversized-file");
+        let path = dir.join("invite.txt");
+        std::fs::write(&path, vec![b'a'; MAX_ENVELOPE_QR_TEXT + 1]).unwrap();
+        let error = wallet_add_file_in(&dir, &path, None).unwrap_err();
+        assert!(error.message.contains("over the"));
+        cleanup(&dir);
+    }
+
+    #[test]
+    fn wallet_rename_remove_and_wipe_go_through_the_store() {
+        let host_dir = temp_dir("rename-host");
+        let phone_dir = temp_dir("rename-phone");
+        let (host_identity, invitation) = issue_host_invitation(&host_dir, "Studio PC", vec![]);
+        let qr_text = encode_qr(&invitation, &host_identity);
+        let added = wallet_add_qr_in(&phone_dir, &qr_text, None).unwrap();
+
+        rename_wallet_in(&phone_dir, &added.device_id, "Office PC").unwrap();
+        let rows = wallet_list_in(&phone_dir).unwrap();
+        assert_eq!(rows[0].display_name, "Office PC");
+
+        remove_wallet_in(&phone_dir, &added.device_id).unwrap();
+        assert!(wallet_list_in(&phone_dir).unwrap().is_empty());
+
+        wallet_add_qr_in(&phone_dir, &qr_text, None).unwrap();
+        wipe_wallet_in(&phone_dir).unwrap();
+        assert!(wallet_list_in(&phone_dir).unwrap().is_empty());
+
+        cleanup(&host_dir);
+        cleanup(&phone_dir);
+    }
+
+    #[test]
+    fn send_one_selected_and_all_follow_the_selection() {
+        let host_a = temp_dir("send-host-a");
+        let host_b = temp_dir("send-host-b");
+        let phone_dir = temp_dir("send-phone");
+        let bundle_dir = temp_dir("send-bundle");
+        crate::api::complete_first_run_in(&phone_dir, "Pixel").unwrap();
+        let bundle_path = bundle_dir.join("bundle.bin");
+        let (identity_a, invitation_a) = issue_host_invitation(&host_a, "Studio PC", vec![]);
+        let (identity_b, invitation_b) = issue_host_invitation(&host_b, "Laptop", vec![]);
+        let added_a =
+            wallet_add_qr_in(&phone_dir, &encode_qr(&invitation_a, &identity_a), None).unwrap();
+        let added_b =
+            wallet_add_qr_in(&phone_dir, &encode_qr(&invitation_b, &identity_b), None).unwrap();
+
+        let all = wallet_send_in(&phone_dir, &file_request(&bundle_path, None)).unwrap();
+        assert_eq!(all.entry_count, 2);
+        assert_eq!(all.delivered_to, TARGET_FILE);
+
+        let one = wallet_send_in(
+            &phone_dir,
+            &file_request(&bundle_path, Some(vec![added_a.device_id.clone()])),
+        )
+        .unwrap();
+        assert_eq!(one.entry_count, 1);
+
+        let some = wallet_send_in(
+            &phone_dir,
+            &file_request(
+                &bundle_path,
+                Some(vec![added_a.device_id.clone(), added_b.device_id.clone()]),
+            ),
+        )
+        .unwrap();
+        assert_eq!(some.entry_count, 2);
+
+        // An unknown device is refused, not silently dropped.
+        let unknown = DeviceId::from_public_key(&[99; 32]).to_string();
+        assert!(
+            wallet_send_in(&phone_dir, &file_request(&bundle_path, Some(vec![unknown])),).is_err()
+        );
+
+        cleanup(&host_a);
+        cleanup(&host_b);
+        cleanup(&phone_dir);
+        cleanup(&bundle_dir);
+    }
+
+    #[test]
+    fn importing_a_delivered_bundle_adds_pending_desktops_with_no_grant() {
+        let host_dir = temp_dir("import-host");
+        let phone_dir = temp_dir("import-phone");
+        crate::api::complete_first_run_in(&phone_dir, "Pixel").unwrap();
+        let computer_dir = temp_dir("import-computer");
+        let bundle_dir = temp_dir("import-bundle");
+        let bundle_path = bundle_dir.join("bundle.bin");
+        let (host_identity, invitation) = issue_host_invitation(&host_dir, "Studio PC", vec![]);
+        let added =
+            wallet_add_qr_in(&phone_dir, &encode_qr(&invitation, &host_identity), None).unwrap();
+
+        let sent = wallet_send_in(
+            &phone_dir,
+            &file_request(&bundle_path, Some(vec![added.device_id.clone()])),
+        )
+        .unwrap();
+        assert_eq!(sent.entry_count, 1);
+        assert!(bundle_path.exists());
+
+        let info = wallet_import_file_in(&computer_dir, &bundle_path).unwrap();
+        assert_eq!(info.added, 1);
+
+        // The desktop is in the computer's list, with no grant: Pending.
+        let device_id = parse_device_id(&added.device_id).unwrap();
+        let computers = Computers::open(&computer_dir).unwrap();
+        assert!(computers.get(&device_id).is_some());
+        let access = Access::open(&computer_dir).unwrap();
+        assert!(access.list().is_empty());
+
+        // A replay of the same bundle is refused.
+        assert!(wallet_import_file_in(&computer_dir, &bundle_path).is_err());
+
+        cleanup(&host_dir);
+        cleanup(&phone_dir);
+        cleanup(&computer_dir);
+        cleanup(&bundle_dir);
+    }
+
+    #[test]
+    fn the_link_payload_guard_refuses_what_one_frame_cannot_carry() {
+        assert!(link_payload_fits(MAX_PAYLOAD_BYTES));
+        assert!(!link_payload_fits(MAX_PAYLOAD_BYTES + 1));
+    }
+
+    #[test]
+    fn the_link_invitation_carries_no_permissions_and_a_derived_code() {
+        let _lock = run_lock();
+        let dir = temp_dir("link-invite");
+        crate::api::complete_first_run_in(&dir, "Studio PC").unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hints = vec![EndpointHint::new(
+            IpAddr::from(Ipv4Addr::LOCALHOST),
+            addr.port(),
+        )];
+        let state = start_link_in(&dir, listener, hints).unwrap();
+
+        // The QR decodes to an invitation with no permissions: the link
+        // delivers invitations only and grants nothing.
+        let qr_text = state.qr_text.clone().unwrap();
+        let invitation = decode_qr(&qr_text).unwrap();
+        assert_eq!(invitation.permissions(), Permissions::NONE);
+        assert_eq!(invitation.permissions().as_bits(), 0);
+
+        // The temporary code is the first eight hex characters of the ID.
+        assert_eq!(
+            state.code.as_deref(),
+            Some(invitation.id().to_hex()[..8].to_uppercase().as_str())
+        );
+        assert_eq!(state.phase, LINK_PHASE_WAITING);
+
+        wallet_link_cancel().unwrap();
+        cleanup(&dir);
+    }
+
+    #[test]
+    fn the_full_link_round_trip_links_the_phone_and_delivers_a_bundle() {
+        let _lock = run_lock();
+        let desktop_dir = temp_dir("link-desktop");
+        let computer_dir = temp_dir("link-computer");
+        let phone_dir = temp_dir("link-phone");
+        crate::api::complete_first_run_in(&computer_dir, "Office PC").unwrap();
+        crate::api::complete_first_run_in(&phone_dir, "Pixel").unwrap();
+
+        // The phone's wallet holds the desktop's public card.
+        let (desktop_identity, invitation) =
+            issue_host_invitation(&desktop_dir, "Studio PC", vec![]);
+        let added =
+            wallet_add_qr_in(&phone_dir, &encode_qr(&invitation, &desktop_identity), None).unwrap();
+
+        // The computer starts the link on loopback with an explicit hint.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hints = vec![EndpointHint::new(
+            IpAddr::from(Ipv4Addr::LOCALHOST),
+            addr.port(),
+        )];
+        let state = start_link_in(&computer_dir, listener, hints).unwrap();
+        assert_eq!(state.phase, LINK_PHASE_WAITING);
+        let link_qr = state.qr_text.clone().unwrap();
+
+        // The phone joins.
+        let join = join_link_in(&phone_dir, &link_qr, None).unwrap();
+        assert_eq!(join.phase, LINK_PHASE_WAITING);
+
+        // Both devices reach the phrase phase with the same phrase; the
+        // computer also knows the phone's name once the pair message lands.
+        spin_until("both devices show the phrase", || {
+            let host = link_status();
+            host.phase == LINK_PHASE_PHRASE
+                && host.peer_name.is_some()
+                && join_status().phase == LINK_PHASE_PHRASE
+        });
+        let host = link_status();
+        let phone = join_status();
+        assert_eq!(host.phrase, phone.phrase);
+        assert!(host.phrase.is_some());
+        assert_eq!(host.peer_name.as_deref(), Some("Pixel"));
+
+        // The computer approves; both reach linked.
+        wallet_link_approve("yes").unwrap();
+        spin_until("the link completes", || {
+            link_status().phase == LINK_PHASE_LINKED && join_status().phase == LINK_PHASE_LINKED
+        });
+
+        // The phone delivers its bundle to the linked computer.
+        let sent = wallet_send_in(
+            &phone_dir,
+            &WalletSendRequest {
+                device_ids: None,
+                target_kind: TARGET_COMPUTER.to_string(),
+                target_device_id: None,
+                target_path: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(sent.entry_count, 1);
+        assert_eq!(sent.delivered_to, TARGET_COMPUTER);
+
+        // The computer imported it as Pending: in the list, no grant.
+        spin_until("the bundle is imported", || {
+            link_status().last_delivery.is_some()
+        });
+        let delivery = link_status().last_delivery.unwrap();
+        assert_eq!(delivery.added, 1);
+        let device_id = parse_device_id(&added.device_id).unwrap();
+        let computers = Computers::open(&computer_dir).unwrap();
+        assert!(computers.get(&device_id).is_some());
+        let access = Access::open(&computer_dir).unwrap();
+        assert!(access.list().is_empty());
+
+        // Cancelling ends the link: the state is idle again.
+        wallet_link_cancel().unwrap();
+        assert_eq!(link_status().phase, LINK_PHASE_IDLE);
+        cleanup(&desktop_dir);
+        cleanup(&computer_dir);
+        cleanup(&phone_dir);
+    }
+}
