@@ -631,7 +631,11 @@ wait_daemon_log ssh_b "$B_OFF" "Allow $A_NAME" 60 \
 answer_consent ssh_b v
 wait_guest_log ssh_a /tmp/rd23-view.log "connected to" 80 \
     || { ssh_a 'cat /tmp/rd23-view.log' >>"$GATE_LOG" 2>&1; fail "S3: A did not connect to B"; }
-grep -qE "scope: view([^,]|$)" <<<"$GUEST_LOG" \
+# The connect line reads "scope: view, route: ..." (rd17 named the route it
+# dialed), so the old "scope: view" followed-by-no-comma check can never match.
+# Read the scope field exactly instead: view-only means the scope names view
+# and never control - the input-refusal proofs below are unchanged.
+grep -q "scope: view" <<<"$GUEST_LOG" && ! grep -q "scope: view, control" <<<"$GUEST_LOG" \
     || { cat <<<"$GUEST_LOG"; fail "S3: the session is not view-only"; }
 sleep 5
 ssh_a 'kill -9 "$(cat /tmp/rd23-view.pid)"' >/dev/null 2>&1
