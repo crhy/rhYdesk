@@ -919,10 +919,11 @@ PY
     android_phone_flow
 }
 # ---------------------------------------------------------- phone driving
-# (part3b, task rd30) The phone side of android mode: OCR-tap the Flutter app
-# (it exposes no semantics to uiautomator), type into its fields, and drive the
-# session. Screenshots are kept only where no invitation payload or words are
-# on screen; the OCR scratch lives in the workdir, never in the evidence.
+# (part3b, task rd30) The phone side of android mode: tap the Flutter app
+# (it exposes its labels to uiautomator as text and content-desc), type into
+# its fields, and drive the session. Screenshots are kept only where no
+# invitation payload or words are on screen; the OCR scratch lives in the
+# workdir, never in the evidence.
 
 # Type text into the focused phone field. adb input text reaches the device
 # shell, so spaces become %s and anything outside the safe whitelist fails
@@ -1009,6 +1010,23 @@ phone_tap_soft() {  # phone_tap_soft <pattern> [flags...]
     return 0
 }
 
+# Wait until the plain home is back. The home trades its buttons for a panel
+# while the session overlay is up, a link has failed, or a link is live (the
+# linked phase counts as live), so the manual-import affordance is not always
+# on screen. Clear whatever is showing; cancelling a link only resets the link
+# state, so the recent row survives for the unreachable check.
+home_plain() {
+    local _
+    for _ in $(seq 1 20); do
+        if phone_wait "Enter 12 words" 1; then return 0; fi
+        if phone_wait "Close" 1; then phone_tap_soft "Close" || true; sleep 1; continue; fi
+        if phone_wait "Dismiss" 1; then phone_tap_soft "Dismiss" || true; sleep 1; continue; fi
+        if phone_wait "Done" 1; then phone_tap_soft "Done" || true; sleep 1; continue; fi
+        sleep 1
+    done
+    return 1
+}
+
 # The host cursor on VM H, as "x y".
 host_cursor_xy() {
     ssh_vm "$ANDROID_SSH" "$XENV; xdotool getmouselocation 2>/dev/null" 2>/dev/null | awk '
@@ -1077,7 +1095,9 @@ manual_import() {  # manual_import <qr> <words> <tag> <want: linked|failed>
 recent_connect() {  # recent_connect <y|n> <tag>
     local answer=$1 tag=$2 off
     phone_wait "Connect" 20 || fail "no recent computer row ($tag)"
-    phone_tap "Connect"
+    # Exact: the linked panel's "is connected" title contains "connect" and
+    # sorts above the row's button, so a substring tap lands on the panel.
+    phone_tap "Connect" --exact
     off=$(daemon_offset "$ANDROID_SSH")
     if ! wait_daemon_log "$ANDROID_SSH" "$off" "Allow rd30-phone" 30; then
         daemon_since "$ANDROID_SSH" "$off" >>"$RUN_LOG" 2>&1
@@ -1284,7 +1304,7 @@ android_phone_flow() {
         { cat "$ANDROID_EV/revoke.log"; fail "revoke output unexpected"; }
     off=$(daemon_offset "$ANDROID_SSH")
     phone_wait "Connect" 15 || fail "no recent row for the revoked device"
-    phone_tap "Connect"
+    phone_tap "Connect" --exact
     sleep 10
     daemon_since "$ANDROID_SSH" "$off" >"$ANDROID_EV/revoked-daemon.log" 2>&1
     if grep -q "Allow rd30-phone" "$ANDROID_EV/revoked-daemon.log"; then
@@ -1302,10 +1322,7 @@ android_phone_flow() {
     log "revocation: refused before any consent prompt"
 
     # 10. Malformed invitation: refused with a plain error and a way forward.
-    if phone_wait "did not go through" 3; then
-        phone_tap "Dismiss"
-        sleep 1
-    fi
+    home_plain || fail "the phone never returned to the plain home"
     manual_import "not-a-valid-invitation" "eleven twelve thirteen" malformed failed
     # The panel body names the reason; keep its OCR text (no payload on screen).
     "$ADB" -s "$PHONE" exec-out screencap -p >"$TAP_SCRATCH/panel.png" 2>/dev/null
@@ -1334,6 +1351,7 @@ android_phone_flow() {
     pull_redact "$ANDROID_SSH" /tmp/rd-exp-share.log "$ANDROID_EV/share-expired.log"
     log "expired share issued; waiting past the 300 s invitation limit"
     sleep 305
+    home_plain || fail "the phone never returned to the plain home"
     manual_import "$qr2" "$words2" expired failed
     "$ADB" -s "$PHONE" exec-out screencap -p >"$TAP_SCRATCH/panel.png" 2>/dev/null
     redact <(tesseract "$TAP_SCRATCH/panel.png" stdout --psm 6 2>/dev/null) \
@@ -1349,7 +1367,7 @@ android_phone_flow() {
     ssh_vm "$ANDROID_SSH" 'pkill -x rhydesk 2>/dev/null; pkill -x rhydeskd 2>/dev/null; true' >/dev/null 2>&1
     sleep 2
     phone_wait "Connect" 15 || fail "no recent row for the unreachable check"
-    phone_tap "Connect"
+    phone_tap "Connect" --exact
     ended=0
     for _ in $(seq 1 30); do
         if phone_wait "could not be reached" 2; then ended=1; break; fi

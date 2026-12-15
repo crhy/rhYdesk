@@ -190,32 +190,25 @@ def find_matches(target, exact=False):
         if hits:
             return hits, "uia"
     strip_words = ocr_strips(SCR)
-    if " " not in target:
-        # A single word: tap the word itself, not the merged line, so a label
-        # sharing a line with a button cannot move the tap off it. With
-        # --exact the word must be the whole token, not a fragment of a word.
-        if exact:
-            word_hits = [{"text": w["text"],
-                          "bbox": (w["left"], w["top"], w["left"] + w["w"], w["top"] + w["h"]),
-                          "cx": w["left"] + w["w"] // 2,
-                          "cy": w["top"] + w["h"] // 2,
-                          "top": w["top"], "conf": w["conf"]}
-                         for w in strip_words if norm(w["text"]) == target]
-        else:
-            word_hits = [{"text": w["text"],
-                          "bbox": (w["left"], w["top"], w["left"] + w["w"], w["top"] + w["h"]),
-                          "cx": w["left"] + w["w"] // 2,
-                          "cy": w["top"] + w["h"] // 2,
-                          "top": w["top"], "conf": w["conf"]}
-                         for w in strip_words if target in norm(w["text"])]
-        if word_hits:
-            word_hits.sort(key=lambda ln: ln["top"])
-            return word_hits, "word"
     attempts = (
         ("strips", dedupe(group_lines(strip_words))),
         ("psm3", group_lines(ocr_tsv(SCR, 3))),
         ("psm11", group_lines(ocr_tsv(SCR, 11))),
     )
+    if " " not in target and not exact:
+        # A single word: tap the word itself, not the merged line, so a label
+        # sharing a line with a button cannot move the tap off it. --exact
+        # skips this on purpose: a field label that also occurs as a word
+        # inside a sentence would otherwise move the tap onto the sentence.
+        word_hits = [{"text": w["text"],
+                      "bbox": (w["left"], w["top"], w["left"] + w["w"], w["top"] + w["h"]),
+                      "cx": w["left"] + w["w"] // 2,
+                      "cy": w["top"] + w["h"] // 2,
+                      "top": w["top"], "conf": w["conf"]}
+                     for w in strip_words if target in norm(w["text"])]
+        if word_hits:
+            word_hits.sort(key=lambda ln: ln["top"])
+            return word_hits, "word"
     for name, lines in attempts:
         if exact:
             hits = [ln for ln in lines if norm(ln["text"]) == target]
