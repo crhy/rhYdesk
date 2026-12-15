@@ -9,6 +9,7 @@ use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
 
+#[cfg(unix)]
 use std::os::unix::fs::DirBuilderExt;
 
 use crate::FfiError;
@@ -110,11 +111,11 @@ pub(crate) fn load_config(directory: &Path) -> Result<Option<MachineConfig>, Ffi
 /// Write `machine.json` atomically (temp file, then rename), 0600 like the
 /// directory crate's writes.
 pub(crate) fn save_config(directory: &Path, config: &MachineConfig) -> Result<(), FfiError> {
-    fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(directory)
-        .map_err(FfiError::new)?;
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    builder.mode(0o700);
+    builder.create(directory).map_err(FfiError::new)?;
     let contents = serde_json::to_vec_pretty(config).map_err(FfiError::new)?;
     let temp = directory.join(format!("{MACHINE_FILE}.tmp"));
     fs::write(&temp, &contents).map_err(FfiError::new)?;

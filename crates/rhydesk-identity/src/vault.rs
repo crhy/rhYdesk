@@ -1,5 +1,6 @@
 use std::fs;
 use std::io::{self, Write};
+#[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -80,10 +81,14 @@ impl Vault {
         identity: &Identity,
         static_secret: &[u8; STATIC_SECRET_LEN],
     ) -> Result<(), VaultError> {
-        fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(&self.directory)?;
+        let mut directory = fs::DirBuilder::new();
+        directory.recursive(true);
+        // Restrictive permissions are a Unix guarantee; on other targets the
+        // store is unsupported (the platform matrix), so the directory is simply
+        // created.
+        #[cfg(unix)]
+        directory.mode(0o700);
+        directory.create(&self.directory)?;
 
         let mut secret = identity.secret_bytes();
         let mut contents = Vec::with_capacity(FILE_LEN);
@@ -145,11 +150,13 @@ impl Vault {
     }
 
     fn write_temp(&self, path: &Path, contents: &[u8]) -> io::Result<()> {
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(path)?;
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        // Restrictive permissions are a Unix guarantee; on other targets the
+        // store is unsupported (the platform matrix).
+        #[cfg(unix)]
+        options.mode(0o600);
+        let mut file = options.open(path)?;
         file.write_all(contents)?;
         file.sync_all()?;
         Ok(())

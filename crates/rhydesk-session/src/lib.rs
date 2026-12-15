@@ -26,6 +26,9 @@ pub mod clipboard;
 pub mod encode;
 pub mod input;
 
+// The Xvfb harness and its raw-fd plumbing exist only to drive the crate's X11
+// tests and the CLI's end-to-end test; Android has no X11 server to drive.
+#[cfg(all(unix, not(target_os = "android")))]
 pub mod xvfb;
 
 mod ffi;

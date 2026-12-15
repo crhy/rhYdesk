@@ -12,6 +12,7 @@
 //! then replaces itself with `headscale serve` so signals (SIGHUP reloads the
 //! policy) reach the server directly.
 
+#[cfg(unix)]
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -125,10 +126,29 @@ fn run_owner(args: &[String]) -> Result<(), String> {
     println!("owner setup written: {}", setup.config_path.display());
     println!("policy: {}", setup.policy_path.display());
 
-    let error = std::process::Command::new(&binary)
-        .arg("serve")
-        .arg("-c")
-        .arg(&setup.config_path)
-        .exec();
-    Err(format!("could not run the owner: {error}"))
+    // On Unix the owner replaces this process with `headscale serve` so SIGHUP
+    // reloads the policy directly; elsewhere it runs as a child and reports its
+    // exit.
+    #[cfg(unix)]
+    {
+        let error = std::process::Command::new(&binary)
+            .arg("serve")
+            .arg("-c")
+            .arg(&setup.config_path)
+            .exec();
+        Err(format!("could not run the owner: {error}"))
+    }
+    #[cfg(not(unix))]
+    {
+        let status = std::process::Command::new(&binary)
+            .arg("serve")
+            .arg("-c")
+            .arg(&setup.config_path)
+            .status();
+        match status {
+            Ok(status) if status.success() => Ok(()),
+            Ok(status) => Err(format!("the owner exited with {status}")),
+            Err(error) => Err(format!("could not run the owner: {error}")),
+        }
+    }
 }

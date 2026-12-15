@@ -11,6 +11,7 @@
 
 use std::io::{BufRead, Write};
 use std::net::{SocketAddr, TcpStream};
+#[cfg(all(unix, not(target_os = "android")))]
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
@@ -22,6 +23,7 @@ use rhydesk_directory::Computers;
 use rhydesk_transport::{Session, StaticKeys, TransportError};
 use zeroize::Zeroize;
 
+#[cfg(all(unix, not(target_os = "android")))]
 use crate::viewer;
 use crate::{load_identity, CliError};
 
@@ -73,8 +75,10 @@ pub fn run_connect(
         established.route
     )?;
 
-    // Prefer the window viewer; fall back to the terminal viewer when no X
-    // display answers so a headless client still works.
+    // The window viewer decodes and shows the host's frames over X11 and is a
+    // Unix-only convenience; everywhere else, and wherever it cannot open a
+    // display, the headless terminal viewer runs.
+    #[cfg(all(unix, not(target_os = "android")))]
     let frames = if let Ok(mut window) = viewer::Window::open(None) {
         window.pump(
             &mut established.session,
@@ -83,28 +87,40 @@ pub fn run_connect(
             options.save_frame.as_deref(),
         )?
     } else {
-        if options.save_frame.is_some() {
-            writeln!(
-                out,
-                "--save-frame needs the window viewer; no frames were saved"
-            )?;
-        }
-        writeln!(
-            out,
-            "no X display for the window viewer; using the terminal viewer"
-        )?;
-        writeln!(
-            out,
-            "type text and press Enter to send it; the session ends when the host stops or you press Ctrl-D"
-        )?;
-        out.flush()?;
-        terminal_viewer(&mut established.session, out)?
+        terminal_fallback(&mut established.session, options, out)?
     };
+    #[cfg(not(all(unix, not(target_os = "android"))))]
+    let frames = terminal_fallback(&mut established.session, options, out)?;
 
     writeln!(out, "session ended: {frames} frames received")?;
     out.flush()?;
     let _ = established.session.close();
     Ok(())
+}
+
+/// The headless fallback: warn that --save-frame needs the window viewer,
+/// explain the terminal viewer, then pump stdin lines until the session ends.
+fn terminal_fallback(
+    session: &mut Session<TcpStream>,
+    options: &ConnectOptions,
+    out: &mut impl Write,
+) -> Result<u64, CliError> {
+    if options.save_frame.is_some() {
+        writeln!(
+            out,
+            "--save-frame needs the window viewer; no frames were saved"
+        )?;
+    }
+    writeln!(
+        out,
+        "no X display for the window viewer; using the terminal viewer"
+    )?;
+    writeln!(
+        out,
+        "type text and press Enter to send it; the session ends when the host stops or you press Ctrl-D"
+    )?;
+    out.flush()?;
+    terminal_viewer(session, out)
 }
 
 /// The headless fallback viewer: forward stdin lines as text input and print
