@@ -414,7 +414,8 @@ pub fn session_button(button: &str, down: bool) -> Result<(), FfiError> {
     send_input(InputEvent::Button { button, down })
 }
 
-/// Scroll the wheel (task rd26): positive scrolls up.
+/// Scroll the wheel (task rd26): positive scrolls down, one wheel click per
+/// unit, matching the CLI viewer's wheel-down mapping and the daemon sink.
 #[frb(sync)]
 pub fn session_scroll(delta: i32) -> Result<(), FfiError> {
     send_input(InputEvent::Scroll { delta })

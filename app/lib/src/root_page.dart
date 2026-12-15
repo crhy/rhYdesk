@@ -7,6 +7,7 @@ import 'controller.dart';
 import 'dialogs.dart';
 import 'first_run_page.dart';
 import 'native/api.dart';
+import 'session_overlay.dart';
 import 'theme.dart';
 import 'wallet_tab.dart';
 
@@ -134,6 +135,10 @@ class _RootPageState extends State<RootPage> {
           ),
           if (controller.daemonUi?.consent != null)
             _ConsentOverlay(controller: controller),
+          // The in-app session screen (task rd26): it replaces the external
+          // `rhydesk connect` X11 window and covers the window while live.
+          if (controller.session != null)
+            SessionOverlay(controller: controller),
         ],
       ),
     );

@@ -6,6 +6,8 @@ import 'native/flows.dart' as flows;
 import 'native/flows.dart'
     show PairState, ShareState, UiState;
 import 'native/frb_generated.dart';
+import 'native/session.dart' as session;
+import 'native/session.dart' show FrameImage, SessionState;
 import 'native/wallet.dart' as wallet;
 import 'native/wallet.dart'
     show ImportInfo, LinkState, SendInfo, WalletAdded, WalletRow, WalletSendRequest;
@@ -73,7 +75,36 @@ class FfiBackend implements Backend {
   InvitationInfo newQrCode() => api.newQrCode();
 
   @override
-  void connectComputer(String name) => api.connectComputer(name: name);
+  SessionState connectComputer(String name) => api.connectComputer(name: name);
+
+  @override
+  SessionState sessionStatus() => session.sessionStatus();
+
+  @override
+  FrameImage? sessionFrame() => session.sessionFrame();
+
+  @override
+  void sessionPointerMove({required int x, required int y}) =>
+      session.sessionPointerMove(x: x, y: y);
+
+  @override
+  void sessionButton({required String button, required bool down}) =>
+      session.sessionButton(button: button, down: down);
+
+  @override
+  void sessionScroll({required int delta}) =>
+      session.sessionScroll(delta: delta);
+
+  @override
+  void sessionKey({required int keysym, required bool down}) =>
+      session.sessionKey(keysym: keysym, down: down);
+
+  @override
+  void sessionText({required String text}) =>
+      session.sessionText(text: text);
+
+  @override
+  void disconnectSession() => session.disconnectSession();
 
   @override
   void addComputer(String invitation, String? words) =>

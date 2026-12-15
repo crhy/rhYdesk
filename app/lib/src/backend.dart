@@ -1,5 +1,6 @@
 import 'native/api.dart';
 import 'native/flows.dart';
+import 'native/session.dart';
 import 'native/wallet.dart';
 
 /// The bridge the UI talks to. The real implementation loads the Rust library
@@ -52,8 +53,36 @@ abstract class Backend {
   /// "New QR code": cancel outstanding invitations, issue a fresh one.
   InvitationInfo newQrCode();
 
-  /// Double-click: start `rhydesk connect <name>`.
-  void connectComputer(String name);
+  /// Double-click or Connect: open the in-app session screen for `name`
+  /// (task rd26). Returns the initial state; the app polls [sessionStatus]
+  /// for the Connecting -> Waiting for host approval -> Viewing flow.
+  SessionState connectComputer(String name);
+
+  /// The session's current state (the app polls this while it is live).
+  SessionState sessionStatus();
+
+  /// The newest decoded frame, once per frame; null when no new frame has
+  /// arrived since the last call (task rd26). The BMP feeds `Image.memory`.
+  FrameImage? sessionFrame();
+
+  /// Move the pointer in host pixels while viewing (task rd26).
+  void sessionPointerMove({required int x, required int y});
+
+  /// Press or release a mouse button: "left", "right" or "middle" (task rd26).
+  void sessionButton({required String button, required bool down});
+
+  /// Scroll the wheel; positive scrolls down, one wheel click per unit
+  /// (task rd26).
+  void sessionScroll({required int delta});
+
+  /// Press or release a key: the keysym code (task rd26).
+  void sessionKey({required int keysym, required bool down});
+
+  /// Send text, bounded before send as the wire enforces (task rd26).
+  void sessionText({required String text});
+
+  /// One clear Disconnect: end the session now (task rd26).
+  void disconnectSession();
 
   /// "Add computer": redeem a pasted invitation with `rhydesk add`.
   void addComputer(String invitation, String? words);

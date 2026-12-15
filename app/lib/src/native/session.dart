@@ -9,7 +9,7 @@ import 'frb_generated.dart';
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
 // These functions are ignored because they are not marked as `pub`: `bounded_coordinate`, `cancel_session_run`, `fail`, `load_identity`, `pump`, `run_session`, `send_input`, `start_session_in`, `store_frame`
-// These types are ignored because they are neither used by any `pub` functions nor (for structs and enums) marked `#[frb(unignore)]`: `SessionRun`
+// These types are ignored because they are neither used by any `pub` functions nor (for structs and enums) marked `#[frb(unignore)]`: `SessionInputs`, `SessionRun`
 // These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `clone`, `clone`, `fmt`, `fmt`
 
 /// The session state (task rd26): the app polls this for the
@@ -29,7 +29,8 @@ void sessionPointerMove({required int x, required int y}) =>
 void sessionButton({required String button, required bool down}) =>
     RustLib.instance.api.crateSessionSessionButton(button: button, down: down);
 
-/// Scroll the wheel (task rd26): positive scrolls up.
+/// Scroll the wheel (task rd26): positive scrolls down, one wheel click per
+/// unit, matching the CLI viewer's wheel-down mapping and the daemon sink.
 void sessionScroll({required int delta}) =>
     RustLib.instance.api.crateSessionSessionScroll(delta: delta);
 
