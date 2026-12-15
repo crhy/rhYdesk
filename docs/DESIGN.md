@@ -89,7 +89,7 @@ The Access tab lists approved controllers, key fingerprints, permissions, last u
 
 ### During a session
 
-Show a persistent host strip with the controller, elapsed time and Stop sharing. Reserve a configurable local disconnect shortcut. On the viewer show path, display selector, fit or actual size, fullscreen, clipboard state and Disconnect. Begin with one active controller. A second request cannot displace the first. Release held keys and buttons immediately on transport loss. Blank the viewer on lock. End attended sessions on lock, logout or identity change. Reconnection must reauthenticate and enforce the current policy. Require fresh consent after an attended session ends.
+Show a persistent host strip with the controller, elapsed time and Stop sharing. Reserve a configurable local disconnect shortcut. On the viewer show path, display selector, fit or actual size, fullscreen, clipboard state and Disconnect. On Linux desktop and Android the session opens as an in-app screen — Connecting, Waiting for host approval, Viewing, one Disconnect, plain-language errors — instead of spawning the external viewer; the CLI viewer remains for the two-VM gate. Begin with one active controller. A second request cannot displace the first. Release held keys and buttons immediately on transport loss. Blank the viewer on lock. End attended sessions on lock, logout or identity change. Reconnection must reauthenticate and enforce the current policy. Require fresh consent after an attended session ends.
 
 ### Records and recovery
 
@@ -136,6 +136,11 @@ lock anyway, exclude it from cloud backup, and let the user wipe it.
 random bundle ID) and delivers it over its authenticated link to a linked computer, or as a transfer QR / file. The client
 verifies the signature and size limits, then adds each desktop as Pending, never as approved. Desktops already in the client's
 list are left alone; a changed public key for a known device ID shows Identity changed and is not overwritten.
+
+**The phone can also drive.** Through the portable session core the Android app is an actual controller: once the host approves,
+the phone views the remote desktop and sends pointer, wheel and keyboard through the in-app session screen, with one Disconnect.
+Wallet transfer stays separate from remote-control authorization: sending a desktop only adds it as Pending and never grants
+control, and every controller still passes the host's approval.
 
 ### Instant revoke and new QR (rhY, 11 December 2026)
 
