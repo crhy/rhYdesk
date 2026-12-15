@@ -133,7 +133,7 @@ void main() {
     await tester.pumpAndSettle();
   });
 
-  testWidgets('pointer, button and keys flow while viewing with control',
+  testWidgets('pointer moves and keys flow while viewing with control',
       (tester) async {
     final backend = seededBackend();
     await openConnected(tester, backend);
@@ -149,9 +149,9 @@ void main() {
     backend.frames.add(tinyFrame());
     await tester.pump(const Duration(seconds: 1));
 
-    // A press, move and release across the frame surface forwards the left
-    // button and a pointer move; the exact host pixel depends on the contain
-    // fit, so the test pins that a move was forwarded, not its value.
+    // A touch drag moves the pointer and never clicks (task rd28: drag moves,
+    // tap clicks); the exact host pixel depends on the fit, so the test pins
+    // that moves were forwarded and no button fired.
     final gesture = await tester.startGesture(
         tester.getRect(find.byType(SessionOverlay)).center);
     await gesture.moveBy(const Offset(24, 24));
@@ -160,10 +160,9 @@ void main() {
     expect(
         backend.spawned.where((call) => call[0] == 'pointer-move'),
         isNotEmpty);
-    expect(backend.spawned, containsAllInOrder(<List<String>>[
-      ['button', 'left', 'true'],
-      ['button', 'left', 'false'],
-    ]));
+    expect(
+        backend.spawned.where((call) => call[0] == 'button'),
+        isEmpty);
 
     // A mapped key sends its X11 keysym on press and release.
     await tester.sendKeyDownEvent(LogicalKeyboardKey.arrowUp);
@@ -179,23 +178,25 @@ void main() {
     await tester.pumpAndSettle();
   });
 
-  testWidgets('a failed session shows the plain-language error and closes',
+  testWidgets('a failed session shows the friendly reason and closes',
       (tester) async {
     final backend = seededBackend();
     final controller = await openConnected(tester, backend);
 
-    // The backend's plain-language error is shown once, with one Close.
+    // The bridge's error is mapped to friendly language once (task rd28:
+    // "Ended: <reason>", never a code or a protocol word), with one Close.
     backend.session = const SessionState(
         phase: 'failed', error: 'host denied: not today', granted: [], control: false);
     await tester.pump(const Duration(seconds: 1));
-    expect(find.text('The session with Studio PC failed'), findsOneWidget);
-    expect(find.text('host denied: not today'), findsOneWidget);
+    expect(find.text('Ended: The computer declined the request.'), findsOneWidget);
+    expect(find.textContaining('host denied'), findsNothing);
+    expect(find.text('Close'), findsOneWidget);
     expect(find.text('Disconnect'), findsNothing);
 
     await tester.tap(find.text('Close'));
     await tester.pump();
     expect(controller.session!.phase, 'idle');
-    expect(find.text('host denied: not today'), findsNothing);
+    expect(find.text('Ended: The computer declined the request.'), findsNothing);
     await tester.pumpAndSettle();
   });
 }

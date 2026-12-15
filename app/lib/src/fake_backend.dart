@@ -217,6 +217,12 @@ class FakeBackend implements Backend {
   }
 
   @override
+  String updateComputerRoute({required String deviceId, required String route}) {
+    spawned.add(['update-route', deviceId, route]);
+    return route;
+  }
+
+  @override
   SessionState sessionStatus() => session;
 
   @override

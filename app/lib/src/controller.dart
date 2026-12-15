@@ -82,6 +82,10 @@ abstract final class SessionPhase {
   /// The session is live: frames arrive and input flows when granted.
   static const String viewing = 'viewing';
 
+  /// The host dropped the session and the app is re-establishing it a bounded
+  /// number of times (task rd28).
+  static const String reconnecting = 'reconnecting';
+
   /// The flow failed; `error` says why.
   static const String failed = 'failed';
 }
@@ -394,6 +398,28 @@ class Controller extends ChangeNotifier {
     _sessionTarget = null;
   });
 
+  /// "Update address" (task rd28): store the reachable address the user
+  /// supplies after a route loss, then dial the computer again on it. The
+  /// device id comes from the session once it is known; before the first
+  /// connect the list resolves the name the user tapped.
+  void updateRoute({required String name, required String route}) => _apply(() {
+    final deviceId = _session?.deviceId ?? _deviceIdForAlias(name);
+    if (deviceId == null) {
+      throw FfiError(
+          message: 'the computer is not in the list any more; pair it again');
+    }
+    backend.updateComputerRoute(deviceId: deviceId, route: route);
+    _sessionTarget = name;
+    _session = backend.connectComputer(name);
+  });
+
+  String? _deviceIdForAlias(String name) {
+    for (final row in _computers) {
+      if (row.alias == name) return row.deviceId;
+    }
+    return null;
+  }
+
   /// Pointer move while viewing (task rd26): fire-and-forget. A move that
   /// lands after the session ended is dropped quietly; the screen closes on
   /// its own, so there is nothing to tell the user.
@@ -637,7 +663,8 @@ class Controller extends ChangeNotifier {
     final sessionPhase = _session?.phase ?? '';
     final sessionLive = sessionPhase == SessionPhase.connecting ||
         sessionPhase == SessionPhase.waitingForApproval ||
-        sessionPhase == SessionPhase.viewing;
+        sessionPhase == SessionPhase.viewing ||
+        sessionPhase == SessionPhase.reconnecting;
     return shareLive ||
         pairLive ||
         linkLive ||
@@ -732,4 +759,59 @@ class Controller extends ChangeNotifier {
     _pollTimer?.cancel();
     super.dispose();
   }
+}
+
+/// The reason the ended-session card shows (task rd28): the bridge's
+/// plain-language error is mapped to what a person needs to hear. Protocol
+/// words ("noise", "grant", "FFI") and codes never reach the screen; an
+/// unmapped message passes through only when it is already plain.
+String friendlySessionReason(String? error) {
+  final text = error ?? '';
+  if (text.isEmpty) return 'The session ended.';
+  if (text.contains('no route for')) return 'No direct route from here.';
+  if (text.contains('host denied') ||
+      text.contains('access revoked') ||
+      text.contains('denied')) {
+    return 'The computer declined the request.';
+  }
+  if (text.contains('pinned key') || text.contains('identity proof')) {
+    return 'This computer\'s identity changed. Remove it here and pair it again.';
+  }
+  if (text.contains('noise')) {
+    return 'The computers could not secure the connection. '
+        'Pair again to refresh it.';
+  }
+  if (text.contains('the host ended the session') ||
+      text.contains('session is closed')) {
+    return 'The computer closed the session.';
+  }
+  if (text.contains('the session stream failed')) {
+    return 'The connection dropped and could not be restored.';
+  }
+  if (text.contains('I/O error') ||
+      text.contains('stream error') ||
+      text.contains('Connection refused') ||
+      text.contains('timed out')) {
+    return 'The computer could not be reached.';
+  }
+  if (text.contains('disconnected')) return 'The session ended.';
+  final lowered = text.toLowerCase();
+  if (lowered.contains('noise') ||
+      lowered.contains('grant') ||
+      lowered.contains('ffi')) {
+    return 'The session ended.';
+  }
+  return text;
+}
+
+/// True when the ended session's reason is a lost or unreachable route, so
+/// the card offers "Update address" and "Exchange fresh QR" (task rd28).
+bool sessionRouteLost(String? error) {
+  final text = error ?? '';
+  return text.contains('no route for') ||
+      text.contains('I/O error') ||
+      text.contains('stream error') ||
+      text.contains('Connection refused') ||
+      text.contains('timed out') ||
+      text.contains('unreachable');
 }

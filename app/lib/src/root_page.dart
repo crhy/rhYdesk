@@ -135,10 +135,18 @@ class _RootPageState extends State<RootPage> {
           ),
           if (controller.daemonUi?.consent != null)
             _ConsentOverlay(controller: controller),
-          // The in-app session screen (task rd26): it replaces the external
-          // `rhydesk connect` X11 window and covers the window while live.
+          // The in-app session screen (task rd26, rd28): it replaces the
+          // external `rhydesk connect` X11 window and covers the window while
+          // live; "Exchange fresh QR" ends the run and pairs again with a
+          // fresh invitation through the add dialog.
           if (controller.session != null)
-            SessionOverlay(controller: controller),
+            SessionOverlay(
+              controller: controller,
+              onExchangeQr: () {
+                controller.disconnectSession();
+                showAddDialog(context, controller);
+              },
+            ),
         ],
       ),
     );

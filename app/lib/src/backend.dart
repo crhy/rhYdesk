@@ -58,6 +58,10 @@ abstract class Backend {
   /// for the Connecting -> Waiting for host approval -> Viewing flow.
   SessionState connectComputer(String name);
 
+  /// "Update address" (task rd28): store the reachable manual route the user
+  /// supplies after a route loss, and return the stored form ("ip:port").
+  String updateComputerRoute({required String deviceId, required String route});
+
   /// The session's current state (the app polls this while it is live).
   SessionState sessionStatus();
 

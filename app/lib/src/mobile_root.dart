@@ -22,6 +22,13 @@ class MobileRoot extends StatefulWidget {
 }
 
 class _MobileRootState extends State<MobileRoot> {
+  // The scanner state lives at the root (task rd28): the ended-session card's
+  // "Exchange fresh QR" opens it from the session overlay, so the camera sits
+  // above the home screen rather than inside it. The build context is kept so
+  // the manual dialog can be opened from either place.
+  BuildContext? _context;
+  bool _scanning = false;
+
   @override
   void initState() {
     super.initState();
@@ -45,20 +52,76 @@ class _MobileRootState extends State<MobileRoot> {
     setState(() {});
   }
 
+  void _openScanner() => setState(() => _scanning = true);
+
+  void _closeScanner() => setState(() => _scanning = false);
+
+  void _onScanned(String raw) {
+    // Hand the decoded text to the bridge; the bounded, versioned parse and
+    // the secret proof happen in Rust. The payload is never logged or stored.
+    widget.controller.joinLink(qrText: raw);
+    final phase = widget.controller.link?.phase ?? LinkPhase.idle;
+    if (phase != LinkPhase.idle && phase != LinkPhase.failed) {
+      setState(() => _scanning = false);
+    }
+    // Otherwise the bridge's plain-language error is on screen already and the
+    // scanner stays so the user can try again or switch to the words.
+  }
+
+  void _manual() {
+    final context = _context;
+    if (context == null) return;
+    showDialog<void>(
+      context: context,
+      builder: (_) => ManualImportDialog(
+        controller: widget.controller,
+        onLinked: () {
+          if (_scanning) setState(() => _scanning = false);
+        },
+      ),
+    );
+  }
+
+  void _openSettings() {
+    const MethodChannel('rhydesk/permissions')
+        .invokeMethod('openSettings')
+        .catchError((Object error) {});
+  }
+
+  // "Exchange fresh QR" (task rd28): end the failed run, then pair again with
+  // a fresh QR — the camera opens over the home screen.
+  void _exchangeQr() {
+    widget.controller.disconnectSession();
+    _openScanner();
+  }
+
   @override
   Widget build(BuildContext context) {
+    _context = context;
     final controller = widget.controller;
     return Stack(
       children: [
         Scaffold(
           body: controller.firstRunNeeded
               ? MobileFirstRun(controller: controller)
-              : MobileHome(controller: controller),
+              : _scanning
+                  ? QrScanner(
+                      onScan: _onScanned,
+                      onManual: _manual,
+                      onOpenSettings: _openSettings,
+                      onClose: _closeScanner,
+                    )
+                  : MobileHome(
+                      controller: controller,
+                      onScan: _openScanner,
+                      onManual: _manual,
+                    ),
         ),
-        // The in-app session screen (task rd26): it covers the phone while the
-        // session is live, with the same Connecting -> Approval -> Viewing flow
-        // and the one Disconnect the desktop uses.
-        if (controller.session != null) SessionOverlay(controller: controller),
+        // The in-app session screen (task rd26, rd28): it covers the phone
+        // while the session is live, with the visible states and the actions
+        // the desktop uses.
+        if (controller.session != null)
+          SessionOverlay(controller: controller, onExchangeQr: _exchangeQr),
       ],
     );
   }
@@ -142,73 +205,23 @@ class _MobileFirstRunState extends State<MobileFirstRun> {
 }
 
 /// The one clear screen: scan, enter 12 words, recent computers below. While
-/// a link is live the flow panel replaces the two buttons; while the scanner is
-/// open it fills the screen; while a session is live the overlay covers all.
-class MobileHome extends StatefulWidget {
-  const MobileHome({super.key, required this.controller});
+/// a link is live the flow panel replaces the two buttons; while a session is
+/// live the overlay covers all. The scanner itself lives at the root
+/// (task rd28), so [onScan] and [onManual] come from there.
+class MobileHome extends StatelessWidget {
+  const MobileHome({
+    super.key,
+    required this.controller,
+    required this.onScan,
+    required this.onManual,
+  });
 
   final Controller controller;
-
-  @override
-  State<MobileHome> createState() => _MobileHomeState();
-}
-
-class _MobileHomeState extends State<MobileHome> {
-  // The scanner is inline, so no navigation state leaks and the denial
-  // recovery stays in the same screen. The build context is kept so the
-  // scanner's recovery can open the manual dialog.
-  BuildContext? _context;
-  bool _scanning = false;
-
-  void _scan() => setState(() => _scanning = true);
-
-  void _closeScanner() => setState(() => _scanning = false);
-
-  void _onScanned(String raw) {
-    // Hand the decoded text to the bridge; the bounded, versioned parse and
-    // the secret proof happen in Rust. The payload is never logged or stored.
-    widget.controller.joinLink(qrText: raw);
-    final phase = widget.controller.link?.phase ?? LinkPhase.idle;
-    if (phase != LinkPhase.idle && phase != LinkPhase.failed) {
-      setState(() => _scanning = false);
-    }
-    // Otherwise the bridge's plain-language error is on screen already and the
-    // scanner stays so the user can try again or switch to the words.
-  }
-
-  void _manual() {
-    final context = _context;
-    if (context == null) return;
-    showDialog<void>(
-      context: context,
-      builder: (_) => ManualImportDialog(
-        controller: widget.controller,
-        onLinked: () {
-          if (_scanning) setState(() => _scanning = false);
-        },
-      ),
-    );
-  }
-
-  void _openSettings() {
-    const MethodChannel('rhydesk/permissions')
-        .invokeMethod('openSettings')
-        .catchError((Object error) {});
-  }
+  final VoidCallback onScan;
+  final VoidCallback onManual;
 
   @override
   Widget build(BuildContext context) {
-    _context = context;
-    final controller = widget.controller;
-    if (_scanning) {
-      return QrScanner(
-        onScan: _onScanned,
-        onManual: _manual,
-        onOpenSettings: _openSettings,
-        onClose: _closeScanner,
-      );
-    }
-
     final link = controller.link;
     final phase = link?.phase ?? LinkPhase.idle;
     final linkLive = phase == LinkPhase.waiting ||
@@ -236,17 +249,17 @@ class _MobileHomeState extends State<MobileHome> {
               LinkFlowPanel(controller: controller, link: link)
             else if (linkFailed && link != null)
               LinkFailedPanel(
-                  controller: controller, link: link, onManual: _manual, onScan: _scan)
+                  controller: controller, link: link, onManual: onManual, onScan: onScan)
             else ...[
               FilledButton.icon(
-                onPressed: _scan,
+                onPressed: onScan,
                 icon: const Icon(Icons.qr_code_scanner),
                 label: const Text("Scan a computer's QR code"),
                 style: FilledButton.styleFrom(minimumSize: const Size.fromHeight(56)),
               ),
               const SizedBox(height: 12),
               OutlinedButton.icon(
-                onPressed: _manual,
+                onPressed: onManual,
                 icon: const Icon(Icons.keyboard_alt_outlined),
                 label: const Text('Enter 12 words'),
                 style: OutlinedButton.styleFrom(minimumSize: const Size.fromHeight(48)),

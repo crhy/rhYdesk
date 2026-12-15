@@ -97,6 +97,10 @@ class FfiBackend implements Backend {
   SessionState connectComputer(String name) => api.connectComputer(name: name);
 
   @override
+  String updateComputerRoute({required String deviceId, required String route}) =>
+      api.updateComputerRoute(deviceId: deviceId, route: route);
+
+  @override
   SessionState sessionStatus() => session.sessionStatus();
 
   @override
