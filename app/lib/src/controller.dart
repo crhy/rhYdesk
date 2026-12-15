@@ -615,9 +615,12 @@ class Controller extends ChangeNotifier {
     _link = backend.walletLinkStatus();
     final session = backend.sessionStatus();
     _session = session;
-    _frame = session.phase == SessionPhase.viewing
-        ? backend.sessionFrame()
-        : null;
+    // The viewer holds the newest frame until the next one arrives: a poll
+    // that finds no new frame keeps showing the last one, so the screen never
+    // blanks between frames (task rd28).
+    final fresh =
+        session.phase == SessionPhase.viewing ? backend.sessionFrame() : null;
+    _frame = session.phase == SessionPhase.viewing ? (fresh ?? _frame) : null;
     _trackShareDeadline();
     _trackConsent();
   }
@@ -679,8 +682,12 @@ class Controller extends ChangeNotifier {
     final ui = backend.daemonUiState();
     final link = backend.walletLinkStatus();
     final session = backend.sessionStatus();
-    final frame =
+    // Hold the newest frame until the next arrives (task rd28): a poll with
+    // no new frame keeps the last one on screen instead of blanking it.
+    final fresh =
         session.phase == SessionPhase.viewing ? backend.sessionFrame() : null;
+    final frame =
+        session.phase == SessionPhase.viewing ? (fresh ?? _frame) : null;
     final changed = _share != share ||
         _pair != pair ||
         _daemonUi != ui ||

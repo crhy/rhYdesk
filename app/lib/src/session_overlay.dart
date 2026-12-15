@@ -293,52 +293,57 @@ class _ViewingScreenState extends State<_ViewingScreen> {
     final name = session.alias ?? controller.sessionTarget ?? 'the computer';
     return ColoredBox(
       color: Colors.black,
-      child: Stack(
-        children: [
-          Column(
-            children: [
-              if (!_fullscreen)
-                _TopBar(
-                  controller: controller,
-                  name: name,
-                  session: session,
-                  actualSize: _actualSize,
-                  onToggleFit: () => setState(() => _actualSize = !_actualSize),
-                  onToggleFullscreen: () => setState(() => _fullscreen = true),
-                  onToggleKeyboard: () =>
-                      setState(() => _keyboardOpen = !_keyboardOpen),
-                ),
-              if (!session.control) const _ViewOnlyBanner(),
-              Expanded(
-                child: frame == null
-                    ? const Center(
-                        child: Text(
-                          'Waiting for the first frame…',
-                          style: TextStyle(color: Colors.white70),
+      // The system bars own their zone's touches, so the toolbar and actions
+      // stay out from under them: drawn beneath the status bar they are
+      // visible but impossible to press (task rd28, phone viewer).
+      child: SafeArea(
+        child: Stack(
+          children: [
+            Column(
+              children: [
+                if (!_fullscreen)
+                  _TopBar(
+                    controller: controller,
+                    name: name,
+                    session: session,
+                    actualSize: _actualSize,
+                    onToggleFit: () => setState(() => _actualSize = !_actualSize),
+                    onToggleFullscreen: () => setState(() => _fullscreen = true),
+                    onToggleKeyboard: () =>
+                        setState(() => _keyboardOpen = !_keyboardOpen),
+                  ),
+                if (!session.control) const _ViewOnlyBanner(),
+                Expanded(
+                  child: frame == null
+                      ? const Center(
+                          child: Text(
+                            'Waiting for the first frame…',
+                            style: TextStyle(color: Colors.white70),
+                          ),
+                        )
+                      : _FrameArea(
+                          controller: controller,
+                          frame: frame,
+                          control: session.control,
+                          actualSize: _actualSize,
                         ),
-                      )
-                    : _FrameArea(
-                        controller: controller,
-                        frame: frame,
-                        control: session.control,
-                        actualSize: _actualSize,
-                      ),
-              ),
-              if (_keyboardOpen && session.control)
-                _KeyboardPanel(controller: controller),
-            ],
-          ),
-          if (_fullscreen)
-            Positioned(
-              top: 8,
-              right: 8,
-              child: IconButton(
-                onPressed: () => setState(() => _fullscreen = false),
-                icon: const Icon(Icons.fullscreen_exit, color: Colors.white),
-                tooltip: 'Exit full screen',
-              ),
+                ),
+                if (_keyboardOpen && session.control)
+                  _KeyboardPanel(controller: controller),
+              ],
             ),
-        ],
+            if (_fullscreen)
+              Positioned(
+                top: 8,
+                right: 8,
+                child: IconButton(
+                  onPressed: () => setState(() => _fullscreen = false),
+                  icon: const Icon(Icons.fullscreen_exit, color: Colors.white),
+                  tooltip: 'Exit full screen',
+                ),
+              ),
+          ],
+        ),
       ),
     );
   }
