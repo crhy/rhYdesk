@@ -16,7 +16,9 @@
 #             Kept distinct from package acceptance on purpose.
 #   android   The emulator phone plus one Spaced VM host: manual-paste
 #             pairing, screen, pointer, keyboard, disconnect/reconnect,
-#             denial, revocation, malformed and expired QR, unreachable route.
+#             denial, malformed, expired and revoked QR, unreachable route.
+#             The expired step runs before the revoke step, so its refusal
+#             is genuine: the 300 s expiry, never "access revoked".
 #             Platform: android-spaced. A real camera QR scan stays
 #             device-only (no physical device in the fleet) and is recorded
 #             as pending, never as a pass.
@@ -1209,8 +1211,10 @@ print(round(px), round(py), tx, ty)") || fail "centre prediction failed"
 }
 
 # The whole phone-driven acceptance: first run, protected manual pairing,
-# session with pointer and keyboard, disconnect, reconnect, denial, revocation,
-# malformed and expired invitations, and an unreachable route with no fallback.
+# session with pointer and keyboard, disconnect, reconnect, denial, malformed
+# and expired invitations (expiry before revocation, so the expired refusal
+# names the 300 s limit and not "access revoked"), revocation, and an
+# unreachable route with no fallback.
 android_phone_flow() {
     local t0 t_home t_linked t_session off dev ended i line cx cy
     t0=$(date +%s)
@@ -1313,7 +1317,66 @@ android_phone_flow() {
     sleep 1
     log "denial: refused at the consent prompt, in plain words"
 
-    # 9. Revocation: the revoked device is refused before any consent.
+    # 9. Malformed invitation: refused with a plain error and a way forward.
+    home_plain || fail "the phone never returned to the plain home"
+    manual_import "not-a-valid-invitation" "eleven twelve thirteen" malformed refused
+    # The refusal names the reason in plain words (ocr-malformed-refusal.txt);
+    # nothing is screenshotted while the dialog carries the payload.
+    phone_shot "07-malformed-refused"
+    log "malformed invitation: refused in plain words, no link and no dead end"
+
+    # 10. Expired invitation: issue one with a long window, wait past the
+    # 300 s invitation limit, then redeem it. This runs BEFORE the revoke
+    # step, so the phone is paired but NOT revoked when the claim arrives:
+    # the host refuses a revoked device before it peeks expiry (host.rs), so
+    # a revoked device here could only ever prove "access revoked". The
+    # refusal reason must therefore be the 300 s expiry. The dialog carries
+    # the real payload, so nothing is screenshotted while it is open.
+    ssh_vm "$ANDROID_SSH" 'rm -f /tmp/rd-exp-share.log; printf "y\n" >/tmp/rd-exp-answer' >/dev/null 2>&1
+    ssh_vm "$ANDROID_SSH" "setsid /usr/bin/rhydesk share --words --name rd30-exp --timeout 420 </tmp/rd-exp-answer >/tmp/rd-exp-share.log 2>&1 &" >/dev/null 2>&1
+    local words2="" qr2=""
+    for _ in $(seq 1 60); do
+        words2=$(ssh_vm "$ANDROID_SSH" 'sed -n "s/^words: //p" /tmp/rd-exp-share.log 2>/dev/null | head -1')
+        qr2=$(ssh_vm "$ANDROID_SSH" 'sed -n "s/^qr: //p" /tmp/rd-exp-share.log 2>/dev/null | head -1')
+        [ -n "$words2" ] && [ -n "$qr2" ] && break
+        sleep 1
+    done
+    [ -n "$words2" ] && [ -n "$qr2" ] || {
+        ssh_vm "$ANDROID_SSH" 'cat /tmp/rd-exp-share.log' >>"$RUN_LOG" 2>&1
+        fail "the expired share produced no QR and words"; }
+    pull_redact "$ANDROID_SSH" /tmp/rd-exp-share.log "$ANDROID_EV/share-expired.log"
+    log "expired share issued; waiting past the 300 s invitation limit"
+    sleep 305
+    home_plain || fail "the phone never returned to the plain home"
+    manual_import "$qr2" "$words2" expired failed
+    "$ADB" -s "$PHONE" exec-out screencap -p >"$TAP_SCRATCH/panel.png" 2>/dev/null
+    redact <(tesseract "$TAP_SCRATCH/panel.png" stdout --psm 6 2>/dev/null) \
+        >"$ANDROID_EV/ocr-expired-panel.txt"
+    # Pull the host's own log now that the claim has been answered: it carries
+    # the authoritative refusal reason the host wrote.
+    pull_redact "$ANDROID_SSH" /tmp/rd-exp-share.log "$ANDROID_EV/share-expired-claim.log"
+    # The expired step is genuine only when the host refused the claim for
+    # expiry: the evidence must name the expiry reason and NOT the revoked
+    # reason. A revoked reason here means the ordering regressed (the device
+    # was revoked before this step ran); fail the step, not the notes.
+    grep -q "claim refused: invitation expired" "$ANDROID_EV/share-expired-claim.log" || {
+        cat "$ANDROID_EV/share-expired-claim.log" >>"$RUN_LOG" 2>&1
+        fail "the host did not name the expiry for the expired claim"; }
+    grep -qi "revoked" "$ANDROID_EV/share-expired-claim.log" && {
+        cat "$ANDROID_EV/share-expired-claim.log" >>"$RUN_LOG" 2>&1
+        fail "the expired step names a revocation in the host log, not the expiry"; }
+    grep -qi "expir" "$ANDROID_EV/ocr-expired-panel.txt" || {
+        cat "$ANDROID_EV/ocr-expired-panel.txt" >>"$RUN_LOG" 2>&1
+        fail "the expired panel does not name the expiry reason"; }
+    grep -qi "revoked" "$ANDROID_EV/ocr-expired-panel.txt" && {
+        cat "$ANDROID_EV/ocr-expired-panel.txt" >>"$RUN_LOG" 2>&1
+        fail "the expired panel names a revocation, not the expiry"; }
+    phone_shot "08-expired-failed"
+    phone_tap "Dismiss"
+    sleep 1
+    log "expired invitation: refused by the host with the expiry reason"
+
+    # 11. Revocation: the revoked device is refused before any consent.
     dev=$(ssh_vm "$ANDROID_SSH" 'rhydesk access' | sed -n 's/^rd30-phone | \([^ ]*\) |.*/\1/p')
     [ -n "$dev" ] || {
         ssh_vm "$ANDROID_SSH" 'rhydesk access' >>"$RUN_LOG" 2>&1
@@ -1340,44 +1403,6 @@ android_phone_flow() {
     phone_tap "Close"
     sleep 1
     log "revocation: refused before any consent prompt"
-
-    # 10. Malformed invitation: refused with a plain error and a way forward.
-    home_plain || fail "the phone never returned to the plain home"
-    manual_import "not-a-valid-invitation" "eleven twelve thirteen" malformed refused
-    # The refusal names the reason in plain words (ocr-malformed-refusal.txt);
-    # nothing is screenshotted while the dialog carries the payload.
-    phone_shot "07-malformed-refused"
-    log "malformed invitation: refused in plain words, no link and no dead end"
-
-    # 11. Expired invitation: issue one with a long window, wait past the
-    # 300 s invitation limit, then redeem it. The dialog carries the real
-    # payload, so nothing is screenshotted while it is open.
-    ssh_vm "$ANDROID_SSH" 'rm -f /tmp/rd-exp-share.log; printf "y\n" >/tmp/rd-exp-answer' >/dev/null 2>&1
-    ssh_vm "$ANDROID_SSH" "setsid /usr/bin/rhydesk share --words --name rd30-exp --timeout 420 </tmp/rd-exp-answer >/tmp/rd-exp-share.log 2>&1 &" >/dev/null 2>&1
-    local words2="" qr2=""
-    for _ in $(seq 1 60); do
-        words2=$(ssh_vm "$ANDROID_SSH" 'sed -n "s/^words: //p" /tmp/rd-exp-share.log 2>/dev/null | head -1')
-        qr2=$(ssh_vm "$ANDROID_SSH" 'sed -n "s/^qr: //p" /tmp/rd-exp-share.log 2>/dev/null | head -1')
-        [ -n "$words2" ] && [ -n "$qr2" ] && break
-        sleep 1
-    done
-    [ -n "$words2" ] && [ -n "$qr2" ] || {
-        ssh_vm "$ANDROID_SSH" 'cat /tmp/rd-exp-share.log' >>"$RUN_LOG" 2>&1
-        fail "the expired share produced no QR and words"; }
-    pull_redact "$ANDROID_SSH" /tmp/rd-exp-share.log "$ANDROID_EV/share-expired.log"
-    log "expired share issued; waiting past the 300 s invitation limit"
-    sleep 305
-    home_plain || fail "the phone never returned to the plain home"
-    manual_import "$qr2" "$words2" expired failed
-    "$ADB" -s "$PHONE" exec-out screencap -p >"$TAP_SCRATCH/panel.png" 2>/dev/null
-    redact <(tesseract "$TAP_SCRATCH/panel.png" stdout --psm 6 2>/dev/null) \
-        >"$ANDROID_EV/ocr-expired-panel.txt"
-    grep -qi "expir" "$ANDROID_EV/ocr-expired-panel.txt" ||
-        log "note: the expired panel OCR does not name the reason (kept as-is)"
-    phone_shot "08-expired-failed"
-    phone_tap "Dismiss"
-    sleep 1
-    log "expired invitation: refused by the host"
 
     # 12. Unreachable direct route: nothing answers, and nothing falls back.
     ssh_vm "$ANDROID_SSH" 'pkill -x rhydesk 2>/dev/null; pkill -x rhydeskd 2>/dev/null; true' >/dev/null 2>&1
@@ -1418,8 +1443,8 @@ print(json.dumps({
                "screen (session screenshot)", "pointer calibration + centre tap",
                "keyboard into the host terminal", "disconnect with frames",
                "reconnect on the saved row", "denial at the consent prompt",
-               "revocation refused before consent", "malformed invitation refused",
-               "expired invitation refused", "unreachable route, no fallback"],
+               "malformed invitation refused", "expired invitation refused",
+               "revocation refused before consent", "unreachable route, no fallback"],
     "session": sess,
     "pointer_fit_residual_px": float(worst),
     "ux_seconds": {"launch_to_home": int(th) - int(t0),
@@ -1607,7 +1632,8 @@ Usage: bash scripts/installed-app-acceptance <mode>
             regression; kept distinct from installed-package acceptance).
   android   The emulator phone plus one Spaced VM host: manual-paste pairing,
             screen, pointer, keyboard, disconnect/reconnect, denial,
-            revocation, malformed and expired invitation, unreachable route.
+            malformed, expired (before revocation, so the refusal names the
+            300 s expiry) and revoked invitation, unreachable route.
             A real camera QR scan stays device-only and is recorded pending.
   windows   Record the Windows blocker (no Windows host in the fleet).
   run-all   build + smoke + two-vm + android + windows.
