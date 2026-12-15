@@ -21,6 +21,7 @@ use rhydesk_transport::StaticKeys;
 use zeroize::Zeroize;
 
 use crate::machine::{self, MachineConfig};
+use crate::session::SessionState;
 use crate::spawn;
 
 /// An error shown to the user; the message is already human-readable.
@@ -379,13 +380,15 @@ pub(crate) fn issue_invitation_in(
     })
 }
 
-/// Double-click a computer: start `rhydesk connect <name>`, the session
-/// viewer from rd12, on the same route resolver (task rd24).
+/// Double-click a computer: open the in-app session (task rd26). The flow
+/// walks Connecting -> Waiting for host approval -> Viewing on one screen,
+/// with no external viewer spawned; poll [`session_status`] for progress and
+/// [`session_frame`] for frames. The state reports the peer's name and the
+/// granted scopes; a missing first run fails here with a plain error.
 #[frb(sync)]
-pub fn connect_computer(name: &str) -> Result<(), FfiError> {
-    let program = spawn::resolve_binary("rhydesk")?;
-    spawn::spawn(program, vec!["connect".to_string(), name.to_string()])?;
-    Ok(())
+pub fn connect_computer(name: &str) -> Result<SessionState, FfiError> {
+    let dir = machine::data_dir()?;
+    crate::session::start_session_in(&dir, name)
 }
 
 /// "Add computer": redeem a pasted invitation with `rhydesk add`, the same
@@ -790,14 +793,22 @@ mod tests {
     #[test]
     fn connect_add_and_daemon_spawn_the_existing_binaries() {
         let _lock = spawn::ENV_LOCK.lock().unwrap();
+        // The session run slot is shared with the session tests: hold its
+        // lock so a concurrent session test is not cancelled here.
+        let _session_lock = crate::session::RUN_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let dir = temp_dir("spawn");
         let bin = temp_dir("spawn-bin");
         write_script(&bin, "rhydesk", "exit 0");
         write_script(&bin, "rhydeskd", "sleep 30");
         std::env::set_var(spawn::BIN_DIR_VAR, &bin);
+        crate::machine::set_data_dir_override(Some(dir.clone()));
 
-        // The recorder proves the app spawns the CLI with the same arguments,
-        // never a parallel implementation.
+        // The recorder proves the app still spawns the CLI for pairing with
+        // the same arguments, never a parallel implementation. Connecting no
+        // longer spawns (task rd26): the in-app session starts here, and a
+        // missing first run is a plain error, not a spawn.
         let (sender, receiver) = mpsc::channel::<(PathBuf, Vec<String>)>();
         spawn::set_spawn_override(Some(Box::new(
             move |program: PathBuf, args: Vec<String>| {
@@ -805,10 +816,9 @@ mod tests {
                 std::process::Command::new("/bin/true").spawn()
             },
         )));
-        connect_computer("Studio PC").unwrap();
-        let (program, args) = receiver.recv().unwrap();
-        assert!(program.ends_with("rhydesk"));
-        assert_eq!(args, vec!["connect".to_string(), "Studio PC".to_string()]);
+        let error = connect_computer("Studio PC").unwrap_err();
+        assert!(error.message.contains("first run"));
+        assert!(receiver.try_recv().is_err());
         add_computer("rhYdesk:abc", Some("abandon abandon about".to_string())).unwrap();
         let (_, args) = receiver.recv().unwrap();
         assert_eq!(
@@ -821,6 +831,7 @@ mod tests {
             ]
         );
         spawn::set_spawn_override(None);
+        crate::machine::set_data_dir_override(None);
 
         // The daemon is really spawned, supervised and stopped.
         assert!(!daemon_status().unwrap().running);

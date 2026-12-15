@@ -1743,10 +1743,12 @@ version = "0.1.0"
 dependencies = [
  "flutter_rust_bridge",
  "rhydesk-cli",
+ "rhydesk-core",
  "rhydesk-daemon",
  "rhydesk-directory",
  "rhydesk-identity",
  "rhydesk-invite",
+ "rhydesk-session",
  "rhydesk-status",
  "rhydesk-transport",
  "rhydesk-wallet",

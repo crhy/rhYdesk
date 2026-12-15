@@ -1,0 +1,769 @@
+//! The in-process remote-control session bridge (task rd26): the app's
+//! session screen connects, views and sends input without spawning the Unix
+//! CLI or the X11 viewer. The flow follows the single flow studied in
+//! docs/research/tailremote.md: Connecting -> Waiting for host approval ->
+//! Viewing, one clear Disconnect, plain-language errors.
+//!
+//! Nothing here reimplements the session: [`rhydesk_core::client::establish`]
+//! resolves the peer, races its routes, runs Noise XK pinning the stored host
+//! key and waits for the host's consent; frames are reassembled with the
+//! core's bounded [`FrameAssembler`], decoded by the reviewed session decoder
+//! and handed to the app as BMP bytes that `dart:ui` decodes with
+//! `Image.memory`. Input is bounded before send and refused when the host
+//! granted no control (design 06: remote-control authorization stays
+//! separate from wallet delivery). One session runs at a time: a new connect
+//! or a disconnect cancels the previous one, and its thread exits on its own.
+
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use flutter_rust_bridge::frb;
+use rhydesk_core::client::{establish, ClientOptions, ConnectPhase, Established};
+use rhydesk_core::protocol::{
+    message_kind, FrameAssembler, InputEvent, MouseButton, CODEC_VP8, CODEC_VP9,
+    INPUT_TEXT_MAX_BYTES, KIND_FRAME, KIND_INPUT,
+};
+use rhydesk_directory::Computers;
+use rhydesk_identity::{Identity, Vault, VaultError};
+use rhydesk_session::{bmp::bgra_to_bmp, DecodedFrame, Decoder};
+use rhydesk_transport::{StaticKeys, TransportError};
+use zeroize::Zeroize;
+
+use crate::api::FfiError;
+
+/// The session is not running (task rd26).
+pub const SESSION_PHASE_IDLE: &str = "idle";
+/// Dialling the peer's routes and running the authenticated handshake.
+pub const SESSION_PHASE_CONNECTING: &str = "connecting";
+/// The session is authenticated; the host's consent decision is awaited.
+pub const SESSION_PHASE_WAITING_FOR_APPROVAL: &str = "waiting_for_approval";
+/// The session is live: frames arrive and input is delivered when granted.
+pub const SESSION_PHASE_VIEWING: &str = "viewing";
+/// The session failed; `error` says why, in plain language.
+pub const SESSION_PHASE_FAILED: &str = "failed";
+
+/// The state of the one in-app remote-control session (task rd26).
+#[derive(Clone, Debug)]
+pub struct SessionState {
+    /// One of the `SESSION_PHASE_*` words.
+    pub phase: String,
+    /// The peer's display name, once connected.
+    pub alias: Option<String>,
+    /// The peer's device ID, once connected.
+    pub device_id: Option<String>,
+    /// The route dialled, "ip:port", once connected.
+    pub route: Option<String>,
+    /// The scope names the host granted.
+    pub granted: Vec<String>,
+    /// Whether the grant includes control; input is refused without it.
+    pub control: bool,
+    /// The last failure, when the flow failed.
+    pub error: Option<String>,
+}
+
+impl Default for SessionState {
+    fn default() -> Self {
+        Self {
+            phase: SESSION_PHASE_IDLE.to_string(),
+            alias: None,
+            device_id: None,
+            route: None,
+            granted: Vec::new(),
+            control: false,
+            error: None,
+        }
+    }
+}
+
+/// One decoded frame as BMP bytes (task rd26): `dart:ui` decodes it with
+/// `Image.memory`, so the app shows frames without spawning a viewer.
+#[derive(Clone, Debug)]
+pub struct FrameImage {
+    /// The frame's sequence number from the host.
+    pub seq: u64,
+    /// The frame width in pixels.
+    pub width: u32,
+    /// The frame height in pixels.
+    pub height: u32,
+    /// The 24-bit bottom-up BMP encoding of the frame.
+    pub bmp: Vec<u8>,
+}
+
+/// One frame waiting to be delivered to the app.
+pub(crate) struct FrameDelivery {
+    pub(crate) seq: u64,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) bmp: Vec<u8>,
+}
+
+/// The newest frame for the app: each stored frame is delivered once, and a
+/// newer frame supersedes an undelivered one.
+#[derive(Default)]
+pub(crate) struct FrameSlot {
+    pub(crate) latest: Option<FrameDelivery>,
+}
+
+/// A spawned session: its state, the frame slot, the input channel, the
+/// cancel flag and the thread handle.
+struct SessionRun {
+    state: Arc<Mutex<SessionState>>,
+    frames: Arc<Mutex<FrameSlot>>,
+    input_tx: mpsc::Sender<InputEvent>,
+    cancel: Arc<AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+static SESSION_RUN: Mutex<Option<SessionRun>> = Mutex::new(None);
+
+/// Serializes the session tests: they share the run slot above, and the API
+/// connect test cancels it too.
+#[cfg(test)]
+pub(crate) static RUN_LOCK: Mutex<()> = Mutex::new(());
+
+/// The idle wake budget for the frame loop (task rd26): the session stream
+/// wakes this often so queued input is delivered while the host is quiet.
+const IDLE_POLL: Duration = Duration::from_millis(50);
+
+/// Load this device's identity and its Noise static secret from the vault.
+fn load_identity(dir: &Path) -> Result<(Identity, [u8; 32]), FfiError> {
+    match Vault::new(dir).load() {
+        Ok(pair) => Ok(pair),
+        Err(VaultError::Missing) => Err(FfiError::new("complete first run before connecting")),
+        Err(error) => Err(FfiError::new(error)),
+    }
+}
+
+/// Start the in-app session to `name` (task rd26): load the identity, record
+/// the connecting state and run the flow on its own thread. A missing vault
+/// fails here with a plain-language error; everything later surfaces through
+/// [`session_status`]. One session runs at a time: the previous one is
+/// cancelled first and its thread exits on its own.
+pub(crate) fn start_session_in(dir: &Path, name: &str) -> Result<SessionState, FfiError> {
+    cancel_session_run()?;
+    let (identity, mut static_secret) = load_identity(dir)?;
+    let keys = StaticKeys::from_secret_bytes(static_secret);
+    static_secret.zeroize();
+    let computers = Computers::open(dir).map_err(FfiError::new)?;
+
+    let state = Arc::new(Mutex::new(SessionState {
+        phase: SESSION_PHASE_CONNECTING.to_string(),
+        ..Default::default()
+    }));
+    let frames = Arc::new(Mutex::new(FrameSlot::default()));
+    let cancel = Arc::new(AtomicBool::new(false));
+    let (input_tx, input_rx) = mpsc::channel();
+    let (thread_state, thread_frames, thread_cancel) =
+        (Arc::clone(&state), Arc::clone(&frames), Arc::clone(&cancel));
+    let inputs = SessionInputs {
+        name: name.to_string(),
+        identity,
+        keys,
+        computers,
+    };
+    let handle = std::thread::spawn(move || {
+        run_session(inputs, thread_state, thread_frames, thread_cancel, input_rx);
+    });
+    let initial = state.lock().unwrap().clone();
+    *SESSION_RUN.lock().unwrap() = Some(SessionRun {
+        state,
+        frames,
+        input_tx,
+        cancel,
+        handle: Some(handle),
+    });
+    Ok(initial)
+}
+
+/// The prepared inputs for the session thread.
+struct SessionInputs {
+    name: String,
+    identity: Identity,
+    keys: StaticKeys,
+    computers: Computers,
+}
+
+/// The session thread: establish, then pump frames and input until the
+/// session ends or the caller disconnects.
+fn run_session(
+    inputs: SessionInputs,
+    state: Arc<Mutex<SessionState>>,
+    frames: Arc<Mutex<FrameSlot>>,
+    cancel: Arc<AtomicBool>,
+    input_rx: mpsc::Receiver<InputEvent>,
+) {
+    let SessionInputs {
+        name,
+        identity,
+        keys,
+        mut computers,
+    } = inputs;
+    let options = ClientOptions {
+        name,
+        host: None,
+        port: None,
+    };
+    let mut progress = |phase: ConnectPhase| {
+        let mut current = state.lock().unwrap();
+        // A disconnect reset the state to idle: stay out of its way.
+        if current.phase == SESSION_PHASE_IDLE {
+            return;
+        }
+        current.phase = match phase {
+            ConnectPhase::Connecting => SESSION_PHASE_CONNECTING.to_string(),
+            ConnectPhase::WaitingForApproval => SESSION_PHASE_WAITING_FOR_APPROVAL.to_string(),
+        };
+    };
+    let mut established = match establish(&mut computers, &identity, &keys, &options, &mut progress)
+    {
+        Ok(established) => established,
+        Err(error) => {
+            if !cancel.load(Ordering::Relaxed) {
+                fail(&state, error);
+            }
+            return;
+        }
+    };
+    if cancel.load(Ordering::Relaxed) {
+        // Disconnected while connecting: drop the session quietly.
+        let _ = established.session.close();
+        return;
+    }
+    {
+        let mut current = state.lock().unwrap();
+        current.phase = SESSION_PHASE_VIEWING.to_string();
+        current.alias = Some(established.alias.clone());
+        current.device_id = Some(established.device_id.to_string());
+        current.route = Some(established.route.to_string());
+        current.granted = established.granted.clone();
+        current.control = established.control;
+    }
+    // A short read budget wakes the loop while the host is quiet so queued
+    // input is delivered (task rd26).
+    if established
+        .session
+        .set_read_timeout(Some(IDLE_POLL))
+        .is_err()
+    {
+        fail(&state, "the session stream failed");
+        return;
+    }
+    pump(&mut established, &frames, &cancel, &input_rx);
+    let _ = established.session.close();
+    if !cancel.load(Ordering::Relaxed) {
+        fail(&state, "the host ended the session");
+    }
+}
+
+/// Deliver queued input and reassemble, decode and store frames until the
+/// session ends or the caller disconnects.
+fn pump(
+    established: &mut Established,
+    frames: &Arc<Mutex<FrameSlot>>,
+    cancel: &Arc<AtomicBool>,
+    input_rx: &mpsc::Receiver<InputEvent>,
+) {
+    let mut assembler = FrameAssembler::new();
+    let mut decoder: Option<Decoder> = None;
+    let mut codec = 0u8;
+    let mut buffer = Vec::new();
+    'session: loop {
+        if cancel.load(Ordering::Relaxed) {
+            break;
+        }
+        for event in input_rx.try_iter() {
+            // design 06: input rides only a grant that includes control.
+            if !established.control {
+                continue;
+            }
+            if let Ok(json) = serde_json::to_vec(&event) {
+                let mut message = vec![KIND_INPUT];
+                message.extend_from_slice(&json);
+                if established.session.send(&message).is_err() {
+                    break 'session;
+                }
+            }
+        }
+        match established.session.recv(&mut buffer) {
+            Ok(()) => {
+                let kind = match message_kind(&buffer) {
+                    Ok(kind) => kind,
+                    Err(_) => continue,
+                };
+                if kind != KIND_FRAME {
+                    // Endpoint hints and other in-session messages are not frames.
+                    continue;
+                }
+                let frame = match assembler.feed(&buffer) {
+                    Ok(Some(frame)) => frame,
+                    Ok(None) => continue,
+                    // A malformed frame is skipped, never fatal.
+                    Err(_) => continue,
+                };
+                if decoder.is_none() || codec != frame.codec {
+                    codec = frame.codec;
+                    decoder = match frame.codec {
+                        CODEC_VP8 => Decoder::vp8().ok(),
+                        CODEC_VP9 => Decoder::vp9().ok(),
+                        _ => None,
+                    };
+                }
+                let Some(decoded) = decoder.as_mut() else {
+                    continue;
+                };
+                // A frame whose reference keyframe was dropped cannot be
+                // decoded: skip it and wait for the next keyframe, as the CLI
+                // viewer does.
+                if let Ok(screen) = decoded.decode(&frame.bytes) {
+                    if let Some(screen) = screen.last() {
+                        store_frame(screen, frame.seq, frames);
+                    }
+                }
+            }
+            Err(TransportError::Io(error)) if error.kind() == std::io::ErrorKind::WouldBlock => {}
+            Err(_) => break,
+        }
+    }
+}
+
+/// Encode one decoded frame as BMP and store it as the newest frame.
+fn store_frame(screen: &DecodedFrame, seq: u32, frames: &Arc<Mutex<FrameSlot>>) {
+    let bgra = screen.to_bgra();
+    let Ok(bmp) = bgra_to_bmp(&bgra, screen.width, screen.height) else {
+        return;
+    };
+    frames.lock().unwrap().latest = Some(FrameDelivery {
+        seq: u64::from(seq),
+        width: screen.width,
+        height: screen.height,
+        bmp,
+    });
+}
+
+/// Record a failure in the state, unless a disconnect already reset it.
+fn fail(state: &Arc<Mutex<SessionState>>, error: impl std::fmt::Display) {
+    let mut current = state.lock().unwrap();
+    if current.phase == SESSION_PHASE_IDLE {
+        return;
+    }
+    current.phase = SESSION_PHASE_FAILED.to_string();
+    current.error = Some(error.to_string());
+}
+
+/// The session state (task rd26): the app polls this for the
+/// Connecting -> Waiting for host approval -> Viewing flow.
+#[frb(sync)]
+pub fn session_status() -> Result<SessionState, FfiError> {
+    match SESSION_RUN.lock().unwrap().as_ref() {
+        Some(run) => Ok(run.state.lock().unwrap().clone()),
+        None => Ok(SessionState::default()),
+    }
+}
+
+/// The newest decoded frame, once per frame (task rd26): `None` when no new
+/// frame has arrived since the last call. The BMP feeds `Image.memory`.
+#[frb(sync)]
+pub fn session_frame() -> Result<Option<FrameImage>, FfiError> {
+    let run = SESSION_RUN.lock().unwrap();
+    let Some(run) = run.as_ref() else {
+        return Ok(None);
+    };
+    let latest = run.frames.lock().unwrap().latest.take();
+    Ok(latest.map(|frame| FrameImage {
+        seq: frame.seq,
+        width: frame.width,
+        height: frame.height,
+        bmp: frame.bmp,
+    }))
+}
+
+/// Queue one input event for the session thread (task rd26). Input is
+/// refused when the host granted no control (design 06).
+fn send_input(event: InputEvent) -> Result<(), FfiError> {
+    let run = SESSION_RUN.lock().unwrap();
+    let run = run
+        .as_ref()
+        .ok_or_else(|| FfiError::new("no session is running"))?;
+    if !run.state.lock().unwrap().control {
+        return Err(FfiError::new("the host did not grant control"));
+    }
+    run.input_tx
+        .send(event)
+        .map_err(|_| FfiError::new("the session ended"))
+}
+
+/// Move the pointer (task rd26): coordinates in host pixels.
+#[frb(sync)]
+pub fn session_pointer_move(x: i32, y: i32) -> Result<(), FfiError> {
+    let (x, y) = (bounded_coordinate(x, "x")?, bounded_coordinate(y, "y")?);
+    send_input(InputEvent::PointerMove { x, y })
+}
+
+/// Press or release a mouse button (task rd26): "left", "right" or "middle".
+#[frb(sync)]
+pub fn session_button(button: &str, down: bool) -> Result<(), FfiError> {
+    let button = match button.trim().to_lowercase().as_str() {
+        "left" => MouseButton::Left,
+        "right" => MouseButton::Right,
+        "middle" => MouseButton::Middle,
+        _ => return Err(FfiError::new("unknown mouse button")),
+    };
+    send_input(InputEvent::Button { button, down })
+}
+
+/// Scroll the wheel (task rd26): positive scrolls up.
+#[frb(sync)]
+pub fn session_scroll(delta: i32) -> Result<(), FfiError> {
+    send_input(InputEvent::Scroll { delta })
+}
+
+/// Press or release a key (task rd26): the keysym code from the app's
+/// keyboard mapping.
+#[frb(sync)]
+pub fn session_key(keysym: i32, down: bool) -> Result<(), FfiError> {
+    let keysym =
+        u32::try_from(keysym).map_err(|_| FfiError::new("the key code is out of range"))?;
+    send_input(InputEvent::Key { keysym, down })
+}
+
+/// Send text (task rd26): bounded before send, as the wire enforces.
+#[frb(sync)]
+pub fn session_text(text: &str) -> Result<(), FfiError> {
+    if text.len() > INPUT_TEXT_MAX_BYTES {
+        return Err(FfiError::new(format!(
+            "text exceeds {INPUT_TEXT_MAX_BYTES} bytes"
+        )));
+    }
+    send_input(InputEvent::Text {
+        text: text.to_string(),
+    })
+}
+
+/// One pointer coordinate, bounded to the wire's u16 (task rd26).
+fn bounded_coordinate(value: i32, name: &str) -> Result<u16, FfiError> {
+    u16::try_from(value)
+        .map_err(|_| FfiError::new(format!("the {name} coordinate is out of range")))
+}
+
+/// End the session (task rd26): one clear Disconnect. The session thread
+/// notices the flag and closes the session on its own; joining here could
+/// block on a handshake, so the handle is detached and the run is dropped.
+#[frb(sync)]
+pub fn disconnect_session() -> Result<(), FfiError> {
+    cancel_session_run()
+}
+
+/// Cancel the running session, if any: the thread exits on its own and the
+/// run is dropped, so a later [`session_status`] reports idle.
+fn cancel_session_run() -> Result<(), FfiError> {
+    if let Some(mut run) = SESSION_RUN.lock().unwrap().take() {
+        run.cancel.store(true, Ordering::Relaxed);
+        run.handle.take();
+        run.frames.lock().unwrap().latest = None;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rhydesk_core::protocol::{
+        hex_decode, read_bounded, write_bounded, ConsentResult, Frame, Hello, HelloAck,
+        HELLO_MAX_BYTES, HELLO_VERSION, KIND_CONSENT, KIND_REQUEST,
+    };
+    use rhydesk_directory::{PeerRecord, Platform};
+    use rhydesk_identity::{DeviceId, VerifyingKey};
+    use rhydesk_session::Encoder;
+    use rhydesk_transport::{accept, SessionConfig};
+    use std::net::TcpListener;
+    use std::sync::atomic::AtomicUsize;
+    use std::time::Instant;
+
+    static COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+    /// How long the tests wait for a session thread, bounded; never sleeps.
+    const TEST_DEADLINE: Duration = Duration::from_secs(10);
+
+    /// Hold the run lock across the session tests, tolerating a poison from
+    /// an earlier failed test so one failure does not cascade into the next.
+    fn run_lock() -> std::sync::MutexGuard<'static, ()> {
+        RUN_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn temp_dir(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "rhydesk-ffi-session-{name}-{}-{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn cleanup(dir: &Path) {
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Spin until `check` holds, bounded by [`TEST_DEADLINE`]; never sleeps.
+    fn spin_until(label: &str, mut check: impl FnMut() -> bool) {
+        let deadline = Instant::now() + TEST_DEADLINE;
+        while !check() {
+            assert!(Instant::now() < deadline, "timed out waiting for {label}");
+            std::thread::yield_now();
+        }
+    }
+
+    /// Spin until `check` yields a value, bounded by [`TEST_DEADLINE`]; never sleeps.
+    fn spin_until_value<T>(label: &str, mut check: impl FnMut() -> Option<T>) -> T {
+        let deadline = Instant::now() + TEST_DEADLINE;
+        loop {
+            if let Some(value) = check() {
+                return value;
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for {label}");
+            std::thread::yield_now();
+        }
+    }
+
+    /// One encoded VP8 keyframe as a single-chunk wire message.
+    fn test_frame(seq: u32) -> Vec<u8> {
+        let mut encoder = Encoder::vp8(64, 48, 500).unwrap();
+        let packets = encoder.encode(0, &vec![128u8; 64 * 48 * 4]).unwrap();
+        Frame::with_codec(CODEC_VP8, seq, 0, 64, 48, packets[0].data.clone()).encode()
+    }
+
+    /// A fake host on 127.0.0.1 mirroring the daemon's side: the bounded
+    /// hello, the ack, Noise XK pinning the claimed identity key, the consent
+    /// decision with `scopes`, and one encoded frame. With `expect_input` it
+    /// then waits for the controller's input event; with or without it, the
+    /// host holds the session until the controller ends it, bounded.
+    fn fake_view_host(
+        host_identity: Identity,
+        host_keys: StaticKeys,
+        scopes: Vec<String>,
+        frame: Vec<u8>,
+        input_seen: mpsc::Sender<InputEvent>,
+        expect_input: bool,
+    ) -> (std::net::SocketAddr, std::thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_millis(50)))
+                .unwrap();
+            let hello_bytes = read_bounded(&mut stream, HELLO_MAX_BYTES).unwrap();
+            let hello: Hello = serde_json::from_slice(&hello_bytes).unwrap();
+            assert_eq!(hello.v, HELLO_VERSION);
+            let key_bytes: [u8; 32] = hex_decode(&hello.public_key).unwrap().try_into().unwrap();
+            let verifying_key = VerifyingKey::from_bytes(&key_bytes).unwrap();
+            write_bounded(
+                &mut stream,
+                &serde_json::to_vec(&HelloAck::ok()).unwrap(),
+                HELLO_MAX_BYTES,
+            )
+            .unwrap();
+            let mut session = accept(
+                &host_identity,
+                &host_keys,
+                &SessionConfig::new(verifying_key),
+                stream,
+            )
+            .unwrap();
+            let mut buffer = Vec::new();
+            session.recv(&mut buffer).unwrap();
+            assert_eq!(message_kind(&buffer).unwrap(), KIND_REQUEST);
+            let mut message = vec![KIND_CONSENT];
+            message
+                .extend_from_slice(&serde_json::to_vec(&ConsentResult::approved(&scopes)).unwrap());
+            session.send(&message).unwrap();
+            session.send(&frame).unwrap();
+
+            if expect_input {
+                // Wait for the controller's input, bounded: the quiet-session
+                // wake budget must deliver it while the host sends nothing.
+                let deadline = Instant::now() + TEST_DEADLINE;
+                let event = loop {
+                    match session.recv(&mut buffer) {
+                        Ok(()) => {
+                            assert_eq!(message_kind(&buffer).unwrap(), KIND_INPUT);
+                            break InputEvent::decode(&buffer[1..]).unwrap();
+                        }
+                        Err(TransportError::Io(error))
+                            if error.kind() == std::io::ErrorKind::WouldBlock =>
+                        {
+                            assert!(Instant::now() < deadline, "timed out waiting for input");
+                        }
+                        Err(other) => panic!("the host session failed: {other}"),
+                    }
+                };
+                input_seen.send(event).unwrap();
+            }
+
+            // Hold the session until the controller ends it, bounded.
+            let deadline = Instant::now() + TEST_DEADLINE;
+            loop {
+                match session.recv(&mut buffer) {
+                    Ok(()) => {}
+                    Err(TransportError::Closed) => break,
+                    Err(TransportError::Io(error))
+                        if error.kind() == std::io::ErrorKind::WouldBlock =>
+                    {
+                        assert!(
+                            Instant::now() < deadline,
+                            "timed out waiting for the session to end"
+                        );
+                    }
+                    Err(other) => panic!("the host session failed: {other}"),
+                }
+            }
+        });
+        (format!("127.0.0.1:{port}").parse().unwrap(), handle)
+    }
+
+    /// Pair a record for the fake host in `dir`'s computer list.
+    fn pair_host(
+        dir: &Path,
+        host_device: DeviceId,
+        host_public: [u8; 32],
+        host_static: [u8; 32],
+        host_addr: std::net::SocketAddr,
+    ) {
+        let mut computers = Computers::open(dir).unwrap();
+        computers
+            .add(PeerRecord::new(
+                host_device,
+                host_public,
+                host_static,
+                "Road",
+                "Road",
+                Platform::Linux,
+            ))
+            .unwrap();
+        computers
+            .add_route(&host_device, &host_addr.to_string())
+            .unwrap();
+    }
+
+    #[test]
+    fn the_session_connects_views_a_frame_delivers_input_and_disconnects() {
+        // task rd26: the whole in-app flow on a fake host — Connecting ->
+        // Waiting for host approval -> Viewing, one decoded frame delivered
+        // once as BMP, one pointer move delivered while the host is quiet,
+        // and one clear Disconnect.
+        let _lock = run_lock();
+        let dir = temp_dir("lifecycle");
+        crate::api::complete_first_run_in(&dir, "Phone").unwrap();
+
+        let host_identity = Identity::generate();
+        let host_keys = StaticKeys::generate();
+        let host_public = *host_identity.public_key().as_bytes();
+        let host_static = *host_keys.public();
+        let host_device = DeviceId::from_public_key(&host_public);
+        let (input_tx, input_rx) = mpsc::channel();
+        let (host_addr, host) = fake_view_host(
+            host_identity,
+            host_keys,
+            vec!["view".to_string(), "control".to_string()],
+            test_frame(7),
+            input_tx,
+            true,
+        );
+        pair_host(&dir, host_device, host_public, host_static, host_addr);
+
+        let state = start_session_in(&dir, "Road").unwrap();
+        assert_eq!(state.phase, SESSION_PHASE_CONNECTING);
+
+        spin_until("the session reaches viewing", || {
+            session_status().unwrap().phase == SESSION_PHASE_VIEWING
+        });
+        let viewing = session_status().unwrap();
+        assert_eq!(viewing.alias.as_deref(), Some("Road"));
+        assert!(viewing.control);
+        assert_eq!(
+            viewing.route.as_deref(),
+            Some(host_addr.to_string().as_str())
+        );
+
+        let image = spin_until_value("a frame", || session_frame().unwrap());
+        assert_eq!(image.seq, 7);
+        assert_eq!((image.width, image.height), (64, 48));
+        assert_eq!(&image.bmp[..2], b"BM");
+        // Each stored frame is delivered once.
+        assert!(session_frame().unwrap().is_none());
+
+        // The quiet host must still receive the pointer move: the short read
+        // budget wakes the loop while the host sends nothing.
+        session_pointer_move(10, 20).unwrap();
+        let event = spin_until_value("the pointer move", || input_rx.try_recv().ok());
+        assert_eq!(event, InputEvent::PointerMove { x: 10, y: 20 });
+
+        disconnect_session().unwrap();
+        assert_eq!(session_status().unwrap().phase, SESSION_PHASE_IDLE);
+        host.join().unwrap();
+        cleanup(&dir);
+    }
+
+    #[test]
+    fn input_is_refused_when_the_host_granted_no_control() {
+        // design 06 / task rd26: remote-control authorization stays separate
+        // from wallet delivery — a view-only grant refuses input, while frames
+        // still arrive.
+        let _lock = run_lock();
+        let dir = temp_dir("view-only");
+        crate::api::complete_first_run_in(&dir, "Phone").unwrap();
+
+        let host_identity = Identity::generate();
+        let host_keys = StaticKeys::generate();
+        let host_public = *host_identity.public_key().as_bytes();
+        let host_static = *host_keys.public();
+        let host_device = DeviceId::from_public_key(&host_public);
+        let (input_tx, _input_rx) = mpsc::channel();
+        let (host_addr, host) = fake_view_host(
+            host_identity,
+            host_keys,
+            vec!["view".to_string()],
+            test_frame(1),
+            input_tx,
+            false,
+        );
+        pair_host(&dir, host_device, host_public, host_static, host_addr);
+
+        start_session_in(&dir, "Road").unwrap();
+        spin_until("the session reaches viewing", || {
+            session_status().unwrap().phase == SESSION_PHASE_VIEWING
+        });
+        let viewing = session_status().unwrap();
+        assert!(!viewing.control);
+        let error = session_pointer_move(1, 2).unwrap_err();
+        assert_eq!(error.message, "the host did not grant control");
+
+        // A frame still arrives on a view-only session.
+        let image = spin_until_value("a frame", || session_frame().unwrap());
+        assert_eq!(image.seq, 1);
+
+        disconnect_session().unwrap();
+        assert_eq!(session_status().unwrap().phase, SESSION_PHASE_IDLE);
+        host.join().unwrap();
+        cleanup(&dir);
+    }
+
+    #[test]
+    fn a_session_without_a_first_run_fails_with_a_plain_error() {
+        // task rd26: plain-language errors — connecting before first run
+        // says so, in words, and spawns nothing.
+        let _lock = run_lock();
+        let dir = temp_dir("no-first-run");
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let error = start_session_in(&dir, "Road").unwrap_err();
+        assert_eq!(error.message, "complete first run before connecting");
+        assert!(session_status().unwrap().phase == SESSION_PHASE_IDLE);
+        cleanup(&dir);
+    }
+}

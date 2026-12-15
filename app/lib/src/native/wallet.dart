@@ -72,9 +72,9 @@ LinkState walletLinkStatus() =>
 void walletLinkApprove({required String answer}) =>
     RustLib.instance.api.crateWalletWalletLinkApprove(answer: answer);
 
-/// Cancel the link. The threads notice the flag and exit on their own;
-/// joining here could block on a session mid-handshake, so the handles are
-/// detached.
+/// Cancel the link: the state goes back to idle and the threads notice the
+/// flag and exit on their own; joining here could block on a session
+/// mid-handshake, so the handles are detached.
 void walletLinkCancel() => RustLib.instance.api.crateWalletWalletLinkCancel();
 
 /// What an import did on the receiving computer.

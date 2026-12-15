@@ -7,6 +7,8 @@ import 'frb_generated.dart';
 
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
+import 'session.dart';
+
 // These functions are ignored because they are not marked as `pub`: `access_row_from`, `complete_first_run_in`, `computer_row_from`, `forget_computer_in`, `is_local_address`, `issue_invitation_in`, `list_access_in`, `list_computers_in`, `machine_info_for`, `machine_info_in`, `now_unix_secs`, `parse_device_id`, `rename_computer_in`, `require_config`, `revoke_access_in`, `revoke_all_access_in`, `route_path`, `scope_word`, `search_computers_in`, `set_incoming_enabled_in`, `set_pinned_in`, `set_theme_in`, `status_for`
 // These functions are ignored because they have generic arguments: `new`
 // These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `clone`, `clone`, `clone`, `clone`, `clone`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`
@@ -63,9 +65,12 @@ InvitationInfo shareComputer({required bool protected}) =>
 /// (design 08).
 InvitationInfo newQrCode() => RustLib.instance.api.crateApiNewQrCode();
 
-/// Double-click a computer: start `rhydesk connect <name>`, the session
-/// viewer from rd12, on the same route resolver (task rd24).
-void connectComputer({required String name}) =>
+/// Double-click a computer: open the in-app session (task rd26). The flow
+/// walks Connecting -> Waiting for host approval -> Viewing on one screen,
+/// with no external viewer spawned; poll [`session_status`] for progress and
+/// [`session_frame`] for frames. The state reports the peer's name and the
+/// granted scopes; a missing first run fails here with a plain error.
+SessionState connectComputer({required String name}) =>
     RustLib.instance.api.crateApiConnectComputer(name: name);
 
 /// "Add computer": redeem a pasted invitation with `rhydesk add`, the same

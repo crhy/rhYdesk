@@ -12,10 +12,12 @@ crate-type = ["cdylib", "lib"]
 [dependencies]
 flutter_rust_bridge = "=2.13.0"
 rhydesk-cli = { path = "../rhydesk-cli" }
+rhydesk-core = { path = "../rhydesk-core" }
 rhydesk-daemon = { path = "../rhydesk-daemon" }
 rhydesk-directory = { path = "../rhydesk-directory" }
 rhydesk-identity = { path = "../rhydesk-identity" }
 rhydesk-invite = { path = "../rhydesk-invite" }
+rhydesk-session = { path = "../rhydesk-session" }
 rhydesk-status = { path = "../rhydesk-status" }
 rhydesk-transport = { path = "../rhydesk-transport" }
 rhydesk-wallet = { path = "../rhydesk-wallet" }
