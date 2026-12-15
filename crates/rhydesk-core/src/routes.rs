@@ -29,12 +29,10 @@ use std::time::Duration;
 use rhydesk_directory::{parse_route, ManualRoute, PeerRecord};
 use rhydesk_invite::EndpointHint;
 
-// The interface enumeration lives with the daemon, which offers the same
-// addresses as post-handshake endpoint hints; the CLI re-exports them for the
-// share QR and its own resolver.
-pub use rhydesk_daemon::iface::{
-    interface_addresses, usable_interface_addresses, InterfaceAddress,
-};
+// The interface enumeration lives in this core crate, which offers the same
+// addresses as post-handshake endpoint hints; the daemon and the CLI re-export
+// them for the share QR and their own resolvers.
+pub use crate::iface::{interface_addresses, usable_interface_addresses, InterfaceAddress};
 
 /// How long one candidate's TCP connect may take before the resolver moves on
 /// to the next candidate. A candidate that does not answer in time is not a
@@ -69,7 +67,7 @@ pub fn resolve_bounded(host: &str, timeout: Duration) -> Vec<IpAddr> {
 /// The peer's manual routes as dialable addresses, in stored order: literal
 /// routes as stored, DNS names resolved with a bounded wait (design 04). A
 /// route that no longer parses — a corrupt store entry — contributes nothing.
-pub(crate) fn manual_route_candidates(record: &PeerRecord) -> Vec<SocketAddr> {
+pub fn manual_route_candidates(record: &PeerRecord) -> Vec<SocketAddr> {
     let mut out = Vec::new();
     for stored in record.manual_routes() {
         let Ok(route) = parse_route(stored) else {

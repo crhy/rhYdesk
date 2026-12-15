@@ -315,14 +315,14 @@ fn attempt_pairing(
         receipt: None,
     };
     if let Err(error) = write_preface(&mut stream, &preface) {
-        return Ok(PairAttempt::Failed(error));
+        return Ok(PairAttempt::Failed(error.into()));
     }
 
     // Read the host's answer: a refusal is the host's decision; a malformed
     // answer is not one.
     let bytes = match read_preface(&mut stream) {
         Ok(bytes) => bytes,
-        Err(error) => return Ok(PairAttempt::Failed(error)),
+        Err(error) => return Ok(PairAttempt::Failed(error.into())),
     };
     let host_preface = match serde_json::from_slice::<HostError>(&bytes) {
         Ok(error) => return Ok(PairAttempt::Decided(CliError::Protocol(error.error))),

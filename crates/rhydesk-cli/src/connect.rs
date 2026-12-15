@@ -21,13 +21,14 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
+use rhydesk_core::CoreError;
 use rhydesk_daemon::consent::CONSENT_TIMEOUT_SECS;
+use rhydesk_daemon::hub::DEFAULT_PORT;
 use rhydesk_daemon::protocol::{
     message_kind, read_bounded, write_bounded, ConsentResult, EndpointList, Frame, Hello, HelloAck,
     InputEvent, SessionRequest, ENDPOINTS_MAX_BYTES, HELLO_MAX_BYTES, HELLO_VERSION, KIND_CONSENT,
     KIND_ENDPOINTS, KIND_FRAME, KIND_INPUT, KIND_REQUEST,
 };
-use rhydesk_daemon::{hub::DEFAULT_PORT, DaemonError};
 use rhydesk_directory::{Computers, PeerRecord};
 use rhydesk_identity::{DeviceId, Identity, VerifyingKey};
 use rhydesk_transport::{connect, Session, SessionConfig, StaticKeys, TransportError};
@@ -404,10 +405,10 @@ fn handshake_candidate(
     Ok((session, viewer_stream))
 }
 
-/// Map a daemon protocol error into a CLI error.
-pub(crate) fn session_error(error: DaemonError) -> CliError {
+/// Map a core protocol error into a CLI error.
+pub(crate) fn session_error(error: CoreError) -> CliError {
     match error {
-        DaemonError::Io(io) => CliError::Io(io),
+        CoreError::Io(io) => CliError::Io(io),
         other => CliError::Protocol(other.to_string()),
     }
 }

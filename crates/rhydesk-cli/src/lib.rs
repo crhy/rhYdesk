@@ -23,11 +23,12 @@ mod commands;
 mod connect;
 mod discovery;
 mod host;
-pub mod messages;
-pub mod preface;
-mod routes;
 mod status;
 mod viewer;
+
+pub use rhydesk_core::messages;
+pub use rhydesk_core::preface;
+use rhydesk_core::routes;
 
 pub use client::{run_add, run_receipt, AddOptions, ReceiptOptions};
 pub use commands::{
@@ -36,8 +37,8 @@ pub use commands::{
 pub use connect::{run_connect, ConnectOptions};
 pub use discovery::{discovered_host, DISCOVER_TIMEOUT};
 pub use host::{run_share, ClaimOutcome, ShareOptions, DEFAULT_PORT, DEFAULT_TIMEOUT_SECS};
-pub use preface::{read_preface, write_preface, PREFACE_MAX_BYTES};
-pub use routes::{
+pub use rhydesk_core::preface::{read_preface, write_preface, PREFACE_MAX_BYTES};
+pub use rhydesk_core::routes::{
     connect_bounded, interface_addresses, usable_interface_addresses, InterfaceAddress,
     RouteResolver, CONNECT_TIMEOUT_SECS,
 };
@@ -46,6 +47,7 @@ pub use status::{run_status, StatusOptions};
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use rhydesk_core::CoreError;
 use rhydesk_identity::{Identity, Vault, VaultError};
 use thiserror::Error;
 
@@ -82,6 +84,19 @@ pub enum CliError {
     Vault(#[from] rhydesk_identity::VaultError),
     #[error("json error: {0}")]
     Json(#[from] serde_json::Error),
+}
+
+/// The portable core's failures map onto the CLI's: a moved preface or route
+/// module keeps its own error type, and `?` lifts it into [`CliError`] unchanged.
+impl From<CoreError> for CliError {
+    fn from(error: CoreError) -> Self {
+        match error {
+            CoreError::Io(error) => CliError::Io(error),
+            CoreError::Protocol(message) => CliError::Protocol(message),
+            CoreError::Argument(message) => CliError::Argument(message),
+            CoreError::Json(error) => CliError::Json(error),
+        }
+    }
 }
 
 /// The scope flag names in canonical order, for display.

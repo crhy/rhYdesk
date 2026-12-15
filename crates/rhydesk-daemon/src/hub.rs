@@ -33,8 +33,9 @@ use crate::DaemonError;
 const ACCEPT_POLL_MS: u64 = 100;
 
 /// Default TCP port the daemon listens on. `share` uses 21000 for pairing;
-/// the daemon is its own listener, so it takes the next one.
-pub const DEFAULT_PORT: u16 = 21001;
+/// the daemon is its own listener, so it takes the next one. The constant lives
+/// in the portable core so the FFI bridge can reach it without the daemon.
+pub use rhydesk_core::DEFAULT_PORT;
 
 /// File name of the inbound list inside the directory folder.
 const ACCESS_FILE: &str = "access.json";

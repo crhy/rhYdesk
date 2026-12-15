@@ -10,7 +10,7 @@ use std::io::{Read, Write};
 use rhydesk_identity::VerifyingKey;
 use serde::{Deserialize, Serialize};
 
-use crate::{hex_decode, CliError};
+use crate::{hex_decode, CoreError};
 
 /// Largest accepted preface frame, in bytes.
 pub const PREFACE_MAX_BYTES: usize = 512;
@@ -65,11 +65,11 @@ pub struct ClaimedIdentity {
 
 /// Parse and validate the client preface with every limit checked: version,
 /// hex shapes, key validity, and exactly one identifying field.
-pub fn parse_client_preface(bytes: &[u8]) -> Result<ClaimedIdentity, CliError> {
+pub fn parse_client_preface(bytes: &[u8]) -> Result<ClaimedIdentity, CoreError> {
     let preface: ClientPreface = serde_json::from_slice(bytes)
-        .map_err(|error| CliError::Protocol(format!("malformed preface: {error}")))?;
+        .map_err(|error| CoreError::Protocol(format!("malformed preface: {error}")))?;
     if preface.v != PREFACE_VERSION {
-        return Err(CliError::Protocol(format!(
+        return Err(CoreError::Protocol(format!(
             "unsupported preface version {}",
             preface.v
         )));
@@ -86,12 +86,12 @@ pub fn parse_client_preface(bytes: &[u8]) -> Result<ClaimedIdentity, CliError> {
     let receipt = preface.receipt.unwrap_or(false);
     match (&invitation_id, preface.receipt) {
         (Some(_), Some(_)) => {
-            return Err(CliError::Protocol(
+            return Err(CoreError::Protocol(
                 "preface carries both an ID and a receipt request".into(),
             ));
         }
         (None, None) => {
-            return Err(CliError::Protocol(
+            return Err(CoreError::Protocol(
                 "preface carries neither an ID nor a receipt request".into(),
             ));
         }
@@ -104,20 +104,20 @@ pub fn parse_client_preface(bytes: &[u8]) -> Result<ClaimedIdentity, CliError> {
     })
 }
 
-fn parse_key(text: &str, label: &str) -> Result<VerifyingKey, CliError> {
+fn parse_key(text: &str, label: &str) -> Result<VerifyingKey, CoreError> {
     let bytes =
-        hex_decode(text).ok_or_else(|| CliError::Protocol(format!("{label} is not hex")))?;
+        hex_decode(text).ok_or_else(|| CoreError::Protocol(format!("{label} is not hex")))?;
     let array: [u8; 32] = bytes.try_into().map_err(|_| {
-        CliError::Protocol(format!("{label} has the wrong length, expected 32 bytes"))
+        CoreError::Protocol(format!("{label} has the wrong length, expected 32 bytes"))
     })?;
-    VerifyingKey::from_bytes(&array).map_err(|_| CliError::Protocol(format!("{label} is invalid")))
+    VerifyingKey::from_bytes(&array).map_err(|_| CoreError::Protocol(format!("{label} is invalid")))
 }
 
-fn hex_array(text: &str, label: &str) -> Result<[u8; ID_LEN], CliError> {
+fn hex_array(text: &str, label: &str) -> Result<[u8; ID_LEN], CoreError> {
     let bytes =
-        hex_decode(text).ok_or_else(|| CliError::Protocol(format!("{label} is not hex")))?;
+        hex_decode(text).ok_or_else(|| CoreError::Protocol(format!("{label} is not hex")))?;
     let array: [u8; ID_LEN] = bytes.try_into().map_err(|_| {
-        CliError::Protocol(format!(
+        CoreError::Protocol(format!(
             "{label} has the wrong length, expected {ID_LEN} bytes"
         ))
     })?;
@@ -125,10 +125,10 @@ fn hex_array(text: &str, label: &str) -> Result<[u8; ID_LEN], CliError> {
 }
 
 /// Write one bounded preface frame: big-endian length then payload.
-pub fn write_preface<W: Write>(writer: &mut W, message: &impl Serialize) -> Result<(), CliError> {
+pub fn write_preface<W: Write>(writer: &mut W, message: &impl Serialize) -> Result<(), CoreError> {
     let json = serde_json::to_vec(message)?;
     if json.len() > PREFACE_MAX_BYTES {
-        return Err(CliError::Protocol("preface is over the size limit".into()));
+        return Err(CoreError::Protocol("preface is over the size limit".into()));
     }
     writer.write_all(&(json.len() as u32).to_be_bytes())?;
     writer.write_all(&json)?;
@@ -139,13 +139,13 @@ pub fn write_preface<W: Write>(writer: &mut W, message: &impl Serialize) -> Resu
 /// Read one bounded preface frame; an oversized declaration is rejected
 /// before any payload is read. Reads exactly the declared bytes and never
 /// more, so the caller can hand the same stream to the Noise handshake.
-pub fn read_preface<R: Read>(reader: &mut R) -> Result<Vec<u8>, CliError> {
+pub fn read_preface<R: Read>(reader: &mut R) -> Result<Vec<u8>, CoreError> {
     let mut length = [0u8; 4];
     reader.read_exact(&mut length)?;
     let declared = usize::try_from(u32::from_be_bytes(length))
-        .map_err(|_| CliError::Protocol("preface declares an oversized length".into()))?;
+        .map_err(|_| CoreError::Protocol("preface declares an oversized length".into()))?;
     if declared > PREFACE_MAX_BYTES {
-        return Err(CliError::Protocol(format!(
+        return Err(CoreError::Protocol(format!(
             "preface declares {declared} bytes, over the {PREFACE_MAX_BYTES}-byte limit"
         )));
     }

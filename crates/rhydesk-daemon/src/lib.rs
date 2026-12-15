@@ -26,17 +26,19 @@ pub mod consent;
 pub mod control;
 pub mod desktop;
 pub mod hub;
-pub mod iface;
-pub mod protocol;
 pub mod session;
 pub mod source;
 pub mod ui;
+
+pub use rhydesk_core::iface;
+pub use rhydesk_core::protocol;
 
 #[cfg(feature = "gtk4")]
 pub mod gtk_ui;
 
 use std::path::{Path, PathBuf};
 
+use rhydesk_core::CoreError;
 use rhydesk_identity::{Identity, Vault, VaultError};
 use thiserror::Error;
 
@@ -67,6 +69,19 @@ pub enum DaemonError {
     /// The session backend (capture, encode or input) failed.
     #[error("session backend: {0}")]
     Session(#[from] rhydesk_session::SessionError),
+}
+
+/// The portable core's failures map onto the daemon's: a moved protocol module
+/// keeps its own error type, and `?` lifts it into [`DaemonError`] unchanged.
+impl From<CoreError> for DaemonError {
+    fn from(error: CoreError) -> Self {
+        match error {
+            CoreError::Io(error) => DaemonError::Io(error),
+            CoreError::Protocol(message) => DaemonError::Protocol(message),
+            CoreError::Argument(message) => DaemonError::Argument(message),
+            CoreError::Json(error) => DaemonError::Json(error),
+        }
+    }
 }
 
 /// Where this machine keeps its identity and directory files:

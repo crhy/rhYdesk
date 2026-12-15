@@ -30,7 +30,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::DaemonError;
+use crate::CoreError;
 
 /// Version of the plaintext hello exchange this daemon writes and accepts.
 pub const HELLO_VERSION: u8 = 1;
@@ -295,10 +295,10 @@ impl Frame {
 
     /// Parse a single-chunk frame message, checking every length, the kind
     /// byte and that the message carries exactly one chunk.
-    pub fn decode(message: &[u8]) -> Result<Self, DaemonError> {
+    pub fn decode(message: &[u8]) -> Result<Self, CoreError> {
         let header = frame_header(message)?;
         if header.chunk_count != 1 || header.chunk_index != 0 {
-            return Err(DaemonError::Protocol(
+            return Err(CoreError::Protocol(
                 "a complete frame message carries exactly one chunk".into(),
             ));
         }
@@ -327,12 +327,12 @@ struct FrameHeader {
 
 /// Parse and bound-check a frame chunk header: kind, codec, seq, pts, size and
 /// chunk fields, all big-endian (task rd22).
-fn frame_header(message: &[u8]) -> Result<FrameHeader, DaemonError> {
+fn frame_header(message: &[u8]) -> Result<FrameHeader, CoreError> {
     if message.len() < FRAME_HEADER_LEN {
-        return Err(DaemonError::Protocol("truncated frame message".into()));
+        return Err(CoreError::Protocol("truncated frame message".into()));
     }
     if message[0] != KIND_FRAME {
-        return Err(DaemonError::Protocol("not a frame message".into()));
+        return Err(CoreError::Protocol("not a frame message".into()));
     }
     Ok(FrameHeader {
         codec: message[1],
@@ -388,7 +388,7 @@ impl FrameAssembler {
     /// Feed one frame chunk message. `Ok(None)` while a frame is incomplete,
     /// `Ok(Some(frame))` when its last chunk lands, `Err` on a malformed or
     /// wrong-kind message.
-    pub fn feed(&mut self, message: &[u8]) -> Result<Option<Frame>, DaemonError> {
+    pub fn feed(&mut self, message: &[u8]) -> Result<Option<Frame>, CoreError> {
         let header = frame_header(message)?;
         let chunk_count = header.chunk_count;
         let chunk_index = header.chunk_index;
@@ -508,12 +508,12 @@ pub enum InputEvent {
 
 impl InputEvent {
     /// Parse an input event message, enforcing the text bound.
-    pub fn decode(message: &[u8]) -> Result<Self, DaemonError> {
+    pub fn decode(message: &[u8]) -> Result<Self, CoreError> {
         let event: Self = serde_json::from_slice(message)
-            .map_err(|error| DaemonError::Protocol(format!("malformed input event: {error}")))?;
+            .map_err(|error| CoreError::Protocol(format!("malformed input event: {error}")))?;
         if let Self::Text { text } = &event {
             if text.len() > INPUT_TEXT_MAX_BYTES {
-                return Err(DaemonError::Protocol(format!(
+                return Err(CoreError::Protocol(format!(
                     "input text exceeds {INPUT_TEXT_MAX_BYTES} bytes"
                 )));
             }
@@ -523,11 +523,11 @@ impl InputEvent {
 }
 
 /// The kind byte that starts a session message.
-pub fn message_kind(message: &[u8]) -> Result<u8, DaemonError> {
+pub fn message_kind(message: &[u8]) -> Result<u8, CoreError> {
     message
         .first()
         .copied()
-        .ok_or_else(|| DaemonError::Protocol("empty session message".into()))
+        .ok_or_else(|| CoreError::Protocol("empty session message".into()))
 }
 
 /// Write a length-prefixed message, refusing to write more than `max` bytes.
@@ -535,15 +535,15 @@ pub fn write_bounded(
     stream: &mut impl std::io::Write,
     bytes: &[u8],
     max: usize,
-) -> Result<(), DaemonError> {
+) -> Result<(), CoreError> {
     if bytes.len() > max {
-        return Err(DaemonError::Protocol(format!(
+        return Err(CoreError::Protocol(format!(
             "message of {} bytes exceeds the limit of {max}",
             bytes.len()
         )));
     }
     let len = u32::try_from(bytes.len())
-        .map_err(|_| DaemonError::Protocol("message too long to frame".into()))?;
+        .map_err(|_| CoreError::Protocol("message too long to frame".into()))?;
     stream.write_all(&len.to_be_bytes())?;
     stream.write_all(bytes)?;
     stream.flush()?;
@@ -552,14 +552,14 @@ pub fn write_bounded(
 
 /// Read a length-prefixed message, rejecting a declared length above `max`
 /// before reading any body bytes.
-pub fn read_bounded(stream: &mut impl std::io::Read, max: usize) -> Result<Vec<u8>, DaemonError> {
+pub fn read_bounded(stream: &mut impl std::io::Read, max: usize) -> Result<Vec<u8>, CoreError> {
     let mut len_buf = [0u8; 4];
     stream.read_exact(&mut len_buf)?;
     let declared = u32::from_be_bytes(len_buf);
     let len = usize::try_from(declared)
-        .map_err(|_| DaemonError::Protocol("message length out of range".into()))?;
+        .map_err(|_| CoreError::Protocol("message length out of range".into()))?;
     if len > max {
-        return Err(DaemonError::Protocol(format!(
+        return Err(CoreError::Protocol(format!(
             "message of {len} bytes exceeds the limit of {max}"
         )));
     }
