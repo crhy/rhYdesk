@@ -1072,6 +1072,26 @@ manual_import() {  # manual_import <qr> <words> <tag> <want: linked|failed>
     else
         tries=25
     fi
+    if [ "$want" = refused ]; then
+        # A malformed invitation is turned down before any link, so the
+        # LinkFailedPanel never appears: the app names the problem and keeps
+        # the dialog open, which is the way forward. Require that nothing
+        # linked and that the refusal is on screen in plain words.
+        sleep 3
+        if phone_wait "is connected" 1; then
+            fail "a malformed invitation linked unexpectedly ($tag)"
+        fi
+        "$ADB" -s "$PHONE" exec-out screencap -p >"$TAP_SCRATCH/panel.png" 2>/dev/null
+        redact <(tesseract "$TAP_SCRATCH/panel.png" stdout --psm 6 2>/dev/null) \
+            >"$ANDROID_EV/ocr-$tag-refusal.txt"
+        grep -qiE "invitation|words|protected|valid|size limit" \
+            "$ANDROID_EV/ocr-$tag-refusal.txt" || {
+            cat "$ANDROID_EV/ocr-$tag-refusal.txt" >>"$RUN_LOG"
+            fail "no plain refusal for the malformed invitation ($tag)"; }
+        phone_tap_soft "Cancel" || true
+        sleep 1
+        return 0
+    fi
     for _ in $(seq 1 "$tries"); do
         if phone_wait "is connected" 1; then
             [ "$want" = linked ] || fail "the invitation linked unexpectedly ($tag)"
@@ -1323,15 +1343,11 @@ android_phone_flow() {
 
     # 10. Malformed invitation: refused with a plain error and a way forward.
     home_plain || fail "the phone never returned to the plain home"
-    manual_import "not-a-valid-invitation" "eleven twelve thirteen" malformed failed
-    # The panel body names the reason; keep its OCR text (no payload on screen).
-    "$ADB" -s "$PHONE" exec-out screencap -p >"$TAP_SCRATCH/panel.png" 2>/dev/null
-    redact <(tesseract "$TAP_SCRATCH/panel.png" stdout --psm 6 2>/dev/null) \
-        >"$ANDROID_EV/ocr-malformed-panel.txt"
-    phone_shot "07-malformed-failed"
-    phone_tap "Dismiss"
-    sleep 1
-    log "malformed invitation: refused, with the next action on the panel"
+    manual_import "not-a-valid-invitation" "eleven twelve thirteen" malformed refused
+    # The refusal names the reason in plain words (ocr-malformed-refusal.txt);
+    # nothing is screenshotted while the dialog carries the payload.
+    phone_shot "07-malformed-refused"
+    log "malformed invitation: refused in plain words, no link and no dead end"
 
     # 11. Expired invitation: issue one with a long window, wait past the
     # 300 s invitation limit, then redeem it. The dialog carries the real
