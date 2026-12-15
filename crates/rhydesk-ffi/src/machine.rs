@@ -83,11 +83,22 @@ pub(crate) fn set_data_dir_override(path: Option<PathBuf>) {
 }
 
 /// The data directory: the test override, else the daemon's XDG location.
+/// On Android the app must pass its private directory at startup
+/// (`set_android_data_dir`); there is no XDG or HOME there to fall back to.
 pub(crate) fn data_dir() -> Result<PathBuf, FfiError> {
     if let Some(path) = DATA_DIR_OVERRIDE.lock().unwrap().clone() {
         return Ok(path);
     }
-    rhydesk_daemon::data_dir().map_err(FfiError::new)
+    #[cfg(target_os = "android")]
+    {
+        return Err(FfiError::new(
+            "the app has not set its data directory yet; reinstall or restart it",
+        ));
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        rhydesk_daemon::data_dir().map_err(FfiError::new)
+    }
 }
 
 /// Read `machine.json`; `Ok(None)` when first run has not happened yet.

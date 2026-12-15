@@ -4,11 +4,46 @@ use std::io::{self, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use thiserror::Error;
 use zeroize::Zeroize;
 
 use crate::identity::Identity;
+
+/// Seals the vault bytes before they are written and unseals them after
+/// they are read (design section 03: "Keep private material in the OS key
+/// store or a locally encrypted vault").
+///
+/// The plain-file backend leaves this unset: the secret sits in a 0600 file
+/// inside the app's own data directory. Android installs an OS key store
+/// sealer (task rd27) so the stored secret is never readable without the
+/// key store's non-exportable key. Implementations must not log or copy the
+/// plaintext.
+pub trait Sealer: Send + Sync {
+    /// Seal the exact vault bytes; the result replaces the file contents.
+    fn seal(&self, contents: &[u8]) -> Result<Vec<u8>, VaultError>;
+    /// Unseal the file contents back to the exact vault bytes.
+    fn unseal(&self, sealed: &[u8]) -> Result<Vec<u8>, VaultError>;
+}
+
+static SEALER: OnceLock<Mutex<Option<Arc<dyn Sealer>>>> = OnceLock::new();
+
+fn sealer_slot() -> &'static Mutex<Option<Arc<dyn Sealer>>> {
+    SEALER.get_or_init(|| Mutex::new(None))
+}
+
+/// Install the sealer every vault uses, or `None` for the plain-file backend.
+/// The Android app installs its key store sealer at startup; tests install a
+/// fake and reset it afterwards.
+pub fn set_sealer(sealer: Option<Arc<dyn Sealer>>) {
+    *sealer_slot().lock().unwrap() = sealer;
+}
+
+/// The installed sealer, if any.
+pub fn active_sealer() -> Option<Arc<dyn Sealer>> {
+    sealer_slot().lock().unwrap().clone()
+}
 
 /// File name of the stored identity inside the vault directory.
 const VAULT_FILE_NAME: &str = "identity.bin";
@@ -36,9 +71,10 @@ const FILE_LEN: usize = 1 + SECRET_LEN + STATIC_SECRET_LEN;
 /// Corrupt, truncated or wrong-version files are errors; the vault never
 /// silently regenerates an identity.
 ///
-/// `secure_storage()` is `false` for this backend: the design disables
-/// persistent unattended access without secure storage, and an OS key store
-/// backend comes later.
+/// `secure_storage()` is `false` for the plain-file backend: the design
+/// disables persistent unattended access without secure storage. Android
+/// installs an OS key store [`Sealer`] (task rd27), which makes the stored
+/// secret unreadable without the key store's non-exportable key.
 pub struct Vault {
     directory: PathBuf,
 }
@@ -53,6 +89,8 @@ pub enum VaultError {
     UnsupportedVersion(u8),
     #[error("vault file has unexpected length {0}, expected {FILE_LEN} bytes")]
     UnexpectedLength(usize),
+    #[error("secure storage failed: {0}")]
+    SecureStorage(String),
 }
 
 impl Vault {
@@ -63,9 +101,10 @@ impl Vault {
         }
     }
 
-    /// False for the plain-file backend (design section 03).
+    /// True when a sealer is installed (the OS key store backend); false for
+    /// the plain-file backend (design section 03).
     pub fn secure_storage(&self) -> bool {
-        false
+        active_sealer().is_some()
     }
 
     /// Path of the identity file inside the vault directory.
@@ -97,6 +136,15 @@ impl Vault {
         contents.extend_from_slice(static_secret);
         secret.zeroize();
 
+        // With a sealer installed the file never holds the plain bytes: the
+        // seal runs before the write, and the plaintext buffer is zeroized
+        // before it is dropped.
+        if let Some(sealer) = active_sealer() {
+            let sealed = sealer.seal(&contents).inspect_err(|_| contents.zeroize())?;
+            contents.zeroize();
+            contents = sealed;
+        }
+
         let temp_path = self.temp_path();
         let result = self.write_temp(&temp_path, &contents);
         contents.zeroize();
@@ -123,6 +171,16 @@ impl Vault {
             }
             Err(error) => return Err(VaultError::Io(error)),
         };
+        // With a sealer installed the file holds sealed bytes; unsealing runs
+        // before the version and length checks, so a plain file left over from
+        // before the sealer was installed is refused, never read as plain.
+        if let Some(sealer) = active_sealer() {
+            let unsealed = sealer
+                .unseal(&contents)
+                .inspect_err(|_| contents.zeroize())?;
+            contents.zeroize();
+            contents = unsealed;
+        }
         if contents.is_empty() {
             contents.zeroize();
             return Err(VaultError::UnexpectedLength(0));
@@ -178,6 +236,55 @@ mod tests {
 
     static DIR_COUNTER: AtomicUsize = AtomicUsize::new(0);
 
+    /// Serializes every vault test: the sealer is global state, so a test
+    /// that installs one must not run beside tests that read or write a
+    /// vault without it.
+    static TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    /// An obviously fake sealer for the wiring tests: a marker prefix and
+    /// reversed bytes. Not crypto — it only proves the seam is applied.
+    struct FakeSealer;
+
+    impl Sealer for FakeSealer {
+        fn seal(&self, contents: &[u8]) -> Result<Vec<u8>, VaultError> {
+            let mut sealed = b"RHYDESK-SEAL-V1".to_vec();
+            sealed.extend_from_slice(
+                contents
+                    .iter()
+                    .rev()
+                    .copied()
+                    .collect::<Vec<u8>>()
+                    .as_slice(),
+            );
+            Ok(sealed)
+        }
+        fn unseal(&self, sealed: &[u8]) -> Result<Vec<u8>, VaultError> {
+            let prefix = b"RHYDESK-SEAL-V1";
+            if !sealed.starts_with(prefix) {
+                return Err(VaultError::SecureStorage(
+                    "the file is not sealed".to_string(),
+                ));
+            }
+            Ok(sealed[prefix.len()..].iter().rev().copied().collect())
+        }
+    }
+
+    /// A sealer that always fails, for the error path.
+    struct BrokenSealer;
+
+    impl Sealer for BrokenSealer {
+        fn seal(&self, _contents: &[u8]) -> Result<Vec<u8>, VaultError> {
+            Err(VaultError::SecureStorage(
+                "the key store is locked".to_string(),
+            ))
+        }
+        fn unseal(&self, _sealed: &[u8]) -> Result<Vec<u8>, VaultError> {
+            Err(VaultError::SecureStorage(
+                "the key store is locked".to_string(),
+            ))
+        }
+    }
+
     fn temp_vault_dir(test_name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
             "rhydesk-identity-{test_name}-{}-{}",
@@ -194,6 +301,7 @@ mod tests {
 
     #[test]
     fn device_id_is_stable_across_save_and_load() {
+        let _lock = TEST_LOCK.lock().unwrap();
         let dir = temp_vault_dir("stable");
         let vault = Vault::new(&dir);
         let identity = Identity::generate();
@@ -215,6 +323,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn vault_file_mode_is_0600() {
+        let _lock = TEST_LOCK.lock().unwrap();
         use std::os::unix::fs::PermissionsExt;
 
         let dir = temp_vault_dir("mode");
@@ -230,6 +339,7 @@ mod tests {
 
     #[test]
     fn vault_save_leaves_only_the_identity_file() {
+        let _lock = TEST_LOCK.lock().unwrap();
         let dir = temp_vault_dir("atomic");
         let vault = Vault::new(&dir);
         vault
@@ -247,6 +357,7 @@ mod tests {
 
     #[test]
     fn corrupt_vault_file_is_an_error() {
+        let _lock = TEST_LOCK.lock().unwrap();
         let dir = temp_vault_dir("corrupt");
         let vault = Vault::new(&dir);
 
@@ -288,6 +399,7 @@ mod tests {
 
     #[test]
     fn missing_vault_file_is_an_error() {
+        let _lock = TEST_LOCK.lock().unwrap();
         let dir = temp_vault_dir("missing");
         let vault = Vault::new(&dir);
         assert!(matches!(vault.load(), Err(VaultError::Missing)));
@@ -296,9 +408,75 @@ mod tests {
 
     #[test]
     fn vault_reports_secure_storage_false() {
+        let _lock = TEST_LOCK.lock().unwrap();
         let dir = temp_vault_dir("secure");
         let vault = Vault::new(&dir);
         assert!(!vault.secure_storage());
+        cleanup(&dir);
+    }
+
+    /// Design section 03: "Keep private material in the OS key store or a
+    /// locally encrypted vault." The installed sealer is applied on save and
+    /// load; the file never holds the plain bytes.
+    #[test]
+    fn an_installed_sealer_seals_the_vault_file_and_load_unseals_it() {
+        let _lock = TEST_LOCK.lock().unwrap();
+        set_sealer(Some(Arc::new(FakeSealer)));
+        let dir = temp_vault_dir("sealed");
+        let vault = Vault::new(&dir);
+        let identity = Identity::generate();
+        let static_secret = [0x5a; STATIC_SECRET_LEN];
+
+        vault.save(&identity, &static_secret).unwrap();
+
+        let on_disk = fs::read(vault.path()).unwrap();
+        assert!(on_disk.starts_with(b"RHYDESK-SEAL-V1"));
+        // The plain format version byte is not the first byte of the file.
+        assert_ne!(on_disk[0], VAULT_FORMAT_VERSION);
+
+        let (loaded, loaded_static) = vault.load().unwrap();
+        assert_eq!(loaded.device_id(), identity.device_id());
+        assert_eq!(loaded_static, static_secret);
+
+        assert!(vault.secure_storage());
+        set_sealer(None);
+        cleanup(&dir);
+    }
+
+    /// A plain file left over from before the sealer was installed is
+    /// refused, never read as plain: the unseal fails first.
+    #[test]
+    fn a_plain_vault_file_is_refused_when_a_sealer_is_installed() {
+        let _lock = TEST_LOCK.lock().unwrap();
+        let dir = temp_vault_dir("plain-refused");
+        // Write a plain vault with no sealer, then install one.
+        {
+            let vault = Vault::new(&dir);
+            vault
+                .save(&Identity::generate(), &[0x5a; STATIC_SECRET_LEN])
+                .unwrap();
+        }
+        set_sealer(Some(Arc::new(FakeSealer)));
+        let vault = Vault::new(&dir);
+        assert!(matches!(vault.load(), Err(VaultError::SecureStorage(_))));
+        set_sealer(None);
+        cleanup(&dir);
+    }
+
+    /// A sealer that fails surfaces its error; nothing is written or
+    /// regenerated.
+    #[test]
+    fn a_failing_sealer_surfaces_as_a_secure_storage_error() {
+        let _lock = TEST_LOCK.lock().unwrap();
+        set_sealer(Some(Arc::new(BrokenSealer)));
+        let dir = temp_vault_dir("broken");
+        let vault = Vault::new(&dir);
+        assert!(matches!(
+            vault.save(&Identity::generate(), &[0x5a; STATIC_SECRET_LEN]),
+            Err(VaultError::SecureStorage(_))
+        ));
+        assert!(matches!(vault.load(), Err(VaultError::Missing)));
+        set_sealer(None);
         cleanup(&dir);
     }
 }

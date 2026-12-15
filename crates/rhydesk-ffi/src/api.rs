@@ -140,6 +140,30 @@ pub fn first_run_needed() -> bool {
     }
 }
 
+/// Android startup (task rd27): the app passes its private files directory
+/// and this installs the Android key store sealer for the identity vault.
+/// Desktop builds never call this; the call is refused there with a plain
+/// message.
+#[frb(sync)]
+pub fn set_android_data_dir(path: String) -> Result<(), FfiError> {
+    #[cfg(target_os = "android")]
+    {
+        if path.trim().is_empty() {
+            return Err(FfiError::new("the data directory is empty"));
+        }
+        machine::set_data_dir_override(Some(std::path::PathBuf::from(path)));
+        rhydesk_identity::set_sealer(Some(std::sync::Arc::new(crate::keystore::KeystoreSealer)));
+        Ok(())
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = path;
+        Err(FfiError::new(
+            "this call is for the Android app's private directory",
+        ))
+    }
+}
+
 /// First run: create the identity locally, keep the display name, and leave
 /// incoming connections disabled (design 01).
 #[frb(sync)]

@@ -25,7 +25,13 @@
 //! ARCHITECTURE).
 
 pub mod bmp;
+// Android is a controller only: screen capture, the clipboard and the X11
+// input backend live on the computer. The phone decodes frames and sends
+// input events over the transport, so the X11-backed modules are not built
+// for it and the bridge carries no X11 link dependency.
+#[cfg(not(target_os = "android"))]
 pub mod capture;
+#[cfg(not(target_os = "android"))]
 pub mod clipboard;
 pub mod encode;
 pub mod input;
@@ -35,13 +41,18 @@ pub mod input;
 #[cfg(all(unix, not(target_os = "android")))]
 pub mod xvfb;
 
+#[cfg(not(target_os = "android"))]
 mod ffi;
 mod vpx;
 
+#[cfg(not(target_os = "android"))]
 pub use capture::{Capturer, Frame, SystemTimestamp, TimestampSource};
+#[cfg(not(target_os = "android"))]
 pub use clipboard::{ClipboardGrant, SessionClipboard};
 pub use encode::{psnr_bgra, DecodedFrame, Decoder, Encoder, Packet, VideoCodec};
-pub use input::{Backend, InputController, Key, MouseButton, X11Backend};
+#[cfg(not(target_os = "android"))]
+pub use input::X11Backend;
+pub use input::{Backend, InputController, Key, MouseButton};
 
 /// Upper bound on clipboard text, applied before any X11 call and before any
 /// property is read back (bounded untrusted input).
@@ -91,12 +102,14 @@ pub type Result<T> = std::result::Result<T, SessionError>;
 /// Initialize Xlib for use from more than one thread. This must run before the
 /// first X11 call in a process whose capture thread and session thread both
 /// touch X (the daemon does); it is idempotent.
+#[cfg(not(target_os = "android"))]
 pub fn init_x_threads() {
     ffi::init_x_threads();
 }
 
 /// Open an X display: `None` uses `$DISPLAY`, `Some(name)` opens that display
 /// by name (tests use a private Xvfb and never read `$DISPLAY`).
+#[cfg(not(target_os = "android"))]
 pub(crate) fn open_display(display: Option<&str>) -> Result<*mut ffi::Display> {
     let name = match display {
         Some(name) => Some(

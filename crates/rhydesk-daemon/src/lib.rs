@@ -24,6 +24,9 @@
 
 pub mod consent;
 pub mod control;
+// The X11 desktop backends exist on the computer; Android is a controller
+// only, so a daemon there serves sessions through the null seams.
+#[cfg(not(target_os = "android"))]
 pub mod desktop;
 pub mod hub;
 pub mod session;

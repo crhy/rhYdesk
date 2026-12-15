@@ -1,0 +1,579 @@
+import 'package:flutter/services.dart';
+import 'package:material_ui/material_ui.dart';
+
+import 'controller.dart';
+import 'native/api.dart';
+import 'native/wallet.dart';
+import 'scanner_page.dart';
+import 'session_overlay.dart';
+
+/// The phone app (task rd27, issue #3): one clear screen — scan a computer's
+/// QR code, enter 12 words, recent computers below — then the in-app session
+/// to view and control the computer (task rd26). No raw device ids, hex keys
+/// or protocol words anywhere; every failure names the next action. The
+/// session overlay covers the screen while a session is live.
+class MobileRoot extends StatefulWidget {
+  const MobileRoot({super.key, required this.controller});
+
+  final Controller controller;
+
+  @override
+  State<MobileRoot> createState() => _MobileRootState();
+}
+
+class _MobileRootState extends State<MobileRoot> {
+  @override
+  void initState() {
+    super.initState();
+    widget.controller.addListener(_onController);
+  }
+
+  @override
+  void dispose() {
+    widget.controller.removeListener(_onController);
+    super.dispose();
+  }
+
+  void _onController() {
+    final error = widget.controller.error;
+    if (error != null) {
+      widget.controller.clearError();
+      ScaffoldMessenger.of(context)
+        ..hideCurrentSnackBar()
+        ..showSnackBar(SnackBar(content: Text(error)));
+    }
+    setState(() {});
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final controller = widget.controller;
+    return Stack(
+      children: [
+        Scaffold(
+          body: controller.firstRunNeeded
+              ? MobileFirstRun(controller: controller)
+              : MobileHome(controller: controller),
+        ),
+        // The in-app session screen (task rd26): it covers the phone while the
+        // session is live, with the same Connecting -> Approval -> Viewing flow
+        // and the one Disconnect the desktop uses.
+        if (controller.session != null) SessionOverlay(controller: controller),
+      ],
+    );
+  }
+}
+
+/// First run on the phone: name it, create the identity locally. Nothing
+/// protocol-shaped is shown; the identity stays private on the device.
+class MobileFirstRun extends StatefulWidget {
+  const MobileFirstRun({super.key, required this.controller});
+
+  final Controller controller;
+
+  @override
+  State<MobileFirstRun> createState() => _MobileFirstRunState();
+}
+
+class _MobileFirstRunState extends State<MobileFirstRun> {
+  final TextEditingController _name = TextEditingController();
+
+  @override
+  void dispose() {
+    _name.dispose();
+    super.dispose();
+  }
+
+  void _create() => widget.controller.completeFirstRun(_name.text);
+
+  @override
+  Widget build(BuildContext context) {
+    final error = widget.controller.error;
+    return SafeArea(
+      child: Center(
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 480),
+          child: Padding(
+            padding: const EdgeInsets.all(24),
+            child: Card(
+              child: Padding(
+                padding: const EdgeInsets.all(24),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    const Text(
+                      'rhYdesk',
+                      style: TextStyle(fontSize: 24, fontWeight: FontWeight.w600),
+                    ),
+                    const SizedBox(height: 8),
+                    Text(
+                      'Name this phone. Its identity is created here and stays '
+                      'private; you will connect it to a computer next.',
+                      style: Theme.of(context).textTheme.bodyMedium,
+                    ),
+                    const SizedBox(height: 16),
+                    TextField(
+                      controller: _name,
+                      decoration: const InputDecoration(labelText: 'Phone name'),
+                      onSubmitted: (_) => _create(),
+                    ),
+                    if (error != null) ...[
+                      const SizedBox(height: 8),
+                      Text(error,
+                          style: TextStyle(color: Theme.of(context).colorScheme.error)),
+                    ],
+                    const SizedBox(height: 16),
+                    FilledButton(
+                      onPressed: _create,
+                      style: FilledButton.styleFrom(
+                          minimumSize: const Size.fromHeight(48)),
+                      child: const Text('Continue'),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// The one clear screen: scan, enter 12 words, recent computers below. While
+/// a link is live the flow panel replaces the two buttons; while the scanner is
+/// open it fills the screen; while a session is live the overlay covers all.
+class MobileHome extends StatefulWidget {
+  const MobileHome({super.key, required this.controller});
+
+  final Controller controller;
+
+  @override
+  State<MobileHome> createState() => _MobileHomeState();
+}
+
+class _MobileHomeState extends State<MobileHome> {
+  // The scanner is inline, so no navigation state leaks and the denial
+  // recovery stays in the same screen. The build context is kept so the
+  // scanner's recovery can open the manual dialog.
+  BuildContext? _context;
+  bool _scanning = false;
+
+  void _scan() => setState(() => _scanning = true);
+
+  void _closeScanner() => setState(() => _scanning = false);
+
+  void _onScanned(String raw) {
+    // Hand the decoded text to the bridge; the bounded, versioned parse and
+    // the secret proof happen in Rust. The payload is never logged or stored.
+    widget.controller.joinLink(qrText: raw);
+    final phase = widget.controller.link?.phase ?? LinkPhase.idle;
+    if (phase != LinkPhase.idle && phase != LinkPhase.failed) {
+      setState(() => _scanning = false);
+    }
+    // Otherwise the bridge's plain-language error is on screen already and the
+    // scanner stays so the user can try again or switch to the words.
+  }
+
+  void _manual() {
+    final context = _context;
+    if (context == null) return;
+    showDialog<void>(
+      context: context,
+      builder: (_) => ManualImportDialog(
+        controller: widget.controller,
+        onLinked: () {
+          if (_scanning) setState(() => _scanning = false);
+        },
+      ),
+    );
+  }
+
+  void _openSettings() {
+    const MethodChannel('rhydesk/permissions')
+        .invokeMethod('openSettings')
+        .catchError((Object error) {});
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    _context = context;
+    final controller = widget.controller;
+    if (_scanning) {
+      return QrScanner(
+        onScan: _onScanned,
+        onManual: _manual,
+        onOpenSettings: _openSettings,
+        onClose: _closeScanner,
+      );
+    }
+
+    final link = controller.link;
+    final phase = link?.phase ?? LinkPhase.idle;
+    final linkLive = phase == LinkPhase.waiting ||
+        phase == LinkPhase.phrase ||
+        phase == LinkPhase.linked;
+    final linkFailed = phase == LinkPhase.failed;
+
+    return SafeArea(
+      child: SingleChildScrollView(
+        padding: const EdgeInsets.all(24),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            const Text(
+              'rhYdesk',
+              style: TextStyle(fontSize: 24, fontWeight: FontWeight.w600),
+            ),
+            const SizedBox(height: 4),
+            Text(
+              controller.machine?.displayName ?? 'This phone',
+              style: Theme.of(context).textTheme.bodySmall,
+            ),
+            const SizedBox(height: 24),
+            if (linkLive && link != null)
+              LinkFlowPanel(controller: controller, link: link)
+            else if (linkFailed && link != null)
+              LinkFailedPanel(
+                  controller: controller, link: link, onManual: _manual, onScan: _scan)
+            else ...[
+              FilledButton.icon(
+                onPressed: _scan,
+                icon: const Icon(Icons.qr_code_scanner),
+                label: const Text("Scan a computer's QR code"),
+                style: FilledButton.styleFrom(minimumSize: const Size.fromHeight(56)),
+              ),
+              const SizedBox(height: 12),
+              OutlinedButton.icon(
+                onPressed: _manual,
+                icon: const Icon(Icons.keyboard_alt_outlined),
+                label: const Text('Enter 12 words'),
+                style: OutlinedButton.styleFrom(minimumSize: const Size.fromHeight(48)),
+              ),
+            ],
+            const SizedBox(height: 32),
+            RecentComputers(controller: controller),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+/// The live link flow (task rd27, design 08): connecting, the shared code to
+/// compare, and the linked confirmation with the way into the session. The
+/// computer approves on its own screen; the phone only compares and waits.
+class LinkFlowPanel extends StatelessWidget {
+  const LinkFlowPanel({super.key, required this.controller, required this.link});
+
+  final Controller controller;
+  final LinkState link;
+
+  @override
+  Widget build(BuildContext context) {
+    final host = link.hostName ?? 'the computer';
+    switch (link.phase) {
+      case LinkPhase.waiting:
+        return _Panel(
+          title: 'Connecting to $host',
+          body: 'Waiting for the computer to answer. Keep the screen on.',
+          busy: true,
+          actions: [
+            OutlinedButton(
+              onPressed: controller.cancelLink,
+              child: const Text('Cancel'),
+            ),
+          ],
+        );
+      case LinkPhase.phrase:
+        return _Panel(
+          title: 'Compare the code with $host',
+          body: 'Both screens show the same code. If they match, wait for the '
+              'computer to approve the connection.',
+          code: link.phrase ?? link.code,
+          busy: true,
+          actions: [
+            OutlinedButton(
+              onPressed: controller.cancelLink,
+              child: const Text('Cancel'),
+            ),
+          ],
+        );
+      case LinkPhase.linked:
+        return _Panel(
+          title: '$host is connected',
+          body: 'You can view and control it now.',
+          busy: false,
+          actions: [
+            FilledButton(
+              onPressed: () => controller.connectComputer(host),
+              style: FilledButton.styleFrom(minimumSize: const Size.fromHeight(48)),
+              child: Text('View and control $host'),
+            ),
+            const SizedBox(height: 8),
+            OutlinedButton(
+              onPressed: controller.cancelLink,
+              child: const Text('Done'),
+            ),
+          ],
+        );
+      default:
+        return const SizedBox.shrink();
+    }
+  }
+}
+
+/// The failed link (task rd27): the bridge's plain-language reason and the
+/// ways forward — scan again, or enter the invitation by hand.
+class LinkFailedPanel extends StatelessWidget {
+  const LinkFailedPanel({
+    super.key,
+    required this.controller,
+    required this.link,
+    required this.onManual,
+    required this.onScan,
+  });
+
+  final Controller controller;
+  final LinkState link;
+  final VoidCallback onManual;
+  final VoidCallback onScan;
+
+  @override
+  Widget build(BuildContext context) {
+    return _Panel(
+      title: 'The connection did not go through',
+      body: link.error ?? 'The computer did not accept the request.',
+      busy: false,
+      actions: [
+        FilledButton(
+          onPressed: onScan,
+          style: FilledButton.styleFrom(minimumSize: const Size.fromHeight(48)),
+          child: const Text('Scan again'),
+        ),
+        const SizedBox(height: 8),
+        OutlinedButton(
+          onPressed: onManual,
+          child: const Text('Enter 12 words'),
+        ),
+        const SizedBox(height: 8),
+        TextButton(
+          onPressed: controller.cancelLink,
+          child: const Text('Dismiss'),
+        ),
+      ],
+    );
+  }
+}
+
+/// The shared panel shell: a title, the reason, an optional code to compare,
+/// and the actions. Kept in one place so every link state reads the same.
+class _Panel extends StatelessWidget {
+  const _Panel({
+    required this.title,
+    required this.body,
+    required this.busy,
+    required this.actions,
+    this.code,
+  });
+
+  final String title;
+  final String body;
+  final bool busy;
+  final List<Widget> actions;
+  final String? code;
+
+  @override
+  Widget build(BuildContext context) {
+    return Card(
+      child: Padding(
+        padding: const EdgeInsets.all(24),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              children: [
+                if (busy)
+                  const SizedBox(
+                    width: 20,
+                    height: 20,
+                    child: CircularProgressIndicator(strokeWidth: 2),
+                  )
+                else
+                  const Icon(Icons.check_circle, size: 20, color: Colors.green),
+                const SizedBox(width: 12),
+                Expanded(
+                  child: Text(
+                    title,
+                    style: const TextStyle(
+                        fontSize: 18, fontWeight: FontWeight.w600),
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 8),
+            Text(body, style: Theme.of(context).textTheme.bodyMedium),
+            if (code != null && code!.isNotEmpty) ...[
+              const SizedBox(height: 16),
+              Center(
+                child: SelectableText(
+                  code!,
+                  textAlign: TextAlign.center,
+                  style: const TextStyle(
+                    fontSize: 28,
+                    fontWeight: FontWeight.w700,
+                    letterSpacing: 4,
+                  ),
+                ),
+              ),
+            ],
+            const SizedBox(height: 20),
+            ...actions,
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+/// Recent computers below the buttons (task rd27): the linked and remembered
+/// computers by name, one tap to view and control. The device id is never
+/// shown; an identity change names the next action instead of connecting.
+class RecentComputers extends StatelessWidget {
+  const RecentComputers({super.key, required this.controller});
+
+  final Controller controller;
+
+  @override
+  Widget build(BuildContext context) {
+    final computers = controller.computers;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Text('Recent computers', style: Theme.of(context).textTheme.titleMedium),
+        const SizedBox(height: 8),
+        if (computers.isEmpty)
+          Text(
+            'No computers yet. Scan a computer’s QR code to add one.',
+            style: Theme.of(context).textTheme.bodySmall,
+          )
+        else
+          ...computers.map((row) => _RecentRow(controller: controller, row: row)),
+      ],
+    );
+  }
+}
+
+class _RecentRow extends StatelessWidget {
+  const _RecentRow({required this.controller, required this.row});
+
+  final Controller controller;
+  final ComputerRow row;
+
+  @override
+  Widget build(BuildContext context) {
+    final changed = row.identityChanged;
+    return Card(
+      margin: const EdgeInsets.only(bottom: 8),
+      child: ListTile(
+        leading: Icon(
+          changed ? Icons.warning_amber : Icons.computer,
+          color: changed ? Colors.amber : null,
+        ),
+        title: Text(row.alias),
+        subtitle: changed
+            ? const Text('This computer’s identity changed. Remove it here and '
+                'scan its QR code again.')
+            : Text(controller.describeContact(row)),
+        trailing: changed
+            ? null
+            : FilledButton(
+                onPressed: () => controller.connectComputer(row.alias),
+                child: const Text('Connect'),
+              ),
+        onTap: changed ? null : () => controller.connectComputer(row.alias),
+      ),
+    );
+  }
+}
+
+/// The manual import (task rd27): skip the camera and enter the invitation by
+/// hand. Paste the text from the computer; if the invitation is protected,
+/// also enter its twelve words. The bridge does the bounded parse and the
+/// secret proof; this dialog only collects the text. [onLinked] fires once the
+/// link is live, so the caller can leave the scanner.
+class ManualImportDialog extends StatefulWidget {
+  const ManualImportDialog({super.key, required this.controller, this.onLinked});
+
+  final Controller controller;
+  final VoidCallback? onLinked;
+
+  @override
+  State<ManualImportDialog> createState() => _ManualImportDialogState();
+}
+
+class _ManualImportDialogState extends State<ManualImportDialog> {
+  final TextEditingController _invitation = TextEditingController();
+  final TextEditingController _words = TextEditingController();
+
+  @override
+  void dispose() {
+    _invitation.dispose();
+    _words.dispose();
+    super.dispose();
+  }
+
+  void _link() {
+    final text = _invitation.text.trim();
+    if (text.isEmpty) {
+      widget.controller.notice('Paste the invitation from the computer first.');
+      return;
+    }
+    final words = _words.text.trim();
+    widget.controller.joinLink(qrText: text, words: words.isEmpty ? null : words);
+    final phase = widget.controller.link?.phase ?? LinkPhase.idle;
+    if (phase != LinkPhase.idle && phase != LinkPhase.failed) {
+      Navigator.of(context).pop();
+      widget.onLinked?.call();
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      title: const Text('Enter 12 words'),
+      content: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Text(
+            'Paste the invitation from the computer. If it is protected, also '
+            'enter its twelve words.',
+            style: Theme.of(context).textTheme.bodySmall,
+          ),
+          const SizedBox(height: 16),
+          TextField(
+            controller: _invitation,
+            minLines: 2,
+            maxLines: 4,
+            decoration: const InputDecoration(labelText: 'Invitation'),
+          ),
+          const SizedBox(height: 12),
+          TextField(
+            controller: _words,
+            decoration: const InputDecoration(labelText: '12 words (if protected)'),
+            onSubmitted: (_) => _link(),
+          ),
+        ],
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.of(context).pop(),
+          child: const Text('Cancel'),
+        ),
+        FilledButton(onPressed: _link, child: const Text('Connect')),
+      ],
+    );
+  }
+}

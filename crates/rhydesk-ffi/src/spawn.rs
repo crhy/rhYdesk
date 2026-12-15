@@ -3,13 +3,16 @@
 //! the gate and the CLI use. Resolution order: `$RHYDESK_BIN_DIR/<name>`,
 //! then `<name>` on `PATH`.
 
-use std::path::{Path, PathBuf};
+#[cfg(not(target_os = "android"))]
+use std::path::Path;
+use std::path::PathBuf;
 use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::Mutex;
 
 use crate::FfiError;
 
 /// The environment variable naming a directory that holds the binaries.
+#[cfg(not(target_os = "android"))]
 pub const BIN_DIR_VAR: &str = "RHYDESK_BIN_DIR";
 
 /// The shape of the process spawner, overridable in tests.
@@ -52,7 +55,24 @@ pub fn set_piped_override(override_fn: Option<Box<PipedSpawner>>) {
 }
 
 /// Resolve one binary: `$RHYDESK_BIN_DIR/<name>` first, then `PATH`.
+/// On Android there are no rhYdesk programs to resolve: the phone does
+/// everything in-process, and a spawn-based call names that plainly.
 pub(crate) fn resolve_binary(name: &str) -> Result<PathBuf, FfiError> {
+    #[cfg(target_os = "android")]
+    {
+        let _ = name;
+        return Err(FfiError::new(
+            "this action runs on the computer; the phone does it in the app",
+        ));
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        resolve_binary_desktop(name)
+    }
+}
+
+#[cfg(not(target_os = "android"))]
+fn resolve_binary_desktop(name: &str) -> Result<PathBuf, FfiError> {
     if let Ok(dir) = std::env::var(BIN_DIR_VAR) {
         if !dir.is_empty() {
             let candidate = Path::new(&dir).join(name);
@@ -77,6 +97,7 @@ pub(crate) fn resolve_binary(name: &str) -> Result<PathBuf, FfiError> {
     )))
 }
 
+#[cfg(not(target_os = "android"))]
 fn is_executable(path: &Path) -> bool {
     path.is_file() && {
         #[cfg(unix)]

@@ -1,7 +1,11 @@
+import 'dart:io';
+
+import 'package:flutter/services.dart';
+
 import 'backend.dart';
 import 'native/api.dart' as api;
 import 'native/api.dart'
-    show AccessRow, ComputerRow, DaemonStatus, InvitationInfo, MachineInfo;
+    show AccessRow, ComputerRow, DaemonStatus, FfiError, InvitationInfo, MachineInfo;
 import 'native/flows.dart' as flows;
 import 'native/flows.dart'
     show PairState, ShareState, UiState;
@@ -16,10 +20,25 @@ import 'native/wallet.dart'
 ///
 /// The loader looks in `FRB_DART_LOAD_EXTERNAL_LIBRARY_NATIVE_LIB_DIR`, or
 /// next to the executable; `scripts/build-app.sh` builds the library and
-/// puts it where the bundle finds it.
+/// puts it where the bundle finds it. On Android the library sits in the
+/// APK's `jniLibs`, and the app's private directory plus the key store
+/// sealer are installed before any identity call (task rd27).
 class FfiBackend implements Backend {
-  /// Load the native library. Throws when it is not installed yet.
-  Future<void> init() => RustLib.init();
+  /// Load the native library; on Android, point the bridge at the app's
+  /// private directory and install the key store sealer.
+  Future<void> init() async {
+    await RustLib.init();
+    if (Platform.isAndroid) {
+      const storage = MethodChannel('rhydesk/storage');
+      final path = await storage.invokeMethod<String>('dataDirectory');
+      if (path == null || path.isEmpty) {
+        throw const FfiError(
+          message: 'the app could not find its private directory',
+        );
+      }
+      api.setAndroidDataDir(path: path);
+    }
+  }
 
   @override
   bool firstRunNeeded() => api.firstRunNeeded();

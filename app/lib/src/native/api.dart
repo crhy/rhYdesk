@@ -16,6 +16,13 @@ import 'session.dart';
 /// True until first run has created the identity vault.
 bool firstRunNeeded() => RustLib.instance.api.crateApiFirstRunNeeded();
 
+/// Android startup (task rd27): the app passes its private files directory
+/// and this installs the Android key store sealer for the identity vault.
+/// Desktop builds never call this; the call is refused there with a plain
+/// message.
+void setAndroidDataDir({required String path}) =>
+    RustLib.instance.api.crateApiSetAndroidDataDir(path: path);
+
 /// First run: create the identity locally, keep the display name, and leave
 /// incoming connections disabled (design 01).
 MachineInfo completeFirstRun({required String displayName}) =>

@@ -12,10 +12,13 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
 
+#[cfg(not(target_os = "android"))]
+use rhydesk_daemon::desktop::{
+    DesktopFrameSource, DesktopInputSink, VIDEO_BITRATE_KBPS, VIDEO_INTERVAL,
+};
 use rhydesk_daemon::{
     control::{spawn, AppHostUi, DEFAULT_UI_PORT},
     data_dir,
-    desktop::{DesktopFrameSource, DesktopInputSink, VIDEO_BITRATE_KBPS, VIDEO_INTERVAL},
     hub::{DaemonHub, DEFAULT_PORT},
     load_identity,
     source::{FrameSource, InputSink, NoopInputSink, NullFrameSource},
@@ -38,6 +41,7 @@ fn main() -> ExitCode {
 fn run(args: &[String]) -> Result<(), DaemonError> {
     // The capture thread and the session thread both touch Xlib; this must run
     // before the first X call in the process (idempotent).
+    #[cfg(not(target_os = "android"))]
     rhydesk_session::init_x_threads();
 
     let mut port = DEFAULT_PORT;
@@ -92,7 +96,9 @@ fn run(args: &[String]) -> Result<(), DaemonError> {
 
     // The real desktop backends (task rd22): X11 capture with VP8/VP9 encoding
     // and XTEST input injection. When the display cannot be opened, the null
-    // seams keep the session loop honest.
+    // seams keep the session loop honest. Android has no display to capture and
+    // no local input to inject; the null seams are all it serves.
+    #[cfg(not(target_os = "android"))]
     let source: Arc<dyn FrameSource> = {
         let desktop = Arc::new(DesktopFrameSource::new());
         match desktop.start(
@@ -108,6 +114,9 @@ fn run(args: &[String]) -> Result<(), DaemonError> {
             }
         }
     };
+    #[cfg(target_os = "android")]
+    let source: Arc<dyn FrameSource> = Arc::new(NullFrameSource);
+    #[cfg(not(target_os = "android"))]
     let sink: Arc<dyn InputSink> = match DesktopInputSink::open(None) {
         Ok(desktop) => Arc::new(desktop),
         Err(error) => {
@@ -115,6 +124,8 @@ fn run(args: &[String]) -> Result<(), DaemonError> {
             Arc::new(NoopInputSink)
         }
     };
+    #[cfg(target_os = "android")]
+    let sink: Arc<dyn InputSink> = Arc::new(NoopInputSink);
 
     #[cfg(feature = "gtk4")]
     {

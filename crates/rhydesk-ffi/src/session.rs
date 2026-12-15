@@ -577,7 +577,21 @@ mod tests {
             )
             .unwrap();
             let mut buffer = Vec::new();
-            session.recv(&mut buffer).unwrap();
+            let deadline = Instant::now() + TEST_DEADLINE;
+            loop {
+                match session.recv(&mut buffer) {
+                    Ok(()) => break,
+                    Err(TransportError::Io(error))
+                        if error.kind() == std::io::ErrorKind::WouldBlock =>
+                    {
+                        assert!(
+                            Instant::now() < deadline,
+                            "timed out waiting for the controller's request"
+                        );
+                    }
+                    Err(other) => panic!("the host session failed: {other}"),
+                }
+            }
             assert_eq!(message_kind(&buffer).unwrap(), KIND_REQUEST);
             let mut message = vec![KIND_CONSENT];
             message
