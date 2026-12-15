@@ -785,7 +785,22 @@ PY
     deb_base="rhydesk_$(workspace_version)_amd64.deb"
     [ -f "$REPO_ROOT/build/release/$deb_base" ] || fail "no .deb in build/release; run build mode"
     push_vm "$ANDROID_SSH" "$REPO_ROOT/build/release/$deb_base" "$VM_SCRIPTS/guest-package-setup.rd30.sh" "$VM_SCRIPTS/xwin-list.py" root@127.0.0.1:/tmp/ >>"$RUN_LOG" 2>&1 || fail "copy failed"
-    ssh_vm "$ANDROID_SSH" "bash /tmp/guest-package-setup.rd30.sh none /tmp/$deb_base" >"$ev/setup-h.log" 2>&1 || { tail -8 "$ev/setup-h.log"; fail "VM H setup failed"; }
+    # The setup runs detached inside the guest: NetworkManager's first desktop
+    # activation can deactivate the WAN connection seconds after login and break
+    # the SSH session mid-script (observed on the first android run), so the
+    # script outlives the connection and the runner polls its log over fresh
+    # connections instead of waiting on one.
+    ssh_vm "$ANDROID_SSH" "rm -f /tmp/setup-rd30.log; setsid nohup bash /tmp/guest-package-setup.rd30.sh none /tmp/$deb_base </dev/null >/tmp/setup-rd30.log 2>&1 &" >/dev/null 2>&1 ||
+        fail "could not start the guest setup"
+    local setup_out="" setup_done="" _
+    for _ in $(seq 1 120); do
+        setup_out=$(ssh_vm "$ANDROID_SSH" "cat /tmp/setup-rd30.log 2>/dev/null")
+        grep -q "guest package setup complete" <<<"$setup_out" && { setup_done=1; break; }
+        grep -q "FATAL:" <<<"$setup_out" && break
+        sleep 5
+    done
+    printf '%s\n' "$setup_out" >"$ev/setup-h.log"
+    [ -n "$setup_done" ] || { tail -8 "$ev/setup-h.log"; fail "VM H setup failed"; }
     wake_screen "$ANDROID_SSH" "$wd/qmp-h.sock" H "$ev"
     local H_W H_H
     read -r H_W H_H <<<"$(ppm_size "$ev/screen-H.ppm")" || fail "cannot read H's screen size"

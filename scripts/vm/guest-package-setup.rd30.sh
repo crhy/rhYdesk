@@ -61,15 +61,34 @@ if pgrep -x avahi-daemon >/dev/null 2>&1; then
 fi
 log "avahi stopped"
 
-# 4. Interfaces.
+# 4. Interfaces. NetworkManager's first desktop activation can deactivate and
+#    reapply the WAN connection seconds after login (observed on the first
+#    android run: the deactivation window broke the live SSH session and
+#    flushed an address added outside NM), so wait until its state holds for
+#    six consecutive seconds before touching anything. 90 s cap, then proceed.
+last="" stable=0
+for _ in $(seq 1 90); do
+    cur=$(nmcli -t -f STATE general 2>/dev/null | head -1)
+    if [ "$cur" = "$last" ]; then
+        stable=$((stable + 1))
+    else
+        stable=0
+    fi
+    last=$cur
+    [ "$stable" -ge 6 ] && break
+    sleep 1
+done
+log "NM settled: ${last:-unknown}"
+
 WAN_IF=$(ip -4 route show default 2>/dev/null | awk '{print $5; exit}')
 [ -n "$WAN_IF" ] || WAN_IF=eth0
 printf '%s\n' "$WAN_IF" >/tmp/rd30-wan-if
 log "WAN_IF=$WAN_IF"
 
 if [ "$LAN_IP" = none ]; then
-    ip addr add 10.0.2.2/32 dev "$WAN_IF" 2>/dev/null || true
-    log "10.0.2.2/32 alias on $WAN_IF (slirp-reachable)"
+    # The slirp alias goes on after the route cut below (5b), once
+    # NetworkManager's last reapply has happened, so it cannot be flushed.
+    log "single-NIC android host: the slirp alias follows the route cut"
 else
     LAN_IF=$(ls /sys/class/net/ | grep -vx lo | grep -vx "$WAN_IF" | head -1)
     [ -n "$LAN_IF" ] || die "no LAN interface found (WAN_IF=$WAN_IF)"
@@ -110,6 +129,23 @@ ip -4 route show default 2>/dev/null | grep -q . && die "default route still pre
 sleep 5
 ip -4 route show default 2>/dev/null | grep -q . && die "default route came back"
 log "default route removed"
+
+# 5b. The slirp alias for the single-NIC android host, added after
+#     NetworkManager's last reapply so nothing flushes it, with verify-and-retry:
+#     the invitation's endpoint hints are every usable interface address, so
+#     10.0.2.2/32 on the WAN interface is what makes the hint the phone dials
+#     reachable through the runner's port forwards (the phone's slirp maps
+#     10.0.2.2 to this machine's loopback).
+if [ "$LAN_IP" = none ]; then
+    for _ in 1 2 3; do
+        ip addr show dev "$WAN_IF" 2>/dev/null | grep -q "10\.0\.2\.2/32" && break
+        ip addr add 10.0.2.2/32 dev "$WAN_IF" 2>/dev/null || true
+        sleep 2
+    done
+    ip addr show dev "$WAN_IF" 2>/dev/null | grep -q "10\.0\.2\.2/32" ||
+        die "the 10.0.2.2/32 slirp alias is missing after retries"
+    log "10.0.2.2/32 alias on $WAN_IF (slirp-reachable)"
+fi
 
 # 6. Create this install's identity in the default data dir.
 rhydesk init >/tmp/rhydesk-init.log 2>&1 || { cat /tmp/rhydesk-init.log; die "rhydesk init failed"; }
