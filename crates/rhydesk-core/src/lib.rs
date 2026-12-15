@@ -12,6 +12,7 @@
 pub mod client;
 pub mod iface;
 pub mod messages;
+pub mod platform;
 pub mod preface;
 pub mod protocol;
 pub mod routes;
