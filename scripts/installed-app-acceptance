@@ -164,7 +164,9 @@ redact() {
 scrub() { redact "$1" >"$1.scrub" && mv "$1.scrub" "$1"; }
 
 # ---------------------------------------------------------------- vm helpers
-SSH_OPTS="-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -o ConnectTimeout=10"
+# ConnectTimeout bounds a refused or black-holed connection, ServerAlive bounds
+# a session that connects and then goes quiet, so no probe can hang the runner.
+SSH_OPTS="-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -o ConnectTimeout=10 -o ServerAliveInterval=5 -o ServerAliveCountMax=3"
 XENV='export DISPLAY=:0 XAUTHORITY=/home/user/.Xauthority'
 
 ssh_vm() { local port=$1; shift; sshpass -p spaced ssh -p "$port" $SSH_OPTS root@127.0.0.1 "$*"; }
@@ -189,6 +191,25 @@ boot_vm() {  # boot_vm name disk qmp workdir -- extra qemu args
     log "VM $name launched (pid $!)"
 }
 
+# Boots the ISO's own kernel/initrd directly, bypassing GRUB. The CD/GRUB live boot
+# intermittently lands in a console session with no reachable sshd on this host, so
+# VM H uses this path; the squashfs medium is still attached as the cdrom for
+# live-boot to find. Verified to reach SSH in ~20s with a healthy desktop.
+boot_vm_kernel() {  # boot_vm_kernel name disk qmp workdir kernel initrd append -- extra qemu args
+    local name=$1 disk=$2 qmp=$3 wd=$4 kernel=$5 initrd=$6 append=$7; shift 7
+    qemu-system-x86_64 -enable-kvm -cpu host -m "$VM_RAM_MB" -smp "$VM_CPUS" \
+        -vga std -display none \
+        -cdrom "$ISO" \
+        -kernel "$kernel" -initrd "$initrd" -append "$append" \
+        -drive file="$disk",if=virtio \
+        "$@" \
+        -qmp unix:"$qmp",server,nowait \
+        -serial file:"$wd/serial-$name.log" \
+        >>"$wd/qemu-$name.log" 2>&1 &
+    QEMU_PIDS+=($!)
+    log "VM $name launched (pid $!, direct kernel boot)"
+}
+
 wait_vm_up() {  # qmp probe name
     local _
     for _ in $(seq 1 90); do
@@ -208,6 +229,19 @@ wait_ssh() {  # port name
         sleep 1
     done
     log "VM $2: SSH never came up"
+    return 1
+}
+
+# Same as wait_ssh but bounded by wall-clock seconds, so a boot that lands in a
+# console session with no sshd fails fast and the caller can reboot it. A healthy
+# direct-kernel boot answers SSH within ~20s here.
+wait_ssh_deadline() {  # port name seconds
+    local port=$1 name=$2 deadline=$(( $(date +%s) + $3 ))
+    while [ "$(date +%s)" -lt "$deadline" ]; do
+        sshpass -p spaced ssh -p "$port" $SSH_OPTS root@127.0.0.1 true >/dev/null 2>&1 && return 0
+        sleep 1
+    done
+    log "VM $name: SSH never came up"
     return 1
 }
 
@@ -235,6 +269,18 @@ wake_screen() {  # port qmp name evidence_dir
         fail "VM $3: the screen is blank ($report)"
     fi
     log "VM $3 screen awake: $report"
+}
+
+# The invitation's endpoint hints are read from the guest's interfaces when it
+# shares and again when the session starts. The hint the phone dials lives on
+# the dummy interface rhy0 (the guest must never own the slirp gateway), so make
+# sure it is still up before the invitation is published.
+ensure_hint_iface() {  # port
+    ssh_vm "$1" 'ip link show rhy0 >/dev/null 2>&1 || ip link add rhy0 type dummy
+        ip link set rhy0 up
+        ip addr show dev rhy0 2>/dev/null | grep -q "127.0.0.1" ||
+            ip addr add 127.0.0.1/8 dev rhy0
+        ip -4 -br addr show rhy0' >>"$RUN_LOG" 2>&1
 }
 
 ppm_size() {
@@ -766,8 +812,10 @@ PY
     "$ADB" -s "$PHONE" shell pm clear "$PHONE_PKG" >/dev/null 2>&1 || fail "pm clear failed"
     log "APK installed (sha256 ${got:0:16}...) and app data cleared: fresh first run"
 
-    # One Spaced VM host, reached by the phone through the host's port
-    # forwards (slirp maps the phone's 10.0.2.2 to this machine's loopback).
+    # One Spaced VM host. The invitation hint is 127.0.0.1 on the guest's dummy
+    # interface: on the phone that is its own loopback, which the runner reverses
+    # to this machine's loopback, where the host forwards the desk ports to the
+    # guest. The guest never owns the slirp gateway, so its replies keep flowing.
     local wd="$WORKBASE/rd30-android"
     local ev today
     today=$(date +%F)
@@ -775,11 +823,34 @@ PY
     mkdir -p "$wd" "$ev" || fail "cannot create $wd"
     rm -f "$wd/disk.qcow2"
     qemu-img create -f qcow2 "$wd/disk.qcow2" "$DISK_SIZE" >>"$RUN_LOG" 2>&1 || fail "disk create failed"
-    boot_vm H "$wd/disk.qcow2" "$wd/qmp-h.sock" "$wd" \
-        -netdev user,id=wan,hostfwd=tcp:127.0.0.1:$ANDROID_SSH-:22,hostfwd=tcp:127.0.0.1:$SHARE_PORT-:$SHARE_PORT,hostfwd=tcp:127.0.0.1:$DESKD_PORT-:$DESKD_PORT \
-        -device virtio-net-pci,netdev=wan
-    wait_vm_up "$wd/qmp-h.sock" "$wd/probe-h.ppm" H || fail "VM H did not come up"
-    wait_ssh "$ANDROID_SSH" H || fail "VM H SSH timeout"
+    # The CD/GRUB live boot intermittently lands in a console session with no
+    # reachable sshd on this host (seen on several runs), so VM H boots the ISO's
+    # own kernel/initrd directly, bypassing GRUB; the squashfs medium is still
+    # attached as the cdrom for live-boot to find. A flaky boot is still retried.
+    local kdir="$wd/live" vmlinuz initrd kappend H_booted="" attempt h_pid
+    rm -rf "$kdir"; mkdir -p "$kdir"
+    7z x -y "$ISO" "live/vmlinuz-*" "live/initrd.img-*" -o"$wd" >>"$RUN_LOG" 2>&1 ||
+        fail "could not extract the live kernel from the ISO"
+    vmlinuz=$(ls "$kdir"/vmlinuz-* 2>/dev/null | head -1)
+    initrd=$(ls "$kdir"/initrd.img-* 2>/dev/null | head -1)
+    [ -n "$vmlinuz" ] && [ -n "$initrd" ] || fail "no live kernel/initrd in the ISO"
+    kappend="boot=live components loglevel=7 username=user hostname=spaced console=ttyS0,115200 vt.global_cursor_default=0"
+    for attempt in 1 2 3; do
+        rm -f "$wd/qmp-h.sock" "$wd/serial-H.log" "$wd/probe-h.ppm"
+        boot_vm_kernel H "$wd/disk.qcow2" "$wd/qmp-h.sock" "$wd" "$vmlinuz" "$initrd" "$kappend" \
+            -netdev user,id=wan,hostfwd=tcp:127.0.0.1:$ANDROID_SSH-:22,hostfwd=tcp:127.0.0.1:$SHARE_PORT-:$SHARE_PORT,hostfwd=tcp:127.0.0.1:$DESKD_PORT-:$DESKD_PORT \
+            -device virtio-net-pci,netdev=wan
+        h_pid="${QEMU_PIDS[${#QEMU_PIDS[@]}-1]}"
+        if wait_vm_up "$wd/qmp-h.sock" "$wd/probe-h.ppm" H &&
+           wait_ssh_deadline "$ANDROID_SSH" H 120; then
+            H_booted=1
+            break
+        fi
+        log "VM H: boot attempt $attempt never reached SSH, rebooting"
+        kill "$h_pid" 2>/dev/null
+        sleep 2
+    done
+    [ -n "$H_booted" ] || fail "VM H never reached SSH after 3 boots"
     wait_desktop "$ANDROID_SSH" H || fail "VM H desktop timeout"
     local deb_base
     deb_base="rhydesk_$(workspace_version)_amd64.deb"
@@ -792,22 +863,30 @@ PY
     # connections instead of waiting on one.
     ssh_vm "$ANDROID_SSH" "rm -f /tmp/setup-rd30.log; setsid nohup bash /tmp/guest-package-setup.rd30.sh none /tmp/$deb_base </dev/null >/tmp/setup-rd30.log 2>&1 &" >/dev/null 2>&1 ||
         fail "could not start the guest setup"
-    local setup_out="" setup_done="" _
-    for _ in $(seq 1 120); do
-        setup_out=$(ssh_vm "$ANDROID_SSH" "cat /tmp/setup-rd30.log 2>/dev/null")
+    # Bounded by wall clock, not by a fixed probe count: a setup that never
+    # finishes fails with its log and the guest's serial tail instead of polling
+    # for half an hour.
+    local setup_out="" setup_done="" _ setup_deadline=$(( $(date +%s) + 480 ))
+    while [ "$(date +%s)" -lt "$setup_deadline" ]; do
+        setup_out=$(ssh_vm "$ANDROID_SSH" "cat /tmp/setup-rd30.log 2>/dev/null") || setup_out=""
         grep -q "guest package setup complete" <<<"$setup_out" && { setup_done=1; break; }
         grep -q "FATAL:" <<<"$setup_out" && break
         sleep 5
     done
     printf '%s\n' "$setup_out" >"$ev/setup-h.log"
-    [ -n "$setup_done" ] || { tail -8 "$ev/setup-h.log"; fail "VM H setup failed"; }
+    if [ -z "$setup_done" ]; then
+        tail -8 "$ev/setup-h.log"
+        tail -20 "$wd/serial-H.log" >>"$RUN_LOG" 2>&1
+        fail "VM H setup did not finish"
+    fi
     wake_screen "$ANDROID_SSH" "$wd/qmp-h.sock" H "$ev"
     local H_W H_H
     read -r H_W H_H <<<"$(ppm_size "$ev/screen-H.ppm")" || fail "cannot read H's screen size"
-    log "VM H up: package installed, 10.0.2.2/32 alias added, ${H_W}x${H_H}"
+    log "VM H up: package installed, hint 127.0.0.1 on rhy0, ${H_W}x${H_H}"
 
     # The host shares a protected invitation with a long timeout so the phone
     # driving has time; the share answer file auto-approves the pairing claim.
+    ensure_hint_iface "$ANDROID_SSH" || fail "the hint interface is not up on VM H"
     ssh_vm "$ANDROID_SSH" 'rm -f /tmp/rd-share.log; printf "y\n" >/tmp/rd-share-answer' >/dev/null 2>&1
     ssh_vm "$ANDROID_SSH" "setsid /usr/bin/rhydesk share --words --name rd30-vm --timeout 900 </tmp/rd-share-answer >/tmp/rd-share.log 2>&1 &" >/dev/null 2>&1
     local WORDS="" QR="" _
@@ -829,6 +908,14 @@ PY
     HOST_H="$H_H"
     WORDS_ANDROID="$WORDS"
     QR_ANDROID="$QR"
+    # The hint is 127.0.0.1, which on the phone is its own loopback: reverse the
+    # desk ports to this machine's loopback, where the runner forwards them on
+    # to the guest. The phone listens on neither port, so the reversal is clean.
+    "$ADB" -s "$PHONE" reverse "tcp:$SHARE_PORT" "tcp:$SHARE_PORT" >/dev/null 2>&1 ||
+        fail "cannot reverse the share port on the phone"
+    "$ADB" -s "$PHONE" reverse "tcp:$DESKD_PORT" "tcp:$DESKD_PORT" >/dev/null 2>&1 ||
+        fail "cannot reverse the desk port on the phone"
+    ensure_hint_iface "$ANDROID_SSH" || fail "the hint interface is gone before the phone flow"
     android_phone_flow
 }
 # ---------------------------------------------------------- phone driving

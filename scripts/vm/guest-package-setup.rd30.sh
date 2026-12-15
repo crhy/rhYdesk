@@ -4,10 +4,11 @@
 #
 # Runs on the guest as root (the runner reaches it over SSH). Arguments:
 #   $1  the LAN address for this VM's second NIC, or "none" for the single-NIC
-#       android host — then the slirp alias 10.0.2.2/32 goes on the WAN
-#       interface, because the emulator's slirp maps the phone's 10.0.2.2 to
-#       this machine's loopback and the runner forwards the desk ports there,
-#       so owning 10.0.2.2 makes the invitation's endpoint hint reachable.
+#       android host — then the invitation hint goes on a dummy interface as
+#       127.0.0.1 and the runner reverses the phone's loopback desk ports to
+#       this machine's loopback, where it forwards them to the guest. The guest
+#       must not own the slirp gateway 10.0.2.2: doing so makes it deliver its
+#       own replies locally and the host loses it entirely.
 #   $2  the .deb produced by scripts/package-linux.sh
 #
 # Installs the produced package, hashes every file it places, stops avahi,
@@ -26,7 +27,13 @@ export DISPLAY=:0
 export XAUTHORITY=/home/user/.Xauthority
 export XDG_RUNTIME_DIR=/run/user/1000
 
-log() { echo "[guest-package-setup] $*"; }
+# Every line also goes to the serial console: the runner boots the guest with
+# console=ttyS0, so progress survives the SSH session and the runner can follow
+# this script from its serial log even when the connection is gone.
+log() {
+    echo "[guest-package-setup] $*"
+    echo "[guest-package-setup] $*" >>/dev/ttyS0 2>/dev/null || true
+}
 die() { log "FATAL: $*"; exit 1; }
 
 # 1. Install the produced package.
@@ -86,9 +93,40 @@ printf '%s\n' "$WAN_IF" >/tmp/rd30-wan-if
 log "WAN_IF=$WAN_IF"
 
 if [ "$LAN_IP" = none ]; then
-    # The slirp alias goes on after the route cut below (5b), once
-    # NetworkManager's last reapply has happened, so it cannot be flushed.
-    log "single-NIC android host: the slirp alias follows the route cut"
+    # Single-NIC android host. The guest must NEVER own the slirp gateway
+    # address: owning 10.0.2.2 makes the guest deliver its own replies to slirp
+    # locally instead of sending them out, so the host's port forwards stop
+    # reaching it. Measured on this guest: SSH dies while eth0 carries
+    # 10.0.2.2/32 and comes back the moment the address is removed, with sshd
+    # alive and 10.0.2.15/24 still present the whole time. So the invitation
+    # hint the phone dials goes on a dummy interface as 127.0.0.1: it is still a
+    # concrete hint (the interface is up and is not a loopback interface), and
+    # the runner reverses the phone's loopback desk ports to this machine's
+    # loopback, where it forwards them to the guest. eth0 keeps its DHCP
+    # address, so nothing this script does can drop the session it runs on.
+    SLIRP_IP=$(ip -4 -br addr show "$WAN_IF" 2>/dev/null | awk '{print $3}' | cut -d/ -f1 | head -1)
+    case "$SLIRP_IP" in 10.0.2.*) ;; *) SLIRP_IP=10.0.2.15 ;; esac
+    if command -v nmcli >/dev/null 2>&1; then
+        CONN=$(nmcli -t -f NAME,DEVICE connection show 2>/dev/null \
+            | awk -F: -v dev="$WAN_IF" '$2 == dev {print $1; exit}')
+        if [ -n "$CONN" ]; then
+            # Never-default and no DHCP DNS keep NM from putting the internet
+            # path back on a later reactivation.
+            nmcli connection modify "$CONN" \
+                ipv4.never-default yes ipv4.ignore-auto-dns yes ipv4.dns "" >/dev/null 2>&1 || true
+        fi
+    fi
+    ip link add rhy0 type dummy 2>/dev/null || true
+    ip link set rhy0 up
+    ip addr add 127.0.0.1/8 dev rhy0 2>/dev/null || true
+    ip addr show dev rhy0 2>/dev/null | grep -q '127.0.0.1' ||
+        die "the hint interface rhy0 is not up with 127.0.0.1"
+    ip addr show dev "$WAN_IF" 2>/dev/null | grep -q "$SLIRP_IP/" ||
+        die "$WAN_IF lost its $SLIRP_IP address"
+    for _ in 1 2 3; do ip route del default 2>/dev/null || break; done
+    sleep 2
+    ip -4 route show default 2>/dev/null | grep -q . && die "default route still present on $WAN_IF"
+    log "$WAN_IF kept $SLIRP_IP/24, hint 127.0.0.1 on rhy0, no default route"
 else
     LAN_IF=$(ls /sys/class/net/ | grep -vx lo | grep -vx "$WAN_IF" | head -1)
     [ -n "$LAN_IF" ] || die "no LAN interface found (WAN_IF=$WAN_IF)"
@@ -108,43 +146,26 @@ else
     ip link set "$LAN_IF" up
     ip addr add "$LAN_IP/24" dev "$LAN_IF"
     log "$LAN_IF addressed $LAN_IP/24"
-fi
 
-# 5. Cut the WAN's internet path: the guest must not reach the internet or
-#    resolve names. NetworkManager owns this connection and puts the route and
-#    the DHCP DNS back, so tell it the connection never wants a default route
-#    and ignores the DHCP DNS, then delete the live route.
-if command -v nmcli >/dev/null 2>&1; then
-    CONN=$(nmcli -t -f NAME,DEVICE connection show 2>/dev/null \
-        | awk -F: -v dev="$WAN_IF" '$2 == dev {print $1; exit}')
-    if [ -n "$CONN" ]; then
-        nmcli connection modify "$CONN" ipv4.never-default yes ipv4.ignore-auto-dns yes ipv4.dns "" >/dev/null 2>&1 || true
-        nmcli connection up "$CONN" >/dev/null 2>&1 || true
+    # Cut the WAN's internet path: the guest must not reach the internet or
+    # resolve names. NetworkManager owns this connection and puts the route and
+    # the DHCP DNS back, so tell it the connection never wants a default route
+    # and ignores the DHCP DNS, then delete the live route.
+    if command -v nmcli >/dev/null 2>&1; then
+        CONN=$(nmcli -t -f NAME,DEVICE connection show 2>/dev/null \
+            | awk -F: -v dev="$WAN_IF" '$2 == dev {print $1; exit}')
+        if [ -n "$CONN" ]; then
+            nmcli connection modify "$CONN" ipv4.never-default yes ipv4.ignore-auto-dns yes ipv4.dns "" >/dev/null 2>&1 || true
+            nmcli connection up "$CONN" >/dev/null 2>&1 || true
+        fi
     fi
-fi
-for _ in 1 2 3; do
-    ip route del default 2>/dev/null || break
-done
-ip -4 route show default 2>/dev/null | grep -q . && die "default route still present"
-sleep 5
-ip -4 route show default 2>/dev/null | grep -q . && die "default route came back"
-log "default route removed"
-
-# 5b. The slirp alias for the single-NIC android host, added after
-#     NetworkManager's last reapply so nothing flushes it, with verify-and-retry:
-#     the invitation's endpoint hints are every usable interface address, so
-#     10.0.2.2/32 on the WAN interface is what makes the hint the phone dials
-#     reachable through the runner's port forwards (the phone's slirp maps
-#     10.0.2.2 to this machine's loopback).
-if [ "$LAN_IP" = none ]; then
     for _ in 1 2 3; do
-        ip addr show dev "$WAN_IF" 2>/dev/null | grep -q "10\.0\.2\.2/32" && break
-        ip addr add 10.0.2.2/32 dev "$WAN_IF" 2>/dev/null || true
-        sleep 2
+        ip route del default 2>/dev/null || break
     done
-    ip addr show dev "$WAN_IF" 2>/dev/null | grep -q "10\.0\.2\.2/32" ||
-        die "the 10.0.2.2/32 slirp alias is missing after retries"
-    log "10.0.2.2/32 alias on $WAN_IF (slirp-reachable)"
+    ip -4 route show default 2>/dev/null | grep -q . && die "default route still present"
+    sleep 5
+    ip -4 route show default 2>/dev/null | grep -q . && die "default route came back"
+    log "default route removed"
 fi
 
 # 6. Create this install's identity in the default data dir.

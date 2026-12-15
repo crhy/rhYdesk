@@ -1,14 +1,17 @@
 #!/usr/bin/env python3
-"""Find text on the phone screen (Flutter exposes no semantics to uiautomator)
-and optionally tap its centre. Uses screencap + tesseract TSV.
+"""Find text on the phone screen and optionally tap its centre.
+
+Flutter exposes semantics to uiautomator (text and content-desc), so the
+accessibility tree is the primary source: it is exact, needs no OCR, and finds
+labels tesseract drops. Full-page OCR skips white-on-colour button labels
+(a filled button's text is lost in a mixed-content page even when the same
+crop reads cleanly), so the screen is then read in overlapping horizontal
+strips (psm 6); the plain passes are the last resort.
 
 Adapted for the installed-app acceptance runner (task rd30): the adb path and
 the screenshot scratch come from the environment, and find takes --exact for a
 whole-line match (a label sharing a sentence with the target text must not
 move the tap off it).
-
-Full-page OCR skips white-on-colour button labels, so the screen is read in
-overlapping horizontal strips (psm 6) first; the plain passes are the fallback.
 
 Usage:
   tap-text.py find "Continue"               # print matching lines (bbox, centre)
@@ -21,8 +24,11 @@ Environment:
   RHYDESK_TAP_SCRATCH  directory for the scratch screenshots (created if absent)
 """
 import os
+import re
 import subprocess
 import sys
+import time
+import xml.etree.ElementTree as ET
 
 ADB = os.environ.get(
     "RHYDESK_ADB", "/media/rhy/data/android-sdk/platform-tools/adb")
@@ -30,6 +36,8 @@ SCRATCH = os.environ.get("RHYDESK_TAP_SCRATCH",
                          "/media/rhy/data/rhYdesk-vms/tap-scratch")
 SCR = os.path.join(SCRATCH, "screen.png")
 STRIP = os.path.join(SCRATCH, "strip.png")
+UI_DEV = "/sdcard/rhydesk-tap-ui.xml"
+UI_XML = os.path.join(SCRATCH, "ui.xml")
 STRIP_H = 520
 STRIP_STEP = 400
 
@@ -38,6 +46,49 @@ def screencap():
     os.makedirs(SCRATCH, exist_ok=True)
     with open(SCR, "wb") as fh:
         subprocess.run([ADB, "exec-out", "screencap", "-p"], stdout=fh, check=True)
+
+
+def uia_dump():
+    """Dump the accessibility tree, retrying while the screen is still
+    settling (uiautomator refuses to dump mid-animation). Returns the local
+    path, or None when no dump is available."""
+    for _ in range(2):
+        subprocess.run([ADB, "shell", "uiautomator", "dump", UI_DEV],
+                       capture_output=True, check=False)
+        out = subprocess.run([ADB, "shell", "cat", UI_DEV],
+                             capture_output=True, text=True)
+        if out.returncode == 0 and "<hierarchy" in out.stdout:
+            with open(UI_XML, "w") as fh:
+                fh.write(out.stdout)
+            return UI_XML
+        time.sleep(0.5)
+    return None
+
+
+def uia_lines(path, width, height):
+    """One line per node carrying text or a content description, on screen."""
+    try:
+        root = ET.parse(path).getroot()
+    except ET.ParseError:
+        return []
+    out = []
+    for node in root.iter("node"):
+        label = (node.get("text") or "").strip() or \
+            (node.get("content-desc") or "").strip()
+        if not label:
+            continue
+        m = re.match(r"\[(-?\d+),(-?\d+)\]\[(-?\d+),(-?\d+)\]",
+                     node.get("bounds") or "")
+        if not m:
+            continue
+        l, t, r, b = (int(v) for v in m.groups())
+        if r <= l or b <= t or l < 0 or t < 0 or r > width or b > height:
+            continue
+        out.append({"text": label, "bbox": (l, t, r, b),
+                    "cx": (l + r) // 2, "cy": (t + b) // 2, "top": t,
+                    "conf": 100.0})
+    out.sort(key=lambda ln: ln["top"])
+    return out
 
 
 def image_size(path):
@@ -128,6 +179,16 @@ def norm(text):
 
 def find_matches(target, exact=False):
     target = norm(target)
+    uia_path = uia_dump()
+    if uia_path:
+        width, height = image_size(SCR)
+        uia = uia_lines(uia_path, width, height)
+        if exact:
+            hits = [ln for ln in uia if norm(ln["text"]) == target]
+        else:
+            hits = [ln for ln in uia if target in norm(ln["text"])]
+        if hits:
+            return hits, "uia"
     strip_words = ocr_strips(SCR)
     if " " not in target:
         # A single word: tap the word itself, not the merged line, so a label
