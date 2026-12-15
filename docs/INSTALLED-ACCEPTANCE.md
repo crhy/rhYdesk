@@ -72,26 +72,36 @@ camera QR scan is device-only; the camera path is recorded as pending below.
 bash scripts/installed-app-acceptance android
 ```
 
-Result (`build/installed-acceptance/run-android-rerun12.log`, the run that passed;
-earlier `run-android-rerun*.log` are the failed iterations kept for the record):
+Result (`build/installed-acceptance/run-android-rd30b.log`, the run that passed
+with the repaired expiry ordering; earlier `run-android-rerun*.log` are the failed
+iterations kept for the record, and `android-2026-12-15-rd30-refuted/` holds the
+first run whose expired step was refuted — it proved revocation, not expiry):
 
 - Fresh first run: the app was cleared, then the phone name was entered and
-  `Continue` tapped; first run completed in 16s.
-- Pairing: the protected invitation was pasted and linked in 39s (dialog to
-  linked: 23s).
-- Session: opened in 49s total; pointer fit residual 0.22px; a centre tap at
+  `Continue` tapped; first run completed in 17s.
+- Pairing: the protected invitation was pasted and linked in 41s (dialog to
+  linked: 24s).
+- Session: opened in 51s total; pointer fit residual 0.22px; a centre tap at
   (540,1293) landed at (640,400) against a target of (640.0,400.0); the phone
   typed into the VM's terminal.
-- Disconnect ended: 292 frames streamed, 0 input events dropped.
+- Disconnect ended: 293 frames streamed, 0 input events dropped.
 - Reconnect on the saved row streamed again (2 sessions ended so far).
 - Denial: answering `n` at the consent prompt refused the connection in plain
   words.
-- Revocation: a revoked device was refused before any consent prompt.
 - Malformed invitation: refused in plain words, no link and no dead end. The
   refusal names the reason on screen (evidence
   `android-2026-12-15/ocr-malformed-refusal.txt`).
-- Expired invitation: refused by the host after the 300s invitation limit
-  (`android-2026-12-15/08-expired-failed.png`).
+- Expired invitation: genuinely expired this time. The step runs before the
+  revoke step, so the paired-but-unrevoked phone's claim reaches the host's
+  expiry check; the host refused it with the 300s expiry — its own log carries
+  `claim refused: invitation expired`
+  (`android-2026-12-15/share-expired-claim.log`) and the phone panel shows the
+  same reason (`android-2026-12-15/ocr-expired-panel.txt`,
+  `android-2026-12-15/08-expired-failed.png`). The runner now fails the step
+  unless the evidence names the expiry and never a revocation, so this claim
+  can no longer be a revoked refusal in disguise.
+- Revocation: a revoked device was refused before any consent prompt
+  (`android-2026-12-15/revoked-daemon.log` shows no consent prompt for it).
 - Unreachable direct route: refused plainly with no fallback; the build has none
   (`android-2026-12-15/09-unreachable.png`). The card offers "Update address".
 
@@ -118,21 +128,21 @@ No Windows host exists in the fleet. Recorded by
 
 ## User-friendliness
 
-Measured from the passing android run (`run-android-rerun12.log`). Every error
+Measured from the passing android run (`run-android-rd30b.log`). Every error
 shown during acceptance names the next action rather than a code.
 
 | Step | Time | What the user sees |
 | --- | --- | --- |
-| First run (name + Continue) | 16s | A plain "Continue" button; no jargon |
-| Paste invitation, link | 39s (23s dialog→linked) | "Enter 12 words" dialog with a Cancel and a Connect |
-| Session opens | 49s total | A connected card naming the machine |
+| First run (name + Continue) | 17s | A plain "Continue" button; no jargon |
+| Paste invitation, link | 41s (24s dialog→linked) | "Enter 12 words" dialog with a Cancel and a Connect |
+| Session opens | 51s total | A connected card naming the machine |
 | Pointer | 0.22px residual | The remote cursor follows the finger |
 | Disconnect | clean | "Disconnect" ends the session; frames counted, none dropped |
 | Reconnect | streamed again | The saved row reconnects without re-pairing |
 | Consent denial | refused | Plain words at the consent prompt |
-| Revocation | refused before consent | The device is told it is no longer allowed |
 | Malformed invitation | refused, no dead end | The reason is named on screen; Cancel is offered |
-| Expired invitation | refused by the host | The share is refused once it is past the 300s limit |
+| Expired invitation | refused by the host | The refusal names the 300s expiry, in the host log and on the panel |
+| Revocation | refused before consent | The device is told it is no longer allowed |
 | Unreachable route | refused, no fallback | "Update address" is offered; nothing is retried silently |
 
 Errors are kept in plain words throughout. The malformed-refusal evidence text is
@@ -146,9 +156,6 @@ kept verbatim (`ocr-malformed-refusal.txt`) so the wording can be read back.
 - **Real-camera QR scan is device-only.** The emulator has no usable camera path
   for scanning a live QR, so pairing was proven by manual paste. Scanning a real
   QR with a physical device remains pending and is not claimed here.
-- **The expired panel does not name the reason in OCR.** The expired-invitation
-  screenshot was kept as-is; the on-screen panel text did not reduce to a single
-  reason line under OCR. This is recorded rather than hidden.
 - **Guest network setup is load-bearing.** The guest must never own the slirp
   gateway address, or it answers its own replies and the host port-forward stops
   reaching sshd. The hint address lives on a dummy interface so it is advertised
