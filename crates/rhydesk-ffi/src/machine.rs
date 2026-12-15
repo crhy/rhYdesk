@@ -85,10 +85,18 @@ pub(crate) fn set_data_dir_override(path: Option<PathBuf>) {
 /// The data directory: the test override, else the daemon's XDG location.
 /// On Android the app must pass its private directory at startup
 /// (`set_android_data_dir`); there is no XDG or HOME there to fall back to.
+///
+/// This is also where the platform's secure store is installed (task rd29):
+/// every vault read in this crate resolves its directory through here, so the
+/// app seals the identity the same way the daemon and the CLI do. Installing is
+/// idempotent and never replaces a sealer that is already there — Android's app
+/// installs its own key store sealer in `set_android_data_dir`. A test override
+/// returns before the install, so tests keep the plain-file backend.
 pub(crate) fn data_dir() -> Result<PathBuf, FfiError> {
     if let Some(path) = DATA_DIR_OVERRIDE.lock().unwrap().clone() {
         return Ok(path);
     }
+    rhydesk_identity::install_platform_sealer();
     #[cfg(target_os = "android")]
     {
         return Err(FfiError::new(

@@ -479,4 +479,34 @@ mod tests {
         set_sealer(None);
         cleanup(&dir);
     }
+
+    /// The production entry points install the platform sealer, and installing
+    /// never clobbers a sealer that is already there: the app's key store and a
+    /// test's fake both keep the slot. Repeating the call is safe.
+    #[test]
+    fn the_platform_sealer_never_clobbers_an_installed_sealer() {
+        let _lock = TEST_LOCK.lock().unwrap();
+        set_sealer(Some(Arc::new(FakeSealer)));
+        crate::install_platform_sealer();
+        crate::install_platform_sealer();
+
+        let dir = temp_vault_dir("install");
+        let vault = Vault::new(&dir);
+        vault
+            .save(&Identity::generate(), &[0x5a; STATIC_SECRET_LEN])
+            .unwrap();
+        // Still the fake: the file carries its marker.
+        assert!(fs::read(vault.path())
+            .unwrap()
+            .starts_with(b"RHYDESK-SEAL-V1"));
+
+        set_sealer(None);
+        crate::install_platform_sealer();
+        #[cfg(target_os = "windows")]
+        assert!(active_sealer().is_some());
+        #[cfg(not(target_os = "windows"))]
+        assert!(active_sealer().is_none());
+        set_sealer(None);
+        cleanup(&dir);
+    }
 }

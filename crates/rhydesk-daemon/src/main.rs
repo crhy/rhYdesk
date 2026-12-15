@@ -74,6 +74,12 @@ fn run(args: &[String]) -> Result<(), DaemonError> {
         index += 1;
     }
 
+    // The identity vault is sealed by this platform's secure store (task rd29):
+    // DPAPI on Windows, the app's key store on Android, the plain file
+    // elsewhere. Nothing touches the vault before this, and an installed sealer
+    // is never replaced.
+    rhydesk_identity::install_platform_sealer();
+
     let dir = data_dir_arg.unwrap_or(data_dir()?);
     std::fs::create_dir_all(&dir)?;
     let (identity, static_secret) = load_identity(&dir)?;

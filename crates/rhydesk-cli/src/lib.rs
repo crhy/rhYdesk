@@ -119,14 +119,28 @@ pub(crate) fn scope_names(scope: rhydesk_directory::ScopeFlags) -> Vec<String> {
 }
 
 /// Where this machine keeps its identity and directory files:
-/// `$XDG_DATA_HOME/rhydesk`, defaulting to `~/.local/share/rhydesk`.
+/// `$XDG_DATA_HOME/rhydesk`, defaulting to `~/.local/share/rhydesk`. On Windows
+/// the per-user local app data directory (task rd29) — not roaming, so the
+/// identity does not follow the account to another machine.
 pub fn data_dir() -> Result<PathBuf, CliError> {
-    let base: PathBuf = std::env::var_os("XDG_DATA_HOME")
-        .filter(|value| !value.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/share")))
-        .ok_or_else(|| CliError::Argument("neither XDG_DATA_HOME nor HOME is set".into()))?;
-    Ok(base.join("rhydesk"))
+    #[cfg(target_os = "windows")]
+    {
+        let local_app_data = std::env::var_os("LOCALAPPDATA")
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| CliError::Argument("LOCALAPPDATA is not set".into()))?;
+        return Ok(PathBuf::from(local_app_data).join("rhydesk"));
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let base: PathBuf = std::env::var_os("XDG_DATA_HOME")
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| {
+                std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/share"))
+            })
+            .ok_or_else(|| CliError::Argument("neither XDG_DATA_HOME nor HOME is set".into()))?;
+        Ok(base.join("rhydesk"))
+    }
 }
 
 /// Load this install's identity and its Noise static secret from the vault;
