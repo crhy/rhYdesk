@@ -69,8 +69,13 @@ Spaced Linux VMs on an isolated LAN with no internet that pair and control each 
   pairing on real hardware is unproven. Pair by QR, words or a manual route.
 - **The standalone GTK4 consent prompt.** Feature-gated off (it needs `libgtk-4-dev`); consent is shown by the
   Flutter app over the daemon control channel.
-- **Windows, macOS, iOS, Wayland.** The first release targets Spaced Linux (X11) on both ends. The mockups'
-  Windows/Mint screens illustrate the intended cross-platform experience, not shipped code.
+- **Windows.** The host is implemented but unproven on hardware: GDI screen capture, SendInput input and a
+  DPAPI-sealed identity vault compile clean for `x86_64-pc-windows-gnu` (workspace minus the bridge) and pass
+  the Linux gate, and the installer plus the Windows CI checks exist (`scripts/package-windows.ps1`,
+  `packaging/windows/rhydesk.iss`, `.github/workflows/windows.yml`) - but no Windows machine is in the fleet,
+  so clean install, QR pairing, capture, pointer/typing, revocation, restart and the uninstaller are all
+  unrun. See [docs/WINDOWS.md](WINDOWS.md) for what is and is not verified. macOS, iOS and Wayland remain
+  unshipped; the mockups' Mint screens illustrate the intended experience, not shipped code.
 - **The invitation and transport formats are not frozen.** An independent security review is required before
   freezing them (design section 03); expect possible breaking changes after 0.1.0.
 - **Measured limits.** The 1080p encode test reaches the 20 fps target in CI, but first-frame latency, CPU,
@@ -161,6 +166,12 @@ against the packaged artefacts for every release; its result and evidence live i
 
 Reproduce the artefacts locally with `scripts/package-linux.sh` (the same script CI runs): it builds the Rust
 release binaries and the Flutter bundle, assembles the tar.gz and the .deb, and writes SHA256SUMS.
+
+The Windows equivalents exist but have never run: `scripts/package-windows.ps1` plus
+`packaging/windows/rhydesk.iss` produce the ZIP and the installer, and `.github/workflows/windows.yml` runs
+the compile/test/package checks on a windows runner. The tag release does not carry Windows artefacts yet;
+until that workflow has been green on GitHub, treat anything Windows as unproven
+([docs/WINDOWS.md](WINDOWS.md)).
 
 ## Licences
 
