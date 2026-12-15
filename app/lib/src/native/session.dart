@@ -8,8 +8,8 @@ import 'frb_generated.dart';
 
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
-// These functions are ignored because they are not marked as `pub`: `bounded_coordinate`, `cancel_session_run`, `fail`, `load_identity`, `pump`, `run_session`, `send_input`, `start_session_in`, `store_frame`
-// These types are ignored because they are neither used by any `pub` functions nor (for structs and enums) marked `#[frb(unignore)]`: `SessionInputs`, `SessionRun`
+// These functions are ignored because they are not marked as `pub`: `bounded_coordinate`, `cancel_session_run`, `drain`, `establish_is_final`, `fail`, `load_identity`, `loss_is_retryable`, `new`, `pump`, `push`, `reconnect`, `run_session`, `send_input`, `set_reconnecting`, `set_viewing`, `sleep_slices`, `start_session_in`, `store_frame`
+// These types are ignored because they are neither used by any `pub` functions nor (for structs and enums) marked `#[frb(unignore)]`: `InputQueue`, `PumpOutcome`, `Reconnect`, `SessionInputs`, `SessionRun`
 // These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `clone`, `clone`, `fmt`, `fmt`
 
 /// The session state (task rd26): the app polls this for the

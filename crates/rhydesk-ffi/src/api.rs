@@ -258,6 +258,28 @@ pub(crate) fn rename_computer_in(dir: &Path, device_id: &str, name: &str) -> Res
     Ok(())
 }
 
+/// Remember a manual route for a computer (task rd28): the reachable address
+/// the user supplies when the session screen offers "Update address" after a
+/// route loss. The shape is validated when stored (design 04); a DNS name is
+/// resolved only when a session dials it. Returns the stored form.
+#[frb(sync)]
+pub fn update_computer_route(device_id: &str, route: &str) -> Result<String, FfiError> {
+    update_computer_route_in(&machine::data_dir()?, device_id, route)
+}
+
+/// Update a manual route against an explicit directory (tests).
+pub(crate) fn update_computer_route_in(
+    dir: &Path,
+    device_id: &str,
+    route: &str,
+) -> Result<String, FfiError> {
+    let id = parse_device_id(device_id)?;
+    Computers::open(dir)
+        .map_err(FfiError::new)?
+        .add_manual_route(&id, route)
+        .map_err(FfiError::new)
+}
+
 /// Pin or unpin a favorite (menu, design 01).
 #[frb(sync)]
 pub fn set_pinned(device_id: &str, pinned: bool) -> Result<(), FfiError> {
@@ -758,6 +780,30 @@ mod tests {
         assert!(rename_computer_in(&dir, &word, "bad\u{0}name").is_err());
         forget_computer_in(&dir, &word).unwrap();
         assert!(list_computers_in(&dir).unwrap().is_empty());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_manual_route_is_stored_for_the_update_address_flow() {
+        // task rd28: "Update address" on the session screen stores a manual
+        // route — the shape is validated when stored, the stored form comes
+        // back, and a malformed route is refused.
+        let dir = temp_dir("manual-route");
+        complete_first_run_in(&dir, "Road").unwrap();
+        let (id, record) = peer("Studio PC");
+        Computers::open(&dir).unwrap().add(record).unwrap();
+        let word = id.to_string();
+        let stored = update_computer_route_in(&dir, &word, "203.0.113.9:21001").unwrap();
+        assert_eq!(stored, "203.0.113.9:21001");
+        let held = Computers::open(&dir).unwrap().get(&id).unwrap().clone();
+        assert_eq!(held.manual_routes(), ["203.0.113.9:21001"]);
+        // Adding the same route again changes nothing.
+        assert_eq!(
+            update_computer_route_in(&dir, &word, "203.0.113.9:21001").unwrap(),
+            "203.0.113.9:21001"
+        );
+        assert!(update_computer_route_in(&dir, &word, "not a route").is_err());
+        assert!(update_computer_route_in(&dir, "not-an-id", "203.0.113.9:21001").is_err());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

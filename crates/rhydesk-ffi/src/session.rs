@@ -14,9 +14,9 @@
 //! separate from wallet delivery). One session runs at a time: a new connect
 //! or a disconnect cancels the previous one, and its thread exits on its own.
 
+use std::collections::VecDeque;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -26,6 +26,7 @@ use rhydesk_core::protocol::{
     message_kind, FrameAssembler, InputEvent, MouseButton, CODEC_VP8, CODEC_VP9,
     INPUT_TEXT_MAX_BYTES, KIND_FRAME, KIND_INPUT,
 };
+use rhydesk_core::CoreError;
 use rhydesk_directory::Computers;
 use rhydesk_identity::{Identity, Vault, VaultError};
 use rhydesk_session::{bmp::bgra_to_bmp, DecodedFrame, Decoder};
@@ -42,8 +43,23 @@ pub const SESSION_PHASE_CONNECTING: &str = "connecting";
 pub const SESSION_PHASE_WAITING_FOR_APPROVAL: &str = "waiting_for_approval";
 /// The session is live: frames arrive and input is delivered when granted.
 pub const SESSION_PHASE_VIEWING: &str = "viewing";
+/// The session dropped and is re-establishing (task rd28): the app keeps
+/// showing the session while the host is reached again.
+pub const SESSION_PHASE_RECONNECTING: &str = "reconnecting";
 /// The session failed; `error` says why, in plain language.
 pub const SESSION_PHASE_FAILED: &str = "failed";
+
+/// The bounded reconnect budget (task rd28): a lost session tries to come
+/// back this many times before the session ends.
+const RECONNECT_ATTEMPTS: usize = 3;
+
+/// The wait between reconnect attempts (task rd28), slept in short slices
+/// so a disconnect is noticed quickly.
+const RECONNECT_DELAY: Duration = Duration::from_millis(500);
+
+/// The input queue bound (task rd28): queued input beyond this evicts the
+/// oldest, so a stalled session never grows the queue without bound.
+const INPUT_QUEUE_CAPACITY: usize = 64;
 
 /// The state of the one in-app remote-control session (task rd26).
 #[derive(Clone, Debug)]
@@ -107,12 +123,42 @@ pub(crate) struct FrameSlot {
     pub(crate) latest: Option<FrameDelivery>,
 }
 
-/// A spawned session: its state, the frame slot, the input channel, the
+/// The bounded input queue (task rd28): queued input events wait for the
+/// session thread; when the queue is full the oldest event is evicted and
+/// the newest kept, so a stalled session never grows the queue without bound.
+pub(crate) struct InputQueue {
+    events: VecDeque<InputEvent>,
+}
+
+impl InputQueue {
+    fn new() -> Self {
+        Self {
+            events: VecDeque::new(),
+        }
+    }
+
+    /// Queue one event, evicting the oldest when the queue is full.
+    fn push(&mut self, event: InputEvent) {
+        if self.events.len() == INPUT_QUEUE_CAPACITY {
+            self.events.pop_front();
+        }
+        self.events.push_back(event);
+    }
+
+    /// Take every queued event, oldest first.
+    fn drain(&mut self) -> Vec<InputEvent> {
+        let mut events = Vec::with_capacity(self.events.len());
+        events.extend(self.events.drain(..));
+        events
+    }
+}
+
+/// A spawned session: its state, the frame slot, the input queue, the
 /// cancel flag and the thread handle.
 struct SessionRun {
     state: Arc<Mutex<SessionState>>,
     frames: Arc<Mutex<FrameSlot>>,
-    input_tx: mpsc::Sender<InputEvent>,
+    inputs: Arc<Mutex<InputQueue>>,
     cancel: Arc<AtomicBool>,
     handle: Option<std::thread::JoinHandle<()>>,
 }
@@ -155,23 +201,33 @@ pub(crate) fn start_session_in(dir: &Path, name: &str) -> Result<SessionState, F
     }));
     let frames = Arc::new(Mutex::new(FrameSlot::default()));
     let cancel = Arc::new(AtomicBool::new(false));
-    let (input_tx, input_rx) = mpsc::channel();
-    let (thread_state, thread_frames, thread_cancel) =
-        (Arc::clone(&state), Arc::clone(&frames), Arc::clone(&cancel));
-    let inputs = SessionInputs {
+    let inputs = Arc::new(Mutex::new(InputQueue::new()));
+    let (thread_state, thread_frames, thread_cancel, thread_inputs) = (
+        Arc::clone(&state),
+        Arc::clone(&frames),
+        Arc::clone(&cancel),
+        Arc::clone(&inputs),
+    );
+    let prepared = SessionInputs {
         name: name.to_string(),
         identity,
         keys,
         computers,
     };
     let handle = std::thread::spawn(move || {
-        run_session(inputs, thread_state, thread_frames, thread_cancel, input_rx);
+        run_session(
+            prepared,
+            thread_state,
+            thread_frames,
+            thread_cancel,
+            thread_inputs,
+        );
     });
     let initial = state.lock().unwrap().clone();
     *SESSION_RUN.lock().unwrap() = Some(SessionRun {
         state,
         frames,
-        input_tx,
+        inputs,
         cancel,
         handle: Some(handle),
     });
@@ -187,13 +243,15 @@ struct SessionInputs {
 }
 
 /// The session thread: establish, then pump frames and input until the
-/// session ends or the caller disconnects.
+/// session ends or the caller disconnects. A dropped session reconnects a
+/// bounded number of times (task rd28): the host may restart or the route may
+/// change, and the state walks through reconnecting while it tries.
 fn run_session(
     inputs: SessionInputs,
     state: Arc<Mutex<SessionState>>,
     frames: Arc<Mutex<FrameSlot>>,
     cancel: Arc<AtomicBool>,
-    input_rx: mpsc::Receiver<InputEvent>,
+    inputs_queue: Arc<Mutex<InputQueue>>,
 ) {
     let SessionInputs {
         name,
@@ -232,15 +290,7 @@ fn run_session(
         let _ = established.session.close();
         return;
     }
-    {
-        let mut current = state.lock().unwrap();
-        current.phase = SESSION_PHASE_VIEWING.to_string();
-        current.alias = Some(established.alias.clone());
-        current.device_id = Some(established.device_id.to_string());
-        current.route = Some(established.route.to_string());
-        current.granted = established.granted.clone();
-        current.control = established.control;
-    }
+    set_viewing(&state, &established);
     // A short read budget wakes the loop while the host is quiet so queued
     // input is delivered (task rd26).
     if established
@@ -251,11 +301,174 @@ fn run_session(
         fail(&state, "the session stream failed");
         return;
     }
-    pump(&mut established, &frames, &cancel, &input_rx);
-    let _ = established.session.close();
-    if !cancel.load(Ordering::Relaxed) {
-        fail(&state, "the host ended the session");
+    loop {
+        match pump(&mut established, &frames, &cancel, &inputs_queue) {
+            PumpOutcome::Cancelled => {
+                let _ = established.session.close();
+                break;
+            }
+            PumpOutcome::Failed(error) => {
+                let _ = established.session.close();
+                if cancel.load(Ordering::Relaxed) {
+                    break;
+                }
+                if !loss_is_retryable(&error) {
+                    fail(&state, "the host ended the session");
+                    break;
+                }
+                match reconnect(
+                    &mut computers,
+                    &identity,
+                    &keys,
+                    &options,
+                    &state,
+                    &cancel,
+                    &inputs_queue,
+                ) {
+                    Reconnect::Resumed(next) => established = *next,
+                    Reconnect::Ended(error) => {
+                        if !cancel.load(Ordering::Relaxed) {
+                            fail(&state, error);
+                        }
+                        break;
+                    }
+                }
+            }
+        }
     }
+}
+
+/// Whether a dropped session may come back (task rd28): the peer closed or
+/// the stream failed — the host may have restarted or the route may have
+/// changed. A transport rejection or any other verdict is final: reconnecting
+/// cannot change it.
+fn loss_is_retryable(error: &TransportError) -> bool {
+    matches!(error, TransportError::Closed | TransportError::Io(_))
+}
+
+/// Whether an establish failure ends the session for good (task rd28): a dial
+/// loss, a transport loss and the host closing before consenting are retried;
+/// everything else — a denial, a changed identity, bad keys — is a verdict
+/// that retrying cannot change.
+fn establish_is_final(error: &CoreError) -> bool {
+    match error {
+        CoreError::Io(_) => false,
+        CoreError::Transport(TransportError::Closed)
+        | CoreError::Transport(TransportError::Io(_)) => false,
+        CoreError::Protocol(reason) if reason == "host closed before consenting" => false,
+        _ => true,
+    }
+}
+
+/// What a reconnect attempt produced (task rd28).
+enum Reconnect {
+    /// The session is live again; queued input from the lost session is stale
+    /// and was dropped.
+    Resumed(Box<Established>),
+    /// The session ends: the error says why, in plain language.
+    Ended(CoreError),
+}
+
+/// Re-establish a dropped session (task rd28): wait out the delay in slices
+/// so a disconnect is noticed quickly, then establish again — the phase stays
+/// reconnecting while this tries, and the progress callback is inert so the
+/// app keeps showing the reconnecting state. A final refusal ends the session
+/// at once; otherwise the bounded budget is spent and the last error stands.
+fn reconnect(
+    computers: &mut Computers,
+    identity: &Identity,
+    keys: &StaticKeys,
+    options: &ClientOptions,
+    state: &Arc<Mutex<SessionState>>,
+    cancel: &AtomicBool,
+    inputs_queue: &Arc<Mutex<InputQueue>>,
+) -> Reconnect {
+    let mut last_error = None;
+    for _attempt in 0..RECONNECT_ATTEMPTS {
+        set_reconnecting(state);
+        if sleep_slices(RECONNECT_DELAY, cancel) {
+            return Reconnect::Ended(CoreError::Argument("disconnected".into()));
+        }
+        match establish(computers, identity, keys, options, &mut |_| {}) {
+            Ok(mut established) => {
+                if established
+                    .session
+                    .set_read_timeout(Some(IDLE_POLL))
+                    .is_err()
+                {
+                    return Reconnect::Ended(CoreError::Io(std::io::Error::other(
+                        "the session stream failed",
+                    )));
+                }
+                inputs_queue.lock().unwrap().drain();
+                set_viewing(state, &established);
+                return Reconnect::Resumed(Box::new(established));
+            }
+            Err(error) => {
+                if cancel.load(Ordering::Relaxed) {
+                    return Reconnect::Ended(CoreError::Argument("disconnected".into()));
+                }
+                let is_final = establish_is_final(&error);
+                last_error = Some(error);
+                if is_final {
+                    break;
+                }
+            }
+        }
+    }
+    Reconnect::Ended(
+        last_error.unwrap_or_else(|| CoreError::Argument("the host ended the session".into())),
+    )
+}
+
+/// Sleep for `delay` in short slices so the cancel flag is noticed quickly
+/// (task rd28). Returns whether the caller disconnected during the wait.
+fn sleep_slices(delay: Duration, cancel: &AtomicBool) -> bool {
+    let mut remaining = delay;
+    while !remaining.is_zero() {
+        if cancel.load(Ordering::Relaxed) {
+            return true;
+        }
+        let nap = remaining.min(Duration::from_millis(50));
+        std::thread::sleep(nap);
+        remaining = remaining.saturating_sub(nap);
+    }
+    cancel.load(Ordering::Relaxed)
+}
+
+/// Record the viewing state (task rd26, refreshed by rd28): the grant is
+/// taken fresh from the establishment, so a reconnect that re-consents with
+/// different scopes updates what the app may do.
+fn set_viewing(state: &Arc<Mutex<SessionState>>, established: &Established) {
+    let mut current = state.lock().unwrap();
+    if current.phase == SESSION_PHASE_IDLE {
+        return;
+    }
+    current.phase = SESSION_PHASE_VIEWING.to_string();
+    current.alias = Some(established.alias.clone());
+    current.device_id = Some(established.device_id.to_string());
+    current.route = Some(established.route.to_string());
+    current.granted = established.granted.clone();
+    current.control = established.control;
+}
+
+/// Record the reconnecting state (task rd28): a dropped session keeps the
+/// app on the session while it re-establishes.
+fn set_reconnecting(state: &Arc<Mutex<SessionState>>) {
+    let mut current = state.lock().unwrap();
+    if current.phase == SESSION_PHASE_IDLE {
+        return;
+    }
+    current.phase = SESSION_PHASE_RECONNECTING.to_string();
+}
+
+/// Why the pump loop stopped (task rd28): the caller disconnects, or the
+/// session died and the transport says how.
+enum PumpOutcome {
+    /// The caller disconnected; the session ends quietly.
+    Cancelled,
+    /// The session died; the error is the transport's verdict.
+    Failed(TransportError),
 }
 
 /// Deliver queued input and reassemble, decode and store frames until the
@@ -264,17 +477,18 @@ fn pump(
     established: &mut Established,
     frames: &Arc<Mutex<FrameSlot>>,
     cancel: &Arc<AtomicBool>,
-    input_rx: &mpsc::Receiver<InputEvent>,
-) {
+    inputs_queue: &Arc<Mutex<InputQueue>>,
+) -> PumpOutcome {
     let mut assembler = FrameAssembler::new();
     let mut decoder: Option<Decoder> = None;
     let mut codec = 0u8;
     let mut buffer = Vec::new();
-    'session: loop {
+    loop {
         if cancel.load(Ordering::Relaxed) {
-            break;
+            return PumpOutcome::Cancelled;
         }
-        for event in input_rx.try_iter() {
+        let events: Vec<InputEvent> = inputs_queue.lock().unwrap().drain();
+        for event in events {
             // design 06: input rides only a grant that includes control.
             if !established.control {
                 continue;
@@ -282,8 +496,8 @@ fn pump(
             if let Ok(json) = serde_json::to_vec(&event) {
                 let mut message = vec![KIND_INPUT];
                 message.extend_from_slice(&json);
-                if established.session.send(&message).is_err() {
-                    break 'session;
+                if let Err(error) = established.session.send(&message) {
+                    return PumpOutcome::Failed(error);
                 }
             }
         }
@@ -324,7 +538,7 @@ fn pump(
                 }
             }
             Err(TransportError::Io(error)) if error.kind() == std::io::ErrorKind::WouldBlock => {}
-            Err(_) => break,
+            Err(error) => return PumpOutcome::Failed(error),
         }
     }
 }
@@ -380,19 +594,26 @@ pub fn session_frame() -> Result<Option<FrameImage>, FfiError> {
     }))
 }
 
-/// Queue one input event for the session thread (task rd26). Input is
-/// refused when the host granted no control (design 06).
+/// Queue one input event for the session thread (task rd26, gated by
+/// rd28). Input rides only a live session: while the session reconnects or
+/// has ended it is refused, and a grant without control refuses it too
+/// (design 06).
 fn send_input(event: InputEvent) -> Result<(), FfiError> {
     let run = SESSION_RUN.lock().unwrap();
     let run = run
         .as_ref()
         .ok_or_else(|| FfiError::new("no session is running"))?;
-    if !run.state.lock().unwrap().control {
-        return Err(FfiError::new("the host did not grant control"));
+    {
+        let current = run.state.lock().unwrap();
+        if current.phase != SESSION_PHASE_VIEWING {
+            return Err(FfiError::new("the session is not live"));
+        }
+        if !current.control {
+            return Err(FfiError::new("the host did not grant control"));
+        }
     }
-    run.input_tx
-        .send(event)
-        .map_err(|_| FfiError::new("the session ended"))
+    run.inputs.lock().unwrap().push(event);
+    Ok(())
 }
 
 /// Move the pointer (task rd26): coordinates in host pixels.
@@ -478,9 +699,10 @@ mod tests {
     use rhydesk_directory::{PeerRecord, Platform};
     use rhydesk_identity::{DeviceId, VerifyingKey};
     use rhydesk_session::Encoder;
-    use rhydesk_transport::{accept, SessionConfig};
-    use std::net::TcpListener;
+    use rhydesk_transport::{accept, Session, SessionConfig};
+    use std::net::{TcpListener, TcpStream};
     use std::sync::atomic::AtomicUsize;
+    use std::sync::mpsc;
     use std::time::Instant;
 
     static COUNTER: AtomicUsize = AtomicUsize::new(0);
@@ -641,6 +863,159 @@ mod tests {
         (format!("127.0.0.1:{port}").parse().unwrap(), handle)
     }
 
+    /// One fake-host connection (task rd28 tests): the bounded hello, the
+    /// ack, Noise XK pinning the claimed identity key, and the controller's
+    /// scope request. Every connection is counted on `connections`.
+    fn fake_host_connection(
+        listener: &TcpListener,
+        host_identity: &Identity,
+        host_keys: &StaticKeys,
+        connections: &AtomicUsize,
+    ) -> Session<TcpStream> {
+        let (mut stream, _) = listener.accept().unwrap();
+        connections.fetch_add(1, Ordering::Relaxed);
+        stream
+            .set_read_timeout(Some(Duration::from_millis(50)))
+            .unwrap();
+        let hello_bytes = read_bounded(&mut stream, HELLO_MAX_BYTES).unwrap();
+        let hello: Hello = serde_json::from_slice(&hello_bytes).unwrap();
+        assert_eq!(hello.v, HELLO_VERSION);
+        let key_bytes: [u8; 32] = hex_decode(&hello.public_key).unwrap().try_into().unwrap();
+        let verifying_key = VerifyingKey::from_bytes(&key_bytes).unwrap();
+        write_bounded(
+            &mut stream,
+            &serde_json::to_vec(&HelloAck::ok()).unwrap(),
+            HELLO_MAX_BYTES,
+        )
+        .unwrap();
+        let mut session = accept(
+            host_identity,
+            host_keys,
+            &SessionConfig::new(verifying_key),
+            stream,
+        )
+        .unwrap();
+        let mut buffer = Vec::new();
+        let deadline = Instant::now() + TEST_DEADLINE;
+        loop {
+            match session.recv(&mut buffer) {
+                Ok(()) => break,
+                Err(TransportError::Io(error))
+                    if error.kind() == std::io::ErrorKind::WouldBlock =>
+                {
+                    assert!(
+                        Instant::now() < deadline,
+                        "timed out waiting for the controller's request"
+                    );
+                }
+                Err(other) => panic!("the host session failed: {other}"),
+            }
+        }
+        assert_eq!(message_kind(&buffer).unwrap(), KIND_REQUEST);
+        session
+    }
+
+    /// The fake host's parameters for the reconnect tests (task rd28).
+    struct FakeReconnectHost {
+        identity: Identity,
+        keys: StaticKeys,
+        scopes: Vec<String>,
+        first_frame: Vec<u8>,
+        second_decision: ConsentResult,
+        second_frame: Option<Vec<u8>>,
+        input_seen: Option<mpsc::Sender<InputEvent>>,
+        connections: Arc<AtomicUsize>,
+    }
+
+    /// A fake host that takes two connections on one listener (task rd28):
+    /// the first approves, sends `first_frame` and closes — the loss a
+    /// reconnect must survive. The second gets `second_decision`; when it is
+    /// an approval with a `second_frame`, that frame rides and one input
+    /// event is awaited (reported on `input_seen`). The session then holds
+    /// until the controller ends it, bounded.
+    fn fake_two_connection_host(
+        setup: FakeReconnectHost,
+    ) -> (std::net::SocketAddr, std::thread::JoinHandle<()>) {
+        let FakeReconnectHost {
+            identity: host_identity,
+            keys: host_keys,
+            scopes,
+            first_frame,
+            second_decision,
+            second_frame,
+            input_seen,
+            connections,
+        } = setup;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = std::thread::spawn(move || {
+            for connection in 0..2 {
+                let mut session =
+                    fake_host_connection(&listener, &host_identity, &host_keys, &connections);
+                let mut buffer = Vec::new();
+                let mut message = vec![KIND_CONSENT];
+                if connection == 0 {
+                    message.extend_from_slice(
+                        &serde_json::to_vec(&ConsentResult::approved(&scopes)).unwrap(),
+                    );
+                    session.send(&message).unwrap();
+                    // Approve, send the frame, then close: the session loss.
+                    session.send(&first_frame).unwrap();
+                    drop(session);
+                    continue;
+                }
+                message.extend_from_slice(&serde_json::to_vec(&second_decision).unwrap());
+                session.send(&message).unwrap();
+                if second_decision.is_approved() {
+                    if let Some(frame) = second_frame.as_ref() {
+                        session.send(frame).unwrap();
+                    }
+                    if let Some(input_seen) = input_seen.as_ref() {
+                        let deadline = Instant::now() + TEST_DEADLINE;
+                        let event = loop {
+                            match session.recv(&mut buffer) {
+                                Ok(()) => {
+                                    assert_eq!(message_kind(&buffer).unwrap(), KIND_INPUT);
+                                    break InputEvent::decode(&buffer[1..]).unwrap();
+                                }
+                                Err(TransportError::Io(error))
+                                    if error.kind() == std::io::ErrorKind::WouldBlock =>
+                                {
+                                    assert!(
+                                        Instant::now() < deadline,
+                                        "timed out waiting for input"
+                                    );
+                                }
+                                Err(other) => panic!("the host session failed: {other}"),
+                            }
+                        };
+                        input_seen.send(event).unwrap();
+                    }
+                }
+                // Hold until the controller ends the session, bounded.
+                let deadline = Instant::now() + TEST_DEADLINE;
+                loop {
+                    match session.recv(&mut buffer) {
+                        Ok(()) => {}
+                        Err(TransportError::Closed) => break,
+                        Err(TransportError::Io(error))
+                            if error.kind() == std::io::ErrorKind::WouldBlock =>
+                        {
+                            assert!(
+                                Instant::now() < deadline,
+                                "timed out waiting for the session to end"
+                            );
+                        }
+                        // The controller dropping the stream ends the hold too.
+                        Err(TransportError::Io(_)) => break,
+                        Err(other) => panic!("the host session failed: {other}"),
+                    }
+                }
+            }
+        });
+        (format!("127.0.0.1:{port}").parse().unwrap(), handle)
+    }
+
     /// Pair a record for the fake host in `dir`'s computer list.
     fn pair_host(
         dir: &Path,
@@ -779,6 +1154,161 @@ mod tests {
         let error = start_session_in(&dir, "Road").unwrap_err();
         assert_eq!(error.message, "complete first run before connecting");
         assert!(session_status().unwrap().phase == SESSION_PHASE_IDLE);
+        cleanup(&dir);
+    }
+
+    #[test]
+    fn the_input_queue_stays_bounded_and_keeps_the_newest() {
+        // task rd28: a stalled session never grows the queue without bound —
+        // beyond the bound the oldest events are evicted and the newest kept.
+        let mut queue = InputQueue::new();
+        for x in 0..(INPUT_QUEUE_CAPACITY as u16 + 36) {
+            queue.push(InputEvent::PointerMove { x, y: 0 });
+        }
+        let events = queue.drain();
+        assert_eq!(events.len(), INPUT_QUEUE_CAPACITY);
+        assert_eq!(
+            events.first(),
+            Some(&InputEvent::PointerMove { x: 36, y: 0 })
+        );
+        assert_eq!(
+            events.last(),
+            Some(&InputEvent::PointerMove {
+                x: INPUT_QUEUE_CAPACITY as u16 + 35,
+                y: 0
+            })
+        );
+    }
+
+    #[test]
+    fn the_session_reconnects_when_the_host_closes_and_reopens() {
+        // task rd28: a dropped session reconnects — the host closes the first
+        // session, the state walks through reconnecting (input refused while
+        // it is not live), the second connection re-consents and delivers a
+        // fresh frame, and input flows again.
+        let _lock = run_lock();
+        let dir = temp_dir("reconnect");
+        crate::api::complete_first_run_in(&dir, "Phone").unwrap();
+
+        let host_identity = Identity::generate();
+        let host_keys = StaticKeys::generate();
+        let host_public = *host_identity.public_key().as_bytes();
+        let host_static = *host_keys.public();
+        let host_device = DeviceId::from_public_key(&host_public);
+        let connections = Arc::new(AtomicUsize::new(0));
+        let (input_tx, input_rx) = mpsc::channel();
+        let (host_addr, host) = fake_two_connection_host(FakeReconnectHost {
+            identity: host_identity,
+            keys: host_keys,
+            scopes: vec!["view".to_string(), "control".to_string()],
+            first_frame: test_frame(11),
+            second_decision: ConsentResult::approved(&["view".to_string(), "control".to_string()]),
+            second_frame: Some(test_frame(22)),
+            input_seen: Some(input_tx),
+            connections: Arc::clone(&connections),
+        });
+        pair_host(&dir, host_device, host_public, host_static, host_addr);
+
+        start_session_in(&dir, "Road").unwrap();
+        spin_until("the session reaches viewing", || {
+            session_status().unwrap().phase == SESSION_PHASE_VIEWING
+        });
+        let image = spin_until_value("the first frame", || session_frame().unwrap());
+        assert_eq!(image.seq, 11);
+
+        // The host closed the session: the state walks through reconnecting.
+        spin_until("the session reconnects", || {
+            session_status().unwrap().phase == SESSION_PHASE_RECONNECTING
+        });
+        // Input is refused while the session is not live.
+        let refused = spin_until_value("input refused while reconnecting", || {
+            if session_status().unwrap().phase != SESSION_PHASE_RECONNECTING {
+                return None;
+            }
+            Some(matches!(
+                session_pointer_move(1, 2),
+                Err(error) if error.message == "the session is not live"
+            ))
+        });
+        assert!(refused);
+
+        // The second connection re-consents and delivers a fresh frame.
+        spin_until("the session is viewing again", || {
+            session_status().unwrap().phase == SESSION_PHASE_VIEWING
+        });
+        let viewing = session_status().unwrap();
+        assert!(viewing.control);
+        let image = spin_until_value("the second frame", || session_frame().unwrap());
+        assert_eq!(image.seq, 22);
+
+        // Input flows again after the reconnect.
+        session_pointer_move(30, 40).unwrap();
+        let event = spin_until_value("the pointer move after reconnect", || {
+            input_rx.try_recv().ok()
+        });
+        assert_eq!(event, InputEvent::PointerMove { x: 30, y: 40 });
+
+        disconnect_session().unwrap();
+        assert_eq!(session_status().unwrap().phase, SESSION_PHASE_IDLE);
+        assert_eq!(connections.load(Ordering::Relaxed), 2);
+        host.join().unwrap();
+        cleanup(&dir);
+    }
+
+    #[test]
+    fn a_revoked_host_ends_the_session_without_retrying() {
+        // task rd28: a refusal on the reconnect is a verdict — the session
+        // ends with the host's reason, no further attempts are spent, and
+        // input on the ended session is refused.
+        let _lock = run_lock();
+        let dir = temp_dir("revoked");
+        crate::api::complete_first_run_in(&dir, "Phone").unwrap();
+
+        let host_identity = Identity::generate();
+        let host_keys = StaticKeys::generate();
+        let host_public = *host_identity.public_key().as_bytes();
+        let host_static = *host_keys.public();
+        let host_device = DeviceId::from_public_key(&host_public);
+        let connections = Arc::new(AtomicUsize::new(0));
+        let (input_tx, _input_rx) = mpsc::channel();
+        let (host_addr, host) = fake_two_connection_host(FakeReconnectHost {
+            identity: host_identity,
+            keys: host_keys,
+            scopes: vec!["view".to_string(), "control".to_string()],
+            first_frame: test_frame(1),
+            second_decision: ConsentResult::denied("access revoked"),
+            second_frame: None,
+            input_seen: Some(input_tx),
+            connections: Arc::clone(&connections),
+        });
+        pair_host(&dir, host_device, host_public, host_static, host_addr);
+
+        start_session_in(&dir, "Road").unwrap();
+        spin_until("the session reaches viewing", || {
+            session_status().unwrap().phase == SESSION_PHASE_VIEWING
+        });
+        spin_until_value("the frame", || session_frame().unwrap());
+
+        // The reconnect is refused: the session ends with the host's reason.
+        spin_until("the session fails", || {
+            session_status().unwrap().phase == SESSION_PHASE_FAILED
+        });
+        let failed = session_status().unwrap();
+        assert_eq!(
+            failed.error.as_deref(),
+            Some("protocol error: host denied: access revoked")
+        );
+
+        // Input on the ended session is refused, in plain language.
+        let error = session_pointer_move(1, 2).unwrap_err();
+        assert_eq!(error.message, "the session is not live");
+
+        // Exactly two host connections: the refusal spent no further attempts.
+        assert_eq!(connections.load(Ordering::Relaxed), 2);
+
+        disconnect_session().unwrap();
+        assert_eq!(session_status().unwrap().phase, SESSION_PHASE_IDLE);
+        host.join().unwrap();
         cleanup(&dir);
     }
 }
