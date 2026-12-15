@@ -24,9 +24,10 @@ mod connect;
 mod discovery;
 mod host;
 mod status;
-// The window viewer draws decoded frames on X11; Android is a controller only
-// and the app shows frames in its own session screen.
-#[cfg(not(target_os = "android"))]
+// The window viewer draws decoded frames on X11; Android is a controller only,
+// Windows has no X display (its host is the app), and the app shows frames in
+// its own session screen.
+#[cfg(all(unix, not(target_os = "android")))]
 mod viewer;
 
 pub use rhydesk_core::messages;
@@ -124,23 +125,17 @@ pub(crate) fn scope_names(scope: rhydesk_directory::ScopeFlags) -> Vec<String> {
 /// identity does not follow the account to another machine.
 pub fn data_dir() -> Result<PathBuf, CliError> {
     #[cfg(target_os = "windows")]
-    {
-        let local_app_data = std::env::var_os("LOCALAPPDATA")
-            .filter(|value| !value.is_empty())
-            .ok_or_else(|| CliError::Argument("LOCALAPPDATA is not set".into()))?;
-        return Ok(PathBuf::from(local_app_data).join("rhydesk"));
-    }
+    let base: PathBuf = std::env::var_os("LOCALAPPDATA")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .ok_or_else(|| CliError::Argument("LOCALAPPDATA is not set".into()))?;
     #[cfg(not(target_os = "windows"))]
-    {
-        let base: PathBuf = std::env::var_os("XDG_DATA_HOME")
-            .filter(|value| !value.is_empty())
-            .map(PathBuf::from)
-            .or_else(|| {
-                std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/share"))
-            })
-            .ok_or_else(|| CliError::Argument("neither XDG_DATA_HOME nor HOME is set".into()))?;
-        Ok(base.join("rhydesk"))
-    }
+    let base: PathBuf = std::env::var_os("XDG_DATA_HOME")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/share")))
+        .ok_or_else(|| CliError::Argument("neither XDG_DATA_HOME nor HOME is set".into()))?;
+    Ok(base.join("rhydesk"))
 }
 
 /// Load this install's identity and its Noise static secret from the vault;

@@ -40,8 +40,9 @@ fn main() -> ExitCode {
 
 fn run(args: &[String]) -> Result<(), DaemonError> {
     // The capture thread and the session thread both touch Xlib; this must run
-    // before the first X call in the process (idempotent).
-    #[cfg(not(target_os = "android"))]
+    // before the first X call in the process (idempotent). Desktop Unix only:
+    // Windows has no Xlib, its capturer and injector are per-thread by design.
+    #[cfg(all(unix, not(target_os = "android")))]
     rhydesk_session::init_x_threads();
 
     let mut port = DEFAULT_PORT;

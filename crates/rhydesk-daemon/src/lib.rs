@@ -97,23 +97,17 @@ impl From<CoreError> for DaemonError {
 /// identity does not follow the account to another machine.
 pub fn data_dir() -> Result<PathBuf, DaemonError> {
     #[cfg(target_os = "windows")]
-    {
-        let local_app_data = std::env::var_os("LOCALAPPDATA")
-            .filter(|value| !value.is_empty())
-            .ok_or_else(|| DaemonError::Argument("LOCALAPPDATA is not set".into()))?;
-        return Ok(PathBuf::from(local_app_data).join("rhydesk"));
-    }
+    let base: PathBuf = std::env::var_os("LOCALAPPDATA")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .ok_or_else(|| DaemonError::Argument("LOCALAPPDATA is not set".into()))?;
     #[cfg(not(target_os = "windows"))]
-    {
-        let base: PathBuf = std::env::var_os("XDG_DATA_HOME")
-            .filter(|value| !value.is_empty())
-            .map(PathBuf::from)
-            .or_else(|| {
-                std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/share"))
-            })
-            .ok_or_else(|| DaemonError::Argument("neither XDG_DATA_HOME nor HOME is set".into()))?;
-        Ok(base.join("rhydesk"))
-    }
+    let base: PathBuf = std::env::var_os("XDG_DATA_HOME")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/share")))
+        .ok_or_else(|| DaemonError::Argument("neither XDG_DATA_HOME nor HOME is set".into()))?;
+    Ok(base.join("rhydesk"))
 }
 
 /// Load this install's identity and its static Noise secret from the vault; a
