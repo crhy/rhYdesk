@@ -625,6 +625,7 @@ mod tests {
         dir
     }
 
+    #[cfg(unix)]
     fn write_script(dir: &Path, name: &str, body: &str) {
         let path = dir.join(name);
         let mut file = std::fs::File::create(&path).unwrap();
@@ -751,6 +752,9 @@ mod tests {
         assert_eq!(state.phase, PHASE_WAITING);
     }
 
+    // Both tests below drive a fake CLI through /bin/sh, so they run on Unix
+    // only; the line parsing they cover is tested without a process above.
+    #[cfg(unix)]
     #[test]
     fn start_sharing_spawns_the_cli_with_the_words_flag() {
         let _lock = spawn::ENV_LOCK.lock().unwrap();
@@ -793,6 +797,7 @@ mod tests {
         std::fs::remove_dir_all(&bin).unwrap();
     }
 
+    #[cfg(unix)]
     #[test]
     fn the_share_status_reads_the_programs_lines() {
         let _lock = spawn::ENV_LOCK.lock().unwrap();

@@ -54,7 +54,9 @@ pub fn set_piped_override(override_fn: Option<Box<PipedSpawner>>) {
     *PIPED_OVERRIDE.lock().unwrap() = override_fn;
 }
 
-/// Resolve one binary: `$RHYDESK_BIN_DIR/<name>` first, then `PATH`.
+/// Resolve one binary: `$RHYDESK_BIN_DIR/<name>` first, then `PATH`. Windows
+/// executables carry `.exe` and `PATH` separates on `;`, so the name is spelled
+/// for the platform and the list is split on its separator (task rd29).
 /// On Android there are no rhYdesk programs to resolve: the phone does
 /// everything in-process, and a spawn-based call names that plainly.
 pub(crate) fn resolve_binary(name: &str) -> Result<PathBuf, FfiError> {
@@ -71,22 +73,38 @@ pub(crate) fn resolve_binary(name: &str) -> Result<PathBuf, FfiError> {
     }
 }
 
+/// The program name as this platform spells it: `.exe` on Windows, no suffix
+/// anywhere else.
+#[cfg(not(target_os = "android"))]
+fn program_name(name: &str) -> String {
+    #[cfg(target_os = "windows")]
+    let program = format!("{name}.exe");
+    #[cfg(not(target_os = "windows"))]
+    let program = name.to_string();
+    program
+}
+
 #[cfg(not(target_os = "android"))]
 fn resolve_binary_desktop(name: &str) -> Result<PathBuf, FfiError> {
+    let program = program_name(name);
     if let Ok(dir) = std::env::var(BIN_DIR_VAR) {
         if !dir.is_empty() {
-            let candidate = Path::new(&dir).join(name);
+            let candidate = Path::new(&dir).join(&program);
             if is_executable(&candidate) {
                 return Ok(candidate);
             }
         }
     }
     if let Ok(path) = std::env::var("PATH") {
-        for dir in path.split(':') {
+        #[cfg(target_os = "windows")]
+        let separator = ';';
+        #[cfg(not(target_os = "windows"))]
+        let separator = ':';
+        for dir in path.split(separator) {
             if dir.is_empty() {
                 continue;
             }
-            let candidate = Path::new(dir).join(name);
+            let candidate = Path::new(dir).join(&program);
             if is_executable(&candidate) {
                 return Ok(candidate);
             }

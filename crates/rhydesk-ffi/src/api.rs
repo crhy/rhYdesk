@@ -860,6 +860,9 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    // The fake binaries are POSIX shell scripts and the recorder spawns
+    // /bin/true, so this spawn test runs on Unix only.
+    #[cfg(unix)]
     #[test]
     fn connect_add_and_daemon_spawn_the_existing_binaries() {
         let _lock = spawn::ENV_LOCK.lock().unwrap();
@@ -915,6 +918,7 @@ mod tests {
         std::fs::remove_dir_all(&bin).unwrap();
     }
 
+    #[cfg(unix)]
     fn write_script(dir: &Path, name: &str, body: &str) {
         let path = dir.join(name);
         let mut file = std::fs::File::create(&path).unwrap();
