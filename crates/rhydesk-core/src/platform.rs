@@ -1,16 +1,21 @@
-//! Platform adapters (task rd26): the four seams the rhYdesk app needs from the
-//! host OS — screen capture, input injection, the host consent prompt and secure
-//! identity storage. A backend exists only where the target provides one; the
-//! support matrix below is the single source of truth, and every adapter fails
-//! explicitly with [`PlatformError::Unsupported`] where there is none (AGENTS.md:
-//! no silent fallback, no half-working backend).
+//! Platform adapters (task rd26, extended for Windows in task rd29): the four
+//! seams the rhYdesk app needs from the host OS — screen capture, input
+//! injection, the host consent prompt and secure identity storage. A backend
+//! exists only where the target provides one; the support matrix below is the
+//! single source of truth, and every adapter fails explicitly with
+//! [`PlatformError::Unsupported`] where there is none (AGENTS.md: no silent
+//! fallback, no half-working backend).
 //!
-//! The concrete desktop Unix backends live with the crates that own them (the
-//! daemon wires X11 MIT-SHM capture and XTEST input through [`rhydesk_session`];
-//! the identity file vault lives in [`rhydesk_identity`]). This module declares
-//! the seams and the matrix so the portable core, the daemon and the FFI bridge
-//! agree on what each target can do, and so an unsupported target fails loudly
-//! instead of degrading.
+//! The concrete backends live with the crates that own them: the daemon wires
+//! X11 MIT-SHM capture and XTEST input through [`rhydesk_session`] on desktop
+//! Unix and GDI BitBlt capture with SendInput injection on Windows; the consent
+//! prompt is the daemon's own portable stdio UI (with the optional GTK strip on
+//! desktop Unix); the
+//! identity file vault lives in [`rhydesk_identity`] and seals through the
+//! platform's native store (file permissions on Unix, DPAPI on Windows). This
+//! module declares the seams and the matrix so the portable core, the daemon
+//! and the FFI bridge agree on what each target can do, and so an unsupported
+//! target fails loudly instead of degrading.
 
 use crate::protocol::InputEvent;
 
@@ -35,27 +40,28 @@ impl std::fmt::Display for PlatformError {
 impl std::error::Error for PlatformError {}
 
 /// Whether this target has a screen-capture backend: X11 MIT-SHM on a desktop
-/// Unix. None on Android (a controller, not a host) or Windows until rd27–rd29
-/// land.
+/// Unix, GDI BitBlt on Windows. None on Android (a controller, not a host).
 pub const fn supports_capture() -> bool {
-    cfg!(all(unix, not(target_os = "android")))
+    cfg!(any(all(unix, not(target_os = "android")), windows))
 }
 
-/// Whether this target has an input-injection backend: XTEST on a desktop Unix.
+/// Whether this target has an input-injection backend: XTEST on a desktop Unix,
+/// SendInput on Windows. None on Android (a controller, not a host).
 pub const fn supports_input() -> bool {
-    cfg!(all(unix, not(target_os = "android")))
+    cfg!(any(all(unix, not(target_os = "android")), windows))
 }
 
-/// Whether this target has a host consent prompt: the desktop Unix UI (GTK or
-/// stdio). A controller never prompts, and a Windows host lands with rd29.
+/// Whether this target has a host consent prompt: the daemon's stdio UI, which
+/// is portable across desktop Unix and Windows. A controller never prompts.
 pub const fn supports_consent() -> bool {
-    cfg!(unix)
+    cfg!(any(unix, windows))
 }
 
-/// Whether this target has a secure identity store: the file vault on Unix.
-/// Android (Keystore) and Windows (DPAPI) stores land with their platforms.
+/// Whether this target has a secure identity store: the file vault at rest,
+/// sealed by the platform store (file permissions on desktop Unix, DPAPI on
+/// Windows, the Android Keystore through the FFI bridge on a controller).
 pub const fn supports_identity_store() -> bool {
-    cfg!(unix)
+    cfg!(any(unix, windows))
 }
 
 /// Screen capture seam: the host's desktop, encoded as video frames.
@@ -155,19 +161,21 @@ mod tests {
 
     #[test]
     fn the_support_matrix_matches_the_target() {
-        // The matrix is the single source of truth: on a desktop Unix the X11
-        // capture and input backends and the consent prompt and file vault exist;
-        // on Android (a controller) and Windows (until rd29) they do not. This
-        // assertion holds on every target it runs on.
-        if cfg!(all(unix, not(target_os = "android"))) {
-            assert!(supports_capture());
-            assert!(supports_input());
-        } else {
-            assert!(!supports_capture());
-            assert!(!supports_input());
-        }
-        assert_eq!(supports_consent(), cfg!(unix));
-        assert_eq!(supports_identity_store(), cfg!(unix));
+        // The matrix is the single source of truth: the hosts (desktop Unix with
+        // X11, Windows with GDI/SendInput) have capture and input backends;
+        // Android is a controller and has neither. Consent and the identity vault
+        // exist on every host target. This assertion holds on every target it
+        // runs on.
+        assert_eq!(
+            supports_capture(),
+            cfg!(any(all(unix, not(target_os = "android")), windows))
+        );
+        assert_eq!(
+            supports_input(),
+            cfg!(any(all(unix, not(target_os = "android")), windows))
+        );
+        assert_eq!(supports_consent(), cfg!(any(unix, windows)));
+        assert_eq!(supports_identity_store(), cfg!(any(unix, windows)));
     }
 
     #[test]
