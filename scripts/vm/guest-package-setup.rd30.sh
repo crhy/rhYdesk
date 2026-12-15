@@ -1,0 +1,178 @@
+#!/bin/bash
+# guest-package-setup.rd30.sh: prepare one Spaced 12.26.1 VM for the
+# installed-package acceptance (task rd30, installed-app-acceptance runner).
+#
+# Runs on the guest as root (the runner reaches it over SSH). Arguments:
+#   $1  the LAN address for this VM's second NIC, or "none" for the single-NIC
+#       android host — then the slirp alias 10.0.2.2/32 goes on the WAN
+#       interface, because the emulator's slirp maps the phone's 10.0.2.2 to
+#       this machine's loopback and the runner forwards the desk ports there,
+#       so owning 10.0.2.2 makes the invitation's endpoint hint reachable.
+#   $2  the .deb produced by scripts/package-linux.sh
+#
+# Installs the produced package, hashes every file it places, stops avahi,
+# removes the WAN default route (the guest must not phone home), creates this
+# install's identity, starts the daemon with its consent on a FIFO (the runner
+# answers each prompt by writing one line to /tmp/rd30-consent-in) and opens a
+# maximized focused terminal for the typing proof. The daemon, the FIFO writer
+# and the terminal are setsid-detached so they outlive this SSH session.
+# Exit 0 when ready, nonzero on any failure.
+set -u
+
+LAN_IP=${1:?usage: guest-package-setup.rd30.sh LAN_IP|none DEB}
+DEB=${2:?usage: guest-package-setup.rd30.sh LAN_IP|none DEB}
+
+export DISPLAY=:0
+export XAUTHORITY=/home/user/.Xauthority
+export XDG_RUNTIME_DIR=/run/user/1000
+
+log() { echo "[guest-package-setup] $*"; }
+die() { log "FATAL: $*"; exit 1; }
+
+# 1. Install the produced package.
+[ -f "$DEB" ] || die "$DEB missing (the runner must copy it first)"
+dpkg -i "$DEB" >/tmp/rd30-dpkg.log 2>&1 || { tail -5 /tmp/rd30-dpkg.log; die "dpkg -i failed"; }
+VERSION=$(dpkg -s rhydesk | sed -n 's/^Version: //p')
+[ -n "$VERSION" ] || die "rhydesk is not installed after dpkg"
+log "package installed: version $VERSION"
+
+# 2. Placement: hash every file the package puts on the system so the runner
+#    can prove the installed bits are exactly the built bits.
+PLACEMENT='/usr/bin/rhydesk /usr/bin/rhydeskd /usr/lib/rhydesk/rhydesk /usr/lib/rhydesk/lib/librhydesk_ffi.so /usr/share/applications/rhydesk.desktop /etc/xdg/autostart/rhydeskd.desktop /etc/init.d/rhydeskd'
+: >/tmp/placement-hashes.log
+for f in $PLACEMENT; do
+    [ -e "$f" ] || die "$f missing after install"
+    sha256sum "$f" >>/tmp/placement-hashes.log
+done
+command -v rhydesk >/dev/null || die "rhydesk is not on PATH"
+command -v rhydeskd >/dev/null || die "rhydeskd is not on PATH"
+[ -x /etc/init.d/rhydeskd ] || die "/etc/init.d/rhydeskd is not executable"
+LINES=$(wc -l </tmp/placement-hashes.log)
+[ "$LINES" -eq 7 ] || die "placement hash count $LINES, expected 7"
+log "placement ok: $LINES files hashed"
+
+# 3. Stop avahi so no mDNS traffic appears on the wire.
+if ! /etc/init.d/avahi-daemon stop >/dev/null 2>&1 && ! service avahi-daemon stop >/dev/null 2>&1; then
+    pkill -x avahi-daemon 2>/dev/null || true
+fi
+sleep 1
+if pgrep -x avahi-daemon >/dev/null 2>&1; then
+    die "avahi-daemon is still running"
+fi
+log "avahi stopped"
+
+# 4. Interfaces.
+WAN_IF=$(ip -4 route show default 2>/dev/null | awk '{print $5; exit}')
+[ -n "$WAN_IF" ] || WAN_IF=eth0
+printf '%s\n' "$WAN_IF" >/tmp/rd30-wan-if
+log "WAN_IF=$WAN_IF"
+
+if [ "$LAN_IP" = none ]; then
+    ip addr add 10.0.2.2/32 dev "$WAN_IF" 2>/dev/null || true
+    log "10.0.2.2/32 alias on $WAN_IF (slirp-reachable)"
+else
+    LAN_IF=$(ls /sys/class/net/ | grep -vx lo | grep -vx "$WAN_IF" | head -1)
+    [ -n "$LAN_IF" ] || die "no LAN interface found (WAN_IF=$WAN_IF)"
+    # NetworkManager keeps a DHCP profile on this NIC and can re-apply it once
+    # the desktop settles, which drops the address and the route to the peer;
+    # take the NIC out of NM's hands first so the static address stays.
+    if command -v nmcli >/dev/null 2>&1; then
+        LAN_CONN=$(nmcli -t -f NAME,DEVICE connection show 2>/dev/null \
+            | awk -F: -v dev="$LAN_IF" '$2 == dev {print $1; exit}')
+        if [ -n "$LAN_CONN" ]; then
+            nmcli connection down "$LAN_CONN" >/dev/null 2>&1 || true
+            nmcli connection modify "$LAN_CONN" connection.autoconnect no >/dev/null 2>&1 || true
+        fi
+        nmcli device set "$LAN_IF" managed no >/dev/null 2>&1 || true
+    fi
+    ip addr flush dev "$LAN_IF" 2>/dev/null || true
+    ip link set "$LAN_IF" up
+    ip addr add "$LAN_IP/24" dev "$LAN_IF"
+    log "$LAN_IF addressed $LAN_IP/24"
+fi
+
+# 5. Cut the WAN's internet path: the guest must not reach the internet or
+#    resolve names. NetworkManager owns this connection and puts the route and
+#    the DHCP DNS back, so tell it the connection never wants a default route
+#    and ignores the DHCP DNS, then delete the live route.
+if command -v nmcli >/dev/null 2>&1; then
+    CONN=$(nmcli -t -f NAME,DEVICE connection show 2>/dev/null \
+        | awk -F: -v dev="$WAN_IF" '$2 == dev {print $1; exit}')
+    if [ -n "$CONN" ]; then
+        nmcli connection modify "$CONN" ipv4.never-default yes ipv4.ignore-auto-dns yes ipv4.dns "" >/dev/null 2>&1 || true
+        nmcli connection up "$CONN" >/dev/null 2>&1 || true
+    fi
+fi
+for _ in 1 2 3; do
+    ip route del default 2>/dev/null || break
+done
+ip -4 route show default 2>/dev/null | grep -q . && die "default route still present"
+sleep 5
+ip -4 route show default 2>/dev/null | grep -q . && die "default route came back"
+log "default route removed"
+
+# 6. Create this install's identity in the default data dir.
+rhydesk init >/tmp/rhydesk-init.log 2>&1 || { cat /tmp/rhydesk-init.log; die "rhydesk init failed"; }
+log "identity created"
+
+# 7. Start the daemon (port 21001, default data dir) with its consent stdin on
+#    a FIFO. A persistent writer (tail -f /dev/null) holds the FIFO open so the
+#    daemon never sees EOF; the runner answers each prompt by writing one line
+#    to the FIFO, and a prompt nobody answers denies after the consent timeout.
+#    Any daemon already running is stopped first: two daemons on port 21001
+#    would conflict.
+pkill -x rhydeskd 2>/dev/null || true
+sleep 1
+rm -f /tmp/rhydeskd.log /tmp/rd30-consent-in
+mkfifo /tmp/rd30-consent-in
+# The writer's stderr goes to /dev/null: a process that inherits the SSH
+# stderr would hold the session's channel open and the runner would hang.
+setsid tail -f /dev/null >/tmp/rd30-consent-in 2>/dev/null &
+setsid rhydeskd </tmp/rd30-consent-in >/tmp/rhydeskd.log 2>&1 &
+for _ in $(seq 1 60); do
+    grep -q "listening on" /tmp/rhydeskd.log 2>/dev/null && break
+    grep -q "cannot capture the desktop" /tmp/rhydeskd.log 2>/dev/null && {
+        cat /tmp/rhydeskd.log; die "daemon cannot capture the desktop"; }
+    sleep 0.5
+done
+grep -q "listening on" /tmp/rhydeskd.log 2>/dev/null || { cat /tmp/rhydeskd.log; die "daemon did not start listening"; }
+log "daemon listening: $(grep 'capturing' /tmp/rhydeskd.log | head -1)"
+
+# 8. Open a maximized, focused terminal for the typing proof. The window is
+#    found by the process that owns it: the desktop does not publish a client
+#    list until it has settled, and a title is not set yet this early.
+BEFORE_PIDS=$(pgrep -x mate-terminal 2>/dev/null | tr '\n' ' ')
+setsid mate-terminal </dev/null >/dev/null 2>&1 &
+TERM_PID=""
+for _ in $(seq 1 40); do
+    for pid in $(pgrep -x mate-terminal 2>/dev/null); do
+        case " $BEFORE_PIDS " in *" $pid "*) ;; *) TERM_PID=$pid ;; esac
+    done
+    [ -n "$TERM_PID" ] && break
+    sleep 0.5
+done
+[ -n "$TERM_PID" ] || die "mate-terminal did not start"
+
+WIN=""
+for _ in $(seq 1 40); do
+    WIN=$(wmctrl -l -p 2>/dev/null | awk -v pid="$TERM_PID" '$3 == pid {print $1; exit}')
+    [ -n "$WIN" ] && break
+    sleep 0.5
+done
+[ -n "$WIN" ] || { wmctrl -l -p 2>&1; die "no window owned by mate-terminal pid $TERM_PID"; }
+wmctrl -i -r "$WIN" -e 0,0,0,1280,800 2>/dev/null || true
+xdotool windowactivate --sync "$WIN" 2>/dev/null || true
+printf '%s\n' "$WIN" >/tmp/rd30-win-id
+log "terminal window $WIN (pid $TERM_PID) focused"
+
+# 9. Wake the display. The live session boots with its screen blank (only the
+#    pointer is drawn), and a black screen would make every capture useless.
+xset s reset >/dev/null 2>&1 || true
+xset dpms force on >/dev/null 2>&1 || true
+xdotool mousemove 640 400 >/dev/null 2>&1 || true
+xdotool key --clearmodifiers shift >/dev/null 2>&1 || true
+sleep 1
+log "display woken"
+
+log "guest package setup complete ($LAN_IP)"
+exit 0
