@@ -14,6 +14,9 @@
 //!   timestamps (the RustDesk scrap side).
 //! - [`encode`]: VP8/VP9 video encoding and decoding over libvpx, plus the
 //!   BGRA <-> I420 conversion and a PSNR helper.
+//! - [`bmp`]: the 24-bit bottom-up BMP a decoded frame becomes for the app's
+//!   `Image.memory`, so the controller shows frames without a codec dependency
+//!   on the Dart side.
 //! - [`xvfb`]: the private Xvfb servers and X11 bindings the crate's tests and
 //!   the CLI's end-to-end test drive; production code never calls them.
 //!
@@ -21,6 +24,7 @@
 //! clipboard on the RustDesk side; all four share this module (design
 //! ARCHITECTURE).
 
+pub mod bmp;
 pub mod capture;
 pub mod clipboard;
 pub mod encode;
