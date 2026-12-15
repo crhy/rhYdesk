@@ -12,40 +12,15 @@
 //! window's geometry, and the pixel format from its depth (24 or 32).
 //!
 //! Frame timestamps come from an injected [`TimestampSource`] so tests never
-//! sleep (AGENTS.md).
+//! sleep (AGENTS.md); the frame types themselves live in [`crate::frame`] so
+//! the Windows capturer shares them.
 
 use crate::ffi;
-use crate::{open_display, Result, SessionError};
+use crate::frame::{Frame, SystemTimestamp, TimestampSource};
+use crate::open_display;
+use crate::{Result, SessionError};
 use std::os::raw;
 use std::ptr;
-use std::time::Instant;
-
-/// Where frame timestamps come from. Production uses [`SystemTimestamp`];
-/// tests inject a deterministic source.
-pub trait TimestampSource {
-    /// Milliseconds for the next frame; must not block.
-    fn timestamp_ms(&mut self) -> u64;
-}
-
-/// Wall-clock timestamps in milliseconds since the first frame.
-#[derive(Default)]
-pub struct SystemTimestamp {
-    start: Option<Instant>,
-}
-
-impl TimestampSource for SystemTimestamp {
-    fn timestamp_ms(&mut self) -> u64 {
-        let start = *self.start.get_or_insert_with(Instant::now);
-        start.elapsed().as_millis() as u64
-    }
-}
-
-/// One captured screen: BGRA bytes (byte order B, G, R, A; the alpha byte is
-/// 0 on 24-bit servers) and a presentation timestamp in milliseconds.
-pub struct Frame<'a> {
-    pub data: &'a [u8],
-    pub pts_ms: u64,
-}
 
 /// Captures the root window of one X display through MIT-SHM.
 pub struct Capturer {
