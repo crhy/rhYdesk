@@ -64,6 +64,9 @@ pub fn run_connect(
             host: options.host,
             port: options.port,
         },
+        // The CLI prints nothing while connecting; the phases are for the
+        // app's session screen, which drives the flow through the FFI bridge.
+        &mut |_| {},
     )?;
 
     writeln!(

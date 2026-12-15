@@ -49,6 +49,18 @@ pub struct ClientOptions {
     pub port: Option<u16>,
 }
 
+/// What [`establish`] is doing right now, so the caller can show progress while
+/// the flow runs. The app's session screen walks Connecting → Waiting for host
+/// approval → Viewing; the last step belongs to the caller once `establish`
+/// returns, so only the two pre-session steps are reported here.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConnectPhase {
+    /// Dialling the peer's routes and running the authenticated handshake.
+    Connecting,
+    /// The session is authenticated; the host's consent decision is awaited.
+    WaitingForApproval,
+}
+
 /// An authenticated, consented session ready to stream frames and input.
 pub struct Established {
     /// The authenticated transport session.
@@ -99,12 +111,19 @@ pub fn select_peer(computers: &Computers, name: &str) -> Result<PeerRecord, Core
 /// its address is remembered; the host's endpoint hints become remembered
 /// routes for the next connect (design 04). A peer whose identity changed is
 /// blocked until it is explicitly replaced.
+///
+/// `progress` reports [`ConnectPhase`] at the two steps that happen before the
+/// session is usable — dialling and the consent wait — so the caller can show
+/// the Connecting → Waiting for host approval flow; it is called at most once
+/// per phase per call. The caller owns the Viewing step once this returns.
 pub fn establish(
     computers: &mut Computers,
     identity: &Identity,
     keys: &StaticKeys,
     options: &ClientOptions,
+    progress: &mut dyn FnMut(ConnectPhase),
 ) -> Result<Established, CoreError> {
+    progress(ConnectPhase::Connecting);
     let record = select_peer(computers, &options.name)?;
     if record.is_identity_changed() {
         return Err(CoreError::Argument(format!(
@@ -143,6 +162,7 @@ pub fn establish(
     let mut request = vec![KIND_REQUEST];
     request.extend_from_slice(&serde_json::to_vec(&SessionRequest::new(&scope))?);
     session.send(&request)?;
+    progress(ConnectPhase::WaitingForApproval);
 
     // The host's consent decision; the host may prompt a human for up to
     // CONSENT_TIMEOUT_SECS, so wait past one window plus a grace. The host may
@@ -323,10 +343,16 @@ fn handshake_candidate(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::protocol::{EndpointList, ENDPOINTS_MAX_BYTES, KIND_ENDPOINTS};
+    use crate::protocol::{
+        hex_decode, EndpointList, ENDPOINTS_MAX_BYTES, HELLO_MAX_BYTES, HELLO_VERSION,
+        KIND_CONSENT, KIND_ENDPOINTS, KIND_REQUEST,
+    };
     use rhydesk_directory::Platform;
+    use rhydesk_transport::accept;
     use std::fs;
+    use std::net::TcpListener;
     use std::path::Path;
+    use std::thread;
 
     fn temp_dir(name: &str) -> std::path::PathBuf {
         let dir =
@@ -583,5 +609,178 @@ mod tests {
             connect_candidates(&record, &options),
             Err(CoreError::Argument(_))
         ));
+    }
+
+    /// A fake host on 127.0.0.1 mirroring the daemon's side of the flow: the
+    /// bounded plaintext hello is read and its claimed identity key pinned,
+    /// the ack goes out, Noise XK runs over the accepted stream, the
+    /// controller's request is received and `decision` is sent back as the
+    /// consent result. Returns the dial address and the host thread.
+    fn fake_host(
+        host_identity: Identity,
+        host_keys: StaticKeys,
+        decision: ConsentResult,
+    ) -> (SocketAddr, thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let hello_bytes = read_bounded(&mut stream, HELLO_MAX_BYTES).unwrap();
+            let hello: Hello = serde_json::from_slice(&hello_bytes).unwrap();
+            assert_eq!(hello.v, HELLO_VERSION);
+            let key_bytes: [u8; 32] = hex_decode(&hello.public_key).unwrap().try_into().unwrap();
+            let verifying_key = VerifyingKey::from_bytes(&key_bytes).unwrap();
+            write_bounded(
+                &mut stream,
+                &serde_json::to_vec(&HelloAck::ok()).unwrap(),
+                HELLO_MAX_BYTES,
+            )
+            .unwrap();
+            let mut session = accept(
+                &host_identity,
+                &host_keys,
+                &SessionConfig::new(verifying_key),
+                stream,
+            )
+            .unwrap();
+            let mut buffer = Vec::new();
+            session.recv(&mut buffer).unwrap();
+            assert_eq!(message_kind(&buffer).unwrap(), KIND_REQUEST);
+            let mut message = vec![KIND_CONSENT];
+            message.extend_from_slice(&serde_json::to_vec(&decision).unwrap());
+            session.send(&message).unwrap();
+        });
+        (addr(&format!("127.0.0.1:{port}")), handle)
+    }
+
+    /// A peer record for the fake host: its identity key is pinned for the
+    /// handshake and its static key is presented, so both sides authenticate.
+    fn host_record(
+        computers: &mut Computers,
+        host_device: DeviceId,
+        host_public: [u8; 32],
+        host_static: [u8; 32],
+        host_addr: SocketAddr,
+    ) {
+        computers
+            .add(PeerRecord::new(
+                host_device,
+                host_public,
+                host_static,
+                "Road",
+                "Road",
+                Platform::Linux,
+            ))
+            .unwrap();
+        computers
+            .add_route(&host_device, &host_addr.to_string())
+            .unwrap();
+    }
+
+    #[test]
+    fn establish_reports_connecting_then_waiting_for_approval() {
+        // The app's session screen walks Connecting → Waiting for host
+        // approval → Viewing, and the two in-session steps are exactly what
+        // establish reports: dialling first, then the consent wait. Viewing
+        // belongs to the caller once establish returns.
+        let host_identity = Identity::generate();
+        let host_keys = StaticKeys::generate();
+        let host_public = *host_identity.public_key().as_bytes();
+        let host_static = *host_keys.public();
+        let host_device = DeviceId::from_public_key(&host_public);
+        let client_identity = Identity::generate();
+        let client_keys = StaticKeys::generate();
+        let (host_addr, host) = fake_host(
+            host_identity,
+            host_keys,
+            ConsentResult::approved(&["view".to_string(), "control".to_string()]),
+        );
+
+        let dir = temp_dir("phases");
+        let mut computers = Computers::open(&dir).unwrap();
+        host_record(
+            &mut computers,
+            host_device,
+            host_public,
+            host_static,
+            host_addr,
+        );
+
+        let mut phases = Vec::new();
+        let established = establish(
+            &mut computers,
+            &client_identity,
+            &client_keys,
+            &ClientOptions {
+                name: "Road".into(),
+                host: None,
+                port: None,
+            },
+            &mut |phase| phases.push(phase),
+        )
+        .unwrap();
+        assert_eq!(
+            phases,
+            vec![ConnectPhase::Connecting, ConnectPhase::WaitingForApproval]
+        );
+        assert!(established.control);
+        assert_eq!(established.route, host_addr);
+        host.join().unwrap();
+        cleanup(&dir);
+    }
+
+    #[test]
+    fn a_denied_consent_fails_with_the_hosts_reason() {
+        // The consent wait is reported even when the host refuses: the caller
+        // sees the denial as an error, and the phases still end at
+        // WaitingForApproval.
+        let host_identity = Identity::generate();
+        let host_keys = StaticKeys::generate();
+        let host_public = *host_identity.public_key().as_bytes();
+        let host_static = *host_keys.public();
+        let host_device = DeviceId::from_public_key(&host_public);
+        let client_identity = Identity::generate();
+        let client_keys = StaticKeys::generate();
+        let (host_addr, host) =
+            fake_host(host_identity, host_keys, ConsentResult::denied("not today"));
+
+        let dir = temp_dir("denied");
+        let mut computers = Computers::open(&dir).unwrap();
+        host_record(
+            &mut computers,
+            host_device,
+            host_public,
+            host_static,
+            host_addr,
+        );
+
+        let mut phases = Vec::new();
+        let error = match establish(
+            &mut computers,
+            &client_identity,
+            &client_keys,
+            &ClientOptions {
+                name: "Road".into(),
+                host: None,
+                port: None,
+            },
+            &mut |phase| phases.push(phase),
+        ) {
+            Err(error) => error,
+            Ok(_) => panic!("expected the host to deny the session"),
+        };
+        assert!(matches!(
+            error,
+            CoreError::Protocol(ref reason) if reason == "host denied: not today"
+        ));
+        assert_eq!(
+            phases,
+            vec![ConnectPhase::Connecting, ConnectPhase::WaitingForApproval]
+        );
+        host.join().unwrap();
+        cleanup(&dir);
     }
 }
