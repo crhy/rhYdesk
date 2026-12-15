@@ -9,6 +9,7 @@
 //! identity storage) live behind [`crate::platform`] and fail explicitly where
 //! a backend is unsupported.
 
+pub mod client;
 pub mod iface;
 pub mod messages;
 pub mod preface;
@@ -28,6 +29,12 @@ pub enum CoreError {
     /// The underlying stream or file failed at the IO layer.
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
+    /// The authenticated transport failed.
+    #[error("transport failed: {0}")]
+    Transport(#[from] rhydesk_transport::TransportError),
+    /// The outgoing computer list refused or could not be written.
+    #[error(transparent)]
+    Computers(#[from] rhydesk_directory::ComputersError),
     /// A wire message or preface was malformed or unexpected.
     #[error("protocol error: {0}")]
     Protocol(String),

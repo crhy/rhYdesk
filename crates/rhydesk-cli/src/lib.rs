@@ -92,6 +92,8 @@ impl From<CoreError> for CliError {
     fn from(error: CoreError) -> Self {
         match error {
             CoreError::Io(error) => CliError::Io(error),
+            CoreError::Transport(error) => CliError::Transport(error),
+            CoreError::Computers(error) => CliError::Computers(error),
             CoreError::Protocol(message) => CliError::Protocol(message),
             CoreError::Argument(message) => CliError::Argument(message),
             CoreError::Json(error) => CliError::Json(error),

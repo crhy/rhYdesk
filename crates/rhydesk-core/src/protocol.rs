@@ -44,6 +44,11 @@ pub const KIND_REQUEST: u8 = 0x01;
 /// Kind byte: the host's consent decision.
 pub const KIND_CONSENT: u8 = 0x02;
 
+/// Seconds a host may take to answer the consent prompt before it denies (the
+/// host's rule, design 06). The controller waits past this window plus a grace
+/// before it gives up on a decision, so both ends share one constant.
+pub const CONSENT_TIMEOUT_SECS: u64 = 30;
+
 /// Kind byte: a streamed video frame.
 pub const KIND_FRAME: u8 = 0x03;
 

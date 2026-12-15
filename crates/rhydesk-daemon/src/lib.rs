@@ -77,6 +77,10 @@ impl From<CoreError> for DaemonError {
     fn from(error: CoreError) -> Self {
         match error {
             CoreError::Io(error) => DaemonError::Io(error),
+            CoreError::Transport(error) => DaemonError::Transport(error),
+            // The daemon never writes the outgoing computer list; the arm keeps
+            // the mapping total should a core call ever surface it.
+            CoreError::Computers(error) => DaemonError::Protocol(error.to_string()),
             CoreError::Protocol(message) => DaemonError::Protocol(message),
             CoreError::Argument(message) => DaemonError::Argument(message),
             CoreError::Json(error) => DaemonError::Json(error),
