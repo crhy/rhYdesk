@@ -1,0 +1,46 @@
+#!/bin/sh
+### BEGIN INIT INFO
+# Provides:          headscale
+# Required-Start:    $network $remote_fs $syslog
+# Required-Stop:     $network $remote_fs $syslog
+# Should-Start:      tailscaled
+# Default-Start:     2 3 4 5
+# Default-Stop:      0 1 6
+# Short-Description: rhYdesk mesh owner (pinned Headscale 0.29.8)
+# Description:       The owner PC's mesh service, run in public mode by
+#                    rhydesk-meshd owner. Install on Spaced Linux with
+#                    update-rc.d headscale defaults. Spaced Linux is
+#                    sysvinit-only.
+### END INIT INFO
+# Modelled on bigboy's /etc/init.d/headscale (task rd38). The service runs
+# rhydesk-meshd owner, which verifies the pinned headscale binary, writes the
+# public owner configuration into the data directory and replaces itself with
+# `headscale serve`, so SIGHUP still reloads the pollicy directly.
+# The owner's public name (the dynamic-DNS name members enroll against) comes
+# from RHYDESK_MESH_PUBLIC_HOST; see docs/REMOTE.md.
+DAEMON=${RHYDESK_MESH_DAEMON:-/usr/bin/rhydesk-meshd}
+HEADSCALE=${RHYDESK_MESH_HEADSCALE:-/usr/local/sbin/headscale}
+DATA_DIR=${RHYDESK_MESH_DATA_DIR:-/var/lib/rhydesk-mesh}
+DIRECTORY=${RHYDESK_MESH_DIRECTORY:-/root/.local/share/rhydesk}
+PUBLIC_HOST=${RHYDESK_MESH_PUBLIC_HOST:-}
+PIDFILE=${RHYDESK_MESH_PIDFILE:-/run/rhydesk-mesh-headscale.pid}
+LOG=${RHYDESK_MESH_LOG:-/var/log/rhydesk-mesh.log}
+. /lib/lsb/init-functions
+case "$1" in
+  start) log_daemon_msg "Starting headscale (rhYdesk mesh owner)" headscale
+         if [ -z "$PUBLIC_HOST" ]; then
+           log_end_msg 1
+           echo "Set RHYDESK_MESH_PUBLIC_HOST to the owner's public name first." >&2
+           exit 1
+         fi
+         mkdir -p "$DATA_DIR"
+         start-stop-daemon --start --quiet --background --make-pidfile --pidfile $PIDFILE --startas /bin/sh -- \
+           -c "exec \"$DAEMON\" owner --binary \"$HEADSCALE\" --data-dir \"$DATA_DIR\" --public-host \"$PUBLIC_HOST\" --directory \"$DIRECTORY\" >> $LOG 2>&1"
+         log_end_msg $? ;;
+  stop)  log_daemon_msg "Stopping headscale" headscale
+         start-stop-daemon --stop --quiet --retry 10 --pidfile $PIDFILE; r=$?; rm -f $PIDFILE; log_end_msg $r ;;
+  reload) start-stop-daemon --stop --signal HUP --quiet --pidfile $PIDFILE ;;
+  restart|force-reload) $0 stop; $0 start ;;
+  status) status_of_proc -p $PIDFILE "$DAEMON" headscale ;;
+  *) echo "Usage: $0 {start|stop|reload|restart|status}"; exit 1 ;;
+esac

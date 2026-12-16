@@ -6,11 +6,22 @@
 //!     rhydesk-meshd policy --directory <dir> --out <file>
 //!     rhydesk-meshd owner --binary <path> --data-dir <dir> \
 //!         --server-url <url> --directory <dir> [--listen <addr>]
+//!     rhydesk-meshd owner --binary <path> --data-dir <dir> \
+//!         --public-host <name> --directory <dir>
+//!     rhydesk-meshd invite-member --name <n> --binary <path> --data-dir <dir>
 //!
 //! `owner` verifies the pinned binary, writes the configuration, the
 //! default-deny policy from the rhYdesk directory and the settings record,
 //! then replaces itself with `headscale serve` so signals (SIGHUP reloads the
 //! policy) reach the server directly.
+//!
+//! With `--public-host <name>` (task rd38) the owner serves from anywhere
+//! under that name: Let's Encrypt TLS-ALPN-01 on 0.0.0.0:443, STUN on
+//! 0.0.0.0:3478, embedded DERP only.
+//!
+//! `invite-member` creates one single-use preauth key (12 h) for a member
+//! through the headscale CLI on the owner's unix socket and prints the exact
+//! command the member runs to enroll.
 
 #[cfg(unix)]
 use std::os::unix::process::CommandExt;
@@ -39,6 +50,7 @@ fn run(args: &[String]) -> Result<(), String> {
         "verify" => run_verify(rest),
         "policy" => run_policy(rest),
         "owner" => run_owner(rest),
+        "invite-member" => run_invite_member(rest),
         "" | "help" | "-h" | "--help" => {
             print!("{}", usage());
             Ok(())
@@ -48,7 +60,7 @@ fn run(args: &[String]) -> Result<(), String> {
 }
 
 fn usage() -> &'static str {
-    "usage:\n  rhydesk-meshd verify <binary>\n  rhydesk-meshd policy --directory <dir> --out <file>\n  rhydesk-meshd owner --binary <path> --data-dir <dir> --server-url <url> --directory <dir> [--listen <addr>]\n"
+    "usage:\n  rhydesk-meshd verify <binary>\n  rhydesk-meshd policy --directory <dir> --out <file>\n  rhydesk-meshd owner --binary <path> --data-dir <dir> --server-url <url> --directory <dir> [--listen <addr>]\n  rhydesk-meshd owner --binary <path> --data-dir <dir> --public-host <name> --directory <dir>\n  rhydesk-meshd invite-member --name <n> --binary <path> --data-dir <dir>\n"
 }
 
 fn flag_value(args: &[String], index: &mut usize, flag: &str) -> Result<String, String> {
@@ -98,6 +110,7 @@ fn run_owner(args: &[String]) -> Result<(), String> {
     let mut server_url: Option<String> = None;
     let mut directory: Option<PathBuf> = None;
     let mut listen: Option<String> = None;
+    let mut public_host: Option<String> = None;
     while index < args.len() {
         match args[index].as_str() {
             "--binary" => binary = Some(PathBuf::from(flag_value(args, &mut index, "--binary")?)),
@@ -109,16 +122,33 @@ fn run_owner(args: &[String]) -> Result<(), String> {
                 directory = Some(PathBuf::from(flag_value(args, &mut index, "--directory")?))
             }
             "--listen" => listen = Some(flag_value(args, &mut index, "--listen")?),
+            "--public-host" => public_host = Some(flag_value(args, &mut index, "--public-host")?),
             other => return Err(format!("unknown flag: {other}")),
         }
     }
     let binary = binary.ok_or_else(|| "--binary is required".to_string())?;
     let data_dir = data_dir.ok_or_else(|| "--data-dir is required".to_string())?;
-    let server_url = server_url.ok_or_else(|| "--server-url is required".to_string())?;
     let directory = directory.ok_or_else(|| "--directory is required".to_string())?;
+    // Public mode derives the enroll URL and the listener from the owner's
+    // own name (task rd38); mixing it with the loopback inputs is a mistake,
+    // never a silent override.
+    if public_host.is_some() && server_url.is_some() {
+        return Err("--public-host derives the server URL; drop --server-url".to_string());
+    }
+    if public_host.is_some() && listen.is_some() {
+        return Err("--public-host listens on 0.0.0.0:443; drop --listen".to_string());
+    }
+    if public_host.is_none() && server_url.is_none() {
+        return Err("--server-url or --public-host is required".to_string());
+    }
 
     verify_binary(&binary, rhydesk_mesh::HEADSCALE_SHA256).map_err(|error| error.to_string())?;
-    let mut config = OwnerConfig::new(server_url, data_dir);
+    let mut config = if let Some(host) = public_host {
+        OwnerConfig::public(host, data_dir)
+    } else {
+        let server_url = server_url.ok_or_else(|| "--server-url is required".to_string())?;
+        OwnerConfig::new(server_url, data_dir)
+    };
     if let Some(listen) = listen {
         config.listen_addr = listen;
     }
@@ -151,4 +181,38 @@ fn run_owner(args: &[String]) -> Result<(), String> {
             Err(error) => Err(format!("could not run the owner: {error}")),
         }
     }
+}
+
+fn run_invite_member(args: &[String]) -> Result<(), String> {
+    let mut index = 0;
+    let mut name: Option<String> = None;
+    let mut binary: Option<PathBuf> = None;
+    let mut data_dir: Option<PathBuf> = None;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--name" => name = Some(flag_value(args, &mut index, "--name")?),
+            "--binary" => binary = Some(PathBuf::from(flag_value(args, &mut index, "--binary")?)),
+            "--data-dir" => {
+                data_dir = Some(PathBuf::from(flag_value(args, &mut index, "--data-dir")?))
+            }
+            other => return Err(format!("unknown flag: {other}")),
+        }
+    }
+    let name = name.ok_or_else(|| "--name is required".to_string())?;
+    let binary = binary.ok_or_else(|| "--binary is required".to_string())?;
+    let data_dir = data_dir.ok_or_else(|| "--data-dir is required".to_string())?;
+    // The owner setup wrote the configuration; the headscale CLI reads its
+    // unix socket and enroll URL from it (task rd38).
+    let config = data_dir.join("config.yaml");
+    if !config.is_file() {
+        return Err(format!(
+            "{} not found - run the owner setup first",
+            config.display()
+        ));
+    }
+    let command =
+        rhydesk_mesh::invite_member(&binary, &config, &name, rhydesk_mesh::HEADSCALE_SHA256)
+            .map_err(|error| error.to_string())?;
+    println!("{command}");
+    Ok(())
 }

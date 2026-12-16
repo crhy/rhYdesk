@@ -82,6 +82,60 @@ link-local address (`fe80::`) is not a route — zone ids have no scope in a soc
 
 The name resolves when the session dials it, bounded at 5 seconds.
 
+## Away from home in five steps
+
+The optional managed mesh ([MESH.md](MESH.md)) turns one machine at home into the
+base every member reaches: the owner PC runs a version-pinned Headscale, and
+members anywhere enroll against it. The only server is the owner's own, and the
+only DERP region is the owner's embedded one — no third party, no relay fallback
+([MESH.md](MESH.md), "No public DERP").
+
+1. **Run the owner in public mode.** On the owner PC:
+
+       rhydesk-meshd owner \
+           --binary /usr/local/sbin/headscale \
+           --data-dir /var/lib/rhydesk-mesh \
+           --public-host <name> \
+           --directory ~/.local/share/rhydesk
+
+   The sysvinit script `packaging/sysvinit/headscale` runs the same command at
+   boot (`update-rc.d headscale defaults`, with `RHYDESK_MESH_PUBLIC_HOST` set
+   to the name). Public mode listens on 0.0.0.0:443 and STUN on 0.0.0.0:3478;
+   the TLS certificate comes from Let's Encrypt with the TLS-ALPN-01 challenge,
+   so the name must resolve and 443/tcp must be forwarded before the first
+   start can finish certifying. Loopback mode stays the default — `--public-host`
+   is the only thing that changes.
+
+2. **Forward the ports at the router.** Forward to the owner PC: **443/tcp**
+   (Headscale and its TLS-ALPN challenge), **3478/udp** (STUN) and **41641/udp**
+   (WireGuard). rhYdesk never opens router ports itself.
+
+3. **Give the owner a name that follows the address.** Home IP addresses change;
+   a dynamic-DNS name does not. MikroTik's `/ip cloud` is one example; any DDNS
+   provider works as long as the name resolves to the owner's current public
+   address.
+
+4. **Invite the laptop.** On the owner PC:
+
+       rhydesk-meshd invite-member --name laptop \
+           --binary /usr/local/sbin/headscale \
+           --data-dir /var/lib/rhydesk-mesh
+
+   It prints the one command to run on the member, carrying a single-use
+   preauth key that expires after 12 hours:
+
+       sudo tailscale up --login-server https://<name> --authkey <key> --hostname laptop --accept-dns=false
+
+   The owner's own client stays enrolled across reboots with
+   `packaging/sysvinit/tailscaled` (`update-rc.d tailscaled defaults`).
+
+5. **Test from outside — and mind hairpin NAT.** Test from a phone hotspot, not
+   from the LAN: many routers do not reflect a forwarded port back to a machine
+   inside the network, so a test from inside can fail even when the setup is
+   right. On the owner PC itself, if the name resolves to the owner's own public
+   address and hairpin does not work, add an `/etc/hosts` line mapping the name
+   to `127.0.0.1` so local tools reach the owner directly.
+
 ## Double NAT
 
 Two restrictive NATs may have no viable direct route ([DESIGN.md](DESIGN.md)). rhYdesk will
