@@ -19,6 +19,45 @@ use crate::consent::{
     resolve_consent, ConsentAnswer, ConsentDecision, ConsentRequest, CONSENT_TIMEOUT_SECS,
 };
 
+/// The environment the local consent-UI choice sees (issue #13). Injected, so
+/// the choice is tested without a real display or desktop session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UiAvailability {
+    /// The GTK4 prompt is available: the feature is built and it started.
+    pub gtk4: bool,
+    /// A desktop session is running: a display environment is set.
+    pub display: bool,
+}
+
+/// The local consent UI the daemon falls back to when no desktop app is
+/// connected.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FallbackUi {
+    /// The GTK4 window ([`crate::gtk_ui`]).
+    Gtk4,
+    /// stdin/stdout ([`StdioHostUi`]).
+    Stdio,
+}
+
+/// The local UI to use: the GTK4 prompt when it is available, stdio otherwise.
+/// Issue #13 replaces the else side with a visible chain (a zenity dialog on a
+/// desktop session); this seam is the choice the issue's repro pins.
+pub fn select_fallback_ui(availability: UiAvailability) -> FallbackUi {
+    if availability.gtk4 {
+        FallbackUi::Gtk4
+    } else {
+        FallbackUi::Stdio
+    }
+}
+
+/// Whether a desktop session is running: a display environment is set
+/// (`DISPLAY`, or `WAYLAND_DISPLAY` for a Wayland-only session).
+pub fn desktop_session() -> bool {
+    ["DISPLAY", "WAYLAND_DISPLAY"]
+        .iter()
+        .any(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()))
+}
+
 /// What the daemon asks of the host UI for one session.
 pub trait HostUi: Send + Sync {
     /// Ask the human for consent; an answer that never arrives denies.
@@ -173,6 +212,20 @@ mod tests {
             fingerprint: "aaaa".to_string(),
             requested: vec!["view".to_string(), "control".to_string()],
         }
+    }
+
+    #[test]
+    fn the_desktop_session_gets_the_silent_stdio_ui() {
+        // Issue #13's repro, with the environment injected: on a host without
+        // GTK4 inside a desktop session, the local UI is today's stdio prompt
+        // - the prompt goes to the log, denies after 30 s, and nobody at the
+        // screen ever sees it. The visible chain replaces this choice; until
+        // then this pins the silent behaviour it replaces.
+        let availability = UiAvailability {
+            gtk4: false,
+            display: true,
+        };
+        assert_eq!(select_fallback_ui(availability), FallbackUi::Stdio);
     }
 
     #[test]
