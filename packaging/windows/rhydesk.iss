@@ -70,7 +70,9 @@ Filename: "{app}\{#AppExeName}"; Description: "Start {#AppName}"; Flags: nowait 
 [UninstallRun]
 ; Stop the daemon before its files are removed; the exit code is ignored when
 ; the process is not running.
-Filename: "{cmd}"; Parameters: "/C taskkill /im rhydeskd.exe >nul 2>&1 || exit /b 0"; Flags: runhidden skipifsilent
+; skipifsilent is a [Run]-only flag (iscc refuses it here), and a silent
+; uninstall must stop the daemon too.
+Filename: "{cmd}"; Parameters: "/C taskkill /im rhydeskd.exe >nul 2>&1 || exit /b 0"; Flags: runhidden; RunOnceId: "StopDaemon"
 
 ; %LOCALAPPDATA%\rhydesk is never touched: the vault and the machine record
 ; survive uninstall, so a reinstall keeps its identity and its grants.
