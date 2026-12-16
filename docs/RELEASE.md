@@ -49,8 +49,13 @@ Spaced Linux VMs on an isolated LAN with no internet that pair and control each 
   no third-party traffic, and that a mesh peer without an rhYdesk grant is refused at hello
   ([docs/MESH.md](docs/MESH.md), `scripts/vm/mesh-gate.sh`). Mesh membership never authorizes control.
 - **The daemon on Spaced.** `rhydeskd` runs from the XDG autostart entry inside your desktop session or from
-  the sysvinit script for a headless boot. Spaced Linux is sysvinit-only: nothing in rhYdesk adds or names
-  systemd. The sign-in startup setting (issue #7) defaults to on at first run and drives the XDG entry: with
+  the sysvinit script for a headless boot. Both run `rhydeskd --supervise` (issue #14): the supervisor holds
+  a single-instance lock (`$XDG_RUNTIME_DIR/rhydeskd-supervise.lock`, so a second login or manual start
+  exits quietly) and restarts the daemon after every exit with a 3 s pause - an xrandr change that once
+  ended the daemon (X BadMatch on ShmGetImage) no longer locks out an unattended host until the next login.
+  More than 10 exits within 60 s wait 60 s before the next start; SIGTERM is forwarded to the daemon and
+  ends both. Spaced Linux is sysvinit-only: nothing in rhYdesk adds or names systemd. The sign-in startup
+  setting (issue #7) defaults to on at first run and drives the XDG entry: with
   the package installed, disabling writes a `Hidden=true` override in `~/.config/autostart/` and enabling
   deletes it again (deleting the override would re-enable the global entry); a portable install has no global
   entry, so enabling writes the user entry pointing at its resolved daemon and disabling removes it. The

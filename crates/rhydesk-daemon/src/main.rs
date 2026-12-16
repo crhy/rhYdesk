@@ -6,7 +6,10 @@
 //! windows (with the feature) or the stdin/stdout UI stay as the fallback. The
 //! real desktop backends ([`desktop`]) capture the logged-in user's display and
 //! inject input through XTEST; when the display cannot be opened, the null
-//! [`FrameSource`] and [`InputSink`] keep the session loop honest.
+//! [`FrameSource`] and [`InputSink`] keep the session loop honest. With
+//! `--supervise` (task rd37) the binary runs as its own supervisor: a
+//! flock-guarded restart loop that keeps an unattended host alive after any
+//! exit ([`supervisor`]).
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -53,6 +56,8 @@ fn run(args: &[String]) -> Result<(), DaemonError> {
     let mut port = DEFAULT_PORT;
     let mut ui_port = DEFAULT_UI_PORT;
     let mut data_dir_arg: Option<PathBuf> = None;
+    #[cfg(unix)]
+    let mut supervise = false;
     let mut index = 0;
     while index < args.len() {
         match args[index].as_str() {
@@ -71,6 +76,10 @@ fn run(args: &[String]) -> Result<(), DaemonError> {
             "--data-dir" => {
                 data_dir_arg = Some(PathBuf::from(flag_value(args, &mut index, "--data-dir")?));
             }
+            #[cfg(unix)]
+            "--supervise" => {
+                supervise = true;
+            }
             "-h" | "--help" => {
                 print_usage();
                 return Ok(());
@@ -78,6 +87,15 @@ fn run(args: &[String]) -> Result<(), DaemonError> {
             other => return Err(DaemonError::Argument(format!("unknown option: {other}"))),
         }
         index += 1;
+    }
+
+    // The supervisor (task rd37, issue #14): hold the single-instance lock and
+    // restart the daemon after every exit. The child runs with the same
+    // arguments minus the flag; the supervisor itself never touches the
+    // identity, the ports or the desktop.
+    #[cfg(unix)]
+    if supervise {
+        return rhydesk_daemon::supervisor::supervise(args);
     }
 
     // The identity vault is sealed by this platform's secure store (task rd29):
@@ -223,13 +241,18 @@ fn flag_value(args: &[String], index: &mut usize, flag: &str) -> Result<String, 
 }
 
 fn print_usage() {
+    // The supervisor flag exists on Unix only (flock and signals).
+    #[cfg(unix)]
+    let supervise = "  rhydeskd --supervise [options]  restart the daemon after every exit\n                        (single instance; back-off capped)\n\n";
+    #[cfg(not(unix))]
+    let supervise = "";
     println!(
         r#"rhydeskd - the rhYdesk host daemon
 
 usage:
   rhydeskd [--port N] [--ui-port N] [--data-dir DIR]
 
-Listens for one controller at a time; every new session asks for consent
+{supervise}Listens for one controller at a time; every new session asks for consent
 (Deny / View only / Allow control, no answer within 30 s denies). The desktop
 app answers the prompts on the control port (default 21002); without an app
 the local UI takes over."#

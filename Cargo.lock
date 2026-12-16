@@ -1770,6 +1770,7 @@ name = "rhydesk-daemon"
 version = "0.1.0"
 dependencies = [
  "gtk4",
+ "libc",
  "rhydesk-core",
  "rhydesk-directory",
  "rhydesk-identity",

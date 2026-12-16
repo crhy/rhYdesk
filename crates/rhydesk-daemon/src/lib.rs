@@ -31,6 +31,10 @@ pub mod desktop;
 pub mod hub;
 pub mod session;
 pub mod source;
+// The supervisor (task rd37): flock, signals and process control are Unix
+// seams; the packaging that runs `--supervise` is Unix-only too.
+#[cfg(unix)]
+pub mod supervisor;
 pub mod ui;
 // The visible consent fallback for a desktop session without GTK4 (issue #13);
 // pure std, so it compiles on every target and simply finds no zenity there.
