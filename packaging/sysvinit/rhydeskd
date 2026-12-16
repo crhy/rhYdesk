@@ -52,9 +52,12 @@ case "${1:-}" in
         chown "$USER" "$DATA_DIR" 2>/dev/null || true
         # 8>&- keeps the daemon from inheriting the lock descriptor, which
         # would lock out every later start for the daemon's whole life.
+        # --supervise (issue #14): the pidfile names the supervisor, which
+        # restarts the daemon after every exit and answers stop's TERM by
+        # forwarding it to the daemon.
         start-stop-daemon --start --quiet --oknodo --background --make-pidfile \
             --pidfile "$PIDFILE" --chuid "$USER" --exec "$DAEMON" \
-            -- --port "$PORT" --data-dir "$DATA_DIR" 8>&- || exit 1
+            -- --supervise --port "$PORT" --data-dir "$DATA_DIR" 8>&- || exit 1
         ;;
     stop)
         start-stop-daemon --stop --quiet --oknodo --retry TERM/5/KILL/2 --pidfile "$PIDFILE" || exit 1

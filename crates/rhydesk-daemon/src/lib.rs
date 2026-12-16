@@ -31,6 +31,10 @@ pub mod desktop;
 pub mod hub;
 pub mod session;
 pub mod source;
+// The supervisor (task rd37): flock, signals and process control are Unix
+// seams; the packaging that runs `--supervise` is Unix-only too.
+#[cfg(unix)]
+pub mod supervisor;
 pub mod ui;
 
 pub use rhydesk_core::iface;
