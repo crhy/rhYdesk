@@ -188,7 +188,9 @@ mod tests {
         let _lock = super::ENV_LOCK.lock().unwrap();
         let dir = std::env::temp_dir().join(format!("rhydesk-ffi-bin-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let program = dir.join("rhydesk-fake");
+        // Spell the fake the way the platform does (rhydesk-fake.exe on
+        // Windows), since that is the name resolve_binary looks for.
+        let program = dir.join(program_name("rhydesk-fake"));
         std::fs::write(&program, "#!/bin/sh\nexit 0\n").unwrap();
         #[cfg(unix)]
         {
