@@ -1,3 +1,9 @@
+// Golden screenshots are rendered on Linux (release.yml checks them);
+// other platforms draw text a few pixels differently, so the Windows
+// workflow excludes this tag.
+@Tags(['golden'])
+library;
+
 import 'package:material_ui/material_ui.dart' show Size;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:rhydesk/src/app.dart';

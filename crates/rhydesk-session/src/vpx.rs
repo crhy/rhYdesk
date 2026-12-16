@@ -163,7 +163,16 @@ pub const VP9E_SET_TILE_COLUMNS: raw::c_int = 33;
 
 // The codec interfaces are data symbols in libvpx (vp8cx.h, vp8dx.h), not
 // functions; RustDesk's `vpx_codec_vp8_cx()` helpers return their address.
-#[link(name = "vpx")]
+// vcpkg builds libvpx only as a static library (vpx.lib has no DLL behind it),
+// so on Windows the symbols must be linked statically: the default dylib kind
+// makes MSVC look for `__imp_vpx_*` import thunks that do not exist (issue #8,
+// the first windows.yml run, LNK2019). `-bundle` hands vpx.lib to link.exe at
+// the final link rather than copying it into this rlib, which left the symbols
+// unresolved; link.exe reads MSVC-built archives natively. The search path for
+// vpx.lib comes from this crate's build script (RHYDESK_VPX_DIR), the way the
+// Linux job finds the system libvpx on the linker's default path.
+#[cfg_attr(windows, link(name = "vpx", kind = "static", modifiers = "-bundle"))]
+#[cfg_attr(not(windows), link(name = "vpx"))]
 extern "C" {
     pub static vpx_codec_vp8_cx_algo: vpx_codec_iface_t;
     pub static vpx_codec_vp9_cx_algo: vpx_codec_iface_t;

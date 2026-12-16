@@ -1,9 +1,9 @@
 # package-windows.ps1 (task rd29): build the rhYdesk Windows release artefacts.
 #
-# NOT YET RUN: no Windows machine is available in the fleet, so this script has
-# never been executed. It mirrors scripts/package-linux.sh step for step; treat
-# its first real evidence as a run on a Windows machine or the windows CI job
-# (.github/workflows/windows.yml, also unrun). See docs/WINDOWS.md.
+# RAN green on the ci/rd30b-windows-link-and-lints branch (GitHub run
+# 49702941006: zip + installer + SHA256SUMS); the pinned-libvpx form of the
+# workflow (.github/workflows/windows.yml, task rd32) takes its first run on
+# the push of the branch carrying it. See docs/WINDOWS.md.
 #
 # Produces, in build\release\ (ignored by git):
 #   rhydesk-<version>-windows-x86_64.zip          the payload tree plus an
@@ -25,10 +25,10 @@
 # RHYDESK_BIN_DIR (which the installer sets) or PATH.
 #
 # Inputs: cargo (the rhydesk and rhydeskd release binaries and the
-# rhydesk_ffi.dll cdylib) and flutter (the Windows bundle). libvpx must be
-# installed and on the linker path (docs/WINDOWS.md "Building"); on the GitHub
-# Windows runners that is vcpkg's libvpx plus the RUSTFLAGS the workflow sets.
-# Build output stays in target\ and app\build (ignored).
+# rhydesk_ffi.dll cdylib) and flutter (the Windows bundle). libvpx comes from
+# vcpkg, and the workflow points the session crate's build script at it with
+# RHYDESK_VPX_DIR (docs/WINDOWS.md "Building"). Build output stays in target\
+# and app\build (ignored).
 [CmdletBinding()]
 param(
     [string]$Flutter
@@ -109,7 +109,7 @@ keeps %LOCALAPPDATA%\rhydesk so a reinstall keeps its identity. Sign out and
 back in once after installing so the logon entry and the environment variable
 take effect.
 
-Not yet verified on a Windows machine (docs\WINDOWS.md).
+Live desktop use is not yet verified on a Windows machine (docs\WINDOWS.md).
 '@
 $install = $install.Replace("WINDOWS_VERSION", $version)
 Set-Content -Path (Join-Path $out "INSTALL") -Value $install -Encoding UTF8

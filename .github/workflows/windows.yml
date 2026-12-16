@@ -1,24 +1,29 @@
 name: windows
 
-# Windows compile/test/package checks (task rd29).
+# Windows compile/test/package checks (task rd29; the libvpx link fixed by rd32).
 #
-# STATUS for 0.1.0 (task rd31b step 7): this workflow is RED on the 0.1.0
-# chain - the MSVC link fails with 14 unresolved libvpx externals
-# (__imp_vpx_codec_* / __imp_vpx_img_wrap) building rhydesk_ffi.dll, and the
-# package job then fails on the missing rhydesk.exe. The proper fix (vendored
-# or CI-built libvpx for MSVC, linked through the session crate's build script)
-# is tracked in issue #8 and follow-up task rd32. Until rd32 lands, Windows is
-# scoped OUT of the required 0.1.0 checks: this workflow is informational, the
-# release does not carry Windows artefacts, and docs/RELEASE.md + README say
-# plainly that the Windows host is unsupported in 0.1.0 (issue #4 stays open).
-# Never merge over a silently-red required check: this one is declared not
-# required, and its red state is on the record here, in the docs and the PR.
+# The MSVC link that kept this workflow red (14 unresolved __imp_vpx_* externals
+# building rhydesk_ffi.dll, issue #8) is fixed: vcpkg builds libvpx 1.17.0 - the
+# version the hand-written bindings in crates/rhydesk-session/src/vpx.rs were
+# written against - statically for MSVC, the workflow checksum-pins the source
+# tarball it compiles (fail-closed if the runner's vcpkg registry drifts), the
+# session crate's build script points the linker at it through RHYDESK_VPX_DIR,
+# and vpx.rs links it with kind="static" -bundle. The same mechanism (vcpkg's
+# static libvpx, the static link attribute, the packaging) ran green
+# end-to-end on ci/rd30b-windows-link-and-lints (GitHub run 49702941006); this
+# workflow is its pinned-version form, and the first run of this form is the
+# push of the branch carrying it. Once green on this chain it can join the
+# required checks; until a Windows machine has run the acceptance list
+# (docs/WINDOWS.md), the 0.1.0 release still carries no Windows artefact
+# (docs/RELEASE.md).
 #
 # The runner compiles with MSVC (the default toolchain on windows-latest), which
-# matches vcpkg's x64-windows triplet and the Flutter Windows toolchain. libvpx
-# comes from the runner's preinstalled vcpkg; RUSTFLAGS points rustc at its
-# import library, because rhydesk-session links vpx through a hand-written
-# extern "C" block (docs/WINDOWS.md "Building").
+# matches vcpkg's x64-windows triplet and the Flutter Windows toolchain.
+#
+# The hosted runner has no interactive desktop, so the capture and injection
+# tests skip with a message here and the 1080p encode-speed gate runs in
+# release (both proven on the run above); RHYDESK_REQUIRE_WINDOWS_DESKTOP=1 is
+# for a real Windows desktop (docs/WINDOWS.md).
 #
 # rhydesk-ffi is part of the workspace test run here: on a real runner the Dart
 # SDK (via the flutter action) and the MSVC toolchain satisfy its dart-sys
@@ -49,29 +54,50 @@ jobs:
         with:
           channel: stable
           cache: true
-      - name: libvpx (vcpkg, preinstalled on the runner)
-        run: vcpkg install libvpx:x64-windows
-      - name: Point rustc at vcpkg's libvpx import library
-        run: echo "RUSTFLAGS=-L native=C:\vcpkg\installed\x64-windows\lib" >> $env:GITHUB_ENV
+      # libvpx 1.17.0, the version the hand-written bindings were written
+      # against (and the version app/scripts/build-android-libs.sh builds for
+      # Android). vcpkg builds it from source for MSVC; the source tarball it
+      # compiles is checksum-verified here, so a drifted vcpkg registry fails
+      # the job loudly (issue #8, task rd32).
+      - name: libvpx 1.17.0 (vcpkg build, source checksum-pinned)
+        run: |
+          vcpkg install libvpx:x64-windows
+          $src = Get-ChildItem "C:\vcpkg\downloads" -Filter "webmproject-libvpx-*.tar.gz"
+          if (@($src).Count -ne 1) {
+              throw "expected exactly one libvpx source archive under C:\vcpkg\downloads, found $(@($src).Count)"
+          }
+          $sha512 = (Get-FileHash -Algorithm SHA512 -Path $src.FullName).Hash.ToLower()
+          $pinned = "be98d1b913575e538fefefe657c9944df85118fe2d0558361495a72c75ac6a2251048cb645fca49e60d6941c823a923f31d4ebc4de9b778008c267c42805b339"
+          if ($sha512 -ne $pinned) {
+              throw "$($src.Name) is not the pinned libvpx 1.17.0 source (sha512 $sha512); review the upstream bump and update this pin"
+          }
+          Write-Host "libvpx source verified: $($src.Name) sha512=$sha512"
+      - name: Point the session build script at vcpkg's libvpx
+        run: echo "RHYDESK_VPX_DIR=C:\vcpkg\installed\x64-windows\lib" >> $env:GITHUB_ENV
       - name: cargo fmt --check
         run: cargo fmt --all --check
       - name: cargo clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
-      # RHYDESK_REQUIRE_WINDOWS_DESKTOP=1 turns the desktop-dependent skip into
-      # a failure, so CI can never go green by silently skipping the capture and
-      # injection tests (docs/WINDOWS.md).
+      # The hosted Windows runners have no interactive desktop ("the virtual
+      # screen reports no size"), so the capture and injection tests skip with
+      # a message here; they run on a Windows machine with a desktop, with
+      # RHYDESK_REQUIRE_WINDOWS_DESKTOP=1 set (docs/WINDOWS.md). The 1080p
+      # encode-speed gate measures the encoder, which a debug build can't show
+      # (~0.4 fps on this runner), so it runs on its own in release.
       - name: cargo test
-        run: |
-          $env:RHYDESK_REQUIRE_WINDOWS_DESKTOP = "1"
-          cargo test --workspace
+        run: cargo test --workspace -- --skip encode_1080p_reaches_20_frames_per_second
+      - name: cargo test (1080p encode speed, release)
+        run: cargo test --release -p rhydesk-session encode_1080p_reaches_20_frames_per_second
       - name: flutter analyze
         working-directory: app
         run: |
           flutter pub get
           flutter analyze
+      # The golden screenshots are rendered on Linux and checked there
+      # (release.yml); Windows draws text a few pixels differently.
       - name: flutter test
         working-directory: app
-        run: flutter test
+        run: flutter test --exclude-tags golden
 
   package:
     name: Windows bundle (zip + installer)
@@ -83,12 +109,23 @@ jobs:
         with:
           channel: stable
           cache: true
-      - name: libvpx (vcpkg, preinstalled on the runner)
-        run: vcpkg install libvpx:x64-windows
+      - name: libvpx 1.17.0 (vcpkg build, source checksum-pinned)
+        run: |
+          vcpkg install libvpx:x64-windows
+          $src = Get-ChildItem "C:\vcpkg\downloads" -Filter "webmproject-libvpx-*.tar.gz"
+          if (@($src).Count -ne 1) {
+              throw "expected exactly one libvpx source archive under C:\vcpkg\downloads, found $(@($src).Count)"
+          }
+          $sha512 = (Get-FileHash -Algorithm SHA512 -Path $src.FullName).Hash.ToLower()
+          $pinned = "be98d1b913575e538fefefe657c9944df85118fe2d0558361495a72c75ac6a2251048cb645fca49e60d6941c823a923f31d4ebc4de9b778008c267c42805b339"
+          if ($sha512 -ne $pinned) {
+              throw "$($src.Name) is not the pinned libvpx 1.17.0 source (sha512 $sha512); review the upstream bump and update this pin"
+          }
+          Write-Host "libvpx source verified: $($src.Name) sha512=$sha512"
+      - name: Point the session build script at vcpkg's libvpx
+        run: echo "RHYDESK_VPX_DIR=C:\vcpkg\installed\x64-windows\lib" >> $env:GITHUB_ENV
       - name: Inno Setup
         run: choco install innosetup -y --no-progress
-      - name: Point rustc at vcpkg's libvpx import library
-        run: echo "RUSTFLAGS=-L native=C:\vcpkg\installed\x64-windows\lib" >> $env:GITHUB_ENV
       - name: Package (zip + installer + SHA256SUMS)
         run: powershell -NoProfile -ExecutionPolicy Bypass -File scripts/package-windows.ps1
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4

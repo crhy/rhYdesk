@@ -2,11 +2,16 @@
 
 What the Windows host is, what it needs, and which OS limits are honoured rather than bypassed.
 
-**Status: compiled and unit-tested, not yet run on a Windows machine.** Every crate in the workspace
-except the Flutter bridge clippy-checks clean for `x86_64-pc-windows-gnu` with `--all-targets`, and the
-whole suite passes on the Linux gate. The bridge (`rhydesk-ffi`) cannot be cross-checked here: its
-`dart-sys` dependency needs the Dart SDK and a Windows C toolchain. The live acceptance list at the end
-is unrun; nothing below claims a Windows result that was measured.
+**Status: compiled, unit-tested and packaged on GitHub's Windows runners, not yet run on a Windows machine.**
+The MSVC libvpx link is fixed (task rd32, issue #8): `.github/workflows/windows.yml` builds libvpx 1.17.0 with
+vcpkg (the source tarball it compiles is checksum-pinned), links it statically through the session crate's build
+script, and compiles, clippy-checks, unit-tests and packages the bundle on windows-latest. That mechanism ran
+green end-to-end on the ci/rd30b-windows-link-and-lints branch (GitHub run 49702941006); the pinned form takes
+its first run on the push of the branch carrying it. Every crate in the workspace except the Flutter bridge
+clippy-checks clean for `x86_64-pc-windows-gnu` with `--all-targets`, and the whole suite passes on the Linux
+gate. The bridge (`rhydesk-ffi`) can't be cross-checked here: its `dart-sys` dependency needs the Dart SDK and
+a Windows C toolchain. The live acceptance list at the end is unrun; nothing below claims a Windows result that
+was measured.
 
 ## What the host does
 
@@ -64,18 +69,23 @@ Input details:
 
 ## Building
 
-Requirements: Visual Studio Build Tools (MSVC) **or** mingw-w64, `nasm`, Perl and a Rust toolchain with
-the `x86_64-pc-windows-msvc` (or `-gnu`) target, plus **libvpx** for the encoder and the Flutter SDK for
-the app.
+Requirements: Visual Studio Build Tools (MSVC), a Rust toolchain with the `x86_64-pc-windows-msvc` target,
+**libvpx** for the encoder and the Flutter SDK for the app. The supported Windows build is MSVC, matching
+vcpkg's x64-windows triplet; `x86_64-pc-windows-gnu` is clippy-checked from Linux, not built or linked.
 
 libvpx is not preinstalled on Windows. With vcpkg (preinstalled on the GitHub Windows runners):
 
     vcpkg install libvpx:x64-windows
 
-and point the linker at it — `rhydesk-session` links `vpx` through a hand-written `extern "C"` block, so
-the import library must be on the search path:
+and point the session crate's build script at it — `rhydesk-session` links `vpx` statically through a
+hand-written `extern "C"` block (vcpkg builds libvpx without a DLL behind it), so the linker must find
+`vpx.lib`:
 
-    $env:RUSTFLAGS = "-L native=C:\vcpkg\installed\x64-windows\lib"
+    $env:RHYDESK_VPX_DIR = "C:\vcpkg\installed\x64-windows\lib"
+
+The CI pins that step: the workflow verifies the source tarball vcpkg compiles is the sha512-pinned
+libvpx 1.17.0 — the version the bindings were written against — and fails loudly if the runner's vcpkg
+registry has drifted (issue #8, task rd32).
 
 Then, as on Linux:
 
@@ -85,8 +95,9 @@ Then, as on Linux:
     cargo test --workspace
 
 Tests that need an interactive desktop (capture, injection) **skip** when the desktop cannot be opened,
-the same rule as `RHYDESK_REQUIRE_XVFB` on Linux. `RHYDESK_REQUIRE_WINDOWS_DESKTOP=1` turns that skip
-into a failure, so CI cannot go green by silently skipping them.
+the same rule as `RHYDESK_REQUIRE_XVFB` on Linux. `RHYDESK_REQUIRE_WINDOWS_DESKTOP=1` turns that skip into
+a failure — use it on a real Windows desktop. GitHub's hosted runners have no interactive desktop, so the
+workflow leaves it unset there and those tests skip with a message.
 
 `scripts/check-platforms.sh` compiles the workspace for both cross targets from Linux; it excludes
 `rhydesk-ffi` for the reason above.
@@ -115,9 +126,10 @@ so sign out and back in once after installing before the app is asked to spawn t
 
 ## Not verified yet
 
-Everything below needs a real Windows machine; none of it has been run. The packaging script, the installer
-and `.github/workflows/windows.yml` have never been executed either — the workflow is written to be the first
-Windows evidence, and its header says so.
+Everything below needs a real Windows machine; none of it has been run — the CI runners compile, unit-test
+and package, but have never run rhYdesk as a desktop app. The packaging script and the installer produced
+the zip + installer + SHA256SUMS on the ci branch's green run (49702941006); the pinned-libvpx workflow
+takes its first run on the push of the branch carrying it. The live acceptance list is:
 
 1. Clean install, then first run: display name, incoming disabled, identity vault sealed.
 2. `rhydesk share` offers the QR; the Android companion pairs and the grant appears in `rhydesk access`.

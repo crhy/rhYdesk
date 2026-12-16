@@ -73,18 +73,17 @@ Spaced Linux VMs on an isolated LAN with no internet that pair and control each 
   pairing on real hardware is unproven. Pair by QR, words or a manual route.
 - **The standalone GTK4 consent prompt.** Feature-gated off (it needs `libgtk-4-dev`); consent is shown by the
   Flutter app over the daemon control channel.
-- **Windows is unsupported in 0.1.0.** The host is implemented - GDI screen capture, SendInput input and a
-  DPAPI-sealed identity vault compile clean for `x86_64-pc-windows-gnu` (workspace minus the bridge) and pass
-  the Linux gate, and the installer plus the Windows CI checks exist (`scripts/package-windows.ps1`,
-  `packaging/windows/rhydesk.iss`, `.github/workflows/windows.yml`) - but no Windows machine is in the fleet and
-  the Windows CI is RED on this chain: the MSVC link fails with 14 unresolved libvpx externals
-  (`__imp_vpx_codec_*` / `__imp_vpx_img_wrap`) building `rhydesk_ffi.dll`, so the package job then fails on the
-  missing `rhydesk.exe`. Windows is therefore scoped OUT of the required 0.1.0 checks - the workflow is
-  informational and the release carries no Windows artefact - and the proper libvpx-for-MSVC fix is tracked in
-  issue #8 and follow-up task rd32; issue #4 stays open. Clean install, QR pairing, capture, pointer/typing,
-  revocation, restart and the uninstaller are all unrun. See [docs/WINDOWS.md](WINDOWS.md) for what is and is
-  not verified. macOS, iOS and Wayland remain unshipped; the mockups' Mint screens illustrate the intended
-  experience, not shipped code.
+- **Windows is built and packaged in CI, but unrun on a real machine and out of the 0.1.0 artefacts.** The
+  host is implemented - GDI screen capture, SendInput input and a DPAPI-sealed identity vault - and the MSVC
+  libvpx link is fixed (task rd32, issue #8): `.github/workflows/windows.yml` builds libvpx 1.17.0 with vcpkg
+  (the source tarball it compiles is checksum-pinned), links it statically through the session crate's build
+  script, and compiles, unit-tests and packages the bundle on windows-latest. That mechanism ran green
+  end-to-end on the ci/rd30b-windows-link-and-lints branch (run 49702941006: zip + installer + SHA256SUMS);
+  the pinned form takes its first run on the push of the branch carrying it. What is still missing: no
+  Windows machine is in the fleet, the live acceptance list is unrun (clean install, QR pairing, capture,
+  pointer/typing, revocation, restart, uninstaller), so the 0.1.0 tag release carries no Windows artefact and
+  issue #4 stays open. See [docs/WINDOWS.md](WINDOWS.md) for what is and is not verified. macOS, iOS and
+  Wayland remain unshipped; the mockups' Mint screens illustrate the intended experience, not shipped code.
 - **The invitation and transport formats are not frozen.** An independent security review is required before
   freezing them (design section 03); expect possible breaking changes after 0.1.0.
 - **Measured limits.** The 1080p encode test reaches the 20 fps target in CI, but first-frame latency, CPU,
@@ -176,10 +175,11 @@ against the packaged artefacts for every release; its result and evidence live i
 Reproduce the artefacts locally with `scripts/package-linux.sh` (the same script CI runs): it builds the Rust
 release binaries and the Flutter bundle, assembles the tar.gz and the .deb, and writes SHA256SUMS.
 
-The Windows equivalents exist but have never run: `scripts/package-windows.ps1` plus
-`packaging/windows/rhydesk.iss` produce the ZIP and the installer, and `.github/workflows/windows.yml` runs
-the compile/test/package checks on a windows runner. The tag release does not carry Windows artefacts yet;
-until that workflow has been green on GitHub, treat anything Windows as unproven
+The Windows equivalents have run once: `scripts/package-windows.ps1` plus `packaging/windows/rhydesk.iss`
+produced the ZIP and the installer on the ci/rd30b branch's green run (49702941006), and
+`.github/workflows/windows.yml` - now with a checksum-pinned libvpx 1.17.0 (task rd32) - takes its first run
+on the push of the branch carrying it. The tag release still carries no Windows artefacts and no Windows
+machine has run the acceptance list, so treat anything Windows as unproven on real hardware
 ([docs/WINDOWS.md](WINDOWS.md)).
 
 ## Licences
