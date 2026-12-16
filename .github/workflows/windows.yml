@@ -1,0 +1,97 @@
+name: windows
+
+# Windows compile/test/package checks (task rd29).
+#
+# STATUS for 0.1.0 (task rd31b step 7): this workflow is RED on the 0.1.0
+# chain - the MSVC link fails with 14 unresolved libvpx externals
+# (__imp_vpx_codec_* / __imp_vpx_img_wrap) building rhydesk_ffi.dll, and the
+# package job then fails on the missing rhydesk.exe. The proper fix (vendored
+# or CI-built libvpx for MSVC, linked through the session crate's build script)
+# is tracked in issue #8 and follow-up task rd32. Until rd32 lands, Windows is
+# scoped OUT of the required 0.1.0 checks: this workflow is informational, the
+# release does not carry Windows artefacts, and docs/RELEASE.md + README say
+# plainly that the Windows host is unsupported in 0.1.0 (issue #4 stays open).
+# Never merge over a silently-red required check: this one is declared not
+# required, and its red state is on the record here, in the docs and the PR.
+#
+# The runner compiles with MSVC (the default toolchain on windows-latest), which
+# matches vcpkg's x64-windows triplet and the Flutter Windows toolchain. libvpx
+# comes from the runner's preinstalled vcpkg; RUSTFLAGS points rustc at its
+# import library, because rhydesk-session links vpx through a hand-written
+# extern "C" block (docs/WINDOWS.md "Building").
+#
+# rhydesk-ffi is part of the workspace test run here: on a real runner the Dart
+# SDK (via the flutter action) and the MSVC toolchain satisfy its dart-sys
+# dependency, which a bare Linux cross check (scripts/check-platforms.sh)
+# does not.
+#
+# Actions are pinned to commit SHAs (task rd31b step 8): a mutable tag is not
+# a trust root. The pinned version is named in the trailing comment.
+
+on:
+  push:
+    branches: [main, "strata/**"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    name: Rust checks + Flutter (windows-msvc)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          components: clippy, rustfmt
+      - uses: subosito/flutter-action@65e5822761c45b7f5db6a348c78e39e77e3ff2dc # v2
+        with:
+          channel: stable
+          cache: true
+      - name: libvpx (vcpkg, preinstalled on the runner)
+        run: vcpkg install libvpx:x64-windows
+      - name: Point rustc at vcpkg's libvpx import library
+        run: echo "RUSTFLAGS=-L native=C:\vcpkg\installed\x64-windows\lib" >> $env:GITHUB_ENV
+      - name: cargo fmt --check
+        run: cargo fmt --all --check
+      - name: cargo clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      # RHYDESK_REQUIRE_WINDOWS_DESKTOP=1 turns the desktop-dependent skip into
+      # a failure, so CI can never go green by silently skipping the capture and
+      # injection tests (docs/WINDOWS.md).
+      - name: cargo test
+        run: |
+          $env:RHYDESK_REQUIRE_WINDOWS_DESKTOP = "1"
+          cargo test --workspace
+      - name: flutter analyze
+        working-directory: app
+        run: |
+          flutter pub get
+          flutter analyze
+      - name: flutter test
+        working-directory: app
+        run: flutter test
+
+  package:
+    name: Windows bundle (zip + installer)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: subosito/flutter-action@65e5822761c45b7f5db6a348c78e39e77e3ff2dc # v2
+        with:
+          channel: stable
+          cache: true
+      - name: libvpx (vcpkg, preinstalled on the runner)
+        run: vcpkg install libvpx:x64-windows
+      - name: Inno Setup
+        run: choco install innosetup -y --no-progress
+      - name: Point rustc at vcpkg's libvpx import library
+        run: echo "RUSTFLAGS=-L native=C:\vcpkg\installed\x64-windows\lib" >> $env:GITHUB_ENV
+      - name: Package (zip + installer + SHA256SUMS)
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File scripts/package-windows.ps1
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: rhYdesk-windows
+          path: build/release/

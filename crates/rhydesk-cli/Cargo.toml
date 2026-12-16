@@ -15,6 +15,7 @@ name = "rhydesk_cli"
 path = "src/lib.rs"
 
 [dependencies]
+rhydesk-core = { path = "../rhydesk-core" }
 rhydesk-identity = { path = "../rhydesk-identity" }
 rhydesk-invite = { path = "../rhydesk-invite" }
 rhydesk-directory = { path = "../rhydesk-directory" }

@@ -8,8 +8,9 @@ use rhydesk_directory::{ScopeFlag, ScopeFlags};
 
 use crate::DaemonError;
 
-/// Seconds a host may take to answer the consent prompt before it denies.
-pub const CONSENT_TIMEOUT_SECS: u64 = 30;
+/// Seconds a host may take to answer the consent prompt before it denies. The
+/// constant lives in the portable core so the controller waits the same window.
+pub use rhydesk_core::protocol::CONSENT_TIMEOUT_SECS;
 
 /// One connection asking for a session scope. The name and fingerprint come
 /// from the local inbound list, never from remote input.

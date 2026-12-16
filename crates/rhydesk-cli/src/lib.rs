@@ -23,11 +23,16 @@ mod commands;
 mod connect;
 mod discovery;
 mod host;
-pub mod messages;
-pub mod preface;
-mod routes;
 mod status;
+// The window viewer draws decoded frames on X11; Android is a controller only,
+// Windows has no X display (its host is the app), and the app shows frames in
+// its own session screen.
+#[cfg(all(unix, not(target_os = "android")))]
 mod viewer;
+
+pub use rhydesk_core::messages;
+pub use rhydesk_core::preface;
+use rhydesk_core::routes;
 
 pub use client::{run_add, run_receipt, AddOptions, ReceiptOptions};
 pub use commands::{
@@ -36,8 +41,8 @@ pub use commands::{
 pub use connect::{run_connect, ConnectOptions};
 pub use discovery::{discovered_host, DISCOVER_TIMEOUT};
 pub use host::{run_share, ClaimOutcome, ShareOptions, DEFAULT_PORT, DEFAULT_TIMEOUT_SECS};
-pub use preface::{read_preface, write_preface, PREFACE_MAX_BYTES};
-pub use routes::{
+pub use rhydesk_core::preface::{read_preface, write_preface, PREFACE_MAX_BYTES};
+pub use rhydesk_core::routes::{
     connect_bounded, interface_addresses, usable_interface_addresses, InterfaceAddress,
     RouteResolver, CONNECT_TIMEOUT_SECS,
 };
@@ -46,6 +51,7 @@ pub use status::{run_status, StatusOptions};
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use rhydesk_core::CoreError;
 use rhydesk_identity::{Identity, Vault, VaultError};
 use thiserror::Error;
 
@@ -84,6 +90,21 @@ pub enum CliError {
     Json(#[from] serde_json::Error),
 }
 
+/// The portable core's failures map onto the CLI's: a moved preface or route
+/// module keeps its own error type, and `?` lifts it into [`CliError`] unchanged.
+impl From<CoreError> for CliError {
+    fn from(error: CoreError) -> Self {
+        match error {
+            CoreError::Io(error) => CliError::Io(error),
+            CoreError::Transport(error) => CliError::Transport(error),
+            CoreError::Computers(error) => CliError::Computers(error),
+            CoreError::Protocol(message) => CliError::Protocol(message),
+            CoreError::Argument(message) => CliError::Argument(message),
+            CoreError::Json(error) => CliError::Json(error),
+        }
+    }
+}
+
 /// The scope flag names in canonical order, for display.
 pub(crate) fn scope_names(scope: rhydesk_directory::ScopeFlags) -> Vec<String> {
     use rhydesk_directory::ScopeFlag;
@@ -99,8 +120,16 @@ pub(crate) fn scope_names(scope: rhydesk_directory::ScopeFlags) -> Vec<String> {
 }
 
 /// Where this machine keeps its identity and directory files:
-/// `$XDG_DATA_HOME/rhydesk`, defaulting to `~/.local/share/rhydesk`.
+/// `$XDG_DATA_HOME/rhydesk`, defaulting to `~/.local/share/rhydesk`. On Windows
+/// the per-user local app data directory (task rd29) — not roaming, so the
+/// identity does not follow the account to another machine.
 pub fn data_dir() -> Result<PathBuf, CliError> {
+    #[cfg(target_os = "windows")]
+    let base: PathBuf = std::env::var_os("LOCALAPPDATA")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .ok_or_else(|| CliError::Argument("LOCALAPPDATA is not set".into()))?;
+    #[cfg(not(target_os = "windows"))]
     let base: PathBuf = std::env::var_os("XDG_DATA_HOME")
         .filter(|value| !value.is_empty())
         .map(PathBuf::from)

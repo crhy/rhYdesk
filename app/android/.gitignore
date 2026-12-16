@@ -13,3 +13,6 @@ key.properties
 **/*.keystore
 **/*.jks
 /.kotlin
+
+# Staged by app/scripts/build-android-libs.sh from cargo build output.
+/app/src/main/jniLibs/

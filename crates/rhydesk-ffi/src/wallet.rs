@@ -34,7 +34,7 @@ use rhydesk_cli::preface::{
     PREFACE_VERSION,
 };
 use rhydesk_cli::{connect_bounded, interface_addresses, RouteResolver, CONNECT_TIMEOUT_SECS};
-use rhydesk_directory::{validate_name, Computers, SystemClock};
+use rhydesk_directory::{validate_name, Computers, PeerRecord, Platform, SystemClock};
 use rhydesk_identity::{DeviceId, Identity, Vault, VaultError, VerifyingKey};
 use rhydesk_invite::{
     decode_qr, encode_qr, open_envelope_qr, open_proof, parse_signed, parse_words, seal_proof,
@@ -501,6 +501,59 @@ fn save_link_card(dir: &Path, card: LinkCard) -> Result<(), FfiError> {
     links.retain(|existing| existing.device_id != card.device_id);
     links.push(card);
     save_links(dir, &links)
+}
+
+/// Record the linked computer in the directory so the ordinary connect flow
+/// can reach it (design 04: the directory is where routes live). The route is
+/// the computer's address at the session service port, not the link's
+/// temporary listener, which dies with the link. A record already held for
+/// the same device keeps its identity and gains the refreshed route; a record
+/// whose key differs means the device's identity changed, which is never
+/// overwritten silently.
+fn save_linked_computer(dir: &Path, card: &LinkCard) -> Result<(), FfiError> {
+    let device_id = parse_device_id(&card.device_id)?;
+    let public_key = hex_to_array::<32>(&card.public_key)?;
+    let static_key = hex_to_array::<32>(&card.static_key)?;
+    let route = service_route(&card.addr);
+    let mut computers = Computers::open(dir).map_err(FfiError::new)?;
+    let identity_conflict = computers
+        .get(&device_id)
+        .is_some_and(|existing| existing.public_key() != &public_key);
+    if identity_conflict {
+        return Err(FfiError::new(
+            "this computer's identity changed; remove it here and link again",
+        ));
+    }
+    if computers.get(&device_id).is_none() {
+        let name = validate_name(&card.name).unwrap_or_else(|_| "Computer".to_string());
+        computers
+            .add(PeerRecord::new(
+                device_id,
+                public_key,
+                static_key,
+                &name,
+                &name,
+                Platform::Unknown,
+            ))
+            .map_err(FfiError::new)?;
+    }
+    computers
+        .add_route(&device_id, &route)
+        .map_err(FfiError::new)?;
+    computers
+        .note_authenticated(&device_id)
+        .map_err(FfiError::new)?;
+    Ok(())
+}
+
+/// The address a session dials: the linked computer's IP at the session
+/// service port. The link answered on a temporary listener port that is gone
+/// once the link ends; the host daemon answers on [`DEFAULT_PORT`].
+fn service_route(addr: &str) -> String {
+    match addr.parse::<SocketAddr>() {
+        Ok(parsed) => SocketAddr::from((parsed.ip(), rhydesk_core::DEFAULT_PORT)).to_string(),
+        Err(_) => addr.to_string(),
+    }
 }
 /// The desktops in the wallet (design section 08).
 #[frb(sync)]
@@ -1240,8 +1293,10 @@ fn run_join(
         }
         match attempt_join(&identity, &keys, &invitation, &name, &state, addr) {
             JoinResult::Linked(card) => {
-                if save_link_card(&dir, card).is_err() {
-                    fail(&state, "the link card could not be saved");
+                let saved = save_link_card(&dir, card.clone())
+                    .and_then(|()| save_linked_computer(&dir, &card));
+                if let Err(error) = saved {
+                    fail(&state, &error.message);
                     return;
                 }
                 let mut guard = state.lock().unwrap();
@@ -1775,5 +1830,106 @@ mod tests {
         cleanup(&desktop_dir);
         cleanup(&computer_dir);
         cleanup(&phone_dir);
+    }
+
+    /// Design 04: a linked computer is recorded in the directory, with the
+    /// address it answered on, so the ordinary connect flow can reach it.
+    #[test]
+    fn a_linked_computer_is_recorded_in_the_directory_with_its_route() {
+        let _lock = run_lock();
+        let desktop_dir = temp_dir("link-directory-desktop");
+        let phone_dir = temp_dir("link-directory-phone");
+        crate::api::complete_first_run_in(&desktop_dir, "Studio PC").unwrap();
+        crate::api::complete_first_run_in(&phone_dir, "Pixel").unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hints = vec![EndpointHint::new(
+            IpAddr::from(Ipv4Addr::LOCALHOST),
+            addr.port(),
+        )];
+        let state = start_link_in(&desktop_dir, listener, hints).unwrap();
+        assert_eq!(state.phase, LINK_PHASE_WAITING);
+        let link_qr = state.qr_text.clone().unwrap();
+
+        let join = join_link_in(&phone_dir, &link_qr, None).unwrap();
+        assert_eq!(join.phase, LINK_PHASE_WAITING);
+        spin_until("both devices show the phrase", || {
+            link_status().phase == LINK_PHASE_PHRASE && join_status().phase == LINK_PHASE_PHRASE
+        });
+        wallet_link_approve("yes").unwrap();
+        spin_until("the link completes", || {
+            link_status().phase == LINK_PHASE_LINKED && join_status().phase == LINK_PHASE_LINKED
+        });
+
+        let (desktop_identity, _) = load_vault_identity(&desktop_dir).unwrap();
+        let device_id = desktop_identity.device_id();
+        let computers = Computers::open(&phone_dir).unwrap();
+        let record = computers.get(device_id).unwrap();
+        assert_eq!(record.alias(), "Studio PC");
+        // The route is the computer's address at the session service port,
+        // not the link's temporary listener.
+        let service = SocketAddr::from((addr.ip(), rhydesk_core::DEFAULT_PORT));
+        assert_eq!(record.routes(), [service.to_string()].as_slice());
+        assert!(record.last_authenticated().is_some());
+        assert!(computers.connectable(device_id).is_ok());
+
+        // Re-linking the same computer refreshes its route instead of failing.
+        let card = LinkCard {
+            device_id: device_id.to_string(),
+            public_key: hex_encode(desktop_identity.public_key().as_bytes()),
+            static_key: hex_encode(&[5u8; 32]),
+            name: "Studio PC".to_string(),
+            addr: "10.0.0.5:9999".to_string(),
+        };
+        save_linked_computer(&phone_dir, &card).unwrap();
+        let computers = Computers::open(&phone_dir).unwrap();
+        let refreshed = SocketAddr::from((Ipv4Addr::new(10, 0, 0, 5), rhydesk_core::DEFAULT_PORT));
+        assert_eq!(
+            computers.get(device_id).unwrap().routes()[0],
+            refreshed.to_string()
+        );
+
+        cleanup(&desktop_dir);
+        cleanup(&phone_dir);
+    }
+
+    /// Design 04: a record whose key differs from the linked card's key is
+    /// never overwritten silently; the link is refused.
+    #[test]
+    fn a_changed_identity_is_not_overwritten_by_a_link() {
+        let dir = temp_dir("link-identity-change");
+        let old_key = [7u8; 32];
+        let new_key = [9u8; 32];
+        let device_id = DeviceId::from_public_key(&old_key);
+        let mut computers = Computers::open(&dir).unwrap();
+        computers
+            .add(PeerRecord::new(
+                device_id,
+                old_key,
+                [4u8; 32],
+                "Old PC",
+                "Old PC",
+                Platform::Unknown,
+            ))
+            .unwrap();
+        drop(computers);
+
+        // The card claims the same device ID with a different public key.
+        let card = LinkCard {
+            device_id: device_id.to_string(),
+            public_key: hex_encode(&new_key),
+            static_key: hex_encode(&[5u8; 32]),
+            name: "New PC".to_string(),
+            addr: "127.0.0.1:9999".to_string(),
+        };
+        let error = save_linked_computer(&dir, &card).unwrap_err();
+        assert!(error.message.contains("identity changed"));
+
+        let computers = Computers::open(&dir).unwrap();
+        let record = computers.get(&device_id).unwrap();
+        assert_eq!(record.public_key(), &old_key);
+        assert_eq!(record.alias(), "Old PC");
+        cleanup(&dir);
     }
 }

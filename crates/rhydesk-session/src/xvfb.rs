@@ -3,9 +3,10 @@
 //!
 //! Every test that needs X spawns its own Xvfb and connects by explicit name;
 //! `$DISPLAY` is never read, so rhY's desktop is never touched. The server is
-//! started with `-displayfd`: Xvfb picks a free display number itself (its own
-//! lock check is atomic, so parallel tests and other X servers can never collide)
-//! and writes the number to the pipe only once it is ready to accept
+//! started with `-displayfd`: Xvfb picks a free display number itself (it walks
+//! the numbers until one binds, skipping any whose socket a live server
+//! answers, so parallel tests and other X servers can never collide) and
+//! writes the number to the pipe only once it is ready to accept
 //! connections. The test waits on that write instead of polling for a socket
 //! file, so a server is never used while it is still starting. Tests skip
 //! (return early) when Xvfb is not installed or never announces a display -
@@ -233,9 +234,19 @@ impl Xvfb {
         // number to fd 0 once it is ready to accept connections. Xvfb picks
         // the number itself, so parallel tests and other X servers can never
         // collide on a display.
+        //
+        // -noreset: by default Xvfb tears itself down when its last client
+        // disconnects, and a client whose connect lands in the same epoll
+        // batch as that disconnect is accepted and then killed before its
+        // setup request is read, so the next XOpenDisplay only sees EOF.
+        // Tests here close one connection and open another back to back;
+        // -noreset keeps the server serving. The tests' assertions do not
+        // depend on the reset - selection ownership is released when the
+        // client disconnects either way.
         let child = Command::new("Xvfb")
             .arg("-displayfd")
             .arg("0")
+            .arg("-noreset")
             .arg("-screen")
             .arg("0")
             .arg("1024x768x24")
@@ -292,7 +303,11 @@ impl Drop for Xvfb {
         // Xvfb is SIGKILLed and cannot clean up after itself, so remove its
         // socket and lock files here - but only while they still name our
         // server: the moment it dies its display number is free again, and a
-        // server that claimed it since must keep its own files.
+        // server that claimed it since must keep its own files. -displayfd
+        // puts the server in nolock mode, so there is normally no lock file
+        // and nothing is removed; the stale socket path is harmless - the
+        // next -displayfd server unlinks and rebinds it, and a live server's
+        // socket is never stolen from (its number is skipped).
         if lock_pid(self.number) == Some(self.child.id()) {
             let _ = std::fs::remove_file(socket_path(self.number));
             let _ = std::fs::remove_file(lock_path(self.number));

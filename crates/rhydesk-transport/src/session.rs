@@ -1,5 +1,6 @@
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
+use std::time::Duration;
 
 use rhydesk_identity::{DeviceId, Identity, Signature, VerifyingKey};
 use rhydesk_invite::{InvitationId, ID_LEN};
@@ -227,6 +228,16 @@ impl<R: Read + Write> Session<R> {
             .write_message(&payload, &mut self.write_buf)?;
         write_frame(&mut self.stream, &self.write_buf[..n])?;
         Ok(())
+    }
+}
+
+impl Session<TcpStream> {
+    /// Shorten or clear the stream's read timeout so a pump can interleave
+    /// sends with reads (task rd26): a short budget wakes a quiet session
+    /// often enough to deliver controller input while the host is idle.
+    /// `None` clears the timeout and blocks until data arrives.
+    pub fn set_read_timeout(&mut self, timeout: Option<Duration>) -> std::io::Result<()> {
+        self.stream.set_read_timeout(timeout)
     }
 }
 
@@ -478,6 +489,7 @@ mod tests {
     use std::io::Write;
     use std::net::{TcpListener, TcpStream};
     use std::thread;
+    use std::time::{Duration, Instant};
 
     fn tcp_pair() -> (TcpStream, TcpStream) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -841,5 +853,45 @@ mod tests {
             verification_phrase(&[0u8; 32]),
             verification_phrase(&[0u8; 32])
         );
+    }
+
+    #[test]
+    fn a_short_read_timeout_wakes_a_quiet_session() {
+        // task rd26: the controller pump shortens the read budget so a quiet
+        // session wakes often enough to interleave sends; an idle recv wakes
+        // with a would-block error instead of blocking for the default budget.
+        let a_id = Identity::generate();
+        let b_id = Identity::generate();
+        let a_public = a_id.public_key();
+        let b_public = b_id.public_key();
+        let a_keys = StaticKeys::generate();
+        let b_keys = StaticKeys::generate();
+        let (a_res, _b_res) = run_pair(
+            a_id,
+            a_keys,
+            config(b_public, None, REKEY_AFTER).with_remote_static_key(b_keys.public()),
+            b_id,
+            b_keys,
+            config(a_public, None, REKEY_AFTER),
+        );
+        let mut a = a_res.unwrap();
+        a.set_read_timeout(Some(Duration::from_millis(1))).unwrap();
+        let mut buffer = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            match a.recv(&mut buffer) {
+                Err(TransportError::Io(error))
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    break;
+                }
+                Err(TransportError::Io(_)) => {}
+                other => panic!("expected a quiet wake, got {other:?}"),
+            }
+            assert!(Instant::now() < deadline, "the quiet session never woke");
+        }
     }
 }

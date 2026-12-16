@@ -11,16 +11,19 @@
 mod api;
 mod flows;
 mod frb_generated; /* AUTO INJECTED BY flutter_rust_bridge. */
+#[cfg(target_os = "android")]
+mod keystore;
 mod machine;
+mod session;
 mod spawn;
 mod wallet;
 
 pub use api::{
     add_computer, complete_first_run, connect_computer, daemon_status, first_run_needed,
     forget_computer, list_access, list_computers, machine_info, new_qr_code, rename_computer,
-    revoke_access, revoke_all_access, search_computers, set_incoming_enabled, set_pinned,
-    set_theme, share_computer, start_daemon, stop_daemon, AccessRow, ComputerRow, DaemonStatus,
-    FfiError, InvitationInfo, MachineInfo,
+    revoke_access, revoke_all_access, search_computers, set_android_data_dir, set_incoming_enabled,
+    set_pinned, set_theme, share_computer, start_daemon, stop_daemon, update_computer_route,
+    AccessRow, ComputerRow, DaemonStatus, FfiError, InvitationInfo, MachineInfo,
 };
 pub use flows::{
     answer_sharing, cancel_pairing, daemon_ui_answer, daemon_ui_state, daemon_ui_stop_sharing,
@@ -28,6 +31,10 @@ pub use flows::{
     ShareState, StripInfo, UiState,
 };
 pub use machine::{MachineConfig, ThemeChoice};
+pub use session::{
+    disconnect_session, session_button, session_frame, session_key, session_pointer_move,
+    session_scroll, session_status, session_text, FrameImage, SessionState,
+};
 pub use wallet::{
     wallet_add_file, wallet_add_qr, wallet_import_file, wallet_import_qr, wallet_link_approve,
     wallet_link_cancel, wallet_link_join, wallet_link_start, wallet_link_status, wallet_list,

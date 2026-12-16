@@ -65,14 +65,19 @@ pub fn spawn_pinned(binary: &Path, config: &Path) -> Result<Child, MeshError> {
 
 #[cfg(test)]
 mod tests {
-    use std::os::unix::fs::PermissionsExt;
-
     use rhydesk_directory::{GrantStore, ScopeFlag, ScopeFlags};
     use rhydesk_identity::DeviceId;
     use serde_json::json;
 
     use super::*;
+
+    // The fake owner is a POSIX shell script run through /bin/sh and made
+    // executable, so the spawn tests drive it on Unix only. The file-writing
+    // test below is plain I/O and runs everywhere.
+    #[cfg(unix)]
     use crate::sha256_of;
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
 
     fn temp_dir(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
@@ -89,6 +94,7 @@ mod tests {
 
     /// A fake headscale: a script whose sha256 the test computes, standing in
     /// for the pinned release (task rd18: tests never need the network).
+    #[cfg(unix)]
     fn fake_binary(dir: &Path, name: &str, body: &str) -> PathBuf {
         let binary = dir.join(name);
         std::fs::write(&binary, format!("#!/bin/sh\n{body}")).unwrap();
@@ -98,6 +104,7 @@ mod tests {
         binary
     }
 
+    #[cfg(unix)]
     #[test]
     fn spawning_refuses_a_binary_whose_hash_does_not_match_the_pin() {
         let dir = temp_dir("tamper");
@@ -109,6 +116,7 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    #[cfg(unix)]
     #[test]
     fn the_owner_service_starts_the_binary_and_stops_it() {
         let dir = temp_dir("lifecycle");
@@ -130,6 +138,7 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    #[cfg(unix)]
     #[test]
     fn the_owner_service_passes_serve_and_the_config_path() {
         let dir = temp_dir("args");

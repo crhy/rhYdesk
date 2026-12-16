@@ -21,6 +21,7 @@ use rhydesk_transport::StaticKeys;
 use zeroize::Zeroize;
 
 use crate::machine::{self, MachineConfig};
+use crate::session::SessionState;
 use crate::spawn;
 
 /// An error shown to the user; the message is already human-readable.
@@ -139,6 +140,30 @@ pub fn first_run_needed() -> bool {
     }
 }
 
+/// Android startup (task rd27): the app passes its private files directory
+/// and this installs the Android key store sealer for the identity vault.
+/// Desktop builds never call this; the call is refused there with a plain
+/// message.
+#[frb(sync)]
+pub fn set_android_data_dir(path: String) -> Result<(), FfiError> {
+    #[cfg(target_os = "android")]
+    {
+        if path.trim().is_empty() {
+            return Err(FfiError::new("the data directory is empty"));
+        }
+        machine::set_data_dir_override(Some(std::path::PathBuf::from(path)));
+        rhydesk_identity::set_sealer(Some(std::sync::Arc::new(crate::keystore::KeystoreSealer)));
+        Ok(())
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = path;
+        Err(FfiError::new(
+            "this call is for the Android app's private directory",
+        ))
+    }
+}
+
 /// First run: create the identity locally, keep the display name, and leave
 /// incoming connections disabled (design 01).
 #[frb(sync)]
@@ -231,6 +256,28 @@ pub(crate) fn rename_computer_in(dir: &Path, device_id: &str, name: &str) -> Res
         .rename(&id, name)
         .map_err(FfiError::new)?;
     Ok(())
+}
+
+/// Remember a manual route for a computer (task rd28): the reachable address
+/// the user supplies when the session screen offers "Update address" after a
+/// route loss. The shape is validated when stored (design 04); a DNS name is
+/// resolved only when a session dials it. Returns the stored form.
+#[frb(sync)]
+pub fn update_computer_route(device_id: &str, route: &str) -> Result<String, FfiError> {
+    update_computer_route_in(&machine::data_dir()?, device_id, route)
+}
+
+/// Update a manual route against an explicit directory (tests).
+pub(crate) fn update_computer_route_in(
+    dir: &Path,
+    device_id: &str,
+    route: &str,
+) -> Result<String, FfiError> {
+    let id = parse_device_id(device_id)?;
+    Computers::open(dir)
+        .map_err(FfiError::new)?
+        .add_manual_route(&id, route)
+        .map_err(FfiError::new)
 }
 
 /// Pin or unpin a favorite (menu, design 01).
@@ -379,13 +426,15 @@ pub(crate) fn issue_invitation_in(
     })
 }
 
-/// Double-click a computer: start `rhydesk connect <name>`, the session
-/// viewer from rd12, on the same route resolver (task rd24).
+/// Double-click a computer: open the in-app session (task rd26). The flow
+/// walks Connecting -> Waiting for host approval -> Viewing on one screen,
+/// with no external viewer spawned; poll [`session_status`] for progress and
+/// [`session_frame`] for frames. The state reports the peer's name and the
+/// granted scopes; a missing first run fails here with a plain error.
 #[frb(sync)]
-pub fn connect_computer(name: &str) -> Result<(), FfiError> {
-    let program = spawn::resolve_binary("rhydesk")?;
-    spawn::spawn(program, vec!["connect".to_string(), name.to_string()])?;
-    Ok(())
+pub fn connect_computer(name: &str) -> Result<SessionState, FfiError> {
+    let dir = machine::data_dir()?;
+    crate::session::start_session_in(&dir, name)
 }
 
 /// "Add computer": redeem a pasted invitation with `rhydesk add`, the same
@@ -735,6 +784,30 @@ mod tests {
     }
 
     #[test]
+    fn a_manual_route_is_stored_for_the_update_address_flow() {
+        // task rd28: "Update address" on the session screen stores a manual
+        // route — the shape is validated when stored, the stored form comes
+        // back, and a malformed route is refused.
+        let dir = temp_dir("manual-route");
+        complete_first_run_in(&dir, "Road").unwrap();
+        let (id, record) = peer("Studio PC");
+        Computers::open(&dir).unwrap().add(record).unwrap();
+        let word = id.to_string();
+        let stored = update_computer_route_in(&dir, &word, "203.0.113.9:21001").unwrap();
+        assert_eq!(stored, "203.0.113.9:21001");
+        let held = Computers::open(&dir).unwrap().get(&id).unwrap().clone();
+        assert_eq!(held.manual_routes(), ["203.0.113.9:21001"]);
+        // Adding the same route again changes nothing.
+        assert_eq!(
+            update_computer_route_in(&dir, &word, "203.0.113.9:21001").unwrap(),
+            "203.0.113.9:21001"
+        );
+        assert!(update_computer_route_in(&dir, &word, "not a route").is_err());
+        assert!(update_computer_route_in(&dir, "not-an-id", "203.0.113.9:21001").is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn access_lists_scopes_and_revoke_reports_closed_devices() {
         let dir = temp_dir("access");
         complete_first_run_in(&dir, "Road").unwrap();
@@ -787,17 +860,28 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    // The fake binaries are POSIX shell scripts and the recorder spawns
+    // /bin/true, so this spawn test runs on Unix only.
+    #[cfg(unix)]
     #[test]
     fn connect_add_and_daemon_spawn_the_existing_binaries() {
         let _lock = spawn::ENV_LOCK.lock().unwrap();
+        // The session run slot is shared with the session tests: hold its
+        // lock so a concurrent session test is not cancelled here.
+        let _session_lock = crate::session::RUN_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let dir = temp_dir("spawn");
         let bin = temp_dir("spawn-bin");
         write_script(&bin, "rhydesk", "exit 0");
         write_script(&bin, "rhydeskd", "sleep 30");
         std::env::set_var(spawn::BIN_DIR_VAR, &bin);
+        crate::machine::set_data_dir_override(Some(dir.clone()));
 
-        // The recorder proves the app spawns the CLI with the same arguments,
-        // never a parallel implementation.
+        // The recorder proves the app still spawns the CLI for pairing with
+        // the same arguments, never a parallel implementation. Connecting no
+        // longer spawns (task rd26): the in-app session starts here, and a
+        // missing first run is a plain error, not a spawn.
         let (sender, receiver) = mpsc::channel::<(PathBuf, Vec<String>)>();
         spawn::set_spawn_override(Some(Box::new(
             move |program: PathBuf, args: Vec<String>| {
@@ -805,10 +889,9 @@ mod tests {
                 std::process::Command::new("/bin/true").spawn()
             },
         )));
-        connect_computer("Studio PC").unwrap();
-        let (program, args) = receiver.recv().unwrap();
-        assert!(program.ends_with("rhydesk"));
-        assert_eq!(args, vec!["connect".to_string(), "Studio PC".to_string()]);
+        let error = connect_computer("Studio PC").unwrap_err();
+        assert!(error.message.contains("first run"));
+        assert!(receiver.try_recv().is_err());
         add_computer("rhYdesk:abc", Some("abandon abandon about".to_string())).unwrap();
         let (_, args) = receiver.recv().unwrap();
         assert_eq!(
@@ -821,6 +904,7 @@ mod tests {
             ]
         );
         spawn::set_spawn_override(None);
+        crate::machine::set_data_dir_override(None);
 
         // The daemon is really spawned, supervised and stopped.
         assert!(!daemon_status().unwrap().running);
@@ -834,6 +918,7 @@ mod tests {
         std::fs::remove_dir_all(&bin).unwrap();
     }
 
+    #[cfg(unix)]
     fn write_script(dir: &Path, name: &str, body: &str) {
         let path = dir.join(name);
         let mut file = std::fs::File::create(&path).unwrap();

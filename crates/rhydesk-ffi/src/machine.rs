@@ -9,6 +9,7 @@ use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
 
+#[cfg(unix)]
 use std::os::unix::fs::DirBuilderExt;
 
 use crate::FfiError;
@@ -82,11 +83,30 @@ pub(crate) fn set_data_dir_override(path: Option<PathBuf>) {
 }
 
 /// The data directory: the test override, else the daemon's XDG location.
+/// On Android the app must pass its private directory at startup
+/// (`set_android_data_dir`); there is no XDG or HOME there to fall back to.
+///
+/// This is also where the platform's secure store is installed (task rd29):
+/// every vault read in this crate resolves its directory through here, so the
+/// app seals the identity the same way the daemon and the CLI do. Installing is
+/// idempotent and never replaces a sealer that is already there — Android's app
+/// installs its own key store sealer in `set_android_data_dir`. A test override
+/// returns before the install, so tests keep the plain-file backend.
 pub(crate) fn data_dir() -> Result<PathBuf, FfiError> {
     if let Some(path) = DATA_DIR_OVERRIDE.lock().unwrap().clone() {
         return Ok(path);
     }
-    rhydesk_daemon::data_dir().map_err(FfiError::new)
+    rhydesk_identity::install_platform_sealer();
+    #[cfg(target_os = "android")]
+    {
+        return Err(FfiError::new(
+            "the app has not set its data directory yet; reinstall or restart it",
+        ));
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        rhydesk_daemon::data_dir().map_err(FfiError::new)
+    }
 }
 
 /// Read `machine.json`; `Ok(None)` when first run has not happened yet.
@@ -110,11 +130,11 @@ pub(crate) fn load_config(directory: &Path) -> Result<Option<MachineConfig>, Ffi
 /// Write `machine.json` atomically (temp file, then rename), 0600 like the
 /// directory crate's writes.
 pub(crate) fn save_config(directory: &Path, config: &MachineConfig) -> Result<(), FfiError> {
-    fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(directory)
-        .map_err(FfiError::new)?;
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    builder.mode(0o700);
+    builder.create(directory).map_err(FfiError::new)?;
     let contents = serde_json::to_vec_pretty(config).map_err(FfiError::new)?;
     let temp = directory.join(format!("{MACHINE_FILE}.tmp"));
     fs::write(&temp, &contents).map_err(FfiError::new)?;

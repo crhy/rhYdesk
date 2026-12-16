@@ -5,6 +5,7 @@ import 'package:rhydesk/src/app.dart';
 import 'package:rhydesk/src/controller.dart';
 import 'package:rhydesk/src/fake_backend.dart';
 import 'package:rhydesk/src/native/api.dart';
+import 'package:rhydesk/src/native/session.dart';
 
 /// Design 01: the Computers list — pinned first, status in words, path or
 /// last contact, rename by F2, connect, forget, search, Ctrl+N.
@@ -130,7 +131,7 @@ void main() {
     expect(find.text('Annex renamed'), findsNothing);
   });
 
-  testWidgets('double-click and Connect start rhydesk connect',
+  testWidgets('double-click and Connect open the in-app session screen',
       (tester) async {
     final backend = FakeBackend(machine: machine(), computers: rows());
     final controller = Controller(backend: backend, clock: () => now)..refresh();
@@ -141,20 +142,48 @@ void main() {
     await tester.tap(find.text('Studio PC'));
     await tester.pump(const Duration(milliseconds: 100));
     await tester.tap(find.text('Studio PC'));
-    await tester.pumpAndSettle();
+    await tester.pump();
+    // Task rd26: the in-app session screen opens instead of spawning the
+    // CLI's X11 viewer; the flow starts at Connecting.
     expect(backend.spawned, [
       ['connect', 'Studio PC'],
     ]);
+    expect(find.text('Connecting to Studio PC'), findsOneWidget);
 
-    // The Connect button sits inside the row, so its tap also waits out the
-    // double-tap window before the arena is swept.
+    // The host approves and frames flow: the screen shows the frame.
+    backend.session = const SessionState(
+      phase: 'viewing',
+      alias: 'Studio PC',
+      deviceId: 'studio',
+      route: '192.168.1.20:21001',
+      granted: ['view', 'control'],
+      control: true,
+    );
+    backend.frames.add(tinyFrame());
+    await tester.pump(const Duration(seconds: 1));
+    expect(find.text('Viewing Studio PC'), findsOneWidget);
+    expect(find.byType(Image), findsOneWidget);
+
+    // One clear Disconnect ends it: the screen closes and nothing polls.
+    await tester.tap(find.text('Disconnect'));
+    await tester.pump();
+    expect(backend.spawned.last, ['disconnect']);
+    expect(controller.session!.phase, 'idle');
+    expect(find.text('Disconnect'), findsNothing);
+    await tester.pumpAndSettle();
+
+    // The Connect button opens the session screen too, then closes it.
     await tester.tap(find.text('Connect').first);
     await tester.pump(const Duration(milliseconds: 300));
-    await tester.pumpAndSettle();
+    await tester.pump();
     expect(backend.spawned, [
       ['connect', 'Studio PC'],
+      ['disconnect'],
       ['connect', 'Studio PC'],
     ]);
+    await tester.tap(find.text('Disconnect'));
+    await tester.pump();
+    await tester.pumpAndSettle();
   });
 
   testWidgets('search filters alias and advertised name', (tester) async {

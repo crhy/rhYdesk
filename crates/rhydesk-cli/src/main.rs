@@ -25,6 +25,10 @@ fn main() -> ExitCode {
 
 fn run(args: &[String]) -> Result<(), CliError> {
     let mut stdout = io::stdout();
+    // Every verb below reads or writes the identity vault, so the platform's
+    // secure store is installed first (task rd29): DPAPI on Windows, the plain
+    // file elsewhere.
+    rhydesk_identity::install_platform_sealer();
     let data_dir = data_dir()?;
     let command = args.first().map(String::as_str).unwrap_or("");
     match command {

@@ -3,7 +3,9 @@
 //! (design 04, "Find a route"). Only Linux is a target; elsewhere there are no
 //! hints and the caller falls back to explicit addresses.
 
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::IpAddr;
+#[cfg(target_os = "linux")]
+use std::net::{Ipv4Addr, Ipv6Addr};
 
 /// One interface address as the system reports it.
 #[derive(Debug, PartialEq, Eq)]

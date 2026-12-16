@@ -1,5 +1,6 @@
 use std::fs;
 use std::io::{self, Write};
+#[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -41,10 +42,11 @@ pub enum StoreError {
 /// parent directory is created if needed (mode 0700).
 pub(crate) fn write_json(path: &Path, contents: &impl Serialize) -> Result<(), StoreError> {
     let directory = parent_directory(path);
-    fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(directory)?;
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    builder.mode(0o700);
+    builder.create(directory)?;
 
     let json = serde_json::to_vec_pretty(contents)?;
     let temp_path = temp_path(path);
@@ -90,11 +92,11 @@ fn temp_path(path: &Path) -> PathBuf {
 }
 
 fn write_temp(path: &Path, contents: &[u8]) -> io::Result<()> {
-    let mut file = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(path)?;
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    options.mode(0o600);
+    let mut file = options.open(path)?;
     file.write_all(contents)?;
     file.sync_all()?;
     Ok(())

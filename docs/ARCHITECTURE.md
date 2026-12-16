@@ -19,10 +19,18 @@ The security and networking core is plain Rust libraries with tests and no UI, s
 | `rhydesk-session` | Screen capture, video encoding, input injection, clipboard | RustDesk `scrap`, `enigo`, codec code (AGPL) |
 | `rhydesk-daemon` | Host service: identity, access checks, consent prompts, sessions; SysVinit script on Spaced | new |
 | `rhydesk-cli` | Developer tool used by the gates: generate identities, issue/redeem invitations, pair two processes | new |
+| `rhydesk-ffi` | Flutter bridge: runs the session lifecycle, frames and input in-process so the app connects, views and controls without spawning the Unix CLI or X11 viewer | new |
 | `rhydesk-mesh` | Optional managed mesh: runs a version-pinned Headscale and a Tailscale client, default-deny policy, no public DERP | Headscale binary (BSD) |
 
 Boundary rule from the design: the session engine only ever receives a verified peer identity, the allowed capabilities and an
 authenticated stream. Mesh membership never authorizes control. Directory, pairing and transport never depend on the mesh.
+
+The session core is portable (task rd26). `rhydesk-session` and `rhydesk-ffi` run capture, frames, input and the session
+lifecycle in-process, so the Flutter app connects, views and controls on Linux desktop and Android without spawning the Unix
+CLI or the X11 viewer — Android becomes an actual controller, not only a pairing companion. Platform adapters for capture,
+input, consent and protected identity storage fail explicitly on unsupported backends; Unix-only imports are target-gated, and
+`scripts/check-platforms.sh` compiles the workspace for Android arm64 and Windows. Linux desktop keeps an in-app session
+screen, and the CLI viewer remains only for the two-VM gate below.
 
 The [Tailremote assessment](research/tailremote.md) (2026-12-13) records possible encoder and latency-test references for the
 session milestone. No code is adopted; the X11 target, authentication boundary and direct-only networking requirements remain

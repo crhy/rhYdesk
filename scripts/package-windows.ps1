@@ -1,0 +1,158 @@
+# package-windows.ps1 (task rd29): build the rhYdesk Windows release artefacts.
+#
+# NOT YET RUN: no Windows machine is available in the fleet, so this script has
+# never been executed. It mirrors scripts/package-linux.sh step for step; treat
+# its first real evidence as a run on a Windows machine or the windows CI job
+# (.github/workflows/windows.yml, also unrun). See docs/WINDOWS.md.
+#
+# Produces, in build\release\ (ignored by git):
+#   rhydesk-<version>-windows-x86_64.zip          the payload tree plus an
+#                                                 INSTALL note
+#   rhydesk-<version>-windows-x86_64-setup.exe    the Inno Setup installer
+#                                                 (packaging\windows\rhydesk.iss),
+#                                                 built only when iscc.exe is
+#                                                 found; skipped with a note
+#                                                 otherwise
+#   SHA256SUMS                                    one line per artefact
+#
+# Payload layout (what the installer reproduces):
+#   rhydesk.exe            the Flutter app (with rhydesk_ffi.dll beside it,
+#                          which the FRB loader opens by name)
+#   bin\rhydesk.exe        the CLI
+#   bin\rhydeskd.exe       the host daemon
+# The CLI and the app cannot share one directory: both are named rhydesk.exe,
+# so the programs live under bin\ and the app finds them through
+# RHYDESK_BIN_DIR (which the installer sets) or PATH.
+#
+# Inputs: cargo (the rhydesk and rhydeskd release binaries and the
+# rhydesk_ffi.dll cdylib) and flutter (the Windows bundle). libvpx must be
+# installed and on the linker path (docs/WINDOWS.md "Building"); on the GitHub
+# Windows runners that is vcpkg's libvpx plus the RUSTFLAGS the workflow sets.
+# Build output stays in target\ and app\build (ignored).
+[CmdletBinding()]
+param(
+    [string]$Flutter
+)
+
+Set-StrictMode -Version Latest
+$ErrorActionPreference = "Stop"
+
+$repoRoot = Split-Path -Parent $PSScriptRoot
+Set-Location $repoRoot
+
+if (-not $Flutter -and $env:FLUTTER) { $Flutter = $env:FLUTTER }
+if (-not $Flutter) {
+    $found = Get-Command flutter -ErrorAction SilentlyContinue
+    if ($found) { $Flutter = $found.Source }
+    elseif (Test-Path "$HOME\flutter\bin\flutter.bat") { $Flutter = "$HOME\flutter\bin\flutter.bat" }
+    else { throw "flutter not found; pass -Flutter or set the FLUTTER environment variable" }
+}
+
+$versionLine = Select-String -Path Cargo.toml -Pattern '^version = "([^"]+)"' | Select-Object -First 1
+if (-not $versionLine) { throw "no workspace version in Cargo.toml" }
+$version = $versionLine.Matches[0].Groups[1].Value
+
+$out = Join-Path $repoRoot "build\release"
+$stage = Join-Path $out "stage"
+Remove-Item -Recurse -Force $out -ErrorAction SilentlyContinue
+New-Item -ItemType Directory -Force -Path $out | Out-Null
+
+Write-Host "== building the Rust release binaries =="
+cargo build --release --bin rhydesk --bin rhydeskd
+cargo build --release -p rhydesk-ffi
+foreach ($f in @("target\release\rhydesk.exe", "target\release\rhydeskd.exe", "target\release\rhydesk_ffi.dll")) {
+    if (-not (Test-Path $f)) { throw "$f missing after cargo build" }
+}
+
+Write-Host "== building the Flutter Windows bundle =="
+Push-Location "app"
+try {
+    & $Flutter build windows
+} finally {
+    Pop-Location
+}
+$bundle = "app\build\windows\x64\runner\Release"
+$bundleExe = Join-Path $bundle "rhydesk.exe"
+if (-not (Test-Path $bundleExe)) { throw "$bundleExe missing after flutter build" }
+# The bridge sits beside the executable: the FRB loader opens rhydesk_ffi.dll by
+# name, and the Windows loader searches the executable's own directory first.
+Copy-Item "target\release\rhydesk_ffi.dll" $bundle -Force
+
+Write-Host "== assembling the payload =="
+Remove-Item -Recurse -Force $stage -ErrorAction SilentlyContinue
+New-Item -ItemType Directory -Force -Path (Join-Path $stage "bin") | Out-Null
+Copy-Item "target\release\rhydesk.exe" (Join-Path $stage "bin\rhydesk.exe")
+Copy-Item "target\release\rhydeskd.exe" (Join-Path $stage "bin\rhydeskd.exe")
+New-Item -ItemType Directory -Force -Path (Join-Path $stage "app") | Out-Null
+Copy-Item (Join-Path $bundle "*") (Join-Path $stage "app") -Recurse -Force
+
+$install = @'
+rhYdesk WINDOWS_VERSION - Windows x86_64
+
+This ZIP is exactly what the installer reproduces.
+
+Layout:
+  rhydesk.exe        the app (the bridge rhydesk_ffi.dll sits beside it)
+  bin\rhydesk.exe    the CLI
+  bin\rhydeskd.exe   the host daemon
+
+Run the app, then either use it or the CLI. The app finds the CLI and the
+daemon through RHYDESK_BIN_DIR or PATH; unpacked, point it at the bin folder:
+
+    $env:RHYDESK_BIN_DIR = "<this folder>\bin"
+    .\app\rhydesk.exe
+
+The installer (rhydesk-WINDOWS_VERSION-windows-x86_64-setup.exe) puts the
+programs under %ProgramFiles%\rhydesk, starts the daemon at logon from the
+user's Run entry, sets RHYDESK_BIN_DIR to the bin directory, and on uninstall
+keeps %LOCALAPPDATA%\rhydesk so a reinstall keeps its identity. Sign out and
+back in once after installing so the logon entry and the environment variable
+take effect.
+
+Not yet verified on a Windows machine (docs\WINDOWS.md).
+'@
+$install = $install.Replace("WINDOWS_VERSION", $version)
+Set-Content -Path (Join-Path $out "INSTALL") -Value $install -Encoding UTF8
+
+$zip = Join-Path $out "rhydesk-$version-windows-x86_64.zip"
+Compress-Archive -Path (Join-Path $stage "*") -DestinationPath $zip -CompressionLevel Optimal
+
+Write-Host "== building the installer =="
+$issPath = "packaging\windows\rhydesk.iss"
+$issVersionLine = Select-String -Path $issPath -Pattern '^#define AppVersion "([^"]+)"' | Select-Object -First 1
+if (-not $issVersionLine) { throw "no AppVersion define in $issPath" }
+$issVersion = $issVersionLine.Matches[0].Groups[1].Value
+if ($issVersion -ne $version) {
+    throw "$issPath pins AppVersion $issVersion but Cargo.toml says $version; keep them in sync"
+}
+$isccPath = $null
+$isccCmd = Get-Command iscc.exe -ErrorAction SilentlyContinue
+if ($isccCmd) {
+    $isccPath = $isccCmd.Source
+} else {
+    foreach ($candidate in @(
+        (Join-Path ${env:ProgramFiles} "Inno Setup 6\iscc.exe"),
+        (Join-Path ${env:ProgramFiles(x86)} "Inno Setup 6\iscc.exe")
+    )) {
+        if (Test-Path $candidate) { $isccPath = $candidate; break }
+    }
+}
+$artefacts = @($zip)
+if ($isccPath) {
+    & $isccPath $issPath
+    if ($LASTEXITCODE -ne 0) { throw "iscc failed with exit code $LASTEXITCODE" }
+    $artefacts += (Join-Path $out "rhydesk-$version-windows-x86_64-setup.exe")
+} else {
+    Write-Host "note: iscc.exe not found; the installer was skipped (the ZIP carries the same payload)"
+}
+
+Write-Host "== writing SHA256SUMS =="
+$lines = foreach ($a in $artefacts) {
+    $hash = (Get-FileHash -Algorithm SHA256 -Path $a).Hash.ToLower()
+    "{0}  {1}" -f $hash, (Split-Path -Leaf $a)
+}
+Set-Content -Path (Join-Path $out "SHA256SUMS") -Value $lines -Encoding UTF8
+
+Remove-Item -Recurse -Force $stage
+Write-Host "done: $out"
+Get-ChildItem $out | Format-Table Name, Length

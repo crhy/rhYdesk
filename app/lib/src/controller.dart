@@ -5,6 +5,7 @@ import 'package:flutter/foundation.dart';
 import 'backend.dart';
 import 'native/api.dart';
 import 'native/flows.dart';
+import 'native/session.dart';
 import 'native/wallet.dart';
 
 /// The share window phases the Rust FFI reports (flows.rs `PHASE_*` words).
@@ -66,6 +67,29 @@ abstract final class LinkPhase {
   static const String failed = 'failed';
 }
 
+/// The session phases the Rust FFI reports (session.rs `SESSION_PHASE_*`
+/// words): the Tailremote-style single flow (task rd26).
+abstract final class SessionPhase {
+  /// No session is running.
+  static const String idle = 'idle';
+
+  /// Dialling the peer over its direct route.
+  static const String connecting = 'connecting';
+
+  /// The peer's host must accept the request.
+  static const String waitingForApproval = 'waiting_for_approval';
+
+  /// The session is live: frames arrive and input flows when granted.
+  static const String viewing = 'viewing';
+
+  /// The host dropped the session and the app is re-establishing it a bounded
+  /// number of times (task rd28).
+  static const String reconnecting = 'reconnecting';
+
+  /// The flow failed; `error` says why.
+  static const String failed = 'failed';
+}
+
 /// The state the screens read and the calls they make. Every operation goes
 /// through the [Backend] into the same crates the CLI and the gate use; no
 /// business logic lives here. Failures become [error], which the UI shows
@@ -104,6 +128,14 @@ class Controller extends ChangeNotifier {
   ShareState? _share;
   PairState? _pair;
   UiState? _daemonUi;
+
+  // The rd26 in-app session: the state the session screen reads, the newest
+  // frame, the name being connected to, and the poll period (a live session
+  // polls frames quickly while viewing, everything else stays at one second).
+  SessionState? _session;
+  FrameImage? _frame;
+  String? _sessionTarget;
+  Duration? _pollPeriod;
   Timer? _pollTimer;
   DateTime? _shareDeadline;
   DateTime? _consentShownAt;
@@ -163,6 +195,17 @@ class Controller extends ChangeNotifier {
 
   /// What the daemon is asking and showing right now (design 06).
   UiState? get daemonUi => _daemonUi;
+
+  /// The in-app session's state, null before it has been started (task rd26).
+  SessionState? get session => _session;
+
+  /// The newest decoded frame, once per frame; null when none has arrived
+  /// (task rd26). The screen feeds it to `Image.memory`.
+  FrameImage? get sessionFrame => _frame;
+
+  /// The name being connected to, kept while the session is live so the
+  /// screen can label Connecting and Waiting before the peer's alias lands.
+  String? get sessionTarget => _sessionTarget;
 
   /// "Expires in …" for the open share window; null when not applicable.
   String? get shareCountdown {
@@ -340,10 +383,81 @@ class Controller extends ChangeNotifier {
     backend.daemonUiStopSharing();
   });
 
-  /// Double-click: start `rhydesk connect <name>` (existing code, rd12/rd24).
+  /// Double-click or Connect (task rd26): open the in-app session screen for
+  /// `name` instead of spawning the CLI's X11 viewer. The session runs in
+  /// process; the app polls its state for the flow.
   void connectComputer(String name) => _apply(() {
-    backend.connectComputer(name);
+    _sessionTarget = name;
+    _session = backend.connectComputer(name);
   });
+
+  /// One clear Disconnect (task rd26): end the session now; the screen
+  /// closes once the state reports idle.
+  void disconnectSession() => _apply(() {
+    backend.disconnectSession();
+    _sessionTarget = null;
+  });
+
+  /// "Update address" (task rd28): store the reachable address the user
+  /// supplies after a route loss, then dial the computer again on it. The
+  /// device id comes from the session once it is known; before the first
+  /// connect the list resolves the name the user tapped.
+  void updateRoute({required String name, required String route}) => _apply(() {
+    final deviceId = _session?.deviceId ?? _deviceIdForAlias(name);
+    if (deviceId == null) {
+      throw FfiError(
+          message: 'the computer is not in the list any more; pair it again');
+    }
+    backend.updateComputerRoute(deviceId: deviceId, route: route);
+    _sessionTarget = name;
+    _session = backend.connectComputer(name);
+  });
+
+  String? _deviceIdForAlias(String name) {
+    for (final row in _computers) {
+      if (row.alias == name) return row.deviceId;
+    }
+    return null;
+  }
+
+  /// Pointer move while viewing (task rd26): fire-and-forget. A move that
+  /// lands after the session ended is dropped quietly; the screen closes on
+  /// its own, so there is nothing to tell the user.
+  void sendPointerMove({required int x, required int y}) {
+    try {
+      backend.sessionPointerMove(x: x, y: y);
+    } on FfiError {
+      // The session ended or control was revoked: nothing to surface.
+    }
+  }
+
+  /// Press or release a mouse button (task rd26).
+  void sendButton({required String button, required bool down}) => _sendInput(
+        () => backend.sessionButton(button: button, down: down),
+      );
+
+  /// Scroll the wheel (task rd26).
+  void sendScroll({required int delta}) =>
+      _sendInput(() => backend.sessionScroll(delta: delta));
+
+  /// Press or release a key (task rd26).
+  void sendKey({required int keysym, required bool down}) =>
+      _sendInput(() => backend.sessionKey(keysym: keysym, down: down));
+
+  /// Send text (task rd26).
+  void sendText({required String text}) =>
+      _sendInput(() => backend.sessionText(text: text));
+
+  // Input does not reload the whole window (a keystroke must not re-read
+  // every list); a refusal becomes the plain-language error the UI shows.
+  void _sendInput(void Function() send) {
+    try {
+      send();
+    } on FfiError catch (error) {
+      _error = error.message;
+      notifyListeners();
+    }
+  }
 
   /// Start the host daemon this app supervises.
   void startDaemon() => _apply(() {
@@ -482,7 +596,7 @@ class Controller extends ChangeNotifier {
     } on FfiError catch (error) {
       _error = error.message;
     }
-    _ensurePolling();
+    _syncPolling();
     notifyListeners();
   }
 
@@ -499,21 +613,42 @@ class Controller extends ChangeNotifier {
     _daemonUi = backend.daemonUiState();
     _wallet = backend.walletList();
     _link = backend.walletLinkStatus();
+    final session = backend.sessionStatus();
+    _session = session;
+    // The viewer holds the newest frame until the next one arrives: a poll
+    // that finds no new frame keeps showing the last one, so the screen never
+    // blanks between frames (task rd28).
+    final fresh =
+        session.phase == SessionPhase.viewing ? backend.sessionFrame() : null;
+    _frame = session.phase == SessionPhase.viewing ? (fresh ?? _frame) : null;
     _trackShareDeadline();
     _trackConsent();
   }
 
   // Poll once a second while a flow is live: the share window, the pairing
-  // flow, an open consent prompt, or a running daemon (which may push one).
-  // The timer stops the moment nothing is live, so tests leave no pending
-  // timer behind.
-  void _ensurePolling() {
+  // flow, an open consent prompt, a running daemon (which may push one), or
+  // a live session. While the session is Viewing the period drops to a tenth
+  // of a second so frames arrive smoothly; it stops the moment nothing is
+  // live, so tests leave no pending timer behind.
+  static const Duration _slowPoll = Duration(seconds: 1);
+  static const Duration _fastPoll = Duration(milliseconds: 100);
+
+  void _syncPolling() {
     if (!_flowActive()) {
       _pollTimer?.cancel();
       _pollTimer = null;
+      _pollPeriod = null;
       return;
     }
-    _pollTimer ??= Timer.periodic(const Duration(seconds: 1), (_) => _poll());
+    final period =
+        _session?.phase == SessionPhase.viewing ? _fastPoll : _slowPoll;
+    if (_pollPeriod == period) {
+      _pollTimer ??= Timer.periodic(period, (_) => _poll());
+      return;
+    }
+    _pollTimer?.cancel();
+    _pollPeriod = period;
+    _pollTimer = Timer.periodic(period, (_) => _poll());
   }
 
   bool _flowActive() {
@@ -528,9 +663,15 @@ class Controller extends ChangeNotifier {
         pair != PairPhase.failed;
     final linkPhase = _link?.phase ?? '';
     final linkLive = linkPhase != LinkPhase.idle && linkPhase != LinkPhase.failed;
+    final sessionPhase = _session?.phase ?? '';
+    final sessionLive = sessionPhase == SessionPhase.connecting ||
+        sessionPhase == SessionPhase.waitingForApproval ||
+        sessionPhase == SessionPhase.viewing ||
+        sessionPhase == SessionPhase.reconnecting;
     return shareLive ||
         pairLive ||
         linkLive ||
+        sessionLive ||
         _daemonUi?.consent != null ||
         (_daemon?.running ?? false);
   }
@@ -540,12 +681,25 @@ class Controller extends ChangeNotifier {
     final pair = backend.pairStatus();
     final ui = backend.daemonUiState();
     final link = backend.walletLinkStatus();
-    final changed =
-        _share != share || _pair != pair || _daemonUi != ui || _link != link;
+    final session = backend.sessionStatus();
+    // Hold the newest frame until the next arrives (task rd28): a poll with
+    // no new frame keeps the last one on screen instead of blanking it.
+    final fresh =
+        session.phase == SessionPhase.viewing ? backend.sessionFrame() : null;
+    final frame =
+        session.phase == SessionPhase.viewing ? (fresh ?? _frame) : null;
+    final changed = _share != share ||
+        _pair != pair ||
+        _daemonUi != ui ||
+        _link != link ||
+        _session != session ||
+        _frame != frame;
     _share = share;
     _pair = pair;
     _daemonUi = ui;
     _link = link;
+    _session = session;
+    _frame = frame;
     _trackShareDeadline();
     _trackConsent();
     final shareRemaining = _shareRemainingSecs();
@@ -555,10 +709,7 @@ class Controller extends ChangeNotifier {
     _lastShareRemaining = shareRemaining;
     _lastConsentRemaining = consentRemaining;
     if (changed || countdownChanged) notifyListeners();
-    if (!_flowActive()) {
-      _pollTimer?.cancel();
-      _pollTimer = null;
-    }
+    _syncPolling();
   }
 
   // The share window's deadline is fixed when it first reports its timeout,
@@ -615,4 +766,59 @@ class Controller extends ChangeNotifier {
     _pollTimer?.cancel();
     super.dispose();
   }
+}
+
+/// The reason the ended-session card shows (task rd28): the bridge's
+/// plain-language error is mapped to what a person needs to hear. Protocol
+/// words ("noise", "grant", "FFI") and codes never reach the screen; an
+/// unmapped message passes through only when it is already plain.
+String friendlySessionReason(String? error) {
+  final text = error ?? '';
+  if (text.isEmpty) return 'The session ended.';
+  if (text.contains('no route for')) return 'No direct route from here.';
+  if (text.contains('host denied') ||
+      text.contains('access revoked') ||
+      text.contains('denied')) {
+    return 'The computer declined the request.';
+  }
+  if (text.contains('pinned key') || text.contains('identity proof')) {
+    return 'This computer\'s identity changed. Remove it here and pair it again.';
+  }
+  if (text.contains('noise')) {
+    return 'The computers could not secure the connection. '
+        'Pair again to refresh it.';
+  }
+  if (text.contains('the host ended the session') ||
+      text.contains('session is closed')) {
+    return 'The computer closed the session.';
+  }
+  if (text.contains('the session stream failed')) {
+    return 'The connection dropped and could not be restored.';
+  }
+  if (text.contains('I/O error') ||
+      text.contains('stream error') ||
+      text.contains('Connection refused') ||
+      text.contains('timed out')) {
+    return 'The computer could not be reached.';
+  }
+  if (text.contains('disconnected')) return 'The session ended.';
+  final lowered = text.toLowerCase();
+  if (lowered.contains('noise') ||
+      lowered.contains('grant') ||
+      lowered.contains('ffi')) {
+    return 'The session ended.';
+  }
+  return text;
+}
+
+/// True when the ended session's reason is a lost or unreachable route, so
+/// the card offers "Update address" and "Exchange fresh QR" (task rd28).
+bool sessionRouteLost(String? error) {
+  final text = error ?? '';
+  return text.contains('no route for') ||
+      text.contains('I/O error') ||
+      text.contains('stream error') ||
+      text.contains('Connection refused') ||
+      text.contains('timed out') ||
+      text.contains('unreachable');
 }

@@ -1,18 +1,19 @@
-//! The real desktop backends (task rd22): X11 MIT-SHM screen capture with
-//! VP8/VP9 encoding, and XTEST input injection, wired into the daemon's
+//! The real desktop backends (task rd22, Windows in task rd29): screen capture
+//! with VP8/VP9 encoding and input injection, wired into the daemon's
 //! [`FrameSource`] and [`InputSink`] seams.
 //!
-//! The capture side runs on its own thread: it opens its own X display (the
-//! `$DISPLAY` of the logged-in desktop user in production), grabs the root
-//! window through MIT-SHM and encodes every frame with the rd10 encoder. The
-//! packets land in a bounded queue ([`VIDEO_QUEUE_CAPACITY`] frames); when the
-//! encoder falls behind the oldest queued frame is dropped and counted, so
-//! memory stays bounded and the stream stays live. [`DesktopFrameSource::stop`]
-//! ends the thread, and the encoder is flushed so no frame is lost.
+//! The capture side runs on its own thread: it opens its own screen (the
+//! `$DISPLAY` of the logged-in desktop user on desktop Unix, the virtual screen
+//! on Windows), grabs the desktop and encodes every frame with the rd10
+//! encoder. The packets land in a bounded queue ([`VIDEO_QUEUE_CAPACITY`]
+//! frames); when the encoder falls behind the oldest queued frame is dropped and
+//! counted, so memory stays bounded and the stream stays live.
+//! [`DesktopFrameSource::stop`] ends the thread, and the encoder is flushed so
+//! no frame is lost.
 //!
 //! The input side keeps one [`InputController`] behind a mutex, so the session
 //! thread injects one event at a time (Xlib connections are not thread-safe;
-//! the X11 backend is `Send`, see the session crate). [`InputSink::release_all`]
+//! both backends are `Send`, see the session crate). [`InputSink::release_all`]
 //! releases every held key and button, which the session calls immediately on
 //! transport loss.
 
@@ -23,13 +24,52 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use rhydesk_session::{
-    Capturer, Encoder, InputController, MouseButton as SessionMouseButton, Packet, VideoCodec,
-    X11Backend,
+    Encoder, InputController, MouseButton as SessionMouseButton, Packet, VideoCodec,
 };
 
 use crate::protocol::{Frame, InputEvent, MouseButton, CODEC_VP8, CODEC_VP9};
 use crate::source::{FrameSource, InputSink};
 use crate::DaemonError;
+
+/// The platform's screen capturer: X11 MIT-SHM on desktop Unix, the GDI
+/// BitBlt capture on Windows (task rd29). Both hand the encoder the same packed
+/// BGRA bytes.
+#[cfg(unix)]
+type ScreenCapturer = rhydesk_session::Capturer;
+#[cfg(windows)]
+type ScreenCapturer = rhydesk_session::WindowsCapturer;
+
+/// The platform's input backend: XTEST on desktop Unix, SendInput on Windows
+/// (task rd29).
+#[cfg(unix)]
+type InputBackend = rhydesk_session::X11Backend;
+#[cfg(windows)]
+type InputBackend = rhydesk_session::WinInputBackend;
+
+/// Open the platform's capturer. `display` names an X display on desktop Unix
+/// (the tests drive a private Xvfb); Windows has one virtual screen and no
+/// display to name, so the argument is unused there.
+#[cfg(unix)]
+fn open_capturer(display: Option<&str>) -> Result<ScreenCapturer, DaemonError> {
+    Ok(rhydesk_session::Capturer::new(display)?)
+}
+
+#[cfg(windows)]
+fn open_capturer(_display: Option<&str>) -> Result<ScreenCapturer, DaemonError> {
+    Ok(rhydesk_session::WindowsCapturer::new()?)
+}
+
+/// Open the platform's input backend, with the same `display` rule as the
+/// capturer.
+#[cfg(unix)]
+fn open_input_backend(display: Option<&str>) -> Result<InputBackend, DaemonError> {
+    Ok(rhydesk_session::X11Backend::open(display)?)
+}
+
+#[cfg(windows)]
+fn open_input_backend(_display: Option<&str>) -> Result<InputBackend, DaemonError> {
+    Ok(rhydesk_session::WinInputBackend::new()?)
+}
 
 /// Frames queued for streaming at most; the oldest is dropped when the encoder
 /// falls behind, so memory stays bounded (task rd22).
@@ -88,7 +128,7 @@ impl DesktopFrameSource {
         interval: Duration,
         bitrate_kbps: u32,
     ) -> Result<JoinHandle<()>, DaemonError> {
-        let capturer = Capturer::new(display)?;
+        let capturer = open_capturer(display)?;
         let width = capturer.width();
         let height = capturer.height();
         let encoder = match codec {
@@ -156,20 +196,21 @@ impl FrameSource for DesktopFrameSource {
     }
 }
 
-/// One capture thread's X11 connection and encoder. Both are created on the
+/// One capture thread's screen connection and encoder. Both are created on the
 /// calling thread and moved into exactly one spawned thread, where they live
-/// and die alone: the capturer owns a `Display` no other thread opens, and the
-/// libvpx context is touched by this thread only.
+/// and die alone: the capturer owns a screen handle no other thread opens, and
+/// the libvpx context is touched by this thread only.
 struct CaptureWorker {
-    capturer: Capturer,
+    capturer: ScreenCapturer,
     encoder: Encoder,
 }
 
 // SAFETY: `CaptureWorker` is moved into exactly one thread and never shared;
-// the capturer's `Display` is private to it (the input backend opens its own),
-// and `init_x_threads` has run process-wide before any X call, so Xlib's
-// internal state is thread-safe. No two threads are ever inside one Xlib
-// connection, which is all `Send` requires here.
+// the capturer's screen handle is private to it (the input backend opens its
+// own), so no two threads are ever inside one screen connection, which is all
+// `Send` requires here. On desktop Unix `init_x_threads` has run process-wide
+// before any X call, so Xlib's internal state is thread-safe; the Windows GDI
+// capturer keeps its device contexts and bitmap on its own thread.
 unsafe impl Send for CaptureWorker {}
 
 impl CaptureWorker {
@@ -180,15 +221,16 @@ impl CaptureWorker {
     }
 }
 
-/// Injects granted input into the desktop through XTEST.
+/// Injects granted input into the desktop: XTEST on desktop Unix, SendInput on
+/// Windows.
 pub struct DesktopInputSink {
-    input: Mutex<InputController<X11Backend>>,
+    input: Mutex<InputController<InputBackend>>,
 }
 
 impl DesktopInputSink {
-    /// Open the desktop's display (`None` uses `$DISPLAY`) for injection.
+    /// Open the desktop for injection (`None` uses `$DISPLAY` on desktop Unix).
     pub fn open(display: Option<&str>) -> Result<Self, DaemonError> {
-        let backend = X11Backend::open(display)?;
+        let backend = open_input_backend(display)?;
         Ok(Self {
             input: Mutex::new(InputController::new(backend)),
         })
@@ -223,8 +265,9 @@ impl InputSink for DesktopInputSink {
             InputEvent::Text { text } => input.type_text(text),
         };
         if let Err(error) = result {
-            // Injection only ever fails on a lost display or an unknown
-            // keysym; the session keeps running and reports it.
+            // Injection only ever fails on a lost desktop, a refused injection
+            // (Windows UIPI) or an unknown keysym; the session keeps running and
+            // reports it.
             eprintln!("input injection failed: {error}");
         }
     }
@@ -239,6 +282,10 @@ impl InputSink for DesktopInputSink {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // The end-to-end host tests drive a private Xvfb and read X events; there
+    // is no X server on Windows to drive.
+    #[cfg(unix)]
     use rhydesk_session::{
         xvfb::{
             fill_rect, lookup_string, next_event, x_access, TestConn, TestWindow, Xvfb, KEY_PRESS,
@@ -249,6 +296,7 @@ mod tests {
     /// Poll for the first frame until a deadline. The capture thread needs
     /// wall time to run, so the wait is bounded by an `Instant` deadline, not
     /// a fixed sleep (AGENTS.md: no sleeps as synchronization).
+    #[cfg(unix)]
     fn wait_for_frame(source: &DesktopFrameSource) -> Frame {
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
@@ -278,6 +326,7 @@ mod tests {
         assert_eq!(seqs, (2..pushed).collect::<Vec<u32>>());
     }
 
+    #[cfg(unix)]
     #[test]
     fn the_desktop_source_encodes_the_screen_under_xvfb() {
         let _access = x_access();
@@ -327,6 +376,7 @@ mod tests {
         assert!(bgra[i] < 128);
     }
 
+    #[cfg(unix)]
     #[test]
     fn granted_text_input_is_injected_into_the_focused_window_under_xvfb() {
         let _access = x_access();

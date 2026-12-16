@@ -11,9 +11,11 @@ import 'dart:ffi' as ffi;
 
 import 'flows.dart';
 import 'frb_generated.dart';
+import 'machine.dart';
 
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated_io.dart';
 
+import 'session.dart';
 import 'wallet.dart';
 
 abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
@@ -38,6 +40,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   ConsentPrompt dco_decode_box_autoadd_consent_prompt(dynamic raw);
+
+  @protected
+  FrameDelivery dco_decode_box_autoadd_frame_delivery(dynamic raw);
+
+  @protected
+  FrameImage dco_decode_box_autoadd_frame_image(dynamic raw);
 
   @protected
   ImportInfo dco_decode_box_autoadd_import_info(dynamic raw);
@@ -73,6 +81,18 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   FfiError dco_decode_ffi_error(dynamic raw);
 
   @protected
+  FrameDelivery dco_decode_frame_delivery(dynamic raw);
+
+  @protected
+  FrameImage dco_decode_frame_image(dynamic raw);
+
+  @protected
+  FrameSlot dco_decode_frame_slot(dynamic raw);
+
+  @protected
+  int dco_decode_i_32(dynamic raw);
+
+  @protected
   ImportInfo dco_decode_import_info(dynamic raw);
 
   @protected
@@ -97,6 +117,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   List<WalletRow> dco_decode_list_wallet_row(dynamic raw);
 
   @protected
+  MachineConfig dco_decode_machine_config(dynamic raw);
+
+  @protected
   MachineInfo dco_decode_machine_info(dynamic raw);
 
   @protected
@@ -107,6 +130,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   ConsentPrompt? dco_decode_opt_box_autoadd_consent_prompt(dynamic raw);
+
+  @protected
+  FrameDelivery? dco_decode_opt_box_autoadd_frame_delivery(dynamic raw);
+
+  @protected
+  FrameImage? dco_decode_opt_box_autoadd_frame_image(dynamic raw);
 
   @protected
   ImportInfo? dco_decode_opt_box_autoadd_import_info(dynamic raw);
@@ -133,10 +162,16 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   SendInfo dco_decode_send_info(dynamic raw);
 
   @protected
+  SessionState dco_decode_session_state(dynamic raw);
+
+  @protected
   ShareState dco_decode_share_state(dynamic raw);
 
   @protected
   StripInfo dco_decode_strip_info(dynamic raw);
+
+  @protected
+  ThemeChoice dco_decode_theme_choice(dynamic raw);
 
   @protected
   int dco_decode_u_16(dynamic raw);
@@ -183,6 +218,14 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  FrameDelivery sse_decode_box_autoadd_frame_delivery(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  FrameImage sse_decode_box_autoadd_frame_image(SseDeserializer deserializer);
+
+  @protected
   ImportInfo sse_decode_box_autoadd_import_info(SseDeserializer deserializer);
 
   @protected
@@ -218,6 +261,18 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   FfiError sse_decode_ffi_error(SseDeserializer deserializer);
 
   @protected
+  FrameDelivery sse_decode_frame_delivery(SseDeserializer deserializer);
+
+  @protected
+  FrameImage sse_decode_frame_image(SseDeserializer deserializer);
+
+  @protected
+  FrameSlot sse_decode_frame_slot(SseDeserializer deserializer);
+
+  @protected
+  int sse_decode_i_32(SseDeserializer deserializer);
+
+  @protected
   ImportInfo sse_decode_import_info(SseDeserializer deserializer);
 
   @protected
@@ -242,6 +297,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   List<WalletRow> sse_decode_list_wallet_row(SseDeserializer deserializer);
 
   @protected
+  MachineConfig sse_decode_machine_config(SseDeserializer deserializer);
+
+  @protected
   MachineInfo sse_decode_machine_info(SseDeserializer deserializer);
 
   @protected
@@ -254,6 +312,16 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   ConsentPrompt? sse_decode_opt_box_autoadd_consent_prompt(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  FrameDelivery? sse_decode_opt_box_autoadd_frame_delivery(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  FrameImage? sse_decode_opt_box_autoadd_frame_image(
     SseDeserializer deserializer,
   );
 
@@ -288,10 +356,16 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   SendInfo sse_decode_send_info(SseDeserializer deserializer);
 
   @protected
+  SessionState sse_decode_session_state(SseDeserializer deserializer);
+
+  @protected
   ShareState sse_decode_share_state(SseDeserializer deserializer);
 
   @protected
   StripInfo sse_decode_strip_info(SseDeserializer deserializer);
+
+  @protected
+  ThemeChoice sse_decode_theme_choice(SseDeserializer deserializer);
 
   @protected
   int sse_decode_u_16(SseDeserializer deserializer);
@@ -323,9 +397,6 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
-  int sse_decode_i_32(SseDeserializer deserializer);
-
-  @protected
   void sse_encode_String(String self, SseSerializer serializer);
 
   @protected
@@ -343,6 +414,18 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   @protected
   void sse_encode_box_autoadd_consent_prompt(
     ConsentPrompt self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_box_autoadd_frame_delivery(
+    FrameDelivery self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_box_autoadd_frame_image(
+    FrameImage self,
     SseSerializer serializer,
   );
 
@@ -392,6 +475,18 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   void sse_encode_ffi_error(FfiError self, SseSerializer serializer);
 
   @protected
+  void sse_encode_frame_delivery(FrameDelivery self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_frame_image(FrameImage self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_frame_slot(FrameSlot self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_i_32(int self, SseSerializer serializer);
+
+  @protected
   void sse_encode_import_info(ImportInfo self, SseSerializer serializer);
 
   @protected
@@ -431,6 +526,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  void sse_encode_machine_config(MachineConfig self, SseSerializer serializer);
+
+  @protected
   void sse_encode_machine_info(MachineInfo self, SseSerializer serializer);
 
   @protected
@@ -445,6 +543,18 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   @protected
   void sse_encode_opt_box_autoadd_consent_prompt(
     ConsentPrompt? self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_opt_box_autoadd_frame_delivery(
+    FrameDelivery? self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_opt_box_autoadd_frame_image(
+    FrameImage? self,
     SseSerializer serializer,
   );
 
@@ -482,10 +592,16 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   void sse_encode_send_info(SendInfo self, SseSerializer serializer);
 
   @protected
+  void sse_encode_session_state(SessionState self, SseSerializer serializer);
+
+  @protected
   void sse_encode_share_state(ShareState self, SseSerializer serializer);
 
   @protected
   void sse_encode_strip_info(StripInfo self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_theme_choice(ThemeChoice self, SseSerializer serializer);
 
   @protected
   void sse_encode_u_16(int self, SseSerializer serializer);
@@ -516,9 +632,6 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
     WalletSendRequest self,
     SseSerializer serializer,
   );
-
-  @protected
-  void sse_encode_i_32(int self, SseSerializer serializer);
 }
 
 // Section: wire_class

@@ -24,19 +24,24 @@
 
 pub mod consent;
 pub mod control;
+// The X11 desktop backends exist on the computer; Android is a controller
+// only, so a daemon there serves sessions through the null seams.
+#[cfg(not(target_os = "android"))]
 pub mod desktop;
 pub mod hub;
-pub mod iface;
-pub mod protocol;
 pub mod session;
 pub mod source;
 pub mod ui;
+
+pub use rhydesk_core::iface;
+pub use rhydesk_core::protocol;
 
 #[cfg(feature = "gtk4")]
 pub mod gtk_ui;
 
 use std::path::{Path, PathBuf};
 
+use rhydesk_core::CoreError;
 use rhydesk_identity::{Identity, Vault, VaultError};
 use thiserror::Error;
 
@@ -69,9 +74,34 @@ pub enum DaemonError {
     Session(#[from] rhydesk_session::SessionError),
 }
 
+/// The portable core's failures map onto the daemon's: a moved protocol module
+/// keeps its own error type, and `?` lifts it into [`DaemonError`] unchanged.
+impl From<CoreError> for DaemonError {
+    fn from(error: CoreError) -> Self {
+        match error {
+            CoreError::Io(error) => DaemonError::Io(error),
+            CoreError::Transport(error) => DaemonError::Transport(error),
+            // The daemon never writes the outgoing computer list; the arm keeps
+            // the mapping total should a core call ever surface it.
+            CoreError::Computers(error) => DaemonError::Protocol(error.to_string()),
+            CoreError::Protocol(message) => DaemonError::Protocol(message),
+            CoreError::Argument(message) => DaemonError::Argument(message),
+            CoreError::Json(error) => DaemonError::Json(error),
+        }
+    }
+}
+
 /// Where this machine keeps its identity and directory files:
-/// `$XDG_DATA_HOME/rhydesk`, defaulting to `~/.local/share/rhydesk`.
+/// `$XDG_DATA_HOME/rhydesk`, defaulting to `~/.local/share/rhydesk`. On Windows
+/// the per-user local app data directory (task rd29) — not roaming, so the
+/// identity does not follow the account to another machine.
 pub fn data_dir() -> Result<PathBuf, DaemonError> {
+    #[cfg(target_os = "windows")]
+    let base: PathBuf = std::env::var_os("LOCALAPPDATA")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .ok_or_else(|| DaemonError::Argument("LOCALAPPDATA is not set".into()))?;
+    #[cfg(not(target_os = "windows"))]
     let base: PathBuf = std::env::var_os("XDG_DATA_HOME")
         .filter(|value| !value.is_empty())
         .map(PathBuf::from)

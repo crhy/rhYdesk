@@ -20,7 +20,7 @@ path = "src/lib.rs"
 gtk4 = ["dep:gtk4"]
 
 [dependencies]
-libc = "0.2"
+rhydesk-core = { path = "../rhydesk-core" }
 rhydesk-identity = { path = "../rhydesk-identity" }
 rhydesk-directory = { path = "../rhydesk-directory" }
 rhydesk-session = { path = "../rhydesk-session" }

@@ -1,6 +1,9 @@
+import 'dart:typed_data';
+
 import 'backend.dart';
 import 'native/api.dart';
 import 'native/flows.dart';
+import 'native/session.dart';
 import 'native/wallet.dart';
 
 /// The in-memory backend widget tests and screenshots run against: the same
@@ -18,6 +21,7 @@ class FakeBackend implements Backend {
     this.pair = const PairState(phase: '', scope: []),
     this.daemonUi = const UiState(connected: false),
     this.link = const LinkState(phase: 'idle'),
+    this.session = const SessionState(phase: 'idle', granted: [], control: false),
     DateTime Function()? clock,
   })  : _computers = List.of(computers),
         _access = List.of(access),
@@ -44,6 +48,11 @@ class FakeBackend implements Backend {
   /// directly to drive the phrase and linked screens.
   final List<WalletRow> _wallet;
   LinkState link;
+
+  /// The in-app session's state and queued frames (task rd26); tests drive
+  /// the phase directly and queue frames to drive the Viewing screen.
+  SessionState session;
+  final List<FrameImage> frames = [];
   final DateTime Function() _clock;
   DateTime? _consentShownAt;
 
@@ -200,7 +209,50 @@ class FakeBackend implements Backend {
   );
 
   @override
-  void connectComputer(String name) => spawned.add(['connect', name]);
+  SessionState connectComputer(String name) {
+    spawned.add(['connect', name]);
+    session = const SessionState(
+        phase: 'connecting', granted: [], control: false);
+    return session;
+  }
+
+  @override
+  String updateComputerRoute({required String deviceId, required String route}) {
+    spawned.add(['update-route', deviceId, route]);
+    return route;
+  }
+
+  @override
+  SessionState sessionStatus() => session;
+
+  @override
+  FrameImage? sessionFrame() => frames.isEmpty ? null : frames.removeAt(0);
+
+  @override
+  void sessionPointerMove({required int x, required int y}) =>
+      spawned.add(['pointer-move', '$x', '$y']);
+
+  @override
+  void sessionButton({required String button, required bool down}) =>
+      spawned.add(['button', button, '$down']);
+
+  @override
+  void sessionScroll({required int delta}) =>
+      spawned.add(['scroll', '$delta']);
+
+  @override
+  void sessionKey({required int keysym, required bool down}) =>
+      spawned.add(['key', '$keysym', '$down']);
+
+  @override
+  void sessionText({required String text}) => spawned.add(['text', text]);
+
+  @override
+  void disconnectSession() {
+    spawned.add(['disconnect']);
+    frames.clear();
+    session = const SessionState(phase: 'idle', granted: [], control: false);
+  }
 
   @override
   void addComputer(String invitation, String? words) {
@@ -482,6 +534,33 @@ WalletRow testWalletRow({
       displayName: displayName,
       platform: platform,
       hints: hints,
+    );
+
+/// A session frame for tests (task rd26): a valid 1x1 24-bit bottom-up BMP,
+/// so `Image.memory` decodes it in widget tests without a real capture.
+FrameImage tinyFrame({int seq = 1}) => FrameImage(
+      seq: BigInt.from(seq),
+      width: 1,
+      height: 1,
+      bmp: Uint8List.fromList(<int>[
+        0x42, 0x4D, // 'BM'
+        58, 0, 0, 0, // file size: 14 header + 40 DIB + 4 pixel row
+        0, 0, // reserved
+        0, 0, // reserved
+        54, 0, 0, 0, // pixel data offset: straight after the 54-byte header
+        40, 0, 0, 0, // DIB header size
+        1, 0, 0, 0, // width
+        1, 0, 0, 0, // height
+        1, 0, // planes
+        24, 0, // bits per pixel
+        0, 0, 0, 0, // compression: BI_RGB
+        4, 0, 0, 0, // image size
+        0, 0, 0, 0, // x pixels per metre
+        0, 0, 0, 0, // y pixels per metre
+        0, 0, 0, 0, // colours used
+        0, 0, 0, 0, // important colours
+        0, 0, 0, 0, // one black pixel plus row padding
+      ]),
     );
 
 /// An Access row for tests.

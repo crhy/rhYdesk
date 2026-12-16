@@ -1,0 +1,283 @@
+//! Windows screen capture (task rd29): one GDI `BitBlt` of the whole virtual
+//! screen into a memory DC, then `GetDIBits` into a top-down 32-bit
+//! BI_BITFIELDS DIB. The three colour masks (red `0x00FF0000`, green
+//! `0x0000FF00`, blue `0x000000FF`) land every pixel as `0x00RRGGBB` — packed
+//! BGRA with alpha 0, the byte order the X11 MIT-SHM capturer produces, so
+//! the daemon's encoder and the app's decoder are unchanged on this platform.
+//!
+//! The virtual-screen rectangle is read once at construction (the daemon
+//! sizes its encoder from `width()`/`height()` before the first frame), so a
+//! monitor change mid-session is not tracked here; the session reconnects
+//! (docs/WINDOWS.md). DXGI desktop duplication is the documented upgrade path.
+//!
+//! All GDI objects are created lazily inside [`WindowsCapturer::frame`], so
+//! they belong to the thread that captures: the daemon moves the worker (and
+//! with it the capturer) into its capture thread before the first frame.
+//! [`WindowsCapturer::drop`] restores the old bitmap and deletes every object.
+
+use std::os::raw;
+
+use super::ffi;
+use super::winmap::ScreenRect;
+use crate::frame::{Frame, SystemTimestamp, TimestampSource};
+use crate::{Result, SessionError};
+
+/// The virtual screen in physical pixels, read from the system metrics after
+/// the process is DPI aware. Both host adapters agree on this rectangle: the
+/// capturer grabs it and the injector normalises over it.
+pub(crate) fn virtual_screen() -> ScreenRect {
+    ffi::make_dpi_aware();
+    unsafe {
+        ScreenRect {
+            x: ffi::GetSystemMetrics(ffi::SM_XVIRTUALSCREEN),
+            y: ffi::GetSystemMetrics(ffi::SM_YVIRTUALSCREEN),
+            width: ffi::GetSystemMetrics(ffi::SM_CXVIRTUALSCREEN),
+            height: ffi::GetSystemMetrics(ffi::SM_CYVIRTUALSCREEN),
+        }
+    }
+}
+
+/// Captures the whole virtual screen through GDI.
+pub struct WindowsCapturer {
+    screen: ScreenRect,
+    timestamps: Box<dyn TimestampSource>,
+    // The GDI objects are created on the first frame() and torn down on drop;
+    // they belong to the thread that captures (see the module docs).
+    dc: Option<ffi::HDC>,
+    mem_dc: Option<ffi::HDC>,
+    bitmap: Option<ffi::HBITMAP>,
+    old_object: Option<ffi::HGDIOBJ>,
+    pixels: Vec<u8>,
+}
+
+// SAFETY: the daemon moves one capturer into exactly one capture thread and
+// never shares it (the same guarantee the X11 capturer's private `Display`
+// gets); the GDI handles are private to that thread and are deleted there on
+// drop, so no two threads are ever inside one GDI object.
+unsafe impl Send for WindowsCapturer {}
+
+impl WindowsCapturer {
+    /// Capture the virtual screen of the desktop this process runs in.
+    pub fn new() -> Result<WindowsCapturer> {
+        WindowsCapturer::new_with_timestamp(Box::new(SystemTimestamp::default()))
+    }
+
+    /// As [`WindowsCapturer::new`], with the frame timestamps taken from
+    /// `timestamps` instead of the wall clock (tests inject a fake clock and
+    /// never sleep; AGENTS.md).
+    pub fn new_with_timestamp(timestamps: Box<dyn TimestampSource>) -> Result<WindowsCapturer> {
+        let screen = virtual_screen();
+        if screen.width <= 0 || screen.height <= 0 {
+            return Err(SessionError::Backend(
+                "the virtual screen reports no size".into(),
+            ));
+        }
+        Ok(WindowsCapturer {
+            screen,
+            timestamps,
+            dc: None,
+            mem_dc: None,
+            bitmap: None,
+            old_object: None,
+            pixels: Vec::new(),
+        })
+    }
+
+    pub fn width(&self) -> u32 {
+        self.screen.width as u32
+    }
+
+    pub fn height(&self) -> u32 {
+        self.screen.height as u32
+    }
+
+    /// Grab one full virtual-screen frame. The pixels are BGRA (byte order
+    /// B, G, R, A; alpha 0), top-left first, and the timestamp comes from the
+    /// injected clock.
+    pub fn frame(&mut self) -> Result<Frame<'_>> {
+        self.ensure_objects()?;
+        let width = self.screen.width;
+        let height = self.screen.height;
+        unsafe {
+            // ensure_objects has set every handle by now.
+            let dc = self.dc.unwrap();
+            let mem_dc = self.mem_dc.unwrap();
+            let bitmap = self.bitmap.unwrap();
+            if ffi::BitBlt(
+                mem_dc,
+                0,
+                0,
+                width,
+                height,
+                dc,
+                self.screen.x,
+                self.screen.y,
+                ffi::SRCCOPY,
+            ) == 0
+            {
+                return Err(super::backend_error("BitBlt"));
+            }
+            let info = ffi::BITMAPINFO {
+                header: ffi::BITMAPINFOHEADER {
+                    size: std::mem::size_of::<ffi::BITMAPINFOHEADER>() as u32,
+                    width,
+                    height: -height, // top-down: row 0 is the top of the screen
+                    planes: 1,
+                    bit_count: 32,
+                    compression: ffi::BI_BITFIELDS,
+                    size_image: 0,
+                    x_ppm: 0,
+                    y_ppm: 0,
+                    clr_used: 0,
+                    clr_important: 0,
+                },
+                masks: [ffi::RMASK, ffi::GMASK, ffi::BMASK],
+            };
+            let lines = ffi::GetDIBits(
+                mem_dc,
+                bitmap,
+                0,
+                height,
+                self.pixels.as_mut_ptr() as *mut raw::c_void,
+                &info,
+                ffi::DIB_RGB_COLORS,
+            );
+            if lines != height {
+                return Err(SessionError::Backend(format!(
+                    "GetDIBits converted {lines} of {height} rows"
+                )));
+            }
+        }
+        let pts_ms = self.timestamps.timestamp_ms();
+        Ok(Frame {
+            data: &self.pixels,
+            pts_ms,
+        })
+    }
+
+    /// Create the GDI objects on first use, on the calling (capture) thread.
+    fn ensure_objects(&mut self) -> Result<()> {
+        if self.mem_dc.is_some() {
+            return Ok(());
+        }
+        unsafe {
+            let desktop = ffi::GetDesktopWindow();
+            let dc = ffi::GetDC(desktop);
+            if dc.is_null() {
+                return Err(super::backend_error("GetDC"));
+            }
+            let mem_dc = ffi::CreateCompatibleDC(dc);
+            if mem_dc.is_null() {
+                ffi::ReleaseDC(desktop, dc);
+                return Err(super::backend_error("CreateCompatibleDC"));
+            }
+            let bitmap = ffi::CreateCompatibleBitmap(dc, self.screen.width, self.screen.height);
+            if bitmap.is_null() {
+                ffi::DeleteDC(mem_dc);
+                ffi::ReleaseDC(desktop, dc);
+                return Err(super::backend_error("CreateCompatibleBitmap"));
+            }
+            let old = ffi::SelectObject(mem_dc, bitmap);
+            if old.is_null() {
+                ffi::DeleteObject(bitmap);
+                ffi::DeleteDC(mem_dc);
+                ffi::ReleaseDC(desktop, dc);
+                return Err(super::backend_error("SelectObject"));
+            }
+            self.dc = Some(dc);
+            self.mem_dc = Some(mem_dc);
+            self.bitmap = Some(bitmap);
+            self.old_object = Some(old);
+            self.pixels = vec![0u8; self.screen.width as usize * self.screen.height as usize * 4];
+            Ok(())
+        }
+    }
+}
+
+impl Drop for WindowsCapturer {
+    fn drop(&mut self) {
+        unsafe {
+            // Restore the old bitmap before the memory DC dies, then delete
+            // every object this capturer created.
+            if let Some(mem_dc) = self.mem_dc.take() {
+                if let Some(old) = self.old_object.take() {
+                    ffi::SelectObject(mem_dc, old);
+                }
+                ffi::DeleteDC(mem_dc);
+            }
+            if let Some(bitmap) = self.bitmap.take() {
+                ffi::DeleteObject(bitmap);
+            }
+            if let Some(dc) = self.dc.take() {
+                ffi::ReleaseDC(ffi::GetDesktopWindow(), dc);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A clock that hands out queued values: tests never sleep (AGENTS.md).
+    struct FakeTimestamps(Vec<u64>);
+
+    impl TimestampSource for FakeTimestamps {
+        fn timestamp_ms(&mut self) -> u64 {
+            if self.0.is_empty() {
+                panic!("fake clock ran out");
+            }
+            self.0.remove(0)
+        }
+    }
+
+    /// A capturer that can read one frame, or `None` (skip) when the desktop
+    /// is unavailable — unless `RHYDESK_REQUIRE_WINDOWS_DESKTOP=1` (the
+    /// Windows workflow sets it), where the absence fails the test.
+    fn capturer_or_skip() -> Option<WindowsCapturer> {
+        crate::win::desktop_or_skip("no desktop capture", probe_capture())
+    }
+
+    /// Construct a capturer and prove the desktop hands it a frame.
+    fn probe_capture() -> crate::Result<WindowsCapturer> {
+        let mut cap = WindowsCapturer::new()?;
+        cap.frame()?;
+        Ok(cap)
+    }
+
+    #[test]
+    fn the_capturer_covers_the_whole_virtual_screen() {
+        let Some(mut capturer) = capturer_or_skip() else {
+            return;
+        };
+        let screen = virtual_screen();
+        assert_eq!(
+            (capturer.width(), capturer.height()),
+            (screen.width as u32, screen.height as u32)
+        );
+        let frame = capturer.frame().expect("a frame of the virtual screen");
+        assert_eq!(
+            frame.data.len(),
+            screen.width as usize * screen.height as usize * 4,
+            "the frame is not one BGRA pixel per screen pixel"
+        );
+    }
+
+    #[test]
+    fn frames_carry_timestamps_from_the_injected_clock() {
+        let Some(mut capturer) = capturer_or_skip() else {
+            return;
+        };
+        capturer.timestamps = Box::new(FakeTimestamps(vec![111, 222]));
+        assert_eq!(capturer.frame().expect("frame").pts_ms, 111);
+        assert_eq!(capturer.frame().expect("frame").pts_ms, 222);
+    }
+
+    /// The daemon moves one capturer into its capture thread (task rd22), so
+    /// the capturer must be `Send`; this pins that guarantee at compile time.
+    #[test]
+    fn the_windows_capturer_is_send_for_the_daemon_capture_thread() {
+        fn assert_send<T: Send>() {}
+        assert_send::<WindowsCapturer>();
+    }
+}

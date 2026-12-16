@@ -1,0 +1,1761 @@
+#!/bin/bash
+# installed-app-acceptance (task rd30): acceptance on the actual produced
+# packages, not on copied target binaries or old CLI PASS markers.
+#
+# Modes:
+#   build     Build the Linux packages (scripts/package-linux.sh) and the
+#             Android APK (bridge + flutter), record paths and sha256 in
+#             build/installed-acceptance/evidence.json.
+#   smoke     Install the .deb on two Spaced 12.26.1 VMs, prove the placement
+#             and the isolation, launch the installed GUI app, and run one
+#             full session with the installed binaries: protected share,
+#             pairing, consent, pointer, typing, frame fidelity, disconnect,
+#             revoke refusal. Platform: linux-package.
+#   two-vm    Run scripts/vm/two-vm-gate.sh unmodified (the regression that
+#             controls two VMs with copied binaries). Platform: linux-two-vm.
+#             Kept distinct from package acceptance on purpose.
+#   android   The emulator phone plus one Spaced VM host: manual-paste
+#             pairing, screen, pointer, keyboard, disconnect/reconnect,
+#             denial, malformed, expired and revoked QR, unreachable route.
+#             The expired step runs before the revoke step, so its refusal
+#             is genuine: the 300 s expiry, never "access revoked".
+#             Platform: android-spaced. A real camera QR scan stays
+#             device-only (no physical device in the fleet) and is recorded
+#             as pending, never as a pass.
+#   windows   No Windows host exists in the fleet: record the blocker, the
+#             hardware still needed and the steps; android-windows stays
+#             blocked. A blocked platform is honest pending, never a PASS.
+#   run-all   build + smoke + two-vm + android + windows.
+#   --verify  Validate the recorded evidence: the tested revision is an
+#             ancestor of HEAD, every recorded artifact exists with its
+#             recorded sha256, every required platform carries a consistent
+#             status (a fail is nonzero), no secret patterns appear in the
+#             evidence or the acceptance doc, and the UX section is recorded.
+#             Honest pending (blocked/partial with evidence) exits 0.
+#
+# Evidence lives in build/installed-acceptance/ (ignored by git). VM disks
+# live under /media/rhy/data (the root filesystem is full). Secrets: qr:/words:
+# lines are redacted on the way into the evidence; phone screenshots are only
+# taken at moments where no invitation or words are visible.
+#
+# Environment: RHYDESK_ADB (adb path), RHYDESK_VM_ISO, RHYDESK_VM_WORKDIR,
+#   KEEP_WORKDIR=1 (leave the VMs and disks), FLUTTER, RUSTUP_HOME, CARGO_HOME,
+#   ANDROID_HOME, RHYDESK_ANDROID_SCRATCH, CARGO_TARGET_DIR, ANDROID_AVD_HOME
+#   (the home holding rhydesk.ini; auto-detected from /media/rhy/data/avd).
+#
+# Usage: bash scripts/installed-app-acceptance <mode>
+set -u
+
+REPO_ROOT=$(cd "$(dirname "$0")/.." && pwd)
+VM_SCRIPTS="$REPO_ROOT/scripts/vm"
+EVID_DIR="$REPO_ROOT/build/installed-acceptance"
+EVIDENCE="$EVID_DIR/evidence.json"
+WORKBASE="${RHYDESK_VM_WORKDIR:-/media/rhy/data/rhYdesk-vms}"
+
+A_IP=192.168.77.10
+B_IP=192.168.77.11
+SMOKE_A_SSH=2262
+SMOKE_B_SSH=2263
+SMOKE_LAN_LISTEN=24446
+ANDROID_SSH=2264
+SHARE_PORT=21000
+DESKD_PORT=21001
+VM_RAM_MB=2048
+VM_CPUS=2
+DISK_SIZE=8G
+SSIM_MIN=0.9
+MOUSE_TOLERANCE=4
+PHONE_PKG=dev.rhydesk.rhydesk
+REQUIRED_PLATFORMS="linux-package linux-two-vm android-spaced android-windows"
+
+QEMU_PIDS=()
+WIN_ID=""
+WIN_X=""
+WIN_Y=""
+WIN_W=""
+WIN_H=""
+LAST_LOG=""
+GUEST_LOG=""
+
+mkdir -p "$EVID_DIR" || { echo "cannot create $EVID_DIR" >&2; exit 1; }
+RUN_LOG="$EVID_DIR/run.log"
+
+log() { printf '%s %s\n' "$(date +%H:%M:%S)" "$*" | tee -a "$RUN_LOG"; }
+fail() { log "FAIL: $*"; exit 1; }
+
+cleanup() {
+    if [ "${KEEP_WORKDIR:-0}" = "1" ]; then
+        log "KEEP_WORKDIR=1: VMs left running, workdirs kept under $WORKBASE"
+        return
+    fi
+    local pid
+    for pid in ${QEMU_PIDS[@]+"${QEMU_PIDS[@]}"}; do
+        [ -n "$pid" ] && kill "$pid" 2>/dev/null
+    done
+    sleep 1
+    for pid in ${QEMU_PIDS[@]+"${QEMU_PIDS[@]}"}; do
+        [ -n "$pid" ] && kill -9 "$pid" 2>/dev/null
+    done
+}
+trap cleanup EXIT
+
+# ------------------------------------------------------------- evidence json
+# record <init|artifact|platform|pending|ux|completed> [args...]
+record() {
+    python3 - "$EVIDENCE" "$REPO_ROOT" "$@" <<'PY'
+import datetime, hashlib, json, os, subprocess, sys
+path, repo, sub = sys.argv[1], sys.argv[2], sys.argv[3]
+data = {}
+if os.path.exists(path):
+    with open(path) as fh:
+        data = json.load(fh)
+now = datetime.datetime.now().astimezone().isoformat(timespec="seconds")
+if sub == "init":
+    rev = subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo,
+                         capture_output=True, text=True).stdout.strip()
+    # Re-init refreshes the revision only; earlier evidence survives so a
+    # rebuild never silently discards recorded platform results.
+    data = data if isinstance(data, dict) else {}
+    data["revision"] = rev
+    data["generated"] = now
+    data.setdefault("completed", False)
+    data.setdefault("artifacts", {})
+    data.setdefault("platforms", {})
+    data.setdefault("ux", {})
+    data.setdefault("pending", [])
+elif sub == "artifact":
+    name, p = sys.argv[4], sys.argv[5]
+    if not os.path.exists(p):
+        sys.exit(f"artifact missing: {p}")
+    h = hashlib.sha256()
+    with open(p, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            h.update(chunk)
+    data.setdefault("artifacts", {})[name] = {
+        "path": os.path.relpath(p, repo), "sha256": h.hexdigest(),
+        "size": os.path.getsize(p)}
+elif sub == "platform":
+    name, status = sys.argv[4], sys.argv[5]
+    details = json.loads(sys.argv[6]) if len(sys.argv) > 6 else {}
+    data.setdefault("platforms", {})[name] = {"status": status, "date": now, **details}
+elif sub == "pending":
+    items = data.setdefault("pending", [])
+    if sys.argv[4] not in items:
+        items.append(sys.argv[4])
+elif sub == "ux":
+    data["ux"] = {"recorded": True, "date": now,
+                  "doc": "docs/INSTALLED-ACCEPTANCE.md"}
+elif sub == "completed":
+    data["completed"] = sys.argv[4] == "true"
+else:
+    sys.exit(f"unknown record subcommand: {sub}")
+tmp = path + ".tmp"
+with open(tmp, "w") as fh:
+    json.dump(data, fh, indent=2, sort_keys=True)
+    fh.write("\n")
+os.replace(tmp, path)
+PY
+}
+
+# qr:/words: lines and any RHYD1 payload never enter the evidence.
+redact() {
+    sed -e 's/^\(qr:\).*/\1 [redacted]/' \
+        -e 's/^\(words:\).*/\1 [redacted]/' \
+        -e 's/RHYD1P\?:[A-Za-z0-9_-]\{20,\}/[redacted-qr]/g' "$1"
+}
+scrub() { redact "$1" >"$1.scrub" && mv "$1.scrub" "$1"; }
+
+# ---------------------------------------------------------------- vm helpers
+# ConnectTimeout bounds a refused or black-holed connection, ServerAlive bounds
+# a session that connects and then goes quiet, so no probe can hang the runner.
+SSH_OPTS="-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -o ConnectTimeout=10 -o ServerAliveInterval=5 -o ServerAliveCountMax=3"
+XENV='export DISPLAY=:0 XAUTHORITY=/home/user/.Xauthority'
+
+ssh_vm() { local port=$1; shift; sshpass -p spaced ssh -p "$port" $SSH_OPTS root@127.0.0.1 "$*"; }
+push_vm() { local port=$1; shift; sshpass -p spaced scp -P "$port" $SSH_OPTS "$@"; }
+pull_vm() { local port=$1 remote=$2 dest=$3; sshpass -p spaced scp -P "$port" $SSH_OPTS "root@127.0.0.1:$remote" "$dest"; }
+pull_redact() {  # pull a guest log and redact qr:/words: lines into the evidence
+    local port=$1 remote=$2 dest=$3
+    pull_vm "$port" "$remote" "$dest.raw" && redact "$dest.raw" >"$dest"
+    rm -f "$dest.raw"
+}
+
+boot_vm() {  # boot_vm name disk qmp workdir -- extra qemu args
+    local name=$1 disk=$2 qmp=$3 wd=$4; shift 4
+    qemu-system-x86_64 -enable-kvm -cpu host -m "$VM_RAM_MB" -smp "$VM_CPUS" \
+        -vga std -display none -boot order=d -cdrom "$ISO" \
+        -drive file="$disk",if=virtio \
+        "$@" \
+        -qmp unix:"$qmp",server,nowait \
+        -serial file:"$wd/serial-$name.log" \
+        >>"$wd/qemu-$name.log" 2>&1 &
+    QEMU_PIDS+=($!)
+    log "VM $name launched (pid $!)"
+}
+
+# Boots the ISO's own kernel/initrd directly, bypassing GRUB. The CD/GRUB live boot
+# intermittently lands in a console session with no reachable sshd on this host, so
+# VM H uses this path; the squashfs medium is still attached as the cdrom for
+# live-boot to find. Verified to reach SSH in ~20s with a healthy desktop.
+boot_vm_kernel() {  # boot_vm_kernel name disk qmp workdir kernel initrd append -- extra qemu args
+    local name=$1 disk=$2 qmp=$3 wd=$4 kernel=$5 initrd=$6 append=$7; shift 7
+    qemu-system-x86_64 -enable-kvm -cpu host -m "$VM_RAM_MB" -smp "$VM_CPUS" \
+        -vga std -display none \
+        -cdrom "$ISO" \
+        -kernel "$kernel" -initrd "$initrd" -append "$append" \
+        -drive file="$disk",if=virtio \
+        "$@" \
+        -qmp unix:"$qmp",server,nowait \
+        -serial file:"$wd/serial-$name.log" \
+        >>"$wd/qemu-$name.log" 2>&1 &
+    QEMU_PIDS+=($!)
+    log "VM $name launched (pid $!, direct kernel boot)"
+}
+
+wait_vm_up() {  # qmp probe name
+    local _
+    for _ in $(seq 1 90); do
+        [ -S "$1" ] && break
+        sleep 1
+    done
+    [ -S "$1" ] || { log "VM $3: QMP socket never appeared"; return 1; }
+    python3 "$VM_SCRIPTS/qmp-screendump.py" "$1" "$2" >>"$RUN_LOG" 2>&1 || {
+        log "VM $3: QMP not responsive"; return 1; }
+    return 0
+}
+
+wait_ssh() {  # port name
+    local _
+    for _ in $(seq 1 180); do
+        sshpass -p spaced ssh -p "$1" $SSH_OPTS root@127.0.0.1 true >/dev/null 2>&1 && return 0
+        sleep 1
+    done
+    log "VM $2: SSH never came up"
+    return 1
+}
+
+# Same as wait_ssh but bounded by wall-clock seconds, so a boot that lands in a
+# console session with no sshd fails fast and the caller can reboot it. A healthy
+# direct-kernel boot answers SSH within ~20s here.
+wait_ssh_deadline() {  # port name seconds
+    local port=$1 name=$2 deadline=$(( $(date +%s) + $3 ))
+    while [ "$(date +%s)" -lt "$deadline" ]; do
+        sshpass -p spaced ssh -p "$port" $SSH_OPTS root@127.0.0.1 true >/dev/null 2>&1 && return 0
+        sleep 1
+    done
+    log "VM $name: SSH never came up"
+    return 1
+}
+
+wait_desktop() {  # port name
+    local _
+    for _ in $(seq 1 180); do
+        sshpass -p spaced ssh -p "$1" $SSH_OPTS root@127.0.0.1 'pgrep -x mate-panel' >/dev/null 2>&1 && return 0
+        sleep 1
+    done
+    log "VM $2: MATE desktop never came up"
+    return 1
+}
+
+wake_screen() {  # port qmp name evidence_dir
+    ssh_vm "$1" "$XENV
+        xset s reset >/dev/null 2>&1 || true
+        xset dpms force on >/dev/null 2>&1 || true
+        xdotool mousemove 5 5 >/dev/null 2>&1 || true
+        xdotool key --clearmodifiers shift >/dev/null 2>&1 || true" >/dev/null 2>&1 || true
+    sleep 1
+    python3 "$VM_SCRIPTS/qmp-screendump.py" "$2" "$4/screen-$3.ppm" \
+        >>"$RUN_LOG" 2>&1 || fail "VM $3: screendump failed"
+    local report
+    if ! report=$(python3 "$VM_SCRIPTS/screen-check.py" "$4/screen-$3.ppm" 2>&1); then
+        fail "VM $3: the screen is blank ($report)"
+    fi
+    log "VM $3 screen awake: $report"
+}
+
+# The invitation's endpoint hints are read from the guest's interfaces when it
+# shares and again when the session starts. The hint the phone dials lives on
+# the dummy interface rhy0 (the guest must never own the slirp gateway), so make
+# sure it is still up before the invitation is published.
+ensure_hint_iface() {  # port
+    ssh_vm "$1" 'ip link show rhy0 >/dev/null 2>&1 || ip link add rhy0 type dummy
+        ip link set rhy0 up
+        ip addr show dev rhy0 2>/dev/null | grep -q "127.0.0.1" ||
+            ip addr add 127.0.0.1/8 dev rhy0
+        ip -4 -br addr show rhy0' >>"$RUN_LOG" 2>&1
+}
+
+ppm_size() {
+    python3 - "$1" <<'PY'
+import sys
+with open(sys.argv[1], "rb") as fh:
+    if fh.readline().strip() != b"P6":
+        sys.exit("not a PPM file")
+    while True:
+        line = fh.readline()
+        if not line or not line.startswith(b"#"):
+            break
+    width, height = map(int, line.split()[:2])
+    print(width, height)
+PY
+}
+
+daemon_offset() { ssh_vm "$1" 'wc -c < /tmp/rhydeskd.log 2>/dev/null || echo 0' | tr -d '[:space:]'; }
+daemon_since() { ssh_vm "$1" "tail -c +$(( $2 + 1 )) /tmp/rhydeskd.log 2>/dev/null"; }
+wait_daemon_log() {  # port offset pattern tries; sets LAST_LOG
+    local out _
+    for _ in $(seq 1 "$4"); do
+        out=$(daemon_since "$1" "$2")
+        grep -q "$3" <<<"$out" && { LAST_LOG="$out"; return 0; }
+        sleep 0.5
+    done
+    LAST_LOG=$(daemon_since "$1" "$2")
+    return 1
+}
+wait_guest_log() {  # port guestfile pattern tries; sets GUEST_LOG
+    local out _
+    for _ in $(seq 1 "$4"); do
+        out=$(ssh_vm "$1" "cat $2 2>/dev/null")
+        grep -q "$3" <<<"$out" && { GUEST_LOG="$out"; return 0; }
+        sleep 0.5
+    done
+    GUEST_LOG=$(ssh_vm "$1" "cat $2 2>/dev/null")
+    return 1
+}
+
+answer_consent() {  # port word
+    ssh_vm "$1" "timeout 10 sh -c 'echo $2 > /tmp/rd30-consent-in'" >>"$RUN_LOG" 2>&1
+}
+
+# Print "winid x y w h" for the rhYdesk-titled window >= 640x480 (the session
+# viewer, resized to the remote screen by its first frame). Match by title and
+# size, not by "new versus a baseline": X reuses window IDs, so a viewer that
+# inherits a freed window's ID is missed by a baseline diff (observed on the
+# first smoke run: the viewer reused mate-notification-daemon's ID). The caller
+# must ensure no other rhYdesk window is open — smoke kills the GUI app and
+# waits for its window to close before starting the session.
+find_viewer() {  # port
+    ssh_vm "$1" "$XENV; python3 /tmp/xwin-list.py 2>/dev/null" 2>/dev/null | awk -F '\t' '
+        $6 ~ /rhYdesk/ {
+            split($4, wh, "x")
+            if (wh[1] >= 640 && wh[2] >= 480) {
+                print $1, $2, $3, wh[1], wh[2]
+                exit
+            }
+        }' -
+}
+
+wait_viewer() {  # port; sets WIN_ID WIN_X WIN_Y WIN_W WIN_H
+    local out _
+    for _ in $(seq 1 40); do
+        out=$(find_viewer "$1")
+        [ -n "$out" ] && { read -r WIN_ID WIN_X WIN_Y WIN_W WIN_H <<<"$out"; return 0; }
+        sleep 0.5
+    done
+    log "wait_viewer: no viewer window; listing now:"
+    ssh_vm "$1" "$XENV; python3 /tmp/xwin-list.py" 2>/dev/null | tee -a "$RUN_LOG"
+    return 1
+}
+
+check_mouse() {  # logfile want_x want_y
+    local pos got got_y dx dy
+    pos=$(awk '
+        { for (i = 1; i <= NF; i++) {
+            if ($i ~ /^x:/) { sub(/^x:/, "", $i); x = $i }
+            if ($i ~ /^y:/) { sub(/^y:/, "", $i); y = $i }
+        } }
+        END { print x, y }' "$1" 2>/dev/null)
+    read -r got got_y <<<"$pos"
+    case "$got:$got_y" in
+        [0-9]*:[0-9]*) ;;
+        *) fail "no pointer position in $1: $(tr '\n' ' ' <"$1")" ;;
+    esac
+    dx=$(( got - $2 )); [ "$dx" -lt 0 ] && dx=$(( -dx ))
+    dy=$(( got_y - $3 )); [ "$dy" -lt 0 ] && dy=$(( -dy ))
+    if [ "$dx" -gt "$MOUSE_TOLERANCE" ] || [ "$dy" -gt "$MOUSE_TOLERANCE" ]; then
+        fail "pointer at ($got,$got_y), expected ($2,$3) within ${MOUSE_TOLERANCE}px"
+    fi
+    log "pointer at ($got,$got_y) matches the requested move ($2,$3)"
+}
+
+resolve_iso() {
+    local candidate
+    for candidate in \
+        "${RHYDESK_VM_ISO:-}" \
+        "/media/rhy/data/spaced-r12-wt/build/iso/spaced-linux-12.26.1-amd64.iso" \
+        "/media/rhy/data/spaced-454-wt/build/cache/published-isos/v12.26.1/spaced-linux-12.26.1-amd64.iso"; do
+        if [ -n "$candidate" ] && [ -f "$candidate" ]; then
+            ISO="$candidate"
+            return 0
+        fi
+    done
+    fail "no Spaced 12.26.1 amd64 ISO found (set RHYDESK_VM_ISO)"
+}
+
+preflight() {
+    local tool
+    for tool in qemu-system-x86_64 qemu-img sshpass ssh scp python3; do
+        command -v "$tool" >/dev/null 2>&1 || fail "missing host tool: $tool"
+    done
+    python3 -c "import numpy" 2>/dev/null || fail "host python3 lacks numpy (needed for ssim)"
+    resolve_iso
+    log "ISO: $ISO"
+}
+
+find_adb() {
+    if [ -n "${RHYDESK_ADB:-}" ] && [ -x "${RHYDESK_ADB}" ]; then
+        echo "$RHYDESK_ADB"; return 0
+    fi
+    if command -v adb >/dev/null 2>&1; then
+        command -v adb; return 0
+    fi
+    local c
+    for c in /home/rhy/Android/Sdk/platform-tools/adb /media/rhy/data/android-sdk/platform-tools/adb; do
+        [ -x "$c" ] && { echo "$c"; return 0; }
+    done
+    return 1
+}
+
+workspace_version() {
+    sed -n 's/^version = "\(.*\)"$/\1/p' "$REPO_ROOT/Cargo.toml" | head -1
+}
+mode_build() {
+    record init
+    local version deb tgz
+    version=$(workspace_version)
+    log "building the Linux packages (scripts/package-linux.sh)"
+    if ! bash "$REPO_ROOT/scripts/package-linux.sh" >"$EVID_DIR/build-linux.log" 2>&1; then
+        tail -5 "$EVID_DIR/build-linux.log"
+        fail "package-linux.sh failed (see build/installed-acceptance/build-linux.log)"
+    fi
+    deb="$REPO_ROOT/build/release/rhydesk_${version}_amd64.deb"
+    tgz="$REPO_ROOT/build/release/rhydesk-${version}-linux-x86_64.tar.gz"
+    [ -f "$deb" ] && [ -f "$tgz" ] || fail "package outputs missing in build/release"
+    record artifact "rhydesk_${version}_amd64.deb" "$deb"
+    record artifact "rhydesk-${version}-linux-x86_64.tar.gz" "$tgz"
+    log "deb sha256: $(sha256sum "$deb" | awk '{print $1}')"
+    build_android_apk
+    log "build mode done"
+}
+
+# Rebuild the bridge and the emulator APK so both carry the tested revision.
+# The toolchain lives outside the repo (the root disk is full); without it the
+# APK is not rebuilt and android mode records what is missing.
+build_android_apk() {
+    local rust_home=${RUSTUP_HOME:-/media/rhy/data/fleet-tmp/opencode/rd26-rust/rustup}
+    local android_home=${ANDROID_HOME:-/media/rhy/data/android-sdk}
+    local cargo_home=${CARGO_HOME:-/media/rhy/data/fleet-tmp/opencode/rd26-rust/cargo}
+    local scratch=${RHYDESK_ANDROID_SCRATCH:-/media/rhy/data/fleet-tmp/opencode/rd27}
+    local target_dir=${CARGO_TARGET_DIR:-/media/rhy/data/fleet-tmp/opencode/rd27-target}
+    if [ ! -d "$rust_home" ] || [ ! -d "$android_home" ]; then
+        log "android toolchain not found; the APK is not rebuilt"
+        record pending "android APK rebuild needs RUSTUP_HOME/CARGO_HOME and ANDROID_HOME"
+        return 0
+    fi
+    log "building the android bridge (both ABIs)"
+    if ! ( cd "$REPO_ROOT" && RUSTUP_HOME="$rust_home" CARGO_HOME="$cargo_home" \
+            ANDROID_HOME="$android_home" RHYDESK_ANDROID_SCRATCH="$scratch" \
+            CARGO_TARGET_DIR="$target_dir" bash app/scripts/build-android-libs.sh ) \
+            >"$EVID_DIR/build-android-libs.log" 2>&1; then
+        tail -5 "$EVID_DIR/build-android-libs.log"
+        fail "build-android-libs.sh failed (see build/installed-acceptance/build-android-libs.log)"
+    fi
+    local flutter=${FLUTTER:-$HOME/flutter/bin/flutter}
+    [ -x "$flutter" ] || fail "flutter not found at $flutter (set FLUTTER)"
+    log "building the release APK (android-x64)"
+    if ! ( cd "$REPO_ROOT/app" && ANDROID_HOME="$android_home" \
+            "$flutter" build apk --release --target-platform android-x64 ) \
+            >"$EVID_DIR/build-apk.log" 2>&1; then
+        tail -5 "$EVID_DIR/build-apk.log"
+        fail "flutter build apk failed (see build/installed-acceptance/build-apk.log)"
+    fi
+    local apk="$REPO_ROOT/app/build/app/outputs/flutter-apk/app-release.apk"
+    [ -f "$apk" ] || apk="$REPO_ROOT/app/build/app/outputs/flutter-apk/app-x86_64-release.apk"
+    [ -f "$apk" ] || fail "APK missing after build"
+    # The package must carry the bridge just staged, not an older slice left in
+    # the output directory by a previous build.
+    local staged_hash pkg_hash
+    staged_hash=$(sha256sum "$REPO_ROOT/app/android/app/src/main/jniLibs/x86_64/librhydesk_ffi.so" | awk '{print $1}')
+    pkg_hash=$(unzip -p "$apk" lib/x86_64/librhydesk_ffi.so 2>/dev/null | sha256sum | awk '{print $1}')
+    [ -n "$pkg_hash" ] && [ "$staged_hash" = "$pkg_hash" ] ||
+        fail "the APK carries a stale or missing x86_64 bridge library"
+    record artifact "rhydesk-x86_64-release.apk" "$apk"
+    log "apk sha256: $(sha256sum "$apk" | awk '{print $1}')"
+}
+
+mode_smoke() {
+    [ -f "$EVIDENCE" ] || record init
+    local version deb tgz
+    version=$(workspace_version)
+    deb="$REPO_ROOT/build/release/rhydesk_${version}_amd64.deb"
+    tgz="$REPO_ROOT/build/release/rhydesk-${version}-linux-x86_64.tar.gz"
+    [ -f "$deb" ] || fail "no .deb in build/release; run: scripts/installed-app-acceptance build"
+    [ -f "$tgz" ] || fail "no .tar.gz in build/release; run: scripts/installed-app-acceptance build"
+    preflight
+    local wd="$WORKBASE/rd30-smoke"
+    local ev today
+    today=$(date +%F)
+    ev="$EVID_DIR/smoke-$today"
+    mkdir -p "$wd" "$ev" || fail "cannot create $wd"
+    rm -f "$wd/disk-a.qcow2" "$wd/disk-b.qcow2"
+    qemu-img create -f qcow2 "$wd/disk-a.qcow2" "$DISK_SIZE" >>"$RUN_LOG" 2>&1 || fail "disk-a create failed"
+    qemu-img create -f qcow2 "$wd/disk-b.qcow2" "$DISK_SIZE" >>"$RUN_LOG" 2>&1 || fail "disk-b create failed"
+
+    boot_vm A "$wd/disk-a.qcow2" "$wd/qmp-a.sock" "$wd" \
+        -netdev user,id=wan,hostfwd=tcp:127.0.0.1:$SMOKE_A_SSH-:22 \
+        -device virtio-net-pci,netdev=wan \
+        -netdev socket,id=lan,listen=127.0.0.1:$SMOKE_LAN_LISTEN \
+        -device virtio-net-pci,netdev=lan,mac=52:54:00:30:00:0a
+    wait_vm_up "$wd/qmp-a.sock" "$wd/probe-a.ppm" A || fail "VM A did not come up"
+    boot_vm B "$wd/disk-b.qcow2" "$wd/qmp-b.sock" "$wd" \
+        -netdev user,id=wan,hostfwd=tcp:127.0.0.1:$SMOKE_B_SSH-:22 \
+        -device virtio-net-pci,netdev=wan \
+        -netdev socket,id=lan,connect=127.0.0.1:$SMOKE_LAN_LISTEN \
+        -device virtio-net-pci,netdev=lan,mac=52:54:00:30:00:0b
+    wait_vm_up "$wd/qmp-b.sock" "$wd/probe-b.ppm" B || fail "VM B did not come up"
+    wait_ssh "$SMOKE_A_SSH" A || fail "VM A SSH timeout"
+    wait_ssh "$SMOKE_B_SSH" B || fail "VM B SSH timeout"
+    wait_desktop "$SMOKE_A_SSH" A || fail "VM A desktop timeout"
+    wait_desktop "$SMOKE_B_SSH" B || fail "VM B desktop timeout"
+    log "both VMs up (A controller SSH :$SMOKE_A_SSH, B host SSH :$SMOKE_B_SSH)"
+
+    # Install the produced payloads: A takes the .tar.gz (installed by hand the
+    # way its INSTALL note says), B takes the .deb, so the acceptance drives both
+    # release forms the pipeline ships. The guest setup script branches on the
+    # payload's extension and proves the sysvinit service and the session
+    # autostart entry on each guest.
+    local name port ip payload payload_base
+    for name in A B; do
+        if [ "$name" = A ]; then
+            port=$SMOKE_A_SSH; ip=$A_IP; payload=$tgz
+        else
+            port=$SMOKE_B_SSH; ip=$B_IP; payload=$deb
+        fi
+        payload_base=$(basename "$payload")
+        push_vm "$port" "$payload" "$VM_SCRIPTS/guest-package-setup.rd30.sh" "$VM_SCRIPTS/xwin-list.py" \
+            root@127.0.0.1:/tmp/ >>"$RUN_LOG" 2>&1 || fail "VM $name: copying files failed"
+        ssh_vm "$port" "bash /tmp/guest-package-setup.rd30.sh $ip /tmp/$payload_base" \
+            >"$ev/setup-$name.log" 2>&1 || {
+            tail -8 "$ev/setup-$name.log"
+            fail "VM $name: package install/setup failed (see setup-$name.log)"; }
+        log "VM $name: $payload_base installed, setup ok"
+    done
+    wake_screen "$SMOKE_A_SSH" "$wd/qmp-a.sock" A "$ev"
+    wake_screen "$SMOKE_B_SSH" "$wd/qmp-b.sock" B "$ev"
+    local A_W A_H B_W B_H
+    read -r A_W A_H <<<"$(ppm_size "$ev/screen-A.ppm")" || fail "cannot read A's screen size"
+    read -r B_W B_H <<<"$(ppm_size "$ev/screen-B.ppm")" || fail "cannot read B's screen size"
+    log "screens: A ${A_W}x${A_H}, B ${B_W}x${B_H}"
+
+    # Placement: the installed files match what we built, and both guests agree.
+    pull_vm "$SMOKE_A_SSH" /tmp/placement-hashes.log "$ev/placement-a.log" || fail "cannot pull placement hashes"
+    pull_vm "$SMOKE_B_SSH" /tmp/placement-hashes.log "$ev/placement-b.log" || fail "cannot pull placement hashes"
+    diff -q "$ev/placement-a.log" "$ev/placement-b.log" >/dev/null || fail "placement hashes differ between A and B"
+    local built_cli built_daemon built_app built_bridge
+    built_cli=$(sha256sum "$REPO_ROOT/target/release/rhydesk" | awk '{print $1}')
+    built_daemon=$(sha256sum "$REPO_ROOT/target/release/rhydeskd" | awk '{print $1}')
+    built_app=$(sha256sum "$REPO_ROOT/app/build/linux/x64/release/bundle/rhydesk" | awk '{print $1}')
+    built_bridge=$(sha256sum "$REPO_ROOT/target/release/librhydesk_ffi.so" | awk '{print $1}')
+    grep -q "^$built_cli  /usr/bin/rhydesk$" "$ev/placement-a.log" || fail "installed /usr/bin/rhydesk does not match the built binary"
+    grep -q "^$built_daemon  /usr/bin/rhydeskd$" "$ev/placement-a.log" || fail "installed /usr/bin/rhydeskd does not match the built binary"
+    grep -q "^$built_app  /usr/lib/rhydesk/rhydesk$" "$ev/placement-a.log" || fail "installed app does not match the built bundle"
+    grep -q "^$built_bridge  /usr/lib/rhydesk/lib/librhydesk_ffi.so$" "$ev/placement-a.log" || fail "installed bridge does not match the built cdylib"
+    log "placement: installed binaries match the build outputs on both guests"
+
+    # The guest setup script proved the sysvinit service (start, port, stop,
+    # pidfile gone) and the session autostart entry (a lightdm session restart
+    # brings rhydeskd up as the user on 21001) on each guest. Confirm the proof
+    # markers are in each setup log so the evidence stands on its own.
+    for name in A B; do
+        grep -q "sysvinit service: stop closed the port and removed the pidfile" "$ev/setup-$name.log" ||
+            fail "VM $name: the sysvinit service proof is missing from its setup log"
+        grep -q "session autostart: rhydeskd running as the user on 21001" "$ev/setup-$name.log" ||
+            fail "VM $name: the session autostart proof is missing from its setup log"
+    done
+    log "sysvinit service start/stop and session autostart proved on both guests"
+
+    # Isolation parity with the rd23 gate.
+    for name in A B; do
+        if [ "$name" = A ]; then port=$SMOKE_A_SSH; else port=$SMOKE_B_SSH; fi
+        ssh_vm "$port" 'ip -4 route show default' >"$ev/isolation-$name.log" 2>&1
+        ssh_vm "$port" 'ip -4 route show default 2>/dev/null | grep -q .' && fail "VM $name still has a default route"
+        ssh_vm "$port" 'ping -c1 -W2 8.8.8.8 >/dev/null 2>&1' && fail "VM $name can still reach the internet"
+        log "VM $name isolated (no default route, internet unreachable)"
+    done
+    ssh_vm "$SMOKE_A_SSH" "ping -c2 -W2 $B_IP" >"$ev/lan-a-to-b.log" 2>&1 || fail "VM A cannot reach VM B on the LAN"
+    ssh_vm "$SMOKE_B_SSH" "ping -c2 -W2 $A_IP" >"$ev/lan-b-to-a.log" 2>&1 || fail "VM B cannot reach VM A on the LAN"
+    log "LAN link A<->B working"
+
+    # Menu launch: the package installs /usr/share/applications/rhydesk.desktop,
+    # the entry the desktop menu shows. Activate it the way the menu does (gio
+    # launch from the desktop file); a guest whose gio will not bring a window up
+    # falls back to the entry's own Exec, which is what the menu ultimately runs.
+    # Either way the installed GUI app must open a window titled rhYdesk.
+    ssh_vm "$SMOKE_A_SSH" "$XENV; python3 /tmp/xwin-list.py" >"$ev/wins-before-gui" 2>/dev/null || fail "window listing failed"
+    ssh_vm "$SMOKE_A_SSH" 'rm -f /tmp/gui-app.log' >/dev/null 2>&1
+    ssh_vm "$SMOKE_A_SSH" "$XENV; setsid sh -c 'gio launch /usr/share/applications/rhydesk.desktop' </dev/null >/tmp/gui-app.log 2>&1 &" >/dev/null 2>&1
+    local gui_wh="" _ menu_launch=gio
+    for _ in $(seq 1 30); do
+        gui_wh=$(ssh_vm "$SMOKE_A_SSH" "$XENV; python3 /tmp/xwin-list.py 2>/dev/null" 2>/dev/null | awk -F '\t' '
+            NR == FNR { seen[$1] = 1; next }
+            !($1 in seen) && $6 ~ /rhYdesk/ { print $4; exit }' "$ev/wins-before-gui" -)
+        [ -n "$gui_wh" ] && break
+        sleep 0.5
+    done
+    if [ -z "$gui_wh" ]; then
+        menu_launch=exec
+        ssh_vm "$SMOKE_A_SSH" 'pkill -f "gio launch" 2>/dev/null; true' >/dev/null 2>&1
+        ssh_vm "$SMOKE_A_SSH" "$XENV; setsid sh -c 'exec /usr/lib/rhydesk/rhydesk' </dev/null >/tmp/gui-app.log 2>&1 &" >/dev/null 2>&1
+        for _ in $(seq 1 40); do
+            gui_wh=$(ssh_vm "$SMOKE_A_SSH" "$XENV; python3 /tmp/xwin-list.py 2>/dev/null" 2>/dev/null | awk -F '\t' '
+                NR == FNR { seen[$1] = 1; next }
+                !($1 in seen) && $6 ~ /rhYdesk/ { print $4; exit }' "$ev/wins-before-gui" -)
+            [ -n "$gui_wh" ] && break
+            sleep 0.5
+        done
+    fi
+    [ -n "$gui_wh" ] || { ssh_vm "$SMOKE_A_SSH" 'cat /tmp/gui-app.log' >>"$RUN_LOG" 2>&1; fail "the menu entry opened no rhYdesk window"; }
+    local gw=${gui_wh%x*} gh=${gui_wh#*x}
+    { [ "$gw" -ge 200 ] && [ "$gh" -ge 200 ]; } || fail "GUI window too small: $gui_wh"
+    python3 "$VM_SCRIPTS/qmp-screendump.py" "$wd/qmp-a.sock" "$ev/gui-app.ppm" >>"$RUN_LOG" 2>&1 || fail "gui screendump failed"
+    log "menu launch ($menu_launch) opened the rhYdesk window $gui_wh on A"
+    # Close the app (however gio or the Exec started it) and wait for its window
+    # to go: find_viewer matches the viewer by title alone, so no rhYdesk window
+    # may remain before the session starts.
+    ssh_vm "$SMOKE_A_SSH" 'pkill -f /usr/lib/rhydesk/rhydesk 2>/dev/null; true' >/dev/null 2>&1
+    for _ in $(seq 1 20); do
+        ssh_vm "$SMOKE_A_SSH" "$XENV; python3 /tmp/xwin-list.py 2>/dev/null" 2>/dev/null | grep -q rhYdesk || break
+        sleep 0.5
+    done
+    ssh_vm "$SMOKE_A_SSH" "$XENV; python3 /tmp/xwin-list.py 2>/dev/null" 2>/dev/null | grep -q rhYdesk &&
+        fail "the menu-launched app window did not close before the session"
+
+    # First run: with a clean data directory the packaged app must show its
+    # first-run page (design 01). Naming this machine there drives the packaged
+    # UI and proves the packaged FFI writes the identity into the clean data
+    # directory. The name field is autofocused, so the keyboard alone completes
+    # it; the identity file is the deterministic proof.
+    ssh_vm "$SMOKE_A_SSH" 'rm -rf /tmp/rd31-fr; mkdir -p /tmp/rd31-fr' >/dev/null 2>&1
+    ssh_vm "$SMOKE_A_SSH" "$XENV; python3 /tmp/xwin-list.py" >"$ev/wins-before-firstrun" 2>/dev/null || fail "window listing failed"
+    ssh_vm "$SMOKE_A_SSH" 'rm -f /tmp/first-run.log /tmp/first-run.pid' >/dev/null 2>&1
+    ssh_vm "$SMOKE_A_SSH" "setsid sh -c 'echo \$\$ >/tmp/first-run.pid; $XENV; XDG_DATA_HOME=/tmp/rd31-fr exec /usr/lib/rhydesk/rhydesk' </dev/null >/tmp/first-run.log 2>&1 &" >/dev/null 2>&1
+    local fr_wh=""
+    for _ in $(seq 1 40); do
+        fr_wh=$(ssh_vm "$SMOKE_A_SSH" "$XENV; python3 /tmp/xwin-list.py 2>/dev/null" 2>/dev/null | awk -F '\t' '
+            NR == FNR { seen[$1] = 1; next }
+            !($1 in seen) && $6 ~ /rhYdesk/ { print $1; exit }' "$ev/wins-before-firstrun" -)
+        [ -n "$fr_wh" ] && break
+        sleep 0.5
+    done
+    [ -n "$fr_wh" ] || { ssh_vm "$SMOKE_A_SSH" 'cat /tmp/first-run.log' >>"$RUN_LOG" 2>&1; fail "the first-run app opened no rhYdesk window"; }
+    ssh_vm "$SMOKE_A_SSH" "$XENV; xdotool windowactivate --sync $fr_wh >/dev/null 2>&1; sleep 3; xdotool type --delay 40 'rd31 acceptance'; xdotool key Return" >/dev/null 2>&1
+    local fr_ok=0
+    for _ in $(seq 1 20); do
+        ssh_vm "$SMOKE_A_SSH" '[ -f /tmp/rd31-fr/rhydesk/machine.json ]' >/dev/null 2>&1 && { fr_ok=1; break; }
+        sleep 0.5
+    done
+    [ "$fr_ok" = 1 ] || {
+        ssh_vm "$SMOKE_A_SSH" 'cat /tmp/first-run.log' >>"$RUN_LOG" 2>&1
+        ssh_vm "$SMOKE_A_SSH" "$XENV; xdotool getactivewindow 2>/dev/null; wmctrl -l 2>/dev/null" >>"$RUN_LOG" 2>&1
+        fail "the first-run page did not create the identity in the clean data dir"
+    }
+    python3 "$VM_SCRIPTS/qmp-screendump.py" "$wd/qmp-a.sock" "$ev/first-run.ppm" >>"$RUN_LOG" 2>&1 || fail "first-run screendump failed"
+    log "first run: the packaged app named this machine and wrote the identity"
+    ssh_vm "$SMOKE_A_SSH" 'kill "$(cat /tmp/first-run.pid)" 2>/dev/null; pkill -f /usr/lib/rhydesk/rhydesk 2>/dev/null; true' >/dev/null 2>&1
+    for _ in $(seq 1 20); do
+        ssh_vm "$SMOKE_A_SSH" "$XENV; python3 /tmp/xwin-list.py 2>/dev/null" 2>/dev/null | grep -q rhYdesk || break
+        sleep 0.5
+    done
+    ssh_vm "$SMOKE_A_SSH" "$XENV; python3 /tmp/xwin-list.py 2>/dev/null" 2>/dev/null | grep -q rhYdesk &&
+        fail "the first-run app window did not close before the session"
+
+    # B shares a protected invitation with the installed CLI.
+    ssh_vm "$SMOKE_B_SSH" 'rm -f /tmp/rd-share.log; printf "y\n" >/tmp/rd-share-answer' >/dev/null 2>&1
+    ssh_vm "$SMOKE_B_SSH" "setsid /usr/bin/rhydesk share --words --name rd30-b --timeout 180 </tmp/rd-share-answer >/tmp/rd-share.log 2>&1 &" >/dev/null 2>&1
+    local WORDS="" QR=""
+    for _ in $(seq 1 60); do
+        WORDS=$(ssh_vm "$SMOKE_B_SSH" 'sed -n "s/^words: //p" /tmp/rd-share.log 2>/dev/null | head -1')
+        QR=$(ssh_vm "$SMOKE_B_SSH" 'sed -n "s/^qr: //p" /tmp/rd-share.log 2>/dev/null | head -1')
+        [ -n "$WORDS" ] && [ -n "$QR" ] && break
+        sleep 1
+    done
+    [ -n "$WORDS" ] && [ -n "$QR" ] || { ssh_vm "$SMOKE_B_SSH" 'cat /tmp/rd-share.log' >>"$RUN_LOG" 2>&1; fail "VM B produced no share QR and words"; }
+    pull_redact "$SMOKE_B_SSH" /tmp/rd-share.log "$ev/share-b.log"
+    log "B sharing a protected invitation (QR + 12 words)"
+
+    ssh_vm "$SMOKE_A_SSH" "/usr/bin/rhydesk add '$QR' --words '$WORDS' --host $B_IP:$SHARE_PORT --name rd30-a" >"$ev/pair-a.log" 2>&1 || {
+        tail -4 "$ev/pair-a.log"; fail "A could not pair with B"; }
+    grep -q "paired with" "$ev/pair-a.log" || fail "pairing not confirmed"
+    pull_redact "$SMOKE_B_SSH" /tmp/rd-share.log "$ev/share-b-after-pair.log"
+    grep -q "approved" "$ev/share-b-after-pair.log" || fail "B did not approve A"
+    # Phrase verification: the controller (A) and the host (B) must derive the
+    # same verification phrase from the same invitation. Both logs carry it; the
+    # equality is the proof the pairing was verified, not merely connected. The
+    # phrase is a human-readable check, not the invitation secret (the qr:/words:
+    # lines stay redacted), so it may sit in the evidence.
+    local phrase_a phrase_b
+    phrase_a=$(sed -n 's/^verification phrase: //p' "$ev/pair-a.log" | head -1)
+    phrase_b=$(sed -n 's/^verification phrase: //p' "$ev/share-b-after-pair.log" | head -1)
+    [ -n "$phrase_a" ] && [ "$phrase_a" = "$phrase_b" ] ||
+        fail "verification phrase mismatch: A='$phrase_a' B='$phrase_b'"
+    log "phrase verification matches on both sides: $phrase_a"
+    ssh_vm "$SMOKE_B_SSH" "pkill -x rhydesk 2>/dev/null; true" >/dev/null 2>&1
+    log "A paired with B by the protected invitation"
+
+    # A controls B with the installed binaries: consent, viewer, pointer, typing.
+    ssh_vm "$SMOKE_A_SSH" "$XENV; python3 /tmp/xwin-list.py" >"$ev/wins-before-session" 2>/dev/null || fail "window listing failed"
+    python3 "$VM_SCRIPTS/qmp-screendump.py" "$wd/qmp-b.sock" "$ev/desktop-b-pre.ppm" >>"$RUN_LOG" 2>&1 || fail "screendump of B failed"
+    ssh_vm "$SMOKE_A_SSH" 'rm -f /tmp/rd30-frame.ppm /tmp/rd30-connect-a.log /tmp/rd30-connect-a.pid' >/dev/null 2>&1
+    ssh_vm "$SMOKE_A_SSH" "setsid sh -c 'echo \$\$ >/tmp/rd30-connect-a.pid; $XENV; exec /usr/bin/rhydesk connect rd30-b --save-frame /tmp/rd30-frame.ppm' </dev/null >/tmp/rd30-connect-a.log 2>&1 &" >/dev/null 2>&1
+    local B_OFF SESS FRAMES
+    B_OFF=$(daemon_offset "$SMOKE_B_SSH")
+    wait_daemon_log "$SMOKE_B_SSH" "$B_OFF" "Allow rd30-a" 60 || { daemon_since "$SMOKE_B_SSH" "$B_OFF" >>"$RUN_LOG" 2>&1; fail "no consent prompt on B"; }
+    answer_consent "$SMOKE_B_SSH" y
+    wait_guest_log "$SMOKE_A_SSH" /tmp/rd30-connect-a.log "connected to" 80 || { ssh_vm "$SMOKE_A_SSH" 'cat /tmp/rd30-connect-a.log' >>"$RUN_LOG" 2>&1; fail "A did not connect to B"; }
+    log "$(grep 'connected to' <<<"$GUEST_LOG" | head -1)"
+    wait_viewer "$SMOKE_A_SSH" || fail "the viewer window never appeared on A"
+    ssh_vm "$SMOKE_A_SSH" "$XENV; xdotool windowmove $WIN_ID 0 0 >/dev/null 2>&1 || true" >/dev/null 2>&1
+    sleep 1
+    read -r WIN_X WIN_Y WIN_W WIN_H <<<"$(ssh_vm "$SMOKE_A_SSH" "$XENV; python3 /tmp/xwin-list.py 2>/dev/null" | awk -v id="$WIN_ID" '$1 == id {split($4, wh, "x"); print $2, $3, wh[1], wh[2]; exit}')"
+    [ -n "$WIN_X" ] || fail "viewer geometry unreadable after move"
+    local IX0 IX1 IY0 IY1 TX TY
+    IX0=$WIN_X; [ "$IX0" -lt 0 ] && IX0=0
+    IX1=$(( WIN_X + WIN_W )); [ "$IX1" -gt "$B_W" ] && IX1=$B_W
+    IY0=$WIN_Y; [ "$IY0" -lt 0 ] && IY0=0
+    IY1=$(( WIN_Y + WIN_H )); [ "$IY1" -gt "$B_H" ] && IY1=$B_H
+    [ "$IX1" -gt "$IX0" ] && [ "$IY1" -gt "$IY0" ] || fail "viewer does not overlap B's screen"
+    TX=$(( (IX0 + IX1) / 2 )); TY=$(( (IY0 + IY1) / 2 ))
+    ssh_vm "$SMOKE_A_SSH" "$XENV; xdotool mousemove $TX $TY" >/dev/null 2>&1
+    sleep 1
+    ssh_vm "$SMOKE_B_SSH" "$XENV; xdotool getmouselocation 2>/dev/null" >"$ev/mouse-on-b.log" 2>&1
+    check_mouse "$ev/mouse-on-b.log" "$TX" "$TY"
+    ssh_vm "$SMOKE_B_SSH" "$XENV; xdotool windowactivate --sync \$(cat /tmp/rd30-win-id) 2>/dev/null || true" >/dev/null 2>&1
+    ssh_vm "$SMOKE_A_SSH" "$XENV; xdotool windowactivate --sync $WIN_ID 2>/dev/null || true" >/dev/null 2>&1
+    ssh_vm "$SMOKE_A_SSH" "$XENV; xdotool type 'touch /tmp/rd30-typed-b'" >/dev/null 2>&1
+    ssh_vm "$SMOKE_A_SSH" "$XENV; xdotool key Return" >/dev/null 2>&1
+    sleep 2
+    ssh_vm "$SMOKE_B_SSH" '[ -f /tmp/rd30-typed-b ]' >/dev/null 2>&1 || {
+        ssh_vm "$SMOKE_B_SSH" "$XENV; echo active=\$(xdotool getactivewindow 2>/dev/null); wmctrl -l -p 2>/dev/null" >"$ev/focus-on-b.log" 2>&1
+        fail "typed marker missing on B"; }
+    log "B received mouse + typing from A's installed viewer"
+    # Frame fidelity: the saved frame and the viewer's pixels match B's screen.
+    python3 "$VM_SCRIPTS/qmp-screendump.py" "$wd/qmp-b.sock" "$ev/desktop-b.ppm" >>"$RUN_LOG" 2>&1 || fail "screendump of B failed"
+    python3 "$VM_SCRIPTS/qmp-screendump.py" "$wd/qmp-a.sock" "$ev/desktop-a-live.ppm" >>"$RUN_LOG" 2>&1 || fail "screendump of A failed"
+    local CX0 CY0 CX1 CY1 CW CH BX0 BY0
+    CX0=$WIN_X; [ "$CX0" -lt 0 ] && CX0=0
+    CY0=$WIN_Y; [ "$CY0" -lt 0 ] && CY0=0
+    CX1=$(( WIN_X + WIN_W )); [ "$CX1" -gt "$A_W" ] && CX1=$A_W
+    CY1=$(( WIN_Y + WIN_H )); [ "$CY1" -gt "$A_H" ] && CY1=$A_H
+    CW=$(( CX1 - CX0 )); CH=$(( CY1 - CY0 ))
+    [ "$CW" -gt 0 ] && [ "$CH" -gt 0 ] || fail "the viewer is not visible on A's screen"
+    BX0=$(( CX0 - WIN_X )); BY0=$(( CY0 - WIN_Y ))
+    python3 "$VM_SCRIPTS/crop-ppm.py" "$ev/desktop-a-live.ppm" "$CX0" "$CY0" "$CW" "$CH" "$ev/viewer-a-on-b.ppm" >>"$RUN_LOG" 2>&1 || fail "viewer crop failed"
+    python3 "$VM_SCRIPTS/crop-ppm.py" "$ev/desktop-b.ppm" "$BX0" "$BY0" "$CW" "$CH" "$ev/desktop-b-region.ppm" >>"$RUN_LOG" 2>&1 || fail "B region crop failed"
+
+    # Disconnect ends the session with frames streamed.
+    ssh_vm "$SMOKE_A_SSH" 'kill -9 "$(cat /tmp/rd30-connect-a.pid)"' >/dev/null 2>&1
+    wait_daemon_log "$SMOKE_B_SSH" "$B_OFF" "session with rd30-a" 30 || { daemon_since "$SMOKE_B_SSH" "$B_OFF" >>"$RUN_LOG" 2>&1; fail "B's session did not end"; }
+    SESS=$(grep "session with rd30-a" <<<"$LAST_LOG" | tail -1)
+    FRAMES=$(grep -oE '[0-9]+ frames streamed' <<<"$SESS" | head -1 | awk '{print $1}')
+    [ "${FRAMES:-0}" -ge 1 ] || fail "no frames streamed ($SESS)"
+    log "disconnect: $SESS"
+    pull_vm "$SMOKE_A_SSH" /tmp/rd30-frame.ppm "$ev/frame-a-on-b.ppm" >/dev/null 2>&1 || fail "could not pull the saved frame"
+    [ -s "$ev/frame-a-on-b.ppm" ] || fail "saved frame is empty"
+    python3 "$VM_SCRIPTS/ssim.py" "$ev/frame-a-on-b.ppm" "$ev/desktop-b.ppm" --min "$SSIM_MIN" \
+        >"$ev/ssim-frame.log" 2>&1 || { cat "$ev/ssim-frame.log"; fail "frame fidelity below $SSIM_MIN"; }
+    python3 "$VM_SCRIPTS/ssim.py" "$ev/viewer-a-on-b.ppm" "$ev/desktop-b-region.ppm" --min "$SSIM_MIN" \
+        >"$ev/ssim-viewer.log" 2>&1 || { cat "$ev/ssim-viewer.log"; fail "viewer region below $SSIM_MIN"; }
+    log "frame fidelity $(cat "$ev/ssim-frame.log"); viewer $(cat "$ev/ssim-viewer.log")"
+
+    # Revoke ends nothing live here (the session already ended); the revoked
+    # device must be refused on the next connect.
+    local A_DEV
+    A_DEV=$(ssh_vm "$SMOKE_B_SSH" 'rhydesk access' | sed -n 's/^rd30-a | \([^ ]*\) |.*/\1/p')
+    [ -n "$A_DEV" ] || { ssh_vm "$SMOKE_B_SSH" 'rhydesk access' >>"$RUN_LOG" 2>&1; fail "B lists no grant for A"; }
+    ssh_vm "$SMOKE_B_SSH" "rhydesk revoke $A_DEV" >"$ev/revoke.log" 2>&1 || { cat "$ev/revoke.log"; fail "revoke failed"; }
+    grep -q "revoked $A_DEV" "$ev/revoke.log" || { cat "$ev/revoke.log"; fail "revoke did not take effect"; }
+    # Name the daemon's port alone on the reconnect: a remembered share-port
+    # route (dead once sharing ends) would be tried after the refusal and its
+    # connection-refused error would mask the refusal reason. Clearing the
+    # remembered routes is the gate's S7 pattern.
+    ssh_vm "$SMOKE_A_SSH" "python3 -c 'import json; p=\"/root/.local/share/rhydesk/computers.json\"; d=json.load(open(p)); hit=[q for q in d[\"peers\"] if q[\"alias\"]==\"rd30-b\"]; assert len(hit)==1, \"peer not found\"; n=len(hit[0][\"routes\"]); hit[0][\"routes\"]=[]; json.dump(d, open(p,\"w\")); print(\"cleared\", n)'" >"$ev/route-clear.log" 2>&1 || { cat "$ev/route-clear.log"; fail "could not clear the remembered routes"; }
+    grep -q "^cleared [1-9]" "$ev/route-clear.log" || { cat "$ev/route-clear.log"; fail "no remembered routes were cleared"; }
+    ssh_vm "$SMOKE_A_SSH" "rhydesk connect rd30-b --host $B_IP:$DESKD_PORT 2>&1; echo rc=\$?" >"$ev/reconnect-after-revoke.log" 2>&1
+    grep -q "host refused: access revoked" "$ev/reconnect-after-revoke.log" || { cat "$ev/reconnect-after-revoke.log"; fail "reconnect was not refused"; }
+    grep -q 'rc=[1-9]' "$ev/reconnect-after-revoke.log" || fail "the refused reconnect exited 0"
+    log "revoked device refused on the next connect"
+
+    # Scrub any qr:/words: line that a local log may carry.
+    local f
+    for f in "$ev"/*.log; do
+        [ -f "$f" ] || continue
+        redact "$f" >"$f.scrub" && mv "$f.scrub" "$f"
+    done
+
+    record platform linux-package pass "$(python3 - "$ev" "$A_W" "$A_H" "$B_W" "$B_H" "$SESS" "$menu_launch" <<'PY'
+import json, sys
+ev, aw, ah, bw, bh, sess, menu_launch = sys.argv[1:8]
+print(json.dumps({
+    "evidence": ev,
+    "guests": f"Spaced 12.26.1 x86_64: A {aw}x{ah} (controller, .tar.gz payload), B {bw}x{bh} (host, .deb payload)",
+    "package": "scripts/package-linux.sh payloads: A installed the .tar.gz by hand per its INSTALL note, B installed the .deb with dpkg -i",
+    "menu_launch": menu_launch,
+    "checks": ["payload install (A .tar.gz by hand, B .deb via dpkg)",
+               "placement hashes match the build outputs",
+               "sysvinit service start/stop proof",
+               "session autostart via the XDG entry (lightdm restart)",
+               "isolation (no default route, internet unreachable)",
+               "menu launch opens a rhYdesk window",
+               "first run names the machine and writes the identity in a clean data dir",
+               "protected share, pairing, consent",
+               "verification phrase matches on both sides",
+               "pointer within tolerance", "typing reaches the host",
+               "frame SSIM", "viewer SSIM", "disconnect",
+               "revoke refusal on reconnect"],
+    "session": sess,
+}))
+PY
+)" || fail "cannot record the platform result"
+    log "smoke mode PASS: the installed package carries a full session"
+}
+mode_two_vm() {
+    [ -f "$EVIDENCE" ] || record init
+    preflight
+    local ev today
+    today=$(date +%F)
+    ev="$REPO_ROOT/build/two-vm-gate/$today"
+    local start elapsed
+    start=$(date +%s)
+    log "running the two-VM regression (scripts/vm/two-vm-gate.sh, unmodified)"
+    if ! bash "$REPO_ROOT/scripts/vm/two-vm-gate.sh" >>"$RUN_LOG" 2>&1; then
+        record platform linux-two-vm fail "{\"evidence\": \"$ev\", \"note\": \"the regression failed; see build/two-vm-gate/ and run.log\"}"
+        fail "two-VM regression failed"
+    fi
+    elapsed=$(( $(date +%s) - start ))
+    [ -f "$ev/PASS" ] || fail "the regression wrote no PASS marker in $ev"
+    record platform linux-two-vm pass "$(python3 - "$ev" "$elapsed" <<'PY'
+import json, sys
+ev, elapsed = sys.argv[1:3]
+print(json.dumps({
+    "evidence": ev,
+    "runner": "scripts/vm/two-vm-gate.sh (unmodified)",
+    "seconds": int(elapsed),
+    "note": "regression with copied binaries; distinct from installed-package acceptance",
+    "checks": ["two VMs control each other", "mouse", "typing", "frame SSIM",
+               "view-only input refusal", "manual route", "revoke ends session",
+               "no stuck key", "revoke during consent", "LAN pcap rules"],
+}))
+PY
+)" || fail "cannot record the platform result"
+    log "two-vm regression PASS in ${elapsed}s"
+}
+
+mode_android() {
+    [ -f "$EVIDENCE" ] || record init
+    preflight
+    ADB=$(find_adb) || fail "no adb found (set RHYDESK_ADB)"
+    log "adb: $ADB"
+    PHONE=emulator-5554
+    if ! "$ADB" devices | grep -q "^$PHONE[[:space:]]*device"; then
+        local emu c _
+        emu=""
+        for c in /media/rhy/data/android-sdk/emulator/emulator /home/rhy/Android/Sdk/emulator/emulator; do
+            [ -x "$c" ] && { emu=$c; break; }
+        done
+        [ -n "$emu" ] || fail "no Android device connected and no emulator binary found; start the emulator or point RHYDESK_ADB at a device"
+        # The emulator finds AVDs through ANDROID_AVD_HOME (or ANDROID_SDK_HOME);
+        # this machine keeps the rhydesk AVD under /media/rhy/data/avd.
+        if [ -z "${ANDROID_AVD_HOME:-}" ] && [ -f /media/rhy/data/avd/rhydesk.ini ]; then
+            export ANDROID_AVD_HOME=/media/rhy/data/avd
+        fi
+        log "starting the headless emulator (AVD rhydesk)"
+        setsid "$emu" -avd rhydesk -no-window -no-audio -no-boot-anim -gpu swiftshader_indirect >>"$EVID_DIR/emulator.log" 2>&1 &
+        for _ in $(seq 1 120); do
+            "$ADB" devices | grep -q "^$PHONE[[:space:]]*device" && break
+            sleep 2
+        done
+        "$ADB" devices | grep -q "^$PHONE[[:space:]]*device" || fail "the emulator never came up (see build/installed-acceptance/emulator.log)"
+    fi
+    "$ADB" -s "$PHONE" wait-for-device
+    local rel sdk wm
+    rel=$("$ADB" -s "$PHONE" shell getprop ro.build.version.release 2>/dev/null | tr -d '\r')
+    sdk=$("$ADB" -s "$PHONE" shell getprop ro.build.version.sdk 2>/dev/null | tr -d '\r')
+    wm=$("$ADB" -s "$PHONE" shell wm size 2>/dev/null | tr -d '\r' | sed 's/.*: //')
+    PHONE_REL="$rel"; PHONE_SDK="$sdk"; PHONE_WM="$wm"
+    log "phone: emulator-5554 (Android $rel, SDK $sdk, $wm)"
+
+    # The APK recorded by build mode, verified at its recorded hash.
+    local apk_rel apk want got
+    apk_rel=$(python3 - "$EVIDENCE" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1]))
+a = d.get("artifacts", {}).get("rhydesk-x86_64-release.apk")
+print(a["path"] if a else "")
+PY
+)
+    [ -n "$apk_rel" ] || fail "no APK recorded; run: scripts/installed-app-acceptance build"
+    apk="$REPO_ROOT/$apk_rel"
+    [ -f "$apk" ] || fail "recorded APK missing: $apk_rel"
+    want=$(python3 - "$EVIDENCE" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1]))
+print(d["artifacts"]["rhydesk-x86_64-release.apk"]["sha256"])
+PY
+)
+    got=$(sha256sum "$apk" | awk '{print $1}')
+    [ "$want" = "$got" ] || fail "the APK hash changed since it was recorded; rebuild"
+    "$ADB" -s "$PHONE" install -r -d "$apk" >/dev/null 2>&1 || fail "adb install failed"
+    "$ADB" -s "$PHONE" shell pm clear "$PHONE_PKG" >/dev/null 2>&1 || fail "pm clear failed"
+    log "APK installed (sha256 ${got:0:16}...) and app data cleared: fresh first run"
+
+    # One Spaced VM host. The invitation hint is 127.0.0.1 on the guest's dummy
+    # interface: on the phone that is its own loopback, which the runner reverses
+    # to this machine's loopback, where the host forwards the desk ports to the
+    # guest. The guest never owns the slirp gateway, so its replies keep flowing.
+    local wd="$WORKBASE/rd30-android"
+    local ev today
+    today=$(date +%F)
+    ev="$EVID_DIR/android-$today"
+    mkdir -p "$wd" "$ev" || fail "cannot create $wd"
+    rm -f "$wd/disk.qcow2"
+    qemu-img create -f qcow2 "$wd/disk.qcow2" "$DISK_SIZE" >>"$RUN_LOG" 2>&1 || fail "disk create failed"
+    # The CD/GRUB live boot intermittently lands in a console session with no
+    # reachable sshd on this host (seen on several runs), so VM H boots the ISO's
+    # own kernel/initrd directly, bypassing GRUB; the squashfs medium is still
+    # attached as the cdrom for live-boot to find. A flaky boot is still retried.
+    local kdir="$wd/live" vmlinuz initrd kappend H_booted="" attempt h_pid
+    rm -rf "$kdir"; mkdir -p "$kdir"
+    7z x -y "$ISO" "live/vmlinuz-*" "live/initrd.img-*" -o"$wd" >>"$RUN_LOG" 2>&1 ||
+        fail "could not extract the live kernel from the ISO"
+    vmlinuz=$(ls "$kdir"/vmlinuz-* 2>/dev/null | head -1)
+    initrd=$(ls "$kdir"/initrd.img-* 2>/dev/null | head -1)
+    [ -n "$vmlinuz" ] && [ -n "$initrd" ] || fail "no live kernel/initrd in the ISO"
+    kappend="boot=live components loglevel=7 username=user hostname=spaced console=ttyS0,115200 vt.global_cursor_default=0"
+    for attempt in 1 2 3; do
+        rm -f "$wd/qmp-h.sock" "$wd/serial-H.log" "$wd/probe-h.ppm"
+        boot_vm_kernel H "$wd/disk.qcow2" "$wd/qmp-h.sock" "$wd" "$vmlinuz" "$initrd" "$kappend" \
+            -netdev user,id=wan,hostfwd=tcp:127.0.0.1:$ANDROID_SSH-:22,hostfwd=tcp:127.0.0.1:$SHARE_PORT-:$SHARE_PORT,hostfwd=tcp:127.0.0.1:$DESKD_PORT-:$DESKD_PORT \
+            -device virtio-net-pci,netdev=wan
+        h_pid="${QEMU_PIDS[${#QEMU_PIDS[@]}-1]}"
+        if wait_vm_up "$wd/qmp-h.sock" "$wd/probe-h.ppm" H &&
+           wait_ssh_deadline "$ANDROID_SSH" H 120; then
+            H_booted=1
+            break
+        fi
+        log "VM H: boot attempt $attempt never reached SSH, rebooting"
+        kill "$h_pid" 2>/dev/null
+        sleep 2
+    done
+    [ -n "$H_booted" ] || fail "VM H never reached SSH after 3 boots"
+    wait_desktop "$ANDROID_SSH" H || fail "VM H desktop timeout"
+    local deb_base
+    deb_base="rhydesk_$(workspace_version)_amd64.deb"
+    [ -f "$REPO_ROOT/build/release/$deb_base" ] || fail "no .deb in build/release; run build mode"
+    push_vm "$ANDROID_SSH" "$REPO_ROOT/build/release/$deb_base" "$VM_SCRIPTS/guest-package-setup.rd30.sh" "$VM_SCRIPTS/xwin-list.py" root@127.0.0.1:/tmp/ >>"$RUN_LOG" 2>&1 || fail "copy failed"
+    # The setup runs detached inside the guest: NetworkManager's first desktop
+    # activation can deactivate the WAN connection seconds after login and break
+    # the SSH session mid-script (observed on the first android run), so the
+    # script outlives the connection and the runner polls its log over fresh
+    # connections instead of waiting on one.
+    ssh_vm "$ANDROID_SSH" "rm -f /tmp/setup-rd30.log; setsid nohup bash /tmp/guest-package-setup.rd30.sh none /tmp/$deb_base </dev/null >/tmp/setup-rd30.log 2>&1 &" >/dev/null 2>&1 ||
+        fail "could not start the guest setup"
+    # Bounded by wall clock, not by a fixed probe count: a setup that never
+    # finishes fails with its log and the guest's serial tail instead of polling
+    # for half an hour.
+    local setup_out="" setup_done="" _ setup_deadline=$(( $(date +%s) + 480 ))
+    while [ "$(date +%s)" -lt "$setup_deadline" ]; do
+        setup_out=$(ssh_vm "$ANDROID_SSH" "cat /tmp/setup-rd30.log 2>/dev/null") || setup_out=""
+        grep -q "guest package setup complete" <<<"$setup_out" && { setup_done=1; break; }
+        grep -q "FATAL:" <<<"$setup_out" && break
+        sleep 5
+    done
+    printf '%s\n' "$setup_out" >"$ev/setup-h.log"
+    if [ -z "$setup_done" ]; then
+        tail -8 "$ev/setup-h.log"
+        tail -20 "$wd/serial-H.log" >>"$RUN_LOG" 2>&1
+        fail "VM H setup did not finish"
+    fi
+    wake_screen "$ANDROID_SSH" "$wd/qmp-h.sock" H "$ev"
+    local H_W H_H
+    read -r H_W H_H <<<"$(ppm_size "$ev/screen-H.ppm")" || fail "cannot read H's screen size"
+    log "VM H up: package installed, hint 127.0.0.1 on rhy0, ${H_W}x${H_H}"
+
+    # The host shares a protected invitation with a long timeout so the phone
+    # driving has time; the share answer file auto-approves the pairing claim.
+    ensure_hint_iface "$ANDROID_SSH" || fail "the hint interface is not up on VM H"
+    ssh_vm "$ANDROID_SSH" 'rm -f /tmp/rd-share.log; printf "y\n" >/tmp/rd-share-answer' >/dev/null 2>&1
+    ssh_vm "$ANDROID_SSH" "setsid /usr/bin/rhydesk share --words --name rd30-vm --timeout 900 </tmp/rd-share-answer >/tmp/rd-share.log 2>&1 &" >/dev/null 2>&1
+    local WORDS="" QR="" _
+    for _ in $(seq 1 60); do
+        WORDS=$(ssh_vm "$ANDROID_SSH" 'sed -n "s/^words: //p" /tmp/rd-share.log 2>/dev/null | head -1')
+        QR=$(ssh_vm "$ANDROID_SSH" 'sed -n "s/^qr: //p" /tmp/rd-share.log 2>/dev/null | head -1')
+        [ -n "$WORDS" ] && [ -n "$QR" ] && break
+        sleep 1
+    done
+    [ -n "$WORDS" ] && [ -n "$QR" ] || { ssh_vm "$ANDROID_SSH" 'cat /tmp/rd-share.log' >>"$RUN_LOG" 2>&1; fail "VM H produced no share QR and words"; }
+    pull_redact "$ANDROID_SSH" /tmp/rd-share.log "$ev/share-h.log"
+    log "VM H sharing a protected invitation (QR + 12 words)"
+    # The OCR scratch holds live screenshots (they may carry a payload while a
+    # field is filled): it lives in the workdir, never in the evidence.
+    TAP_SCRATCH="$wd/tap-scratch"
+    mkdir -p "$TAP_SCRATCH"
+    ANDROID_EV="$ev"
+    HOST_W="$H_W"
+    HOST_H="$H_H"
+    WORDS_ANDROID="$WORDS"
+    QR_ANDROID="$QR"
+    # The hint is 127.0.0.1, which on the phone is its own loopback: reverse the
+    # desk ports to this machine's loopback, where the runner forwards them on
+    # to the guest. The phone listens on neither port, so the reversal is clean.
+    "$ADB" -s "$PHONE" reverse "tcp:$SHARE_PORT" "tcp:$SHARE_PORT" >/dev/null 2>&1 ||
+        fail "cannot reverse the share port on the phone"
+    "$ADB" -s "$PHONE" reverse "tcp:$DESKD_PORT" "tcp:$DESKD_PORT" >/dev/null 2>&1 ||
+        fail "cannot reverse the desk port on the phone"
+    ensure_hint_iface "$ANDROID_SSH" || fail "the hint interface is gone before the phone flow"
+    android_phone_flow
+}
+# ---------------------------------------------------------- phone driving
+# (part3b, task rd30) The phone side of android mode: tap the Flutter app
+# (it exposes its labels to uiautomator as text and content-desc), type into
+# its fields, and drive the session. Screenshots are kept only where no
+# invitation payload or words are on screen; the OCR scratch lives in the
+# workdir, never in the evidence.
+
+# Type text into the focused phone field. adb input text reaches the device
+# shell, so spaces become %s and anything outside the safe whitelist fails
+# loudly instead of being silently mangled.
+ptext() {
+    local s=$1 chunk c i
+    s=${s// /%s}
+    for ((i = 0; i < ${#s}; i++)); do
+        c=${s:i:1}
+        case "$c" in
+            [A-Za-z0-9_.:/%-]) ;;
+            *) fail "text carries a character adb input text cannot send safely" ;;
+        esac
+    done
+    while [ -n "$s" ]; do
+        chunk=${s:0:60}
+        s=${s:60}
+        "$ADB" -s "$PHONE" shell input text "$chunk" >/dev/null 2>&1 ||
+            fail "adb input text failed"
+        sleep 0.15
+    done
+}
+
+# Keep a screenshot in the evidence. Only call this where no payload or words
+# are on screen.
+phone_shot() {
+    local name=$1
+    "$ADB" -s "$PHONE" exec-out screencap -p >"$ANDROID_EV/$name.png" 2>/dev/null ||
+        fail "screencap $name failed"
+    identify "$ANDROID_EV/$name.png" >/dev/null 2>&1 ||
+        fail "screenshot $name is not a valid PNG"
+}
+
+# Poll the screen OCR for a pattern; sets PHONE_OCR to the matched line.
+phone_wait() {  # phone_wait <pattern> <tries_seconds>
+    local pat=$1 tries=${2:-10} out _
+    for _ in $(seq 1 "$tries"); do
+        out=$(RHYDESK_ADB="$ADB" RHYDESK_TAP_SCRATCH="$TAP_SCRATCH" \
+            python3 "$VM_SCRIPTS/tap-text.py" find "$pat" 2>/dev/null)
+        if [ -n "$out" ] && [ "$out" != "NO MATCH" ]; then
+            PHONE_OCR=$(head -1 <<<"$out")
+            return 0
+        fi
+        sleep 1
+    done
+    PHONE_OCR=""
+    return 1
+}
+
+# Print the matching OCR lines for a target (tap-text.py find).
+ocr_find() {
+    local out
+    out=$(RHYDESK_ADB="$ADB" RHYDESK_TAP_SCRATCH="$TAP_SCRATCH" \
+        python3 "$VM_SCRIPTS/tap-text.py" find "$@" 2>/dev/null)
+    [ -n "$out" ] && [ "$out" != "NO MATCH" ] || return 1
+    printf '%s\n' "$out"
+}
+
+# The centre "cx cy" of the first match line.
+ocr_xy() {
+    sed -n 's/.*centre=(\([0-9]\+\),\([0-9]\+\)).*/\1 \2/p' <<<"$1" | head -1
+}
+
+# Tap the best OCR match for a pattern.
+phone_tap() {  # phone_tap <pattern> [flags...]
+    local out
+    out=$(RHYDESK_ADB="$ADB" RHYDESK_TAP_SCRATCH="$TAP_SCRATCH" \
+        python3 "$VM_SCRIPTS/tap-text.py" tap "$@" 2>/dev/null)
+    case "$out" in
+        "" | "NO MATCH"*) fail "no OCR match to tap: $*" ;;
+    esac
+    log "phone tap: $out"
+}
+
+# Tap without failing when there is no match (optional affordances).
+phone_tap_soft() {  # phone_tap_soft <pattern> [flags...]
+    local out
+    out=$(RHYDESK_ADB="$ADB" RHYDESK_TAP_SCRATCH="$TAP_SCRATCH" \
+        python3 "$VM_SCRIPTS/tap-text.py" tap "$@" 2>/dev/null)
+    case "$out" in
+        "" | "NO MATCH"*) return 1 ;;
+    esac
+    log "phone tap: $out"
+    return 0
+}
+
+# Wait until the plain home is back. The home trades its buttons for a panel
+# while the session overlay is up, a link has failed, or a link is live (the
+# linked phase counts as live), so the manual-import affordance is not always
+# on screen. Clear whatever is showing; cancelling a link only resets the link
+# state, so the recent row survives for the unreachable check.
+home_plain() {
+    local _
+    for _ in $(seq 1 20); do
+        if phone_wait "Enter 12 words" 1; then return 0; fi
+        if phone_wait "Close" 1; then phone_tap_soft "Close" || true; sleep 1; continue; fi
+        if phone_wait "Dismiss" 1; then phone_tap_soft "Dismiss" || true; sleep 1; continue; fi
+        if phone_wait "Done" 1; then phone_tap_soft "Done" || true; sleep 1; continue; fi
+        sleep 1
+    done
+    return 1
+}
+
+# The host cursor on VM H, as "x y".
+host_cursor_xy() {
+    ssh_vm "$ANDROID_SSH" "$XENV; xdotool getmouselocation 2>/dev/null" 2>/dev/null | awk '
+        { for (i = 1; i <= NF; i++) {
+            if ($i ~ /^x:/) { sub(/^x:/, "", $i); x = $i }
+            if ($i ~ /^y:/) { sub(/^y:/, "", $i); y = $i }
+        } }
+        END { print x, y }'
+}
+
+# The manual-import dialog, end to end. Fills both fields, submits with Enter
+# (the words field's onSubmitted fires the link) and waits for the outcome the
+# caller expects; the wrong outcome fails. No screenshot is kept once a field
+# carries the invitation; the empty dialog is safe to keep.
+manual_import() {  # manual_import <qr> <words> <tag> <want: linked|failed>
+    local qr=$1 words=$2 tag=$3 want=$4 tries _ line cx cy
+    phone_wait "Enter 12 words" 20 || fail "home has no 'Enter 12 words' ($tag)"
+    phone_tap "Enter 12 words"
+    sleep 1
+    phone_wait "Paste the invitation" 15 || fail "the import dialog did not open ($tag)"
+    phone_shot "dialog-$tag-empty"
+    # The Invitation field: the body text also contains "invitation", so the
+    # exact match keeps the tap on the field label, not the sentence.
+    line=$(ocr_find "Invitation" --exact) || fail "no Invitation field ($tag)"
+    read -r cx cy <<<"$(ocr_xy "$line")"
+    "$ADB" -s "$PHONE" shell input tap "$cx" "$cy" >/dev/null 2>&1
+    sleep 0.4
+    ptext "$qr"
+    sleep 0.4
+    # The words field: prefer its exact label; the dialog title also contains
+    # "12 words", so the fallback takes the lower hit.
+    line=$(ocr_find "12 words (if protected)" --exact) ||
+        line=$(ocr_find "12 words" | sed -n 2p) ||
+        fail "no words field ($tag)"
+    read -r cx cy <<<"$(ocr_xy "$line")"
+    "$ADB" -s "$PHONE" shell input tap "$cx" "$cy" >/dev/null 2>&1
+    sleep 0.4
+    ptext "$words"
+    sleep 0.4
+    "$ADB" -s "$PHONE" shell input keyevent 66 >/dev/null 2>&1
+    if [ "$want" = linked ]; then
+        tries=40
+    else
+        tries=25
+    fi
+    if [ "$want" = refused ]; then
+        # A malformed invitation is turned down before any link, so the
+        # LinkFailedPanel never appears: the app names the problem and keeps
+        # the dialog open, which is the way forward. Require that nothing
+        # linked and that the refusal is on screen in plain words.
+        sleep 3
+        if phone_wait "is connected" 1; then
+            fail "a malformed invitation linked unexpectedly ($tag)"
+        fi
+        "$ADB" -s "$PHONE" exec-out screencap -p >"$TAP_SCRATCH/panel.png" 2>/dev/null
+        redact <(tesseract "$TAP_SCRATCH/panel.png" stdout --psm 6 2>/dev/null) \
+            >"$ANDROID_EV/ocr-$tag-refusal.txt"
+        grep -qiE "invitation|words|protected|valid|size limit" \
+            "$ANDROID_EV/ocr-$tag-refusal.txt" || {
+            cat "$ANDROID_EV/ocr-$tag-refusal.txt" >>"$RUN_LOG"
+            fail "no plain refusal for the malformed invitation ($tag)"; }
+        phone_tap_soft "Cancel" || true
+        sleep 1
+        return 0
+    fi
+    for _ in $(seq 1 "$tries"); do
+        if phone_wait "is connected" 1; then
+            [ "$want" = linked ] || fail "the invitation linked unexpectedly ($tag)"
+            return 0
+        fi
+        if phone_wait "did not go through" 1; then
+            [ "$want" = failed ] || fail "the invitation failed unexpectedly ($tag)"
+            return 0
+        fi
+        # A refused claim can leave the dialog open (failed phase): close it so
+        # the failure panel becomes visible.
+        if phone_wait "Paste the invitation" 1; then
+            phone_tap "Cancel"
+            sleep 1
+        fi
+    done
+    fail "no outcome for the invitation ($tag): $PHONE_OCR"
+}
+
+# Tap the recent row's Connect and answer the daemon's consent prompt.
+recent_connect() {  # recent_connect <y|n> <tag>
+    local answer=$1 tag=$2 off
+    phone_wait "Connect" 20 || fail "no recent computer row ($tag)"
+    # Exact: the linked panel's "is connected" title contains "connect" and
+    # sorts above the row's button, so a substring tap lands on the panel.
+    phone_tap "Connect" --exact
+    off=$(daemon_offset "$ANDROID_SSH")
+    if ! wait_daemon_log "$ANDROID_SSH" "$off" "Allow rd30-phone" 30; then
+        daemon_since "$ANDROID_SSH" "$off" >>"$RUN_LOG" 2>&1
+        fail "no consent prompt on VM H ($tag)"
+    fi
+    answer_consent "$ANDROID_SSH" "$answer"
+    log "consent answered '$answer' on VM H ($tag)"
+}
+
+# Wait for the session overlay (its Disconnect control); an ended card fails.
+wait_viewing() {  # wait_viewing <tag>
+    local tag=$1 _
+    for _ in $(seq 1 30); do
+        phone_wait "Disconnect" 2 && return 0
+        if phone_wait "Ended:" 1; then
+            fail "the session ended before viewing ($tag): $PHONE_OCR"
+        fi
+    done
+    fail "the session never reached viewing ($tag)"
+}
+
+# Pointer control, calibrated from the host cursor: tap five known phone
+# points, read the cursor each time, fit host = a*phone + b per axis, then tap
+# the phone point the fit maps onto the host screen centre and verify.
+pointer_check() {
+    local i px py cx cy n=0 worst tp
+    local taps_x=(150 930 540 540 800)
+    local taps_y=(1170 1170 1170 1470 1050)
+    local pxy=() pxy2=()
+    for i in "${!taps_x[@]}"; do
+        px=${taps_x[$i]}
+        py=${taps_y[$i]}
+        "$ADB" -s "$PHONE" shell input tap "$px" "$py" >/dev/null 2>&1
+        sleep 0.8
+        read -r cx cy <<<"$(host_cursor_xy)"
+        case "$cx:$cy" in [0-9]*:[0-9]*) ;; *) log "tap ($px,$py): no cursor"; continue ;; esac
+        if [ "$cx" -lt -10 ] || [ "$cx" -gt $((HOST_W + 10)) ] ||
+           [ "$cy" -lt -10 ] || [ "$cy" -gt $((HOST_H + 10)) ]; then
+            log "tap ($px,$py) -> ($cx,$cy) outside the host screen, ignored"
+            continue
+        fi
+        pxy+=("$px $cx")
+        pxy2+=("$py $cy")
+        n=$((n + 1))
+    done
+    [ "$n" -ge 3 ] || fail "pointer calibration collected only $n usable taps"
+    local pyout pred
+    pyout=$(python3 - "${pxy[@]}" "${pxy2[@]}" <<'PY'
+import sys
+import numpy as np
+args = sys.argv[1:]
+half = len(args) // 2
+def fit(pts):
+    A = np.array([[p, 1.0] for p, _ in pts])
+    b = np.array([q for _, q in pts])
+    sol, *_ = np.linalg.lstsq(A, b, rcond=None)
+    return float(sol[0]), float(sol[1])
+fx = [tuple(map(float, s.split())) for s in args[:half]]
+fy = [tuple(map(float, s.split())) for s in args[half:]]
+ax, bx = fit(fx)
+ay, by = fit(fy)
+worst = max(max(abs(p * ax + bx - q) for p, q in fx),
+            max(abs(p * ay + by - q) for p, q in fy))
+if worst > 12.0:
+    sys.exit(f"fit residual {worst:.1f}px")
+if not (0.3 <= ax <= 4.0 and 0.3 <= ay <= 4.0):
+    sys.exit(f"scale out of range: {ax}, {ay}")
+print(f"{ax:.6f} {bx:.6f} {ay:.6f} {by:.6f} {worst:.2f}")
+PY
+    ) || fail "pointer mapping not trustworthy"
+    read -r AX BX AY BY WORST <<<"$pyout"
+    # The phone point the fit maps onto the host screen centre.
+    pred=$(python3 -c "
+tx, ty = $HOST_W / 2.0, $HOST_H / 2.0
+px = min(max((tx - $BX) / $AX, 60.0), 1020.0)
+py = min(max((ty - $BY) / $AY, 200.0), 2140.0)
+print(round(px), round(py), tx, ty)") || fail "centre prediction failed"
+    read -r TPX TPY TTX TTY <<<"$pred"
+    "$ADB" -s "$PHONE" shell input tap "$TPX" "$TPY" >/dev/null 2>&1
+    sleep 0.8
+    read -r cx cy <<<"$(host_cursor_xy)"
+    local dx dy
+    dx=$(python3 -c "print(int(abs($cx - $TTX)))")
+    dy=$(python3 -c "print(int(abs($cy - $TTY)))")
+    if [ "$dx" -gt 40 ] || [ "$dy" -gt 40 ]; then
+        fail "centre tap ($TPX,$TPY) -> cursor ($cx,$cy), expected ($TTX,$TTY) within 40px"
+    fi
+    log "pointer: fit residual ${WORST}px; centre tap ($TPX,$TPY) -> ($cx,$cy) vs ($TTX,$TTY)"
+}
+
+# The whole phone-driven acceptance: first run, protected manual pairing,
+# session with pointer and keyboard, disconnect, reconnect, denial, malformed
+# and expired invitations (expiry before revocation, so the expired refusal
+# names the 300 s limit and not "access revoked"), revocation, and an
+# unreachable route with no fallback.
+android_phone_flow() {
+    local t0 t_home t_linked t_session off dev ended i line cx cy
+    t0=$(date +%s)
+
+    # 1. Launch and first run: name the phone, continue to home.
+    "$ADB" -s "$PHONE" shell monkey -p "$PHONE_PKG" \
+        -c android.intent.category.LAUNCHER 1 >>"$RUN_LOG" 2>&1 ||
+        fail "could not launch the app"
+    sleep 3
+    phone_wait "Name this phone" 30 ||
+        fail "the first-run screen never appeared (screen locked?)"
+    if line=$(ocr_find "Phone name"); then
+        read -r cx cy <<<"$(ocr_xy "$line")"
+        "$ADB" -s "$PHONE" shell input tap "$cx" "$((cy + 12))" >/dev/null 2>&1
+        sleep 0.4
+        ptext "rd30-phone"
+        sleep 0.3
+    else
+        log "no 'Phone name' label found; continuing without a name"
+    fi
+    phone_tap "Continue"
+    phone_wait "Scan a computer" 20 || fail "the first run did not reach home"
+    t_home=$(date +%s)
+    phone_shot "01-home"
+    log "first run done in $((t_home - t0))s"
+
+    # 2. The protected invitation, pasted by hand (no camera on the emulator).
+    manual_import "$QR_ANDROID" "$WORDS_ANDROID" main linked
+    t_linked=$(date +%s)
+    phone_shot "02-linked"
+    # The share window has done its job; close it so its port is free for the
+    # expired-invitation share later.
+    ssh_vm "$ANDROID_SSH" 'pkill -x rhydesk 2>/dev/null; true' >/dev/null 2>&1
+    log "paired in $((t_linked - t0))s (dialog to linked: $((t_linked - t_home))s)"
+
+    # 3. Into the session: the host consents, then the frame and input flow.
+    phone_wait "View and control" 15 || fail "no 'View and control' button after linking"
+    off=$(daemon_offset "$ANDROID_SSH")
+    phone_tap "View and control"
+    wait_daemon_log "$ANDROID_SSH" "$off" "Allow rd30-phone" 30 || {
+        daemon_since "$ANDROID_SSH" "$off" >>"$RUN_LOG" 2>&1
+        fail "no consent prompt on VM H for the session"; }
+    answer_consent "$ANDROID_SSH" y
+    wait_viewing main
+    sleep 2
+    t_session=$(date +%s)
+    phone_shot "03-session"
+    log "session live after $((t_session - t0))s total"
+
+    # 4. Pointer control, calibrated from the host cursor.
+    pointer_check
+
+    # 5. Keyboard: the phone types into the host's focused terminal.
+    ssh_vm "$ANDROID_SSH" "$XENV; xdotool windowactivate --sync \$(cat /tmp/rd30-win-id) >/dev/null 2>&1 || true" >/dev/null 2>&1
+    ssh_vm "$ANDROID_SSH" 'rm -f /tmp/rd30-typed-phone' >/dev/null 2>&1
+    ptext "touch /tmp/rd30-typed-phone"
+    sleep 0.5
+    "$ADB" -s "$PHONE" shell input keyevent 66 >/dev/null 2>&1
+    sleep 2
+    ssh_vm "$ANDROID_SSH" '[ -f /tmp/rd30-typed-phone ]' >/dev/null 2>&1 ||
+        fail "the typed marker never appeared on VM H"
+    log "keyboard: the phone typed into VM H's terminal"
+
+    # 6. Disconnect ends the session with frames streamed.
+    phone_wait "Disconnect" 15 || fail "no Disconnect control in the session"
+    phone_tap "Disconnect"
+    sleep 2
+    wait_daemon_log "$ANDROID_SSH" 0 "session with rd30-phone" 20 || {
+        daemon_since "$ANDROID_SSH" 0 >>"$RUN_LOG" 2>&1
+        fail "VM H recorded no ended session"; }
+    SESS_ANDROID=$(grep "session with rd30-phone" <<<"$LAST_LOG" | tail -1)
+    FRAMES_ANDROID=$(grep -oE '[0-9]+ frames streamed' <<<"$SESS_ANDROID" | head -1 | awk '{print $1}')
+    [ "${FRAMES_ANDROID:-0}" -ge 1 ] || fail "no frames streamed ($SESS_ANDROID)"
+    log "session ended: $SESS_ANDROID"
+    phone_wait "Connect" 15 || fail "home shows no recent row after disconnect"
+    phone_shot "04-recent-row"
+
+    # 7. Reconnect on the saved row: one tap, consent, session again.
+    recent_connect y reconnect
+    wait_viewing reconnect
+    sleep 1
+    phone_tap "Disconnect"
+    sleep 2
+    wait_daemon_log "$ANDROID_SSH" 0 "session with rd30-phone" 20 ||
+        fail "no ended session after the reconnect"
+    i=$(grep -c "session with rd30-phone" <<<"$LAST_LOG")
+    [ "$i" -ge 2 ] || fail "expected at least two ended sessions, saw $i"
+    log "reconnect on the saved row streamed ($i sessions ended so far)"
+
+    # 8. Denial: the host says no at the consent prompt.
+    recent_connect n denial
+    ended=0
+    for _ in $(seq 1 25); do
+        if phone_wait "declined" 2; then ended=1; break; fi
+        if phone_wait "Ended:" 2; then ended=1; break; fi
+    done
+    [ "$ended" = 1 ] || fail "the denial was not shown ($PHONE_OCR)"
+    phone_shot "05-declined"
+    phone_tap "Close"
+    sleep 1
+    log "denial: refused at the consent prompt, in plain words"
+
+    # 9. Malformed invitation: refused with a plain error and a way forward.
+    home_plain || fail "the phone never returned to the plain home"
+    manual_import "not-a-valid-invitation" "eleven twelve thirteen" malformed refused
+    # The refusal names the reason in plain words (ocr-malformed-refusal.txt);
+    # nothing is screenshotted while the dialog carries the payload.
+    phone_shot "07-malformed-refused"
+    log "malformed invitation: refused in plain words, no link and no dead end"
+
+    # 10. Expired invitation: issue one with a long window, wait past the
+    # 300 s invitation limit, then redeem it. This runs BEFORE the revoke
+    # step, so the phone is paired but NOT revoked when the claim arrives:
+    # the host refuses a revoked device before it peeks expiry (host.rs), so
+    # a revoked device here could only ever prove "access revoked". The
+    # refusal reason must therefore be the 300 s expiry. The dialog carries
+    # the real payload, so nothing is screenshotted while it is open.
+    ssh_vm "$ANDROID_SSH" 'rm -f /tmp/rd-exp-share.log; printf "y\n" >/tmp/rd-exp-answer' >/dev/null 2>&1
+    ssh_vm "$ANDROID_SSH" "setsid /usr/bin/rhydesk share --words --name rd30-exp --timeout 420 </tmp/rd-exp-answer >/tmp/rd-exp-share.log 2>&1 &" >/dev/null 2>&1
+    local words2="" qr2=""
+    for _ in $(seq 1 60); do
+        words2=$(ssh_vm "$ANDROID_SSH" 'sed -n "s/^words: //p" /tmp/rd-exp-share.log 2>/dev/null | head -1')
+        qr2=$(ssh_vm "$ANDROID_SSH" 'sed -n "s/^qr: //p" /tmp/rd-exp-share.log 2>/dev/null | head -1')
+        [ -n "$words2" ] && [ -n "$qr2" ] && break
+        sleep 1
+    done
+    [ -n "$words2" ] && [ -n "$qr2" ] || {
+        ssh_vm "$ANDROID_SSH" 'cat /tmp/rd-exp-share.log' >>"$RUN_LOG" 2>&1
+        fail "the expired share produced no QR and words"; }
+    pull_redact "$ANDROID_SSH" /tmp/rd-exp-share.log "$ANDROID_EV/share-expired.log"
+    log "expired share issued; waiting past the 300 s invitation limit"
+    sleep 305
+    home_plain || fail "the phone never returned to the plain home"
+    manual_import "$qr2" "$words2" expired failed
+    "$ADB" -s "$PHONE" exec-out screencap -p >"$TAP_SCRATCH/panel.png" 2>/dev/null
+    redact <(tesseract "$TAP_SCRATCH/panel.png" stdout --psm 6 2>/dev/null) \
+        >"$ANDROID_EV/ocr-expired-panel.txt"
+    # Pull the host's own log now that the claim has been answered: it carries
+    # the authoritative refusal reason the host wrote.
+    pull_redact "$ANDROID_SSH" /tmp/rd-exp-share.log "$ANDROID_EV/share-expired-claim.log"
+    # The expired step is genuine only when the host refused the claim for
+    # expiry: the evidence must name the expiry reason and NOT the revoked
+    # reason. A revoked reason here means the ordering regressed (the device
+    # was revoked before this step ran); fail the step, not the notes.
+    grep -q "claim refused: invitation expired" "$ANDROID_EV/share-expired-claim.log" || {
+        cat "$ANDROID_EV/share-expired-claim.log" >>"$RUN_LOG" 2>&1
+        fail "the host did not name the expiry for the expired claim"; }
+    grep -qi "revoked" "$ANDROID_EV/share-expired-claim.log" && {
+        cat "$ANDROID_EV/share-expired-claim.log" >>"$RUN_LOG" 2>&1
+        fail "the expired step names a revocation in the host log, not the expiry"; }
+    grep -qi "expir" "$ANDROID_EV/ocr-expired-panel.txt" || {
+        cat "$ANDROID_EV/ocr-expired-panel.txt" >>"$RUN_LOG" 2>&1
+        fail "the expired panel does not name the expiry reason"; }
+    grep -qi "revoked" "$ANDROID_EV/ocr-expired-panel.txt" && {
+        cat "$ANDROID_EV/ocr-expired-panel.txt" >>"$RUN_LOG" 2>&1
+        fail "the expired panel names a revocation, not the expiry"; }
+    phone_shot "08-expired-failed"
+    phone_tap "Dismiss"
+    sleep 1
+    log "expired invitation: refused by the host with the expiry reason"
+
+    # 11. Revocation: the revoked device is refused before any consent.
+    dev=$(ssh_vm "$ANDROID_SSH" 'rhydesk access' | sed -n 's/^rd30-phone | \([^ ]*\) |.*/\1/p')
+    [ -n "$dev" ] || {
+        ssh_vm "$ANDROID_SSH" 'rhydesk access' >>"$RUN_LOG" 2>&1
+        fail "VM H lists no grant for the phone"; }
+    ssh_vm "$ANDROID_SSH" "rhydesk revoke $dev" >"$ANDROID_EV/revoke.log" 2>&1 ||
+        { cat "$ANDROID_EV/revoke.log"; fail "revoke failed"; }
+    grep -q "revoked" "$ANDROID_EV/revoke.log" ||
+        { cat "$ANDROID_EV/revoke.log"; fail "revoke output unexpected"; }
+    off=$(daemon_offset "$ANDROID_SSH")
+    phone_wait "Connect" 15 || fail "no recent row for the revoked device"
+    phone_tap "Connect" --exact
+    sleep 10
+    daemon_since "$ANDROID_SSH" "$off" >"$ANDROID_EV/revoked-daemon.log" 2>&1
+    if grep -q "Allow rd30-phone" "$ANDROID_EV/revoked-daemon.log"; then
+        fail "the revoked device still reached the consent prompt"
+    fi
+    ended=0
+    for _ in $(seq 1 25); do
+        if phone_wait "declined" 2; then ended=1; break; fi
+        if phone_wait "Ended:" 2; then ended=1; break; fi
+    done
+    [ "$ended" = 1 ] || fail "the revocation was not shown"
+    phone_shot "06-revoked"
+    phone_tap "Close"
+    sleep 1
+    log "revocation: refused before any consent prompt"
+
+    # 12. Unreachable direct route: nothing answers, and nothing falls back.
+    ssh_vm "$ANDROID_SSH" 'pkill -x rhydesk 2>/dev/null; pkill -x rhydeskd 2>/dev/null; true' >/dev/null 2>&1
+    sleep 2
+    phone_wait "Connect" 15 || fail "no recent row for the unreachable check"
+    phone_tap "Connect" --exact
+    ended=0
+    for _ in $(seq 1 30); do
+        if phone_wait "could not be reached" 2; then ended=1; break; fi
+        if phone_wait "did not go through" 2; then ended=1; break; fi
+    done
+    [ "$ended" = 1 ] || fail "the unreachable route produced no plain error ($PHONE_OCR)"
+    phone_shot "09-unreachable"
+    # The card must name the next action; a lost route offers the address fix
+    # and a fresh pairing, and every card offers Close.
+    local next_action="" action
+    for action in "Update address" "Exchange fresh QR"; do
+        if phone_wait "$action" 2; then next_action="$action"; break; fi
+    done
+    if [ -z "$next_action" ] && phone_wait "Close" 2; then next_action="Close"; fi
+    log "unreachable card offers: ${next_action:-none recognized}"
+    phone_tap_soft "Close" || phone_tap_soft "Dismiss" || true
+    sleep 1
+    log "unreachable route: refused plainly, no fallback (the build has none)"
+
+    # 13. Record the platform result with the UX timings.
+    rm -rf "$TAP_SCRATCH"
+    record platform android-spaced pass "$(python3 - "$ANDROID_EV" "$PHONE_REL" "$PHONE_SDK" "$PHONE_WM" \
+        "$HOST_W" "$HOST_H" "$SESS_ANDROID" "$WORST" "$t0" "$t_home" "$t_linked" "$t_session" <<'PY'
+import json, sys
+ev, rel, sdk, wm, hw, hh, sess, worst, t0, th, tl, ts = sys.argv[1:13]
+print(json.dumps({
+    "evidence": ev,
+    "phone": f"emulator-5554, Android {rel} (SDK {sdk}), {wm}",
+    "host": f"Spaced 12.26.1 x86_64 VM, {hw}x{hh}, installed .deb",
+    "pairing": "manual 12-word paste (no camera on the emulator)",
+    "checks": ["first-run naming", "protected manual pairing", "host consent",
+               "screen (session screenshot)", "pointer calibration + centre tap",
+               "keyboard into the host terminal", "disconnect with frames",
+               "reconnect on the saved row", "denial at the consent prompt",
+               "malformed invitation refused", "expired invitation refused",
+               "revocation refused before consent", "unreachable route, no fallback"],
+    "session": sess,
+    "pointer_fit_residual_px": float(worst),
+    "ux_seconds": {"launch_to_home": int(th) - int(t0),
+                   "home_to_linked": int(tl) - int(th),
+                   "total_to_live_session": int(ts) - int(t0)},
+}))
+PY
+)" || fail "cannot record the platform result"
+    record pending "camera QR scan needs a physical Android device (the emulator cannot feed the virtual camera)"
+    log "android mode PASS: the installed app drives the installed package"
+}
+# ------------------------------------------------------------- windows mode
+# No Windows host exists in the fleet, so the Windows platform cannot be run.
+# A blocked platform is honest pending, never a PASS: record the blocker, the
+# hardware still needed and the steps a Windows host would follow.
+mode_windows() {
+    [ -f "$EVIDENCE" ] || record init
+    record platform android-windows blocked "$(python3 - <<'PY'
+import json
+print(json.dumps({
+    "reason": "no Windows host exists in the fleet",
+    "hardware_needed": "a Windows 10/11 x64 machine with network access to the test LAN",
+    "steps": [
+        "build on the Windows host: scripts/package-windows.ps1 (vcpkg libvpx; iscc.exe stages the Inno Setup installer into packaging/windows)",
+        "run the installer (installs to %ProgramFiles%\\rhydesk; the daemon starts at logon from the user Run entry, never as a service)",
+        "follow the acceptance list in docs/WINDOWS.md with the installed app",
+        "pair the phone app with the Windows host and repeat the android checks: consent, screen, pointer, keyboard, disconnect/reconnect, refusal/revocation, malformed/expired invitation, unreachable route with no fallback",
+        "record the result on this runner so --verify sees it",
+    ],
+    "note": "blocked is honest pending, never a PASS; docs/WINDOWS.md and docs/RELEASE.md record every limit of the Windows path",
+}))
+PY
+)" || fail "cannot record the windows blocker"
+    log "windows: recorded blocked (no Windows host in the fleet; hardware and steps recorded)"
+}
+
+# ------------------------------------------------------------------ ux mode
+# Mark the user-friendliness section as recorded. The doc must already exist
+# with its required sections and carry no secrets; this never invents evidence.
+mode_ux() {
+    [ -f "$EVIDENCE" ] || { echo "FAIL: no evidence file at $EVIDENCE"; exit 1; }
+    local doc="$REPO_ROOT/docs/INSTALLED-ACCEPTANCE.md"
+    [ -s "$doc" ] || { echo "FAIL: $doc missing or empty"; exit 1; }
+    grep -q "^## User-friendliness" "$doc" || { echo "FAIL: no '## User-friendliness' section"; exit 1; }
+    grep -q "^## Limitations" "$doc" || { echo "FAIL: no '## Limitations' section"; exit 1; }
+    if grep -aEq 'RHYD1P?:[A-Za-z0-9_-]{20,}' "$doc"; then
+        echo "FAIL: a QR payload appears in the acceptance doc"; exit 1
+    fi
+    record ux
+    log "user-friendliness section marked recorded"
+}
+
+# ---------------------------------------------------------------- verify mode
+# Validate the recorded evidence: the tested revision is an ancestor of HEAD,
+# every artifact exists with its recorded hash and size and appears in the doc,
+# every required platform carries a consistent status (a fail is nonzero), no
+# secret patterns appear in the evidence or the doc, and the UX section is
+# recorded. Honest pending (blocked platforms with a reason) exits 0.
+mode_verify() {
+    [ -f "$EVIDENCE" ] || { echo "FAIL: no evidence file at $EVIDENCE; run the modes first"; exit 1; }
+    [ -s "$REPO_ROOT/docs/INSTALLED-ACCEPTANCE.md" ] ||
+        { echo "FAIL: docs/INSTALLED-ACCEPTANCE.md missing or empty"; exit 1; }
+    python3 - "$EVIDENCE" "$REPO_ROOT" <<'PY'
+import hashlib, json, os, re, subprocess, sys
+
+ev_path, repo = sys.argv[1], sys.argv[2]
+doc_path = os.path.join(repo, "docs", "INSTALLED-ACCEPTANCE.md")
+ev_dir = os.path.join(repo, "build", "installed-acceptance")
+required = ["linux-package", "linux-two-vm", "android-spaced", "android-windows"]
+problems = []
+
+try:
+    data = json.load(open(ev_path))
+except Exception as exc:
+    print(f"FAIL: evidence unreadable: {exc}")
+    sys.exit(1)
+
+rev = data.get("revision", "")
+if not rev:
+    problems.append("no tested revision recorded")
+elif subprocess.run(["git", "merge-base", "--is-ancestor", rev, "HEAD"],
+                    cwd=repo).returncode != 0:
+    problems.append(f"tested revision {rev[:7]} is not an ancestor of HEAD")
+
+arts = data.get("artifacts", {})
+if not arts:
+    problems.append("no artifacts recorded")
+doc_text = open(doc_path, encoding="utf-8", errors="replace").read()
+for name in sorted(arts):
+    art = arts[name]
+    path = os.path.join(repo, art.get("path", ""))
+    if not os.path.exists(path):
+        problems.append(f"artifact {name} missing: {art.get('path')}")
+        continue
+    digest = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            digest.update(chunk)
+    if digest.hexdigest() != art.get("sha256"):
+        problems.append(f"artifact {name} hash changed since it was recorded")
+    if os.path.getsize(path) != art.get("size"):
+        problems.append(f"artifact {name} size changed since it was recorded")
+    if art.get("sha256") not in doc_text:
+        problems.append(f"artifact {name} sha256 is not in the acceptance doc")
+if rev and rev not in doc_text:
+    problems.append("the tested revision is not in the acceptance doc")
+
+plats = data.get("platforms", {})
+pending = []
+for name in required:
+    plat = plats.get(name)
+    if not plat:
+        problems.append(f"platform {name} has no recorded result")
+        continue
+    status = plat.get("status")
+    if status == "pass":
+        continue
+    if status == "fail":
+        problems.append(f"platform {name} FAILED: {plat.get('note', '')}")
+    elif status == "blocked":
+        if not plat.get("reason"):
+            problems.append(f"platform {name} is blocked without a reason")
+        pending.append(name)
+    else:
+        problems.append(f"platform {name} has unknown status {status!r}")
+for extra in sorted(plats):
+    if extra not in required:
+        problems.append(f"unexpected platform recorded: {extra}")
+
+payload = re.compile(rb"RHYD1P?:[A-Za-z0-9_-]{20,}")
+unredacted = re.compile(rb"^(?:qr|words): (?!\[redacted\])", re.M)
+for root, _dirs, files in os.walk(ev_dir):
+    for fname in files:
+        full = os.path.join(root, fname)
+        rel = os.path.relpath(full, repo)
+        if fname.endswith(".raw"):
+            problems.append(f"unredacted raw file left in the evidence: {rel}")
+        elif fname.endswith((".log", ".txt", ".json")):
+            blob = open(full, "rb").read()
+            if payload.search(blob):
+                problems.append(f"a QR payload appears in {rel}")
+            elif unredacted.search(blob):
+                problems.append(f"an unredacted qr:/words: line appears in {rel}")
+doc_blob = doc_text.encode("utf-8")
+if payload.search(doc_blob):
+    problems.append("a QR payload appears in the acceptance doc")
+elif unredacted.search(doc_blob):
+    problems.append("an unredacted qr:/words: line appears in the acceptance doc")
+
+ux = data.get("ux", {})
+if not ux.get("recorded"):
+    problems.append("the user-friendliness section is not marked recorded")
+if "## User-friendliness" not in doc_text:
+    problems.append("the acceptance doc has no '## User-friendliness' section")
+if "## Limitations" not in doc_text:
+    problems.append("the acceptance doc has no '## Limitations' section")
+
+for problem in problems:
+    print(f"FAIL: {problem}")
+if problems:
+    sys.exit(1)
+
+print("OK: " + ", ".join(
+    f"{name}={plats[name]['status']}" for name in required))
+print(f"OK: tested revision {rev[:7]}, {len(arts)} artifacts verified against the doc")
+if pending:
+    print(f"completion: PENDING (blocked platforms: {', '.join(pending)})")
+else:
+    print("completion: all required platforms passed")
+PY
+}
+
+# ------------------------------------------------------------------- dispatch
+usage() {
+    cat <<EOF
+Usage: bash scripts/installed-app-acceptance <mode>
+
+  build     Build the Linux packages (scripts/package-linux.sh) and the
+            Android APK, record paths and sha256 in build/installed-acceptance.
+  smoke     Install the .deb on two Spaced 12.26.1 VMs, prove placement and
+            isolation, launch the installed GUI app, and run one full session
+            with the installed binaries (share, pair, consent, pointer,
+            typing, frame fidelity, disconnect, revoke refusal).
+  two-vm    Run scripts/vm/two-vm-gate.sh unmodified (the copied-binary
+            regression; kept distinct from installed-package acceptance).
+  android   The emulator phone plus one Spaced VM host: manual-paste pairing,
+            screen, pointer, keyboard, disconnect/reconnect, denial,
+            malformed, expired (before revocation, so the refusal names the
+            300 s expiry) and revoked invitation, unreachable route.
+            A real camera QR scan stays device-only and is recorded pending.
+  windows   Record the Windows blocker (no Windows host in the fleet).
+  run-all   build + smoke + two-vm + android + windows.
+  ux        Mark the user-friendliness section recorded (doc must exist).
+  --verify  Validate the recorded evidence; nonzero on any failure.
+
+Environment: RHYDESK_ADB, RHYDESK_VM_ISO, RHYDESK_VM_WORKDIR, KEEP_WORKDIR=1,
+  FLUTTER, RUSTUP_HOME, CARGO_HOME, ANDROID_HOME, RHYDESK_ANDROID_SCRATCH,
+  CARGO_TARGET_DIR. Evidence: build/installed-acceptance/ (git-ignored).
+EOF
+}
+
+mode=${1:-}
+case "$mode" in
+    build) mode_build ;;
+    smoke) mode_smoke ;;
+    two-vm) mode_two_vm ;;
+    android) mode_android ;;
+    windows) mode_windows ;;
+    run-all)
+        mode_build
+        mode_smoke
+        mode_two_vm
+        mode_android
+        mode_windows
+        ;;
+    ux) mode_ux ;;
+    --verify) mode_verify ;;
+    "" | -h | --help | help) usage ;;
+    *) echo "unknown mode: $mode" >&2; usage >&2; exit 2 ;;
+esac

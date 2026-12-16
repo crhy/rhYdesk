@@ -1,11 +1,17 @@
+import 'dart:io';
+
+import 'package:flutter/services.dart';
+
 import 'backend.dart';
 import 'native/api.dart' as api;
 import 'native/api.dart'
-    show AccessRow, ComputerRow, DaemonStatus, InvitationInfo, MachineInfo;
+    show AccessRow, ComputerRow, DaemonStatus, FfiError, InvitationInfo, MachineInfo;
 import 'native/flows.dart' as flows;
 import 'native/flows.dart'
     show PairState, ShareState, UiState;
 import 'native/frb_generated.dart';
+import 'native/session.dart' as session;
+import 'native/session.dart' show FrameImage, SessionState;
 import 'native/wallet.dart' as wallet;
 import 'native/wallet.dart'
     show ImportInfo, LinkState, SendInfo, WalletAdded, WalletRow, WalletSendRequest;
@@ -14,10 +20,25 @@ import 'native/wallet.dart'
 ///
 /// The loader looks in `FRB_DART_LOAD_EXTERNAL_LIBRARY_NATIVE_LIB_DIR`, or
 /// next to the executable; `scripts/build-app.sh` builds the library and
-/// puts it where the bundle finds it.
+/// puts it where the bundle finds it. On Android the library sits in the
+/// APK's `jniLibs`, and the app's private directory plus the key store
+/// sealer are installed before any identity call (task rd27).
 class FfiBackend implements Backend {
-  /// Load the native library. Throws when it is not installed yet.
-  Future<void> init() => RustLib.init();
+  /// Load the native library; on Android, point the bridge at the app's
+  /// private directory and install the key store sealer.
+  Future<void> init() async {
+    await RustLib.init();
+    if (Platform.isAndroid) {
+      const storage = MethodChannel('rhydesk/storage');
+      final path = await storage.invokeMethod<String>('dataDirectory');
+      if (path == null || path.isEmpty) {
+        throw const FfiError(
+          message: 'the app could not find its private directory',
+        );
+      }
+      api.setAndroidDataDir(path: path);
+    }
+  }
 
   @override
   bool firstRunNeeded() => api.firstRunNeeded();
@@ -73,7 +94,40 @@ class FfiBackend implements Backend {
   InvitationInfo newQrCode() => api.newQrCode();
 
   @override
-  void connectComputer(String name) => api.connectComputer(name: name);
+  SessionState connectComputer(String name) => api.connectComputer(name: name);
+
+  @override
+  String updateComputerRoute({required String deviceId, required String route}) =>
+      api.updateComputerRoute(deviceId: deviceId, route: route);
+
+  @override
+  SessionState sessionStatus() => session.sessionStatus();
+
+  @override
+  FrameImage? sessionFrame() => session.sessionFrame();
+
+  @override
+  void sessionPointerMove({required int x, required int y}) =>
+      session.sessionPointerMove(x: x, y: y);
+
+  @override
+  void sessionButton({required String button, required bool down}) =>
+      session.sessionButton(button: button, down: down);
+
+  @override
+  void sessionScroll({required int delta}) =>
+      session.sessionScroll(delta: delta);
+
+  @override
+  void sessionKey({required int keysym, required bool down}) =>
+      session.sessionKey(keysym: keysym, down: down);
+
+  @override
+  void sessionText({required String text}) =>
+      session.sessionText(text: text);
+
+  @override
+  void disconnectSession() => session.disconnectSession();
 
   @override
   void addComputer(String invitation, String? words) =>

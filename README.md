@@ -7,9 +7,12 @@ A phone carries an invitation from one computer to another; after that the two c
 - **Pair with a QR code or 12 words:** each invitation is single-use, expires in five minutes, and the host always approves.
 - **Optional managed mesh:** run Headscale on a PC you own when you want one.
 
-Status: early design and core libraries. Read [the design](docs/DESIGN.md) and [the architecture plan](docs/ARCHITECTURE.md).
+Status: implemented and gated — the libraries and CLI are tested in this tree, the
+packaged apps are proven on Spaced Linux and the Android emulator, and nothing is
+tagged for download yet. The Windows host is unsupported in 0.1.0. Read [the design](docs/DESIGN.md),
+[the architecture plan](docs/ARCHITECTURE.md) and [what 0.1.0 ships](docs/RELEASE.md).
 
-![Computer list](docs/design/computers-list.png)
+![Computer list (design mockup)](docs/design/computers-list.png)
 
 Licence: AGPL-3.0. rhYdesk reuses code from [RustDesk](https://github.com/rustdesk/rustdesk) (AGPL-3.0) and runs
 [Headscale](https://github.com/juanfont/headscale) (BSD-3-Clause).
