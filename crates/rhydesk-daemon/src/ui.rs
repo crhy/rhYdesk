@@ -19,6 +19,73 @@ use crate::consent::{
     resolve_consent, ConsentAnswer, ConsentDecision, ConsentRequest, CONSENT_TIMEOUT_SECS,
 };
 
+/// The environment the local consent-UI choice sees (issue #13). Injected, so
+/// the choice is tested without a real display or desktop session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UiAvailability {
+    /// The GTK4 prompt is available: the feature is built and it started.
+    pub gtk4: bool,
+    /// A desktop session is running: a display environment is set.
+    pub display: bool,
+    /// A zenity binary is on PATH.
+    pub zenity: bool,
+}
+
+/// The local consent UI the daemon falls back to when no desktop app is
+/// connected.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FallbackUi {
+    /// The GTK4 window ([`crate::gtk_ui`]).
+    Gtk4,
+    /// A zenity dialog ([`crate::zenity_ui`]): the visible consent prompt on a
+    /// desktop session without GTK4 (issue #13).
+    Zenity,
+    /// stdin/stdout ([`StdioHostUi`]): the headless UI, or a desktop session
+    /// where no visual prompt is possible - the daemon then warns loudly at
+    /// startup naming the missing package, so the deny is never silent.
+    Stdio,
+}
+
+/// The fallback chain of issue #13: the GTK4 prompt when it runs, else a
+/// visible zenity dialog on a desktop session, else stdio. stdio is the end
+/// of the chain only when there is no display, or when no visual prompt is
+/// possible and the caller has warned loudly at startup.
+pub fn select_fallback_ui(availability: UiAvailability) -> FallbackUi {
+    if availability.gtk4 {
+        FallbackUi::Gtk4
+    } else if availability.display && availability.zenity {
+        FallbackUi::Zenity
+    } else {
+        FallbackUi::Stdio
+    }
+}
+
+/// Whether a desktop session ends up with a visible consent prompt. False with
+/// a display set means the daemon must warn loudly at startup naming the
+/// missing package (issue #13: never a silent stdio deny inside a session).
+pub fn visible_consent_prompt(availability: UiAvailability) -> bool {
+    availability.gtk4 || (availability.display && availability.zenity)
+}
+
+/// Whether a desktop session is running: a display environment is set
+/// (`DISPLAY`, or `WAYLAND_DISPLAY` for a Wayland-only session).
+pub fn desktop_session() -> bool {
+    ["DISPLAY", "WAYLAND_DISPLAY"]
+        .iter()
+        .any(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()))
+}
+
+/// Whether a `zenity` binary is on PATH (the visible fallback of issue #13).
+pub fn zenity_on_path() -> bool {
+    zenity_available(std::env::var_os("PATH").as_deref())
+}
+
+/// The same PATH check with the environment injected, so the test never
+/// depends on the machine's real PATH.
+pub fn zenity_available(paths: Option<&std::ffi::OsStr>) -> bool {
+    paths.is_some_and(|paths| std::env::split_paths(paths).any(|dir| dir.join("zenity").is_file()))
+}
+
 /// What the daemon asks of the host UI for one session.
 pub trait HostUi: Send + Sync {
     /// Ask the human for consent; an answer that never arrives denies.
@@ -165,6 +232,7 @@ impl HostUi for FixedHostUi {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testutil;
     use std::time::Duration;
 
     fn request() -> ConsentRequest {
@@ -173,6 +241,70 @@ mod tests {
             fingerprint: "aaaa".to_string(),
             requested: vec!["view".to_string(), "control".to_string()],
         }
+    }
+
+    #[test]
+    fn the_desktop_session_gets_the_silent_stdio_ui() {
+        // Issue #13's repro, with the environment injected: on a host without
+        // GTK4 inside a desktop session where no visual prompt is possible
+        // either, the local UI is stdio - and the daemon must then warn loudly
+        // at startup (visible_consent_prompt is false). The chain guarantees a
+        // desktop session with a visible prompt available never lands here.
+        let availability = UiAvailability {
+            gtk4: false,
+            display: true,
+            zenity: false,
+        };
+        assert_eq!(select_fallback_ui(availability), FallbackUi::Stdio);
+        assert!(!visible_consent_prompt(availability));
+    }
+
+    #[test]
+    fn a_desktop_session_without_gtk4_gets_the_zenity_prompt() {
+        // The fix for issue #13: GTK4 missing, desktop session running, zenity
+        // on PATH -> the visible dialog, never the silent stdio prompt.
+        let availability = UiAvailability {
+            gtk4: false,
+            display: true,
+            zenity: true,
+        };
+        assert_eq!(select_fallback_ui(availability), FallbackUi::Zenity);
+        assert!(visible_consent_prompt(availability));
+    }
+
+    #[test]
+    fn gtk4_wins_the_chain_when_it_runs() {
+        let availability = UiAvailability {
+            gtk4: true,
+            display: true,
+            zenity: true,
+        };
+        assert_eq!(select_fallback_ui(availability), FallbackUi::Gtk4);
+        assert!(visible_consent_prompt(availability));
+    }
+
+    #[test]
+    fn the_headless_daemon_gets_the_stdio_ui() {
+        // No display: stdio is the documented headless UI; the loud startup
+        // message is for desktop sessions only (main.rs checks both).
+        let availability = UiAvailability {
+            gtk4: false,
+            display: false,
+            zenity: false,
+        };
+        assert_eq!(select_fallback_ui(availability), FallbackUi::Stdio);
+    }
+
+    #[test]
+    fn zenity_is_found_only_on_an_injected_path_with_one() {
+        // The chain picks zenity only when a binary is actually on PATH; the
+        // check is injected so the test never depends on the real PATH.
+        let dir = testutil::temp_dir("zenity-path");
+        assert!(!zenity_available(Some(dir.as_os_str())));
+        std::fs::write(dir.join("zenity"), "#!/bin/sh\nexit 1\n").unwrap();
+        assert!(zenity_available(Some(dir.as_os_str())));
+        assert!(!zenity_available(None));
+        testutil::cleanup(&dir);
     }
 
     #[test]

@@ -83,8 +83,10 @@ Spaced Linux VMs on an isolated LAN with no internet that pair and control each 
 - **LAN discovery over live multicast.** mDNS discovery with rotating opaque tokens is implemented and unit
   tested, with an explicit address fallback; the two-VM gate blocks discovery on purpose, so live-multicast
   pairing on real hardware is unproven. Pair by QR, words or a manual route.
-- **The standalone GTK4 consent prompt.** Feature-gated off (it needs `libgtk-4-dev`); consent is shown by the
-  Flutter app over the daemon control channel.
+- **The standalone GTK4 consent prompt.** Feature-gated off (it needs `libgtk-4-dev`). Consent without it
+  is never invisible (issue #13): the daemon falls back to a visible `zenity` dialog on a desktop session
+  (the .deb recommends `zenity`), and warns loudly at startup naming the missing package when no visual
+  prompt is possible. The Flutter app over the daemon control channel remains the attended path.
 - **Windows is built and packaged in CI, but unrun on a real machine and out of the 0.1.0 artefacts.** The
   host is implemented - GDI screen capture, SendInput input and a DPAPI-sealed identity vault - and the MSVC
   libvpx link is fixed (task rd32, issue #8): `.github/workflows/windows.yml` builds libvpx 1.17.0 with vcpkg
