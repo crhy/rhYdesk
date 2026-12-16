@@ -121,6 +121,7 @@ Maintainer: rhYdesk <crhy@users.noreply.github.com>
 Section: utils
 Priority: optional
 Depends: libc6, libgcc-s1, libstdc++6, libgtk-3-0t64, $vpx_pkg, libx11-6, libxext6, libxtst6
+Recommends: zenity
 Description: Remote desktop between your own computers, with no servers
  rhYdesk pairs your own machines with a single-use QR code or twelve words,
  the host approves every device, and sessions run direct over TCP with no

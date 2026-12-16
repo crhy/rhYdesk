@@ -21,6 +21,11 @@ One apt line (all five are already installed on the dev machine):
 test fails when Xvfb is missing or never announces a display, so CI can never
 go green by silently skipping them. The gate runs the suite with it set.
 
+Runtime note (issue #13): the host daemon's visible consent prompt uses the
+GTK4 window when built with the feature, else a `zenity` dialog inside a
+desktop session; the .deb recommends `zenity`. Neither is needed to build or
+test the workspace.
+
 No `libxcb*` packages are needed: the session crate talks to X11 through its own `extern "C"` block
 (like RustDesk's `libs/scrap/src/x11/ffi.rs`, but Xlib instead of XCB), so there is no bindgen, no
 pkg-config and no build script.
