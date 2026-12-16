@@ -62,9 +62,11 @@ jobs:
         run: |
           flutter pub get
           flutter analyze
+      # The golden screenshots are rendered on Linux and checked there
+      # (release.yml); Windows draws text a few pixels differently.
       - name: flutter test
         working-directory: app
-        run: flutter test
+        run: flutter test --exclude-tags golden
 
   package:
     name: Windows bundle (zip + installer)
