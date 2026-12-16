@@ -290,10 +290,62 @@ class _ViewingScreen extends StatefulWidget {
   State<_ViewingScreen> createState() => _ViewingScreenState();
 }
 
+/// Asks the desktop runner for real OS full screen (no title bar, no panel).
+/// Platforms without the channel (Android, widget tests) keep the in-app
+/// full screen only.
+Future<void> setWindowFullscreen(bool on) async {
+  try {
+    await const MethodChannel('rhydesk/window')
+        .invokeMethod<void>('setFullscreen', on);
+  } on MissingPluginException {
+    // No desktop window to resize here.
+  } on PlatformException {
+    // The window manager refused; the in-app full screen still applies.
+  }
+}
+
+/// How long the "how to leave full screen" hint stays up after entering it.
+const Duration fullscreenHintDuration = Duration(seconds: 3);
+
 class _ViewingScreenState extends State<_ViewingScreen> {
   bool _actualSize = false;
   bool _fullscreen = false;
   bool _keyboardOpen = false;
+  bool _hint = false;
+  Timer? _hintTimer;
+
+  void _setFullscreen(bool on) {
+    if (on == _fullscreen) return;
+    setState(() {
+      _fullscreen = on;
+      _hint = on;
+    });
+    _hintTimer?.cancel();
+    if (on) {
+      _hintTimer = Timer(fullscreenHintDuration, () {
+        if (mounted) setState(() => _hint = false);
+      });
+    }
+    setWindowFullscreen(on);
+  }
+
+  @override
+  void dispose() {
+    _hintTimer?.cancel();
+    // A session that ends in full screen gives the window back.
+    if (_fullscreen) setWindowFullscreen(false);
+    super.dispose();
+  }
+
+  // F11 toggles full screen here and never reaches the host: the frame area
+  // lets it bubble up instead of forwarding it.
+  KeyEventResult _shortcut(FocusNode node, KeyEvent event) {
+    if (event is KeyDownEvent && event.logicalKey == LogicalKeyboardKey.f11) {
+      _setFullscreen(!_fullscreen);
+      return KeyEventResult.handled;
+    }
+    return KeyEventResult.ignored;
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -301,60 +353,94 @@ class _ViewingScreenState extends State<_ViewingScreen> {
     final session = widget.session;
     final frame = controller.sessionFrame;
     final name = session.alias ?? controller.sessionTarget ?? 'the computer';
-    return ColoredBox(
-      color: Colors.black,
-      // The system bars own their zone's touches, so the toolbar and actions
-      // stay out from under them: drawn beneath the status bar they are
-      // visible but impossible to press (task rd28, phone viewer).
-      child: SafeArea(
-        child: Stack(
-          children: [
-            Column(
-              children: [
-                if (!_fullscreen)
-                  _TopBar(
-                    controller: controller,
-                    name: name,
-                    session: session,
-                    actualSize: _actualSize,
-                    onToggleFit: () =>
-                        setState(() => _actualSize = !_actualSize),
-                    onToggleFullscreen: () =>
-                        setState(() => _fullscreen = true),
-                    onToggleKeyboard: () =>
-                        setState(() => _keyboardOpen = !_keyboardOpen),
-                  ),
-                if (!session.control) const _ViewOnlyBanner(),
-                Expanded(
-                  child: frame == null
-                      ? const Center(
-                          child: Text(
-                            'Waiting for the first frame…',
-                            style: TextStyle(color: Colors.white70),
+    return Focus(
+      onKeyEvent: _shortcut,
+      child: ColoredBox(
+        color: Colors.black,
+        // The system bars own their zone's touches, so the toolbar and actions
+        // stay out from under them: drawn beneath the status bar they are
+        // visible but impossible to press (task rd28, phone viewer).
+        child: SafeArea(
+          child: Stack(
+            children: [
+              Column(
+                children: [
+                  if (!_fullscreen)
+                    _TopBar(
+                      controller: controller,
+                      name: name,
+                      session: session,
+                      actualSize: _actualSize,
+                      onToggleFit: () =>
+                          setState(() => _actualSize = !_actualSize),
+                      onToggleFullscreen: () => _setFullscreen(true),
+                      onToggleKeyboard: () =>
+                          setState(() => _keyboardOpen = !_keyboardOpen),
+                    ),
+                  if (!session.control) const _ViewOnlyBanner(),
+                  Expanded(
+                    child: frame == null
+                        ? const Center(
+                            child: Text(
+                              'Waiting for the first frame…',
+                              style: TextStyle(color: Colors.white70),
+                            ),
+                          )
+                        : _FrameArea(
+                            controller: controller,
+                            frame: frame,
+                            control: session.control,
+                            actualSize: _actualSize,
                           ),
-                        )
-                      : _FrameArea(
-                          controller: controller,
-                          frame: frame,
-                          control: session.control,
-                          actualSize: _actualSize,
-                        ),
-                ),
-                if (_keyboardOpen && session.control)
-                  _KeyboardPanel(controller: controller),
-              ],
-            ),
-            if (_fullscreen)
-              Positioned(
-                top: 8,
-                right: 8,
-                child: IconButton(
-                  onPressed: () => setState(() => _fullscreen = false),
-                  icon: const Icon(Icons.fullscreen_exit, color: Colors.white),
-                  tooltip: 'Exit full screen',
-                ),
+                  ),
+                  if (_keyboardOpen && session.control)
+                    _KeyboardPanel(controller: controller),
+                ],
               ),
-          ],
+              if (_fullscreen)
+                Positioned(
+                  top: 8,
+                  right: 8,
+                  child: IconButton(
+                    onPressed: () => _setFullscreen(false),
+                    icon: const Icon(
+                      Icons.fullscreen_exit,
+                      color: Colors.white,
+                    ),
+                    tooltip: 'Exit full screen',
+                  ),
+                ),
+              if (_fullscreen && _hint)
+                const Positioned(
+                  top: 16,
+                  left: 0,
+                  right: 0,
+                  child: IgnorePointer(child: Center(child: _FullscreenHint())),
+                ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// The toast shown for a few seconds on entering full screen.
+class _FullscreenHint extends StatelessWidget {
+  const _FullscreenHint();
+
+  @override
+  Widget build(BuildContext context) {
+    return DecoratedBox(
+      decoration: BoxDecoration(
+        color: Colors.black.withValues(alpha: 0.75),
+        borderRadius: BorderRadius.circular(8),
+      ),
+      child: const Padding(
+        padding: EdgeInsets.symmetric(horizontal: 16, vertical: 10),
+        child: Text(
+          'Full screen - press F11 or the button at the top right to exit',
+          style: TextStyle(color: Colors.white),
         ),
       ),
     );
@@ -680,6 +766,10 @@ class _FrameAreaState extends State<_FrameArea> {
   }
 
   KeyEventResult _key(KeyEvent event) {
+    // F11 belongs to the viewer (full screen), never to the host.
+    if (event.logicalKey == LogicalKeyboardKey.f11) {
+      return KeyEventResult.ignored;
+    }
     final keyboard = HardwareKeyboard.instance;
     final shortcut =
         keyboard.isControlPressed ||

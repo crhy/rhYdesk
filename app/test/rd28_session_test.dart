@@ -1,6 +1,7 @@
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:material_ui/material_ui.dart' show Icons, Offset, TextField;
+import 'package:material_ui/material_ui.dart'
+    show Icons, Image, Offset, TextField;
 import 'package:rhydesk/src/app.dart';
 import 'package:rhydesk/src/controller.dart';
 import 'package:rhydesk/src/fake_backend.dart';
@@ -18,7 +19,10 @@ import 'package:rhydesk/src/session_overlay.dart';
 /// the phases; the injected clock keeps every pump deterministic.
 
 const int nowSecs = 1700000000;
-final DateTime now = DateTime.fromMillisecondsSinceEpoch(nowSecs * 1000, isUtc: true);
+final DateTime now = DateTime.fromMillisecondsSinceEpoch(
+  nowSecs * 1000,
+  isUtc: true,
+);
 
 FakeBackend seededBackend() => FakeBackend(
   machine: MachineInfo(
@@ -51,7 +55,9 @@ SessionState viewing({bool control = true}) => SessionState(
 
 /// Open the app, press Connect and land on the Connecting card.
 Future<Controller> openConnected(
-    WidgetTester tester, FakeBackend backend) async {
+  WidgetTester tester,
+  FakeBackend backend,
+) async {
   final controller = Controller(backend: backend, clock: () => now)..refresh();
   await tester.pumpWidget(RhYdeskApp(controller: controller));
   await tester.pumpAndSettle();
@@ -148,47 +154,80 @@ void main() {
     test('the bridge errors map to plain language without protocol words', () {
       expect(friendlySessionReason(null), 'The session ended.');
       expect(friendlySessionReason(''), 'The session ended.');
-      expect(friendlySessionReason('protocol error: host denied: access revoked'),
-          'The computer declined the request.');
-      expect(friendlySessionReason('invalid input: no route for Studio PC: pair it first'),
-          'No direct route from here.');
-      expect(friendlySessionReason('I/O error: Connection refused (os error 111)'),
-          'The computer could not be reached.');
-      expect(friendlySessionReason('transport failed: noise error: unexpected message'),
-          'The computers could not secure the connection. Pair again to refresh it.');
-      expect(friendlySessionReason('the host ended the session'),
-          'The computer closed the session.');
       expect(
-          friendlySessionReason('transport failed: peer identity is not the pinned key'),
-          'This computer\'s identity changed. Remove it here and pair it again.');
+        friendlySessionReason('protocol error: host denied: access revoked'),
+        'The computer declined the request.',
+      );
+      expect(
+        friendlySessionReason(
+          'invalid input: no route for Studio PC: pair it first',
+        ),
+        'No direct route from here.',
+      );
+      expect(
+        friendlySessionReason('I/O error: Connection refused (os error 111)'),
+        'The computer could not be reached.',
+      );
+      expect(
+        friendlySessionReason(
+          'transport failed: noise error: unexpected message',
+        ),
+        'The computers could not secure the connection. Pair again to refresh it.',
+      );
+      expect(
+        friendlySessionReason('the host ended the session'),
+        'The computer closed the session.',
+      );
+      expect(
+        friendlySessionReason(
+          'transport failed: peer identity is not the pinned key',
+        ),
+        'This computer\'s identity changed. Remove it here and pair it again.',
+      );
       // An unmapped message that carries protocol words still never surfaces.
-      expect(friendlySessionReason('the grant was refused by FFI'),
-          'The session ended.');
+      expect(
+        friendlySessionReason('the grant was refused by FFI'),
+        'The session ended.',
+      );
     });
 
     test('route loss is what offers the route actions', () {
       expect(
-          sessionRouteLost('invalid input: no route for Studio PC: pair it first'),
-          isTrue);
+        sessionRouteLost(
+          'invalid input: no route for Studio PC: pair it first',
+        ),
+        isTrue,
+      );
       expect(sessionRouteLost('I/O error: Connection refused'), isTrue);
-      expect(sessionRouteLost('transport failed: stream error: connection reset'),
-          isTrue);
-      expect(sessionRouteLost('protocol error: host denied: access revoked'), isFalse);
+      expect(
+        sessionRouteLost('transport failed: stream error: connection reset'),
+        isTrue,
+      );
+      expect(
+        sessionRouteLost('protocol error: host denied: access revoked'),
+        isFalse,
+      );
       expect(sessionRouteLost(null), isFalse);
     });
   });
 
-  testWidgets('the reconnecting state is visible with one Disconnect',
-      (tester) async {
+  testWidgets('the reconnecting state is visible with one Disconnect', (
+    tester,
+  ) async {
     final backend = seededBackend();
     await openConnected(tester, backend);
 
     backend.session = const SessionState(
-        phase: 'reconnecting', granted: [], control: false);
+      phase: 'reconnecting',
+      granted: [],
+      control: false,
+    );
     await tester.pump(const Duration(seconds: 1));
     expect(find.text('Reconnecting to Studio PC'), findsOneWidget);
-    expect(find.text('The computer closed the session; trying again.'),
-        findsOneWidget);
+    expect(
+      find.text('The computer closed the session; trying again.'),
+      findsOneWidget,
+    );
     expect(find.text('Disconnect'), findsOneWidget);
 
     await tester.tap(find.text('Disconnect'));
@@ -196,50 +235,102 @@ void main() {
     await tester.pumpAndSettle();
   });
 
-  testWidgets('the viewing toolbar carries fit, actual size, full screen and keyboard',
-      (tester) async {
-    final backend = seededBackend();
-    await openConnected(tester, backend);
+  testWidgets(
+    'full screen asks the window for OS full screen, hints how to leave, and F11 stays local',
+    (tester) async {
+      final calls = <Object?>[];
+      tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+        const MethodChannel('rhydesk/window'),
+        (call) async {
+          calls.add('${call.method}:${call.arguments}');
+          return null;
+        },
+      );
+      addTearDown(
+        () => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+          const MethodChannel('rhydesk/window'),
+          null,
+        ),
+      );
 
-    backend.session = viewing();
-    backend.frames.add(tinyFrame());
-    await tester.pump(const Duration(seconds: 1));
-    expect(find.byIcon(Icons.crop_free), findsOneWidget); // fit mode active
-    expect(find.byIcon(Icons.fullscreen), findsOneWidget);
-    expect(find.byIcon(Icons.keyboard), findsOneWidget);
-    expect(find.text('Disconnect'), findsOneWidget);
+      final backend = seededBackend();
+      await openConnected(tester, backend);
+      backend.session = viewing();
+      backend.frames.add(tinyFrame());
+      await tester.pump(const Duration(seconds: 1));
 
-    // Actual size toggles the fit control.
-    await tester.tap(find.byIcon(Icons.crop_free));
-    await tester.pump();
-    expect(find.byIcon(Icons.fit_screen), findsOneWidget);
+      await tester.tap(find.byIcon(Icons.fullscreen));
+      await tester.pump();
+      expect(calls, ['setFullscreen:true']);
+      expect(find.textContaining('press F11'), findsOneWidget);
+      await tester.pump(fullscreenHintDuration);
+      expect(find.textContaining('press F11'), findsNothing);
 
-    // Full screen hides the bar and floats the way back.
-    await tester.tap(find.byIcon(Icons.fullscreen));
-    await tester.pump();
-    expect(find.byIcon(Icons.fullscreen_exit), findsOneWidget);
-    expect(find.byIcon(Icons.keyboard), findsNothing);
-    await tester.tap(find.byIcon(Icons.fullscreen_exit));
-    await tester.pump();
-    expect(find.byIcon(Icons.keyboard), findsOneWidget);
+      // F11 leaves full screen and is never sent to the host.
+      await tester.tap(find.byType(Image));
+      final before = backend.spawned.length;
+      await tester.sendKeyEvent(LogicalKeyboardKey.f11);
+      await tester.pump();
+      expect(calls, ['setFullscreen:true', 'setFullscreen:false']);
+      expect(
+        backend.spawned.sublist(before).where((call) => call.first == 'key'),
+        isEmpty,
+      );
+      expect(find.byIcon(Icons.fullscreen), findsOneWidget);
 
-    // The keyboard panel opens with the letter, shift, space and key rows.
-    await tester.tap(find.byIcon(Icons.keyboard));
-    await tester.pump();
-    expect(find.text('Shift'), findsOneWidget);
-    expect(find.text('Space'), findsOneWidget);
-    expect(find.text('Backspace'), findsOneWidget);
-    expect(find.text('Enter'), findsOneWidget);
-    expect(find.text('a'), findsOneWidget);
-    expect(find.text('z'), findsOneWidget);
+      await tester.tap(find.text('Disconnect'));
+      await tester.pump();
+      await tester.pumpAndSettle();
+    },
+  );
 
-    await tester.tap(find.text('Disconnect'));
-    await tester.pump();
-    await tester.pumpAndSettle();
-  });
+  testWidgets(
+    'the viewing toolbar carries fit, actual size, full screen and keyboard',
+    (tester) async {
+      final backend = seededBackend();
+      await openConnected(tester, backend);
 
-  testWidgets('the view-only banner shows and input stays dropped',
-      (tester) async {
+      backend.session = viewing();
+      backend.frames.add(tinyFrame());
+      await tester.pump(const Duration(seconds: 1));
+      expect(find.byIcon(Icons.crop_free), findsOneWidget); // fit mode active
+      expect(find.byIcon(Icons.fullscreen), findsOneWidget);
+      expect(find.byIcon(Icons.keyboard), findsOneWidget);
+      expect(find.text('Disconnect'), findsOneWidget);
+
+      // Actual size toggles the fit control.
+      await tester.tap(find.byIcon(Icons.crop_free));
+      await tester.pump();
+      expect(find.byIcon(Icons.fit_screen), findsOneWidget);
+
+      // Full screen hides the bar and floats the way back.
+      await tester.tap(find.byIcon(Icons.fullscreen));
+      await tester.pump();
+      expect(find.byIcon(Icons.fullscreen_exit), findsOneWidget);
+      expect(find.byIcon(Icons.keyboard), findsNothing);
+      await tester.tap(find.byIcon(Icons.fullscreen_exit));
+      await tester.pump();
+      expect(find.byIcon(Icons.keyboard), findsOneWidget);
+
+      // The keyboard panel opens with the letter, shift, space and key rows.
+      await tester.tap(find.byIcon(Icons.keyboard));
+      await tester.pump();
+      expect(find.text('Shift'), findsOneWidget);
+      expect(find.text('Space'), findsOneWidget);
+      expect(find.text('Backspace'), findsOneWidget);
+      expect(find.text('Enter'), findsOneWidget);
+      expect(find.text('a'), findsOneWidget);
+      expect(find.text('z'), findsOneWidget);
+
+      await tester.tap(find.text('Disconnect'));
+      await tester.pump();
+      await tester.pumpAndSettle();
+    },
+  );
+
+  testWidgets('the view-only banner shows and input stays dropped', (
+    tester,
+  ) async {
     final backend = seededBackend();
     await openConnected(tester, backend);
 
@@ -247,13 +338,16 @@ void main() {
     backend.frames.add(tinyFrame());
     await tester.pump(const Duration(seconds: 1));
     expect(find.text('Viewing Studio PC (view only)'), findsOneWidget);
-    expect(find.text('View only — the host did not grant control.'),
-        findsOneWidget);
+    expect(
+      find.text('View only — the host did not grant control.'),
+      findsOneWidget,
+    );
 
     // A tap and a key forward nothing without control (design 06).
     final before = backend.spawned.length;
     final gesture = await tester.startGesture(
-        tester.getRect(find.byType(SessionOverlay)).center);
+      tester.getRect(find.byType(SessionOverlay)).center,
+    );
     await gesture.up();
     await tester.pump();
     await tester.sendKeyDownEvent(LogicalKeyboardKey.arrowUp);
@@ -275,22 +369,30 @@ void main() {
 
     // A tap (press and release without travel) clicks at the tapped pixel.
     final tap = await tester.startGesture(
-        tester.getRect(find.byType(SessionOverlay)).center);
+      tester.getRect(find.byType(SessionOverlay)).center,
+    );
     await tap.up();
     await tester.pump();
-    expect(backend.spawned, containsAllInOrder(<List<String>>[
-      ['button', 'left', 'true'],
-      ['button', 'left', 'false'],
-    ]));
+    expect(
+      backend.spawned,
+      containsAllInOrder(<List<String>>[
+        ['button', 'left', 'true'],
+        ['button', 'left', 'false'],
+      ]),
+    );
 
     // A held press right-clicks once, and the release adds nothing.
     final hold = await tester.startGesture(
-        tester.getRect(find.byType(SessionOverlay)).center);
+      tester.getRect(find.byType(SessionOverlay)).center,
+    );
     await tester.pump(const Duration(milliseconds: 600));
-    expect(backend.spawned, containsAllInOrder(<List<String>>[
-      ['button', 'right', 'true'],
-      ['button', 'right', 'false'],
-    ]));
+    expect(
+      backend.spawned,
+      containsAllInOrder(<List<String>>[
+        ['button', 'right', 'true'],
+        ['button', 'right', 'false'],
+      ]),
+    );
     await hold.up();
     await tester.pump();
 
@@ -299,8 +401,9 @@ void main() {
     await tester.pumpAndSettle();
   });
 
-  testWidgets('the keyboard panel sends text and the special keys',
-      (tester) async {
+  testWidgets('the keyboard panel sends text and the special keys', (
+    tester,
+  ) async {
     final backend = seededBackend();
     await openConnected(tester, backend);
 
@@ -315,125 +418,163 @@ void main() {
     await tester.pump();
     await tester.tap(find.text('a'));
     await tester.pump();
-    expect(backend.spawned, containsAllInOrder(<List<String>>[['text', 'A']]));
+    expect(
+      backend.spawned,
+      containsAllInOrder(<List<String>>[
+        ['text', 'A'],
+      ]),
+    );
     await tester.tap(find.text('b'));
     await tester.pump();
-    expect(backend.spawned, containsAllInOrder(<List<String>>[
-      ['text', 'A'],
-      ['text', 'b'],
-    ]));
+    expect(
+      backend.spawned,
+      containsAllInOrder(<List<String>>[
+        ['text', 'A'],
+        ['text', 'b'],
+      ]),
+    );
 
     await tester.tap(find.text('Space'));
     await tester.pump();
-    expect(backend.spawned, containsAllInOrder(<List<String>>[['text', ' ']]));
+    expect(
+      backend.spawned,
+      containsAllInOrder(<List<String>>[
+        ['text', ' '],
+      ]),
+    );
 
     // Backspace and enter are X11 keysyms 0xff08 and 0xff0d, pressed and
     // released through the same authenticated path.
     await tester.tap(find.text('Backspace'));
     await tester.pump();
-    expect(backend.spawned, containsAllInOrder(<List<String>>[
-      ['key', '65288', 'true'],
-      ['key', '65288', 'false'],
-    ]));
+    expect(
+      backend.spawned,
+      containsAllInOrder(<List<String>>[
+        ['key', '65288', 'true'],
+        ['key', '65288', 'false'],
+      ]),
+    );
     await tester.tap(find.text('Enter'));
     await tester.pump();
-    expect(backend.spawned, containsAllInOrder(<List<String>>[
-      ['key', '65293', 'true'],
-      ['key', '65293', 'false'],
-    ]));
+    expect(
+      backend.spawned,
+      containsAllInOrder(<List<String>>[
+        ['key', '65293', 'true'],
+        ['key', '65293', 'false'],
+      ]),
+    );
 
     await tester.tap(find.text('Disconnect'));
     await tester.pump();
     await tester.pumpAndSettle();
   });
 
-  testWidgets('the lost-route ended card offers Update address and Exchange fresh QR',
-      (tester) async {
-    final backend = seededBackend();
-    final controller = await openConnected(tester, backend);
+  testWidgets(
+    'the lost-route ended card offers Update address and Exchange fresh QR',
+    (tester) async {
+      final backend = seededBackend();
+      final controller = await openConnected(tester, backend);
 
-    backend.session = const SessionState(
+      backend.session = const SessionState(
         phase: 'failed',
         error: 'invalid input: no route for Studio PC: pair it first',
         granted: [],
-        control: false);
-    await tester.pump(const Duration(seconds: 1));
-    expect(find.text('Ended: No direct route from here.'), findsOneWidget);
-    expect(find.text('Update address'), findsOneWidget);
-    expect(find.text('Exchange fresh QR'), findsOneWidget);
-    expect(find.text('Close'), findsOneWidget);
+        control: false,
+      );
+      await tester.pump(const Duration(seconds: 1));
+      expect(find.text('Ended: No direct route from here.'), findsOneWidget);
+      expect(find.text('Update address'), findsOneWidget);
+      expect(find.text('Exchange fresh QR'), findsOneWidget);
+      expect(find.text('Close'), findsOneWidget);
 
-    // Update address stores the manual route and dials again on it; the
-    // device id is resolved from the list because the session never connected.
-    await tester.tap(find.text('Update address'));
-    await tester.pumpAndSettle();
-    await tester.enterText(find.widgetWithText(TextField, 'Address'),
-        '192.168.1.30:21001');
-    await tester.tap(find.text('Save'));
-    await tester.pump();
-    expect(backend.spawned, containsAllInOrder(<List<String>>[
-      ['update-route', 'studio', '192.168.1.30:21001'],
-      ['connect', 'Studio PC'],
-    ]));
-    expect(controller.session!.phase, 'connecting');
+      // Update address stores the manual route and dials again on it; the
+      // device id is resolved from the list because the session never connected.
+      await tester.tap(find.text('Update address'));
+      await tester.pumpAndSettle();
+      await tester.enterText(
+        find.widgetWithText(TextField, 'Address'),
+        '192.168.1.30:21001',
+      );
+      await tester.tap(find.text('Save'));
+      await tester.pump();
+      expect(
+        backend.spawned,
+        containsAllInOrder(<List<String>>[
+          ['update-route', 'studio', '192.168.1.30:21001'],
+          ['connect', 'Studio PC'],
+        ]),
+      );
+      expect(controller.session!.phase, 'connecting');
 
-    await tester.tap(find.text('Disconnect'));
-    await tester.pump();
-    await tester.pumpAndSettle();
-  });
+      await tester.tap(find.text('Disconnect'));
+      await tester.pump();
+      await tester.pumpAndSettle();
+    },
+  );
 
-  testWidgets('Exchange fresh QR ends the run and opens the camera on the phone',
-      (tester) async {
-    final backend = FakeBackend(
-      machine: MachineInfo(
-        deviceId: 'fake-machine-device-id',
-        fingerprint: 'FAKE01',
-        displayName: 'Pixel',
-        incomingEnabled: false,
-        theme: 'system',
-      ),
-      computers: [
-        testRow(
-          deviceId: 'studio',
-          alias: 'Studio PC',
-          advertisedName: 'studio.local',
-          status: 'Online',
-          routes: ['192.168.1.20:21001'],
+  testWidgets(
+    'Exchange fresh QR ends the run and opens the camera on the phone',
+    (tester) async {
+      final backend = FakeBackend(
+        machine: MachineInfo(
+          deviceId: 'fake-machine-device-id',
+          fingerprint: 'FAKE01',
+          displayName: 'Pixel',
+          incomingEnabled: false,
+          theme: 'system',
         ),
-      ],
-    );
-    final controller = Controller(backend: backend, clock: () => now)..refresh();
-    await tester.pumpWidget(RhYdeskApp(controller: controller, mobile: true));
-    await tester.pumpAndSettle();
-    await tester.tap(find.text('Connect').first);
-    await tester.pump(const Duration(milliseconds: 300));
-    await tester.pump();
+        computers: [
+          testRow(
+            deviceId: 'studio',
+            alias: 'Studio PC',
+            advertisedName: 'studio.local',
+            status: 'Online',
+            routes: ['192.168.1.20:21001'],
+          ),
+        ],
+      );
+      final controller = Controller(backend: backend, clock: () => now)
+        ..refresh();
+      await tester.pumpWidget(RhYdeskApp(controller: controller, mobile: true));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Connect').first);
+      await tester.pump(const Duration(milliseconds: 300));
+      await tester.pump();
 
-    backend.session = const SessionState(
+      backend.session = const SessionState(
         phase: 'failed',
         error: 'I/O error: Connection refused (os error 111)',
         granted: [],
-        control: false);
-    await tester.pump(const Duration(seconds: 1));
-    expect(find.text('Ended: The computer could not be reached.'), findsOneWidget);
+        control: false,
+      );
+      await tester.pump(const Duration(seconds: 1));
+      expect(
+        find.text('Ended: The computer could not be reached.'),
+        findsOneWidget,
+      );
 
-    await tester.tap(find.text('Exchange fresh QR'));
-    await tester.pump();
-    expect(controller.session!.phase, 'idle');
-    expect(find.byType(QrScanner), findsOneWidget);
-  });
+      await tester.tap(find.text('Exchange fresh QR'));
+      await tester.pump();
+      expect(controller.session!.phase, 'idle');
+      expect(find.byType(QrScanner), findsOneWidget);
+    },
+  );
 
   testWidgets('a declined session offers only Close', (tester) async {
     final backend = seededBackend();
     await openConnected(tester, backend);
 
     backend.session = const SessionState(
-        phase: 'failed',
-        error: 'protocol error: host denied: access revoked',
-        granted: [],
-        control: false);
+      phase: 'failed',
+      error: 'protocol error: host denied: access revoked',
+      granted: [],
+      control: false,
+    );
     await tester.pump(const Duration(seconds: 1));
-    expect(find.text('Ended: The computer declined the request.'), findsOneWidget);
+    expect(
+      find.text('Ended: The computer declined the request.'),
+      findsOneWidget,
+    );
     expect(find.text('Update address'), findsNothing);
     expect(find.text('Exchange fresh QR'), findsNothing);
     expect(find.text('Close'), findsOneWidget);
