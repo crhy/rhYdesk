@@ -114,7 +114,14 @@ mkfifo /tmp/rd23-consent-in
 # The writer's stderr goes to /dev/null: a process that inherits the SSH
 # stderr would hold the session's channel open and the gate would hang.
 setsid tail -f /dev/null > /tmp/rd23-consent-in 2>/dev/null &
-setsid rhydeskd < /tmp/rd23-consent-in > /tmp/rhydeskd.log 2>&1 &
+# The gate answers consent over the daemon's stdio FIFO, so the daemon must
+# not pick the zenity fallback (issue #13): a PATH without /usr/bin keeps
+# zenity_on_path() false and the selection falls through to stdio, exactly as
+# before rd36. A real desktop install gets the visible zenity dialog through
+# the .deb's Recommends. The daemon execs nothing else, so the restricted PATH
+# costs it nothing.
+setsid env PATH=/usr/local/bin /usr/local/bin/rhydeskd \
+    < /tmp/rd23-consent-in > /tmp/rhydeskd.log 2>&1 &
 for _ in $(seq 1 60); do
     grep -q "listening on" /tmp/rhydeskd.log 2>/dev/null && break
     grep -q "cannot capture the desktop" /tmp/rhydeskd.log 2>/dev/null && {
