@@ -22,6 +22,10 @@ void main() {
       findsOneWidget,
     );
 
+    // The sign-in startup switch is on the first-run card and defaults on
+    // (issue #7).
+    expect(tester.widget<Switch>(find.byType(Switch)).value, isTrue);
+
     await tester.enterText(find.byType(TextField), 'Road laptop');
     await tester.tap(find.text('Create identity'));
     await tester.pumpAndSettle();

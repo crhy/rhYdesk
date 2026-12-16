@@ -4,8 +4,9 @@ import 'controller.dart';
 import 'dialogs.dart';
 
 /// First run (design 01): create the identity locally, ask the display name,
-/// incoming connections start disabled, and offer both directions with the
-/// one-sentence direction text.
+/// incoming connections start disabled, the sign-in startup switch is on by
+/// default (issue #7), and offer both directions with the one-sentence
+/// direction text.
 class FirstRunPage extends StatefulWidget {
   const FirstRunPage({super.key, required this.controller});
 
@@ -18,13 +19,22 @@ class FirstRunPage extends StatefulWidget {
 class _FirstRunPageState extends State<FirstRunPage> {
   final TextEditingController _name = TextEditingController();
 
+  /// The sign-in startup preference (issue #7): on by default, applied once
+  /// the identity exists.
+  bool _startup = true;
+
   @override
   void dispose() {
     _name.dispose();
     super.dispose();
   }
 
-  void _create() => widget.controller.completeFirstRun(_name.text);
+  void _create() {
+    widget.controller.completeFirstRun(_name.text);
+    if (widget.controller.error == null && widget.controller.machine != null) {
+      widget.controller.setStartupEnabled(_startup);
+    }
+  }
 
   void _add() {
     if (widget.controller.machine == null) {
@@ -69,6 +79,29 @@ class _FirstRunPageState extends State<FirstRunPage> {
                   style: Theme.of(context).textTheme.bodyMedium,
                 ),
                 const SizedBox(height: 16),
+                Row(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Switch(
+                      value: _startup,
+                      onChanged: (value) => setState(() => _startup = value),
+                    ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          const Text('Start at sign-in'),
+                          Text(
+                            'Starts the daemon after you sign in; access '
+                            'before sign-in is not included.',
+                            style: Theme.of(context).textTheme.bodySmall,
+                          ),
+                        ],
+                      ),
+                    ),
+                  ],
+                ),
                 TextField(
                   controller: _name,
                   autofocus: true,

@@ -12,16 +12,18 @@
 ;     rhydesk_ffi.dll beside it) and the programs to %ProgramFiles%\rhydesk\bin
 ;     (rhydesk.exe CLI, rhydeskd.exe daemon - they cannot share the app's
 ;     directory because both are named rhydesk.exe)
-;   - starts the daemon at logon from the user's Run entry, in the logged-in
-;     user's session: a service would run in session 0 with no interactive
-;     desktop to capture or inject into (docs/WINDOWS.md)
+;   - leaves the sign-in startup registration to the app: on first run the
+;     app writes its own Run entry (the startup setting, issue #7), in the
+;     logged-in user's session; a service would run in session 0 with no
+;     interactive desktop to capture or inject into (docs/WINDOWS.md)
 ;   - sets the user environment variable RHYDESK_BIN_DIR to the bin directory,
 ;     which is how the app finds the CLI and the daemon (crates/rhydesk-ffi/src/
 ;     spawn.rs). Environment changes reach processes only after the shell
 ;     refreshes, so sign out and back in once after installing
 ;   - on uninstall: stops the daemon, removes the program files, the Run entry
-;     and RHYDESK_BIN_DIR, and keeps %LOCALAPPDATA%\rhydesk (the identity vault
-;     and machine record) so a reinstall keeps its identity and its grants
+;     the app wrote, RHYDESK_BIN_DIR, and keeps %LOCALAPPDATA%\rhydesk (the
+;     identity vault and machine record) so a reinstall keeps its identity and
+;     its grants
 
 #define AppName "rhYdesk"
 #define AppVersion "0.1.0"
@@ -56,9 +58,9 @@ Source: "..\..\build\release\stage\app\*"; DestDir: "{app}"; Flags: recursesubdi
 Source: "..\..\build\release\stage\bin\*"; DestDir: "{app}\bin"; Flags: ignoreversion
 
 [Registry]
-; Start the host daemon at logon, in the user's session (not a service).
-Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "rhYdesk"; ValueData: """{app}\bin\rhydeskd.exe"""
 ; How the app finds the CLI and the daemon (RHYDESK_BIN_DIR, then PATH).
+; The sign-in Run entry is not written here: the app owns that setting
+; (issue #7) and registers the interactive user's entry at first run.
 Root: HKCU; Subkey: "Environment"; ValueType: string; ValueName: "RHYDESK_BIN_DIR"; ValueData: "{app}\bin"
 
 [Run]
@@ -71,6 +73,21 @@ Filename: "{app}\{#AppExeName}"; Description: "Start {#AppName}"; Flags: nowait 
 ; Stop the daemon before its files are removed; the exit code is ignored when
 ; the process is not running.
 Filename: "{cmd}"; Parameters: "/C taskkill /im rhydeskd.exe >nul 2>&1 || exit /b 0"; Flags: runhidden skipifsilent
+
+[Code]
+// The Run entry is written by the app itself at first run (the sign-in
+// startup setting, issue #7), so the installer did not create it and would
+// not remove it on uninstall: delete it here. The value name matches
+// WINDOWS_RUN_VALUE in crates/rhydesk-ffi/src/startup.rs.
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+var
+  ResultCode: Integer;
+begin
+  if CurUninstallStep = usUninstall then
+    Exec(ExpandConstant('{cmd}'),
+      '/C reg delete HKCU\Software\Microsoft\Windows\CurrentVersion\Run /v rhYdesk /f >nul 2>&1 || exit /b 0',
+      '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+end;
 
 ; %LOCALAPPDATA%\rhydesk is never touched: the vault and the machine record
 ; survive uninstall, so a reinstall keeps its identity and its grants.

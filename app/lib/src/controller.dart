@@ -6,6 +6,7 @@ import 'backend.dart';
 import 'native/api.dart';
 import 'native/flows.dart';
 import 'native/session.dart';
+import 'native/startup.dart';
 import 'native/wallet.dart';
 
 /// The share window phases the Rust FFI reports (flows.rs `PHASE_*` words).
@@ -104,6 +105,7 @@ class Controller extends ChangeNotifier {
   final DateTime Function() _clock;
 
   MachineInfo? _machine;
+  StartupStatus? _startup;
   List<ComputerRow> _computers = const [];
   List<AccessRow> _access = const [];
   DaemonStatus? _daemon;
@@ -145,6 +147,10 @@ class Controller extends ChangeNotifier {
 
   /// This machine, null before first run.
   MachineInfo? get machine => _machine;
+
+  /// The sign-in startup registration (issue #7), null before the first
+  /// reload; the details column and the first-run page read it.
+  StartupStatus? get startup => _startup;
 
   /// The Computers list, pinned first then alphabetical.
   List<ComputerRow> get computers => _computers;
@@ -250,6 +256,12 @@ class Controller extends ChangeNotifier {
   void setIncomingEnabled(bool enabled) => _apply(() {
     backend.setIncomingEnabled(enabled);
     _machine = backend.machineInfo();
+  });
+
+  /// The sign-in startup preference (issue #7): the platform mechanism is
+  /// updated and read back; the daemon process is never spawned or stopped.
+  void setStartupEnabled(bool enabled) => _apply(() {
+    backend.setStartupEnabled(enabled);
   });
 
   /// Select a row (tap, or the keyboard).
@@ -603,6 +615,7 @@ class Controller extends ChangeNotifier {
   void _reload() {
     _firstRun = backend.firstRunNeeded();
     _machine = backend.machineInfo();
+    _startup = backend.startupStatus();
     _computers = _query.isEmpty
         ? backend.listComputers()
         : backend.searchComputers(_query);

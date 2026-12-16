@@ -50,7 +50,12 @@ Spaced Linux VMs on an isolated LAN with no internet that pair and control each 
   ([docs/MESH.md](docs/MESH.md), `scripts/vm/mesh-gate.sh`). Mesh membership never authorizes control.
 - **The daemon on Spaced.** `rhydeskd` runs from the XDG autostart entry inside your desktop session or from
   the sysvinit script for a headless boot. Spaced Linux is sysvinit-only: nothing in rhYdesk adds or names
-  systemd.
+  systemd. The sign-in startup setting (issue #7) defaults to on at first run and drives the XDG entry: with
+  the package installed, disabling writes a `Hidden=true` override in `~/.config/autostart/` and enabling
+  deletes it again (deleting the override would re-enable the global entry); a portable install has no global
+  entry, so enabling writes the user entry pointing at its resolved daemon and disabling removes it. The
+  override lives in the user's config and survives package removal. The toggle never spawns or stops the
+  daemon, and the sysvinit boot service is separate and never touched by it.
 
 ## What does not yet work
 

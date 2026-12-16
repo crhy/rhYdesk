@@ -32,6 +32,12 @@ input, consent and protected identity storage fail explicitly on unsupported bac
 `scripts/check-platforms.sh` compiles the workspace for Android arm64 and Windows. Linux desktop keeps an in-app session
 screen, and the CLI viewer remains only for the two-VM gate below.
 
+The sign-in startup setting (issue #7) lives in the machine record and drives the platform registration — the
+XDG autostart entry `rhydeskd.desktop` on Spaced Linux, the HKCU Run value `rhYdesk` on Windows — read back
+after writing before success is reported. It never spawns or stops the daemon and never touches the sysvinit
+boot service. Sign-in start and pre-login start are distinct: the setting covers the logged-in session only;
+the boot service is a separate opt-in, and on Spaced it is named `update-rc.d`, never systemd.
+
 The [Tailremote assessment](research/tailremote.md) (2026-12-13) records possible encoder and latency-test references for the
 session milestone. No code is adopted; the X11 target, authentication boundary and direct-only networking requirements remain
 the criteria for any reuse.

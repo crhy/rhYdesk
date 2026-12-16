@@ -1,7 +1,7 @@
 //! The local machine record: where this install keeps its identity and the
 //! choices first run and the bottom strip make (display name, incoming
-//! policy, theme). Stored beside the vault in the data directory as
-//! `machine.json`; nothing secret is ever written here.
+//! settings, theme, sign-in startup). Stored beside the vault in the data
+//! directory as `machine.json`; nothing secret is ever written here.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -55,16 +55,27 @@ pub struct MachineConfig {
     pub incoming_enabled: bool,
     /// The theme choice.
     pub theme: ThemeChoice,
+    /// The sign-in startup setting (issue #7): whether the host daemon is
+    /// registered to start when the user signs in. `None` is the pre-setting
+    /// state: the first status read reconciles it with what the OS mechanism
+    /// actually does, so an upgrade keeps the user's effective choice
+    /// (including an entry the OS has disabled) while a fresh install starts
+    /// On, matching the packaging's autostart entry.
+    #[serde(default)]
+    pub startup_enabled: Option<bool>,
 }
 
 impl MachineConfig {
-    /// The first-run record: a display name, incoming disabled, system theme.
+    /// The first-run record: a display name, incoming disabled, system theme,
+    /// and startup On - the packaging ships the daemon with autostart, so the
+    /// setting preserves that behavior (issue #7).
     pub fn first_run(display_name: &str) -> Self {
         Self {
             version: FORMAT_VERSION,
             display_name: display_name.to_string(),
             incoming_enabled: false,
             theme: ThemeChoice::System,
+            startup_enabled: Some(true),
         }
     }
 }
@@ -163,11 +174,13 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("rhydesk-ffi-machine-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         let config = MachineConfig::first_run("Road laptop");
+        assert_eq!(config.startup_enabled, Some(true));
         save_config(&dir, &config).unwrap();
         let loaded = load_config(&dir).unwrap().unwrap();
         assert_eq!(loaded.display_name, "Road laptop");
         assert!(!loaded.incoming_enabled);
         assert_eq!(loaded.theme, ThemeChoice::System);
+        assert_eq!(loaded.startup_enabled, Some(true));
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -177,6 +190,25 @@ mod tests {
                 .mode();
             assert_eq!(mode & 0o777, 0o600);
         }
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_pre_setting_record_loads_with_startup_unset() {
+        // issue #7 migration: a machine.json written before the startup
+        // setting existed has no `startup_enabled` field; it must still load
+        // (the setting reconciles with the OS on the first status read) and
+        // the version stays 1 - the optional field does not change the shape.
+        let dir =
+            std::env::temp_dir().join(format!("rhydesk-ffi-machine-legacy-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join(MACHINE_FILE),
+            br#"{"version":1,"display_name":"x","incoming_enabled":false,"theme":"system"}"#,
+        )
+        .unwrap();
+        let loaded = load_config(&dir).unwrap().unwrap();
+        assert_eq!(loaded.startup_enabled, None);
         fs::remove_dir_all(&dir).unwrap();
     }
 

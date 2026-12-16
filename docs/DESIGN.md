@@ -23,7 +23,7 @@ Follow Spaced Monitor and Spaced RGB. Use the system window frame, compact tabs,
 
 ### First run
 
-Create the identity locally. Ask for a display name. Incoming connections start disabled. Offer Add computer and Share this computer with one sentence explaining direction. Sharing asks the host to enable approval for this peer. Never open router ports automatically. The bottom strip always identifies this machine. Show its incoming policy and Show QR code. If individual exceptions exist, show “Custom access” with a count. The menu offers Details, Pin, Rename, Refresh route and Forget. Forget ends local sessions and removes this outgoing record. Explain where to revoke incoming access separately.
+Create the identity locally. Ask for a display name. Incoming connections start disabled. The sign-in startup setting defaults to on: the daemon starts after signing in, inside the signed-in session. Access before anyone signs in is not included — that is the separate, optional boot service's job. Offer Add computer and Share this computer with one sentence explaining direction. Sharing asks the host to enable approval for this peer. Never open router ports automatically. The bottom strip always identifies this machine. Show its incoming policy and Show QR code. If individual exceptions exist, show “Custom access” with a count. The menu offers Details, Pin, Rename, Refresh route and Forget. Forget ends local sessions and removes this outgoing record. Explain where to revoke incoming access separately.
 
 ## 02 One scan, one destination
 
