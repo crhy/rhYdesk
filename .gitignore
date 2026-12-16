@@ -1,6 +1,7 @@
 target/
 target
 build/
+dist/
 app/build
 app/test/failures/
 *.swp
