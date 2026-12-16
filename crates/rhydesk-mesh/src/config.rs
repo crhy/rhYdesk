@@ -99,7 +99,7 @@ pub fn render_headscale_config(config: &OwnerConfig) -> String {
                 "    region_code: \"rhydesk\"\n",
                 "    region_name: \"rhYdesk owner DERP\"\n",
                 "    verify_clients: true\n",
-                "    stun_listen_addr: \"127.0.0.1:3478\"\n",
+                "    stun_listen_addr: \"127.0.0.1:13478\"\n",
                 "    private_key_path: \"{data}/derp_server_private.key\"\n",
                 "    automatically_add_embedded_derp_region: true\n",
                 "dns:\n",
@@ -210,7 +210,7 @@ derp:
     region_code: "rhydesk"
     region_name: "rhYdesk owner DERP"
     verify_clients: true
-    stun_listen_addr: "127.0.0.1:3478"
+    stun_listen_addr: "127.0.0.1:13478"
     private_key_path: "/srv/rhydesk-mesh/derp_server_private.key"
     automatically_add_embedded_derp_region: true
 dns:
@@ -241,7 +241,7 @@ tls_key_path: "/srv/rhydesk-mesh/key.pem"
             "the owner's embedded DERP must be enabled:\n{config}"
         );
         assert!(
-            config.contains("stun_listen_addr: \"127.0.0.1:3478\""),
+            config.contains("stun_listen_addr: \"127.0.0.1:13478\""),
             "STUN must stay on loopback - no public STUN:\n{config}"
         );
         assert!(
