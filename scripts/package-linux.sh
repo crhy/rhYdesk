@@ -100,6 +100,19 @@ install -m 0755 packaging/sysvinit/rhydeskd "$stage/etc/init.d/rhydeskd"
 
 echo "== building the .deb =="
 mkdir -p "$stage/DEBIAN"
+# The libvpx package is whichever one provides the soname the daemon actually
+# links: libvpx12 on Spaced/Devuan, libvpx9 on Linux Mint 22 / Ubuntu 24.04.
+# A hard-coded name made the .deb uninstallable on one of them.
+vpx_so="$(ldd target/release/rhydeskd | awk '/libvpx\.so/ {print $3; exit}')"
+if [ -z "$vpx_so" ]; then
+    echo "error: target/release/rhydeskd does not link libvpx" >&2
+    exit 1
+fi
+vpx_pkg="$(dpkg-query -S "$(readlink -f "$vpx_so")" | head -1 | cut -d: -f1)"
+if [ -z "$vpx_pkg" ]; then
+    echo "error: no installed package provides $vpx_so" >&2
+    exit 1
+fi
 cat > "$stage/DEBIAN/control" <<EOF
 Package: rhydesk
 Version: $version
@@ -107,7 +120,7 @@ Architecture: amd64
 Maintainer: rhYdesk <crhy@users.noreply.github.com>
 Section: utils
 Priority: optional
-Depends: libc6, libgcc-s1, libstdc++6, libgtk-3-0t64, libvpx12, libx11-6, libxext6, libxtst6
+Depends: libc6, libgcc-s1, libstdc++6, libgtk-3-0t64, $vpx_pkg, libx11-6, libxext6, libxtst6
 Description: Remote desktop between your own computers, with no servers
  rhYdesk pairs your own machines with a single-use QR code or twelve words,
  the host approves every device, and sessions run direct over TCP with no

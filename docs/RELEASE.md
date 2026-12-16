@@ -69,8 +69,15 @@ Spaced Linux VMs on an isolated LAN with no internet that pair and control each 
   delivery milestone.
 - **Clipboard.** The session-scoped clipboard exists and is refused by default, but the host UI does not yet
   offer a clipboard grant, so 0.1.0 sessions move no clipboard text.
-- **Unattended access.** Disabled unless the OS provides secure key storage; every session is attended and
-  approved per device. There is no global password and no remote-side approval path.
+- **Unattended access is not independently reviewed.** `rhydesk unattended <device-id> --days N` (run on
+  the host, the owner types `yes`) lets one paired controller connect without the consent prompt for a
+  bounded window of 1-366 days; `--off`, `rhydesk revoke` or re-pairing end it, and an approval written while
+  a remote session is live is withdrawn by the daemon. **Deliberate exception to design section 03:** on
+  Linux the identity stays in the owner-only 0600 vault file, not an OS key store, because the host this was
+  built for reboots itself and logs in automatically, and a keyring that stays locked after autologin would
+  keep the daemon from starting at all. The 0600 file protects the identity the way OpenSSH protects its host
+  keys: anyone who can read the owner's files can take it. The design's security review must cover this
+  before unattended access is called finished. There is no app toggle yet; the CLI is the only way to set it.
 - **File transfer, audio, terminal access, tunneling, remote privilege elevation.** Disabled in the first
   release by design (design section 06).
 - **LAN discovery over live multicast.** mDNS discovery with rotating opaque tokens is implemented and unit
@@ -101,7 +108,8 @@ Every pairing runs through the same contract (design section 03, implemented and
 
 - **Identity.** Each install generates its own long-lived Ed25519 signing identity; the device ID is the
   pinned public-key digest. Private material lives in a local 0600 vault and is zeroized when no longer
-  needed. Without secure storage, persistent unattended access stays disabled.
+  needed. Unattended access is a bounded, per-controller window set on the host (see "What does not yet
+work" for its key-storage exception).
 - **Invitations.** Versioned, signed, bounded to 1 KiB, parsed with explicit size and version limits before
   anything else. 128 random bits from the OS source; the twelve words are a BIP-39 invitation key - never a
   wallet or recovery seed, and words alone cannot locate a machine. Single-use: consumed atomically at claim,
