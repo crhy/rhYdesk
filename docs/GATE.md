@@ -101,3 +101,48 @@ build/mesh-gate/<date>/). Opt-in only, off by default.
 build/mesh-gate/<date>/ holds gate.log, the pairing and control logs, the
 daemon logs, the QMP screendump (PPM), the ping log, the LAN and WAN pcaps and
 their pcap-check output, the default-deny probe logs, and the PASS marker.
+
+## Run log
+
+### 2026-12-16 - task rd40 (release 0.1.0 prep)
+
+- Two-VM gate: `bash scripts/vm/two-vm-gate.sh` - PASS at 04:24:17
+  (build/two-vm-gate/2026-12-16/PASS). The day's first attempt failed at S1
+  ("no consent prompt on B"): rd36's zenity fallback took the prompts away
+  from the gate's stdio FIFO; fixed in 79dfe0d (the guest daemon now starts
+  with PATH restricted to /usr/local/bin, so consent falls through to stdio).
+  The passing run: pointer moves exact in both rounds (640,399), session SSIM
+  0.999239/0.999316 (S1) and 0.999240/0.998931 (S2), view-only S3 (171
+  frames, 1 input event dropped), the manual route S7 carried the session,
+  revoke ended the live session and refused the next connect (S4), a revoke
+  during consent was refused (S6), and the LAN pcap saw 3332 IPv4 packets,
+  A<->B only.
+- Mesh gate: `bash scripts/vm/mesh-gate.sh` - PASS at 04:42:07
+  (build/mesh-gate/2026-12-16/PASS), after two owner port collisions with the
+  Headscale already running on this host (started from boot, as root). The
+  first attempt (build/mesh-gate/2026-12-16-fail-stun/) died with
+  `listen udp 127.0.0.1:3478: bind: address already in use`; the second
+  (2026-12-16-fail-grpc/) with `listen tcp 127.0.0.1:50443: bind: address
+  already in use`. The loopback owner's STUN moved to 127.0.0.1:13478
+  (9722f05) and its gRPC to 127.0.0.1:15043 (081c290); public mode keeps
+  0.0.0.0:3478 and 127.0.0.1:50443. The passing run: the owner was ready in
+  1s, its users and preauth keys were created, both VMs enrolled (100.64.0.1
+  and 100.64.0.2), the direct WireGuard path answered `pong ... via
+  192.168.77.11:60901 in 1ms`, the mesh session over 100.64.0.2:21001
+  streamed 112 frames with 0 dropped, default-deny held (SSH refused, the
+  desk port allowed), the LAN pcap saw 425 IPv4 packets (WireGuard only) and
+  the WAN pcaps 10009/8120 IPv4 packets, all inside the slirp subnet.
+- Soak: `bash build/soak-2026-12-16/soak.sh` - PASS at 04:59:53
+  (build/soak-2026-12-16/soak.log). No second physical machine is reachable
+  from this host, so the soak ran against two local daemons from the release
+  build on loopback with isolated stores (claimant 21101, host 21102, both
+  with their own XDG_DATA_HOME), paired over the claim port 21000 with a
+  protected invitation and a manual route to 127.0.0.1:21102 - the same
+  pairing path the two-VM gate uses. The session ran 630s with no disconnect
+  and no dead controller: 14949 frames streamed (the pass bar was 460, the
+  rate at which 4c4e33e used to fail), 0 input events dropped. The final
+  `Connection reset by peer (os error 104)` is the normal teardown when the
+  soak script killed the controller. rhY's own daemon (21001/21002) and its
+  store were untouched; the script's cleanup trap stopped the soak daemons
+  and controller, and the stores remain under build/soak-2026-12-16/ as
+  evidence (gitignored).
