@@ -109,6 +109,7 @@ class AccessTab extends StatelessWidget {
   }
 
   Widget _grantRow(BuildContext context, AccessRow row) {
+    final unattended = controller.describeUnattended(row);
     return Padding(
       padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
       child: Row(
@@ -127,12 +128,23 @@ class AccessTab extends StatelessWidget {
                 const SizedBox(height: 2),
                 Text(
                   'Fingerprint ${row.fingerprint} · ${row.scopes.join(', ')} · '
-                  '${controller.describeExpiry(row)}',
+                  '${controller.describeExpiry(row)}'
+                  '${unattended == null ? '' : ' · $unattended'}',
                   style: Theme.of(context).textTheme.bodySmall,
                 ),
               ],
             ),
           ),
+          if (!row.revoked) ...[
+            Switch(
+              key: ValueKey('unattended-toggle-${row.subject}'),
+              value: unattended != null,
+              onChanged: (_) => _toggleUnattended(context, row),
+            ),
+            const SizedBox(width: 8),
+            const Text('Unattended'),
+            const SizedBox(width: 16),
+          ],
           FilledButton(
             onPressed: row.revoked
                 ? null
@@ -148,6 +160,74 @@ class AccessTab extends StatelessWidget {
         ],
       ),
     );
+  }
+
+  // Issue #16: the unattended toggle of one grant. With a window open it
+  // withdraws it after confirming; without one it asks for the day window
+  // (design 06: an explicit expiry choice, never open-ended) and confirms.
+  void _toggleUnattended(BuildContext context, AccessRow row) {
+    if (controller.describeUnattended(row) != null) {
+      _confirm(
+        context,
+        message: '${row.subjectName} will be asked for every session again.',
+        action: 'Turn off',
+        onConfirm: () => controller.setUnattended(row.subject, null),
+      );
+      return;
+    }
+    _unattendedDialog(context, row);
+  }
+
+  void _unattendedDialog(BuildContext context, AccessRow row) {
+    final days = TextEditingController(text: '90');
+    showDialog<void>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: Text('Allow ${row.subjectName} to connect without asking?'),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(
+              'Nobody here will be asked for the window you choose.',
+              style: Theme.of(context).textTheme.bodyMedium,
+            ),
+            const SizedBox(height: 12),
+            TextField(
+              controller: days,
+              keyboardType: TextInputType.number,
+              decoration: const InputDecoration(labelText: 'Days (1-366)'),
+            ),
+            const SizedBox(height: 8),
+            Text(
+              'A window set during a live session from this device is '
+              'withdrawn, so a remote controller can never approve itself.',
+              style: Theme.of(context).textTheme.bodySmall,
+            ),
+          ],
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(context).pop(),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            onPressed: () {
+              final value = int.tryParse(days.text.trim());
+              if (value == null || value < 1 || value > 366) {
+                controller.notice(
+                  'The unattended window must be between 1 and 366 days.',
+                );
+                return;
+              }
+              Navigator.of(context).pop();
+              controller.setUnattended(row.subject, value);
+            },
+            child: const Text('Allow unattended'),
+          ),
+        ],
+      ),
+    ).then((_) => days.dispose());
   }
 
   // Design 08: every revoke and new QR asks "Are you sure?" first, naming

@@ -39,7 +39,7 @@ flutter_rust_bridge::frb_generated_boilerplate!(
     default_rust_auto_opaque = RustAutoOpaqueMoi,
 );
 pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_VERSION: &str = "2.13.0";
-pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_CONTENT_HASH: i32 = -1549472991;
+pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_CONTENT_HASH: i32 = 1421086644;
 
 // Section: executor
 
@@ -1224,6 +1224,37 @@ fn wire__crate__api__set_theme_impl(
         },
     )
 }
+fn wire__crate__api__set_unattended_impl(
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) -> flutter_rust_bridge::for_generated::WireSyncRust2DartSse {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_sync::<flutter_rust_bridge::for_generated::SseCodec, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "set_unattended",
+            port: None,
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Sync,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_device_id = <String>::sse_decode(&mut deserializer);
+            let api_days = <Option<u32>>::sse_decode(&mut deserializer);
+            deserializer.end();
+            transform_result_sse::<_, crate::api::FfiError>((move || {
+                let output_ok = crate::api::set_unattended(&api_device_id, api_days)?;
+                std::result::Result::Ok(output_ok)
+            })())
+        },
+    )
+}
 fn wire__crate__api__share_computer_impl(
     ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
     rust_vec_len_: i32,
@@ -2062,6 +2093,7 @@ impl SseDecode for crate::api::AccessRow {
         let mut var_scopes = <Vec<String>>::sse_decode(deserializer);
         let mut var_expiresAtSecs = <Option<u32>>::sse_decode(deserializer);
         let mut var_revoked = <bool>::sse_decode(deserializer);
+        let mut var_unattendedUntilSecs = <Option<u32>>::sse_decode(deserializer);
         return crate::api::AccessRow {
             subject: var_subject,
             subject_name: var_subjectName,
@@ -2069,6 +2101,7 @@ impl SseDecode for crate::api::AccessRow {
             scopes: var_scopes,
             expires_at_secs: var_expiresAtSecs,
             revoked: var_revoked,
+            unattended_until_secs: var_unattendedUntilSecs,
         };
     }
 }
@@ -2730,10 +2763,10 @@ fn pde_ffi_dispatcher_primary_impl(
         }
         21 => wire__crate__flows__pair_state_default_impl(port, ptr, rust_vec_len, data_len),
         32 => wire__crate__session__session_state_default_impl(port, ptr, rust_vec_len, data_len),
-        41 => wire__crate__flows__share_state_default_impl(port, ptr, rust_vec_len, data_len),
-        49 => wire__crate__machine__theme_choice_as_str_impl(port, ptr, rust_vec_len, data_len),
-        50 => wire__crate__machine__theme_choice_parse_impl(port, ptr, rust_vec_len, data_len),
-        51 => wire__crate__flows__ui_state_default_impl(port, ptr, rust_vec_len, data_len),
+        42 => wire__crate__flows__share_state_default_impl(port, ptr, rust_vec_len, data_len),
+        50 => wire__crate__machine__theme_choice_as_str_impl(port, ptr, rust_vec_len, data_len),
+        51 => wire__crate__machine__theme_choice_parse_impl(port, ptr, rust_vec_len, data_len),
+        52 => wire__crate__flows__ui_state_default_impl(port, ptr, rust_vec_len, data_len),
         _ => unreachable!(),
     }
 }
@@ -2779,29 +2812,30 @@ fn pde_ffi_dispatcher_sync_impl(
         37 => wire__crate__api__set_pinned_impl(ptr, rust_vec_len, data_len),
         38 => wire__crate__startup__set_startup_enabled_impl(ptr, rust_vec_len, data_len),
         39 => wire__crate__api__set_theme_impl(ptr, rust_vec_len, data_len),
-        40 => wire__crate__api__share_computer_impl(ptr, rust_vec_len, data_len),
-        42 => wire__crate__flows__share_status_impl(ptr, rust_vec_len, data_len),
-        43 => wire__crate__api__start_daemon_impl(ptr, rust_vec_len, data_len),
-        44 => wire__crate__flows__start_pairing_impl(ptr, rust_vec_len, data_len),
-        45 => wire__crate__flows__start_sharing_impl(ptr, rust_vec_len, data_len),
-        46 => wire__crate__startup__startup_status_impl(ptr, rust_vec_len, data_len),
-        47 => wire__crate__api__stop_daemon_impl(ptr, rust_vec_len, data_len),
-        48 => wire__crate__flows__stop_sharing_impl(ptr, rust_vec_len, data_len),
-        52 => wire__crate__api__update_computer_route_impl(ptr, rust_vec_len, data_len),
-        53 => wire__crate__wallet__wallet_add_file_impl(ptr, rust_vec_len, data_len),
-        54 => wire__crate__wallet__wallet_add_qr_impl(ptr, rust_vec_len, data_len),
-        55 => wire__crate__wallet__wallet_import_file_impl(ptr, rust_vec_len, data_len),
-        56 => wire__crate__wallet__wallet_import_qr_impl(ptr, rust_vec_len, data_len),
-        57 => wire__crate__wallet__wallet_link_approve_impl(ptr, rust_vec_len, data_len),
-        58 => wire__crate__wallet__wallet_link_cancel_impl(ptr, rust_vec_len, data_len),
-        59 => wire__crate__wallet__wallet_link_join_impl(ptr, rust_vec_len, data_len),
-        60 => wire__crate__wallet__wallet_link_start_impl(ptr, rust_vec_len, data_len),
-        61 => wire__crate__wallet__wallet_link_status_impl(ptr, rust_vec_len, data_len),
-        62 => wire__crate__wallet__wallet_list_impl(ptr, rust_vec_len, data_len),
-        63 => wire__crate__wallet__wallet_remove_impl(ptr, rust_vec_len, data_len),
-        64 => wire__crate__wallet__wallet_rename_impl(ptr, rust_vec_len, data_len),
-        65 => wire__crate__wallet__wallet_send_impl(ptr, rust_vec_len, data_len),
-        66 => wire__crate__wallet__wallet_wipe_impl(ptr, rust_vec_len, data_len),
+        40 => wire__crate__api__set_unattended_impl(ptr, rust_vec_len, data_len),
+        41 => wire__crate__api__share_computer_impl(ptr, rust_vec_len, data_len),
+        43 => wire__crate__flows__share_status_impl(ptr, rust_vec_len, data_len),
+        44 => wire__crate__api__start_daemon_impl(ptr, rust_vec_len, data_len),
+        45 => wire__crate__flows__start_pairing_impl(ptr, rust_vec_len, data_len),
+        46 => wire__crate__flows__start_sharing_impl(ptr, rust_vec_len, data_len),
+        47 => wire__crate__startup__startup_status_impl(ptr, rust_vec_len, data_len),
+        48 => wire__crate__api__stop_daemon_impl(ptr, rust_vec_len, data_len),
+        49 => wire__crate__flows__stop_sharing_impl(ptr, rust_vec_len, data_len),
+        53 => wire__crate__api__update_computer_route_impl(ptr, rust_vec_len, data_len),
+        54 => wire__crate__wallet__wallet_add_file_impl(ptr, rust_vec_len, data_len),
+        55 => wire__crate__wallet__wallet_add_qr_impl(ptr, rust_vec_len, data_len),
+        56 => wire__crate__wallet__wallet_import_file_impl(ptr, rust_vec_len, data_len),
+        57 => wire__crate__wallet__wallet_import_qr_impl(ptr, rust_vec_len, data_len),
+        58 => wire__crate__wallet__wallet_link_approve_impl(ptr, rust_vec_len, data_len),
+        59 => wire__crate__wallet__wallet_link_cancel_impl(ptr, rust_vec_len, data_len),
+        60 => wire__crate__wallet__wallet_link_join_impl(ptr, rust_vec_len, data_len),
+        61 => wire__crate__wallet__wallet_link_start_impl(ptr, rust_vec_len, data_len),
+        62 => wire__crate__wallet__wallet_link_status_impl(ptr, rust_vec_len, data_len),
+        63 => wire__crate__wallet__wallet_list_impl(ptr, rust_vec_len, data_len),
+        64 => wire__crate__wallet__wallet_remove_impl(ptr, rust_vec_len, data_len),
+        65 => wire__crate__wallet__wallet_rename_impl(ptr, rust_vec_len, data_len),
+        66 => wire__crate__wallet__wallet_send_impl(ptr, rust_vec_len, data_len),
+        67 => wire__crate__wallet__wallet_wipe_impl(ptr, rust_vec_len, data_len),
         _ => unreachable!(),
     }
 }
@@ -2818,6 +2852,7 @@ impl flutter_rust_bridge::IntoDart for crate::api::AccessRow {
             self.scopes.into_into_dart().into_dart(),
             self.expires_at_secs.into_into_dart().into_dart(),
             self.revoked.into_into_dart().into_dart(),
+            self.unattended_until_secs.into_into_dart().into_dart(),
         ]
         .into_dart()
     }
@@ -3295,6 +3330,7 @@ impl SseEncode for crate::api::AccessRow {
         <Vec<String>>::sse_encode(self.scopes, serializer);
         <Option<u32>>::sse_encode(self.expires_at_secs, serializer);
         <bool>::sse_encode(self.revoked, serializer);
+        <Option<u32>>::sse_encode(self.unattended_until_secs, serializer);
     }
 }
 

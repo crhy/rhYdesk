@@ -194,6 +194,26 @@ class FakeBackend implements Backend {
     return open;
   }
 
+  @override
+  void setUnattended(String deviceId, int? days) {
+    final index = _access.indexWhere((row) => row.subject == deviceId);
+    if (index < 0) return;
+    final row = _access[index];
+    final until = days == null
+        ? null
+        : _clock().add(Duration(seconds: days * 86400)).millisecondsSinceEpoch ~/
+            1000;
+    _access[index] = AccessRow(
+      subject: row.subject,
+      subjectName: row.subjectName,
+      fingerprint: row.fingerprint,
+      scopes: row.scopes,
+      expiresAtSecs: row.expiresAtSecs,
+      revoked: row.revoked,
+      unattendedUntilSecs: until,
+    );
+  }
+
   void _markRevoked(String deviceId) {
     final index = _access.indexWhere((row) => row.subject == deviceId);
     if (index < 0) return;
@@ -205,6 +225,7 @@ class FakeBackend implements Backend {
       scopes: row.scopes,
       expiresAtSecs: row.expiresAtSecs,
       revoked: true,
+      unattendedUntilSecs: row.unattendedUntilSecs,
     );
   }
 
@@ -586,6 +607,7 @@ AccessRow testGrant({
   List<String> scopes = const ['View', 'Control'],
   int? expiresAtSecs,
   bool revoked = false,
+  int? unattendedUntilSecs,
 }) =>
     AccessRow(
       subject: subject,
@@ -594,4 +616,5 @@ AccessRow testGrant({
       scopes: scopes,
       expiresAtSecs: expiresAtSecs,
       revoked: revoked,
+      unattendedUntilSecs: unattendedUntilSecs,
     );

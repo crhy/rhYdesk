@@ -96,6 +96,10 @@ class FfiBackend implements Backend {
   List<String> revokeAllAccess() => api.revokeAllAccess();
 
   @override
+  void setUnattended(String deviceId, int? days) =>
+      api.setUnattended(deviceId: deviceId, days: days);
+
+  @override
   InvitationInfo shareComputer({required bool protected}) =>
       api.shareComputer(protected: protected);
 
