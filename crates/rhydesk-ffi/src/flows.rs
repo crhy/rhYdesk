@@ -625,16 +625,38 @@ mod tests {
         dir
     }
 
+    /// Writes the fake binary through a short-lived `/bin/sh` subprocess
+    /// (task rd40b): a parallel test's fork inherits every open fd (CLOEXEC
+    /// only applies at execve), and execve of a file a process still holds
+    /// open for writing fails with ETXTBSY. The write, sync, chmod and
+    /// rename all happen in the subprocess, so the test process never holds
+    /// a write fd on the fake binary and no inherited writer can block its
+    /// exec.
     #[cfg(unix)]
     fn write_script(dir: &Path, name: &str, body: &str) {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
         let path = dir.join(name);
-        let mut file = std::fs::File::create(&path).unwrap();
-        writeln!(file, "#!/bin/sh\n{body}").unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
+        let staging = dir.join(format!("{name}.staging"));
+        let mut child = Command::new("/bin/sh")
+            .arg("-c")
+            .arg(r#"cat > "$1" && sync "$1" && chmod 755 "$1" && mv "$1" "$2""#)
+            .arg("sh")
+            .arg(&staging)
+            .arg(&path)
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        stdin
+            .write_all(format!("#!/bin/sh\n{body}\n").as_bytes())
+            .unwrap();
+        drop(stdin);
+        assert!(
+            child.wait().unwrap().success(),
+            "writing the fake binary {} failed",
+            path.display()
+        );
     }
 
     /// Spin until `check` holds, bounded by [`TEST_DEADLINE`]; never sleeps.

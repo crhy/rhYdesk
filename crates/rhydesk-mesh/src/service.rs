@@ -76,8 +76,6 @@ mod tests {
     // test below is plain I/O and runs everywhere.
     #[cfg(unix)]
     use crate::sha256_of;
-    #[cfg(unix)]
-    use std::os::unix::fs::PermissionsExt;
 
     fn temp_dir(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
@@ -94,13 +92,38 @@ mod tests {
 
     /// A fake headscale: a script whose sha256 the test computes, standing in
     /// for the pinned release (task rd18: tests never need the network).
+    ///
+    /// The write, sync, chmod and rename happen inside a short-lived
+    /// `/bin/sh` subprocess (task rd40b): a parallel test's fork inherits
+    /// every open fd (CLOEXEC only applies at execve), and execve of a file
+    /// a process still holds open for writing fails with ETXTBSY. The test
+    /// process never holds a write fd on the fake binary, so no inherited
+    /// writer can block the spawn below.
     #[cfg(unix)]
     fn fake_binary(dir: &Path, name: &str, body: &str) -> PathBuf {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
         let binary = dir.join(name);
-        std::fs::write(&binary, format!("#!/bin/sh\n{body}")).unwrap();
-        let mut permissions = std::fs::metadata(&binary).unwrap().permissions();
-        permissions.set_mode(0o755);
-        std::fs::set_permissions(&binary, permissions).unwrap();
+        let staging = dir.join(format!("{name}.staging"));
+        let mut child = Command::new("/bin/sh")
+            .arg("-c")
+            .arg(r#"cat > "$1" && sync "$1" && chmod 755 "$1" && mv "$1" "$2""#)
+            .arg("sh")
+            .arg(&staging)
+            .arg(&binary)
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        stdin
+            .write_all(format!("#!/bin/sh\n{body}").as_bytes())
+            .unwrap();
+        drop(stdin);
+        assert!(
+            child.wait().unwrap().success(),
+            "writing the fake binary {} failed",
+            binary.display()
+        );
         binary
     }
 

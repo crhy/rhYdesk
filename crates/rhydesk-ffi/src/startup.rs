@@ -640,11 +640,33 @@ mod tests {
         ));
         std::fs::create_dir_all(&bin).unwrap();
         let daemon = bin.join("rhydeskd");
-        std::fs::write(&daemon, "#!/bin/sh\nexit 0\n").unwrap();
-        #[cfg(unix)]
+        // Written through a short-lived /bin/sh subprocess (task rd40b): a
+        // parallel test's fork inherits every open fd (CLOEXEC only applies
+        // at execve), and execve of a file a process still holds open for
+        // writing fails with ETXTBSY. The write, sync, chmod and rename all
+        // happen in the subprocess, so the test process never holds a write
+        // fd on the fake binary.
+        let staging = bin.join("rhydeskd.staging");
         {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&daemon, std::fs::Permissions::from_mode(0o755)).unwrap();
+            use std::io::Write;
+            use std::process::{Command, Stdio};
+            let mut child = Command::new("/bin/sh")
+                .arg("-c")
+                .arg(r#"cat > "$1" && sync "$1" && chmod 755 "$1" && mv "$1" "$2""#)
+                .arg("sh")
+                .arg(&staging)
+                .arg(&daemon)
+                .stdin(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let mut stdin = child.stdin.take().unwrap();
+            stdin.write_all(b"#!/bin/sh\nexit 0\n").unwrap();
+            drop(stdin);
+            assert!(
+                child.wait().unwrap().success(),
+                "writing the fake binary {} failed",
+                daemon.display()
+            );
         }
         std::env::set_var(spawn::BIN_DIR_VAR, &bin);
         set_xdg_override(Some(env.paths.clone()));

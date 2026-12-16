@@ -234,14 +234,35 @@ mod tests {
     /// against zenity 4.2.2 under Xvfb: 0 for the OK button, 1 with "View
     /// only" on stdout for the extra button, 1 for Deny/Escape, 5 for the
     /// dialog's own timeout. No real UI, no display needed.
+    ///
+    /// The write, sync, chmod and rename happen inside a short-lived
+    /// `/bin/sh` subprocess (task rd40b): a parallel test's fork inherits
+    /// every open fd (CLOEXEC only applies at execve), and execve of a file
+    /// a process still holds open for writing fails with ETXTBSY. The test
+    /// process never holds a write fd on the fake binary, so no inherited
+    /// writer can block the dialog's spawn of it.
     fn fake_zenity(dir: &std::path::Path, script: &str) -> PathBuf {
+        use std::io::Write;
         let bin = dir.join("zenity");
-        std::fs::write(&bin, format!("#!/bin/sh\n{script}\n")).unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
+        let staging = dir.join("zenity.staging");
+        let mut child = Command::new("/bin/sh")
+            .arg("-c")
+            .arg(r#"cat > "$1" && sync "$1" && chmod 755 "$1" && mv "$1" "$2""#)
+            .arg("sh")
+            .arg(&staging)
+            .arg(&bin)
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        stdin
+            .write_all(format!("#!/bin/sh\n{script}\n").as_bytes())
+            .unwrap();
+        drop(stdin);
+        assert!(
+            child.wait().unwrap().success(),
+            "writing the fake zenity failed"
+        );
         bin
     }
 

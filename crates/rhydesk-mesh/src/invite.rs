@@ -156,7 +156,6 @@ fn json_str(text: &str, field: &str) -> Option<String> {
 mod tests {
     use super::*;
     use crate::sha256_of;
-    use std::os::unix::fs::PermissionsExt;
     use std::path::PathBuf;
 
     fn temp_dir(name: &str) -> PathBuf {
@@ -175,21 +174,52 @@ mod tests {
     /// A fake headscale CLI (task rd38, the existing fake headscale pattern):
     /// a shell script that records every argument it receives and answers
     /// with canned JSON, so the tests never need the network or the real
-    /// binary.
+    /// binary. Written through [`write_executable`] (task rd40b) so the test
+    /// process never holds a write fd on it.
     fn fake_headscale(dir: &Path, record: &Path) -> PathBuf {
         let binary = dir.join("fake-headscale");
-        std::fs::write(
-            &binary,
+        write_executable(
+            dir,
+            "fake-headscale",
             format!(
                 "#!/bin/sh\nprintf '%s\\n' \"$@\" >> {}\ncase \"$*\" in\n  *\"users create\"*) echo '{{\"id\": 7, \"name\": \"{{NAME}}\"}}' ;;\n  *preauthkeys*) echo '{{\"id\": 1, \"key\": \"nodekey-abc\", \"reusable\": false}}' ;;\nesac\n",
                 record.display()
             ),
-        )
-        .unwrap();
-        let mut permissions = std::fs::metadata(&binary).unwrap().permissions();
-        permissions.set_mode(0o755);
-        std::fs::set_permissions(&binary, permissions).unwrap();
+        );
         binary
+    }
+
+    /// Write `contents` to `dir/<name>` and make it executable (task rd40b).
+    ///
+    /// The write, sync, chmod and rename all happen inside a short-lived
+    /// `/bin/sh` subprocess, so the test process itself never holds an open
+    /// write fd on the fake binary. A parallel test's `fork` inherits every
+    /// open fd (CLOEXEC only takes effect at execve, not at fork), and
+    /// execve of a file any process still holds open for writing fails with
+    /// ETXTBSY; with the fd living and dying inside the subprocess there is
+    /// no inherited writer left to block the test's own exec of the script.
+    fn write_executable(dir: &Path, name: &str, contents: String) {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+        let target = dir.join(name);
+        let staging = dir.join(format!("{name}.staging"));
+        let mut child = Command::new("/bin/sh")
+            .arg("-c")
+            .arg(r#"cat > "$1" && sync "$1" && chmod 755 "$1" && mv "$1" "$2""#)
+            .arg("sh")
+            .arg(&staging)
+            .arg(&target)
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        stdin.write_all(contents.as_bytes()).unwrap();
+        drop(stdin);
+        assert!(
+            child.wait().unwrap().success(),
+            "writing the fake binary {} failed",
+            target.display()
+        );
     }
 
     fn owner_config(dir: &Path, server_url: &str) -> PathBuf {
@@ -307,15 +337,12 @@ mod tests {
     fn invite_member_reports_a_cli_failure_instead_of_a_fake_key() {
         let dir = temp_dir("fail");
         let record = dir.join("args.txt");
+        write_executable(
+            &dir,
+            "fake-headscale",
+            "#!/bin/sh\necho \"user laptop already exists\" >&2\nexit 1\n".to_string(),
+        );
         let binary = dir.join("fake-headscale");
-        std::fs::write(
-            &binary,
-            "#!/bin/sh\necho \"user laptop already exists\" >&2\nexit 1\n",
-        )
-        .unwrap();
-        let mut permissions = std::fs::metadata(&binary).unwrap().permissions();
-        permissions.set_mode(0o755);
-        std::fs::set_permissions(&binary, permissions).unwrap();
         let config = owner_config(&dir, "https://owner.example:443");
         let expected = sha256_of(&binary).unwrap();
         match invite_member(&binary, &config, "laptop", &expected) {
