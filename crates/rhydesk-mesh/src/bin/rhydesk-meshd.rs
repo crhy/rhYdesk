@@ -122,9 +122,7 @@ fn run_owner(args: &[String]) -> Result<(), String> {
                 directory = Some(PathBuf::from(flag_value(args, &mut index, "--directory")?))
             }
             "--listen" => listen = Some(flag_value(args, &mut index, "--listen")?),
-            "--public-host" => {
-                public_host = Some(flag_value(args, &mut index, "--public-host")?)
-            }
+            "--public-host" => public_host = Some(flag_value(args, &mut index, "--public-host")?),
             other => return Err(format!("unknown flag: {other}")),
         }
     }

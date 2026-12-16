@@ -229,10 +229,7 @@ tls_key_path: "/srv/rhydesk-mesh/key.pem"
     #[test]
     fn loopback_is_the_default_and_renders_byte_identically() {
         let config = owner_config();
-        assert!(
-            config.public_host.is_none(),
-            "public mode must stay opt-in"
-        );
+        assert!(config.public_host.is_none(), "public mode must stay opt-in");
         assert_eq!(render_headscale_config(&config), LOOPBACK_CONFIG);
     }
 

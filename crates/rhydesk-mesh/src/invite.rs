@@ -56,8 +56,9 @@ pub fn invite_member(
             INVITE_KEY_EXPIRY,
         ],
     )?;
-    let key = json_str(&key, "key")
-        .ok_or_else(|| MeshError::Argument("the headscale CLI did not report the preauth key".to_string()))?;
+    let key = json_str(&key, "key").ok_or_else(|| {
+        MeshError::Argument("the headscale CLI did not report the preauth key".to_string())
+    })?;
     Ok(member_command(login_server(&server_url), &key, name))
 }
 
@@ -121,7 +122,9 @@ fn headscale_cli(binary: &Path, config_path: &Path, args: &[&str]) -> Result<Str
         } else {
             stderr.to_string()
         };
-        return Err(MeshError::Argument(format!("the headscale CLI failed: {detail}")));
+        return Err(MeshError::Argument(format!(
+            "the headscale CLI failed: {detail}"
+        )));
     }
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
@@ -193,7 +196,10 @@ mod tests {
         let config = dir.join("config.yaml");
         std::fs::write(
             &config,
-            format!("server_url: \"{server_url}\"\nunix_socket: \"{}/headscale.sock\"\n", dir.display()),
+            format!(
+                "server_url: \"{server_url}\"\nunix_socket: \"{}/headscale.sock\"\n",
+                dir.display()
+            ),
         )
         .unwrap();
         config
