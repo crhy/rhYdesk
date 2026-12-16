@@ -115,8 +115,76 @@ pub struct Session<R: Read + Write> {
     rekey_after: u64,
     closed: bool,
     read_buf: Vec<u8>,
+    /// How far the record being read has got: a read timeout can land in
+    /// the middle of a record, and the next `recv` must resume there.
+    reading: PartialRecord,
     payload_buf: Vec<u8>,
     write_buf: Vec<u8>,
+}
+
+/// The progress of one framed record across [`Session::recv`] calls. A caller
+/// that sets a read timeout (the app's session loop wakes every few
+/// milliseconds to send input) can see the timeout fire after part of a record
+/// arrived. `read_exact` would drop those bytes, the next call would start in
+/// the middle of the record, and the session would die on a bogus length or a
+/// failed decryption. This keeps them, so a timed-out `recv` is harmless.
+#[derive(Default)]
+struct PartialRecord {
+    len_buf: [u8; LENGTH_PREFIX],
+    len_have: usize,
+    /// The body length, once the whole prefix has arrived.
+    body_len: Option<usize>,
+    body_have: usize,
+}
+
+impl PartialRecord {
+    /// Continue reading the current record into `buf`. `Ok(len)` when the
+    /// whole record is in `buf[..len]`; an error leaves the progress in place,
+    /// so a `WouldBlock` or `TimedOut` simply resumes on the next call.
+    fn poll<S: Read>(
+        &mut self,
+        stream: &mut S,
+        buf: &mut Vec<u8>,
+    ) -> Result<usize, TransportError> {
+        while self.body_len.is_none() {
+            if self.len_have == LENGTH_PREFIX {
+                let declared = u32::from_be_bytes(self.len_buf);
+                let len = usize::try_from(declared)
+                    .map_err(|_| TransportError::FrameTooLong(usize::MAX, MAX_FRAME_BYTES))?;
+                if len > MAX_FRAME_BYTES {
+                    return Err(TransportError::FrameTooLong(len, MAX_FRAME_BYTES));
+                }
+                if buf.len() < len {
+                    buf.resize(len, 0);
+                }
+                self.body_len = Some(len);
+                self.body_have = 0;
+                break;
+            }
+            self.len_have += read_some(stream, &mut self.len_buf[self.len_have..])?;
+        }
+        let len = self.body_len.unwrap_or(0);
+        while self.body_have < len {
+            self.body_have += read_some(stream, &mut buf[self.body_have..len])?;
+        }
+        *self = PartialRecord::default();
+        Ok(len)
+    }
+}
+
+/// One read that makes progress: end of stream is [`TransportError::Closed`]
+/// (also mid-record: the peer is gone either way), an interrupted read is
+/// retried, and every other error - a timeout included - is returned with the
+/// caller's progress untouched.
+fn read_some<S: Read>(stream: &mut S, into: &mut [u8]) -> Result<usize, TransportError> {
+    loop {
+        match stream.read(into) {
+            Ok(0) => return Err(TransportError::Closed),
+            Ok(n) => return Ok(n),
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(peer_end(error)),
+        }
+    }
 }
 
 impl<R: Read + Write> Session<R> {
@@ -171,20 +239,20 @@ impl<R: Read + Write> Session<R> {
             return Err(TransportError::Closed);
         }
         out.clear();
-        // The record buffer leaves the struct for the duration of the read, so
-        // the record can be borrowed while decryption mutates the session
-        // (task rd33). It is scratch: losing it on an error path only costs a
-        // later reallocation.
-        let mut record = std::mem::take(&mut self.read_buf);
-        let result = loop {
-            let n = read_frame(&mut self.stream, &mut record)?;
-            match self.decrypt_record(&record[..n], out)? {
-                RecordOutcome::Data => break Ok(()),
+        loop {
+            // A timeout part-way through a record keeps what arrived (see
+            // `PartialRecord`); the buffer stays in the struct for that.
+            let n = self.reading.poll(&mut self.stream, &mut self.read_buf)?;
+            // The record leaves the struct while decryption mutates the
+            // session (task rd33), and comes back whatever the outcome.
+            let record = std::mem::take(&mut self.read_buf);
+            let outcome = self.decrypt_record(&record[..n], out);
+            self.read_buf = record;
+            match outcome? {
+                RecordOutcome::Data => return Ok(()),
                 RecordOutcome::Control => continue,
             }
-        };
-        self.read_buf = record;
-        result
+        }
     }
 
     /// Receive from one record the stream reader has already framed (task
@@ -387,6 +455,7 @@ fn handshake<R: Read + Write>(
         rekey_after: config.rekey_after,
         closed: false,
         read_buf,
+        reading: PartialRecord::default(),
         payload_buf,
         write_buf: vec![0u8; MAX_FRAME_BYTES],
     })
@@ -592,6 +661,91 @@ mod tests {
         let a_result = connect(&a_id, &a_keys, &a_config, client);
         let b_result = handle.join().unwrap();
         (a_result, b_result)
+    }
+
+    /// A stream that, once `choppy` is set, fails every other read with
+    /// `WouldBlock` and hands out at most five bytes per successful read: what
+    /// a read timeout over a slow link does to a large record.
+    struct ChoppyStream {
+        inner: TcpStream,
+        choppy: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        block_next: bool,
+    }
+
+    impl std::io::Read for ChoppyStream {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if !self.choppy.load(std::sync::atomic::Ordering::Relaxed) {
+                return self.inner.read(buf);
+            }
+            self.block_next = !self.block_next;
+            if !self.block_next {
+                return Err(std::io::ErrorKind::WouldBlock.into());
+            }
+            let max = buf.len().min(5);
+            self.inner.read(&mut buf[..max])
+        }
+    }
+
+    impl std::io::Write for ChoppyStream {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.inner.write(buf)
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            self.inner.flush()
+        }
+    }
+
+    #[test]
+    fn a_read_timeout_inside_a_record_resumes_instead_of_corrupting_the_stream() {
+        // The desktop app polls recv with a short read timeout. A timeout that
+        // landed mid-record used to drop the bytes already read, so the next
+        // recv parsed garbage and the session ended ("kicked me off").
+        let a_id = Identity::generate();
+        let b_id = Identity::generate();
+        let a_public = a_id.public_key();
+        let b_public = b_id.public_key();
+        let a_keys = StaticKeys::generate();
+        let b_keys = StaticKeys::generate();
+        let a_config = config(b_public, None, REKEY_AFTER).with_remote_static_key(b_keys.public());
+        let b_config = config(a_public, None, REKEY_AFTER);
+        let (client, server) = tcp_pair();
+        let choppy = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stream = ChoppyStream {
+            inner: server,
+            choppy: choppy.clone(),
+            block_next: false,
+        };
+        let handle = thread::spawn(move || accept(&b_id, &b_keys, &b_config, stream));
+        let mut a = connect(&a_id, &a_keys, &a_config, client).unwrap();
+        let mut b = handle.join().unwrap().unwrap();
+
+        choppy.store(true, std::sync::atomic::Ordering::Relaxed);
+        let messages: Vec<Vec<u8>> = (0u8..3)
+            .map(|i| (0..3000u32).map(|n| (n as u8).wrapping_add(i)).collect())
+            .collect();
+        for message in &messages {
+            a.send(message).unwrap();
+        }
+        let mut received = Vec::new();
+        let mut timeouts = 0;
+        let mut out = Vec::new();
+        while received.len() < messages.len() {
+            match b.recv(&mut out) {
+                Ok(()) => received.push(out.clone()),
+                Err(TransportError::Io(error))
+                    if error.kind() == std::io::ErrorKind::WouldBlock =>
+                {
+                    timeouts += 1;
+                }
+                Err(other) => panic!("the session broke: {other}"),
+            }
+        }
+        assert_eq!(received, messages);
+        assert!(
+            timeouts > 100,
+            "the reads must really have been interrupted"
+        );
     }
 
     #[test]
