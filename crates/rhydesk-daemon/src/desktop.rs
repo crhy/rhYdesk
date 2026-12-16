@@ -28,7 +28,7 @@ use rhydesk_session::{
 };
 
 use crate::protocol::{Frame, InputEvent, MouseButton, CODEC_VP8, CODEC_VP9};
-use crate::source::{FrameSource, InputSink};
+use crate::source::{FrameSource, FrameWakeSender, FrameWaker, InputSink};
 use crate::DaemonError;
 
 /// The platform's screen capturer: X11 MIT-SHM on desktop Unix, the GDI
@@ -82,10 +82,12 @@ pub const VIDEO_INTERVAL: Duration = Duration::from_millis(33);
 pub const VIDEO_BITRATE_KBPS: u32 = 2000;
 
 /// Captures the desktop screen, encodes it and queues the packets for the
-/// session; [`FrameSource`] pops them in order.
+/// session; [`FrameSource`] pops them in order. While a session pump is
+/// attached, every queued frame also wakes it (task rd33).
 #[derive(Default)]
 pub struct DesktopFrameSource {
     frames: Mutex<VecDeque<Frame>>,
+    wake: Mutex<FrameWaker>,
     dropped: AtomicU64,
     stopped: AtomicBool,
 }
@@ -97,14 +99,17 @@ impl DesktopFrameSource {
     }
 
     /// Queue one encoded frame, dropping and counting the oldest when the
-    /// queue is already full.
+    /// queue is already full, and wake the attached pump (task rd33).
     pub fn push(&self, frame: Frame) {
-        let mut queue = self.frames.lock().unwrap();
-        if queue.len() >= VIDEO_QUEUE_CAPACITY {
-            queue.pop_front();
-            self.dropped.fetch_add(1, Ordering::Relaxed);
+        {
+            let mut queue = self.frames.lock().unwrap();
+            if queue.len() >= VIDEO_QUEUE_CAPACITY {
+                queue.pop_front();
+                self.dropped.fetch_add(1, Ordering::Relaxed);
+            }
+            queue.push_back(frame);
         }
-        queue.push_back(frame);
+        self.wake.lock().unwrap().notify();
     }
 
     /// How many frames were dropped because the queue was full.
@@ -193,6 +198,14 @@ impl DesktopFrameSource {
 impl FrameSource for DesktopFrameSource {
     fn try_frame(&self) -> Option<Frame> {
         self.frames.lock().unwrap().pop_front()
+    }
+
+    fn set_wake(&self, wake: Option<FrameWakeSender>) {
+        self.wake.lock().unwrap().set(wake);
+    }
+
+    fn serve_wake(&self) {
+        self.wake.lock().unwrap().served();
     }
 }
 

@@ -171,28 +171,68 @@ impl<R: Read + Write> Session<R> {
             return Err(TransportError::Closed);
         }
         out.clear();
-        loop {
-            let n = read_frame(&mut self.stream, &mut self.read_buf)?;
-            let plen = self
-                .transport
-                .read_message(&self.read_buf[..n], &mut self.payload_buf)?;
-            let (type_byte, body) = self.payload_buf[..plen]
-                .split_first()
-                .ok_or(TransportError::Protocol("empty payload"))?;
-            match *type_byte {
-                TYPE_DATA => {
-                    out.extend_from_slice(body);
-                    return Ok(());
-                }
-                TYPE_REKEY => {
-                    self.transport.rekey_incoming();
-                }
-                TYPE_CLOSE => {
-                    self.closed = true;
-                    return Err(TransportError::Closed);
-                }
-                _ => return Err(TransportError::Protocol("unknown message type")),
+        // The record buffer leaves the struct for the duration of the read, so
+        // the record can be borrowed while decryption mutates the session
+        // (task rd33). It is scratch: losing it on an error path only costs a
+        // later reallocation.
+        let mut record = std::mem::take(&mut self.read_buf);
+        let result = loop {
+            let n = read_frame(&mut self.stream, &mut record)?;
+            match self.decrypt_record(&record[..n], out)? {
+                RecordOutcome::Data => break Ok(()),
+                RecordOutcome::Control => continue,
             }
+        };
+        self.read_buf = record;
+        result
+    }
+
+    /// Receive from one record the stream reader has already framed (task
+    /// rd33): the daemon's socket watcher reads raw framed records off the
+    /// stream so the session pump can block on the frame producer's wake
+    /// channel while exactly one thread still owns the Noise state. `Ok(false)`
+    /// means the record carried a control message (a rekey) and no application
+    /// data; a clean close surfaces as [`TransportError::Closed`].
+    pub fn recv_record(
+        &mut self,
+        record: &[u8],
+        out: &mut Vec<u8>,
+    ) -> Result<bool, TransportError> {
+        if self.closed {
+            return Err(TransportError::Closed);
+        }
+        out.clear();
+        match self.decrypt_record(record, out)? {
+            RecordOutcome::Data => Ok(true),
+            RecordOutcome::Control => Ok(false),
+        }
+    }
+
+    /// Decrypt one framed record into `out`, shared by [`Session::recv`] and
+    /// [`Session::recv_record`].
+    fn decrypt_record(
+        &mut self,
+        record: &[u8],
+        out: &mut Vec<u8>,
+    ) -> Result<RecordOutcome, TransportError> {
+        let plen = self.transport.read_message(record, &mut self.payload_buf)?;
+        let (type_byte, body) = self.payload_buf[..plen]
+            .split_first()
+            .ok_or(TransportError::Protocol("empty payload"))?;
+        match *type_byte {
+            TYPE_DATA => {
+                out.extend_from_slice(body);
+                Ok(RecordOutcome::Data)
+            }
+            TYPE_REKEY => {
+                self.transport.rekey_incoming();
+                Ok(RecordOutcome::Control)
+            }
+            TYPE_CLOSE => {
+                self.closed = true;
+                Err(TransportError::Closed)
+            }
+            _ => Err(TransportError::Protocol("unknown message type")),
         }
     }
 
@@ -434,6 +474,24 @@ fn exchange_proof<R: Read + Write>(
     }
 
     Ok(DeviceId::from_public_key(peer_ed25519_bytes))
+}
+
+/// What one decrypted record turned out to be (task rd33).
+enum RecordOutcome {
+    /// Application data, written into the caller's buffer.
+    Data,
+    /// A control message (a rekey) with no application data.
+    Control,
+}
+
+/// Read one length-prefixed record off a raw stream, without decrypting it
+/// (task rd33): the daemon's session pump runs its socket watcher on this, so
+/// the pump can block on the frame producer's wake channel while the stream
+/// reader keeps the framing intact and one thread still owns the Noise state.
+/// The record is the raw framed bytes the peer sent (still encrypted);
+/// [`Session::recv_record`] decrypts them.
+pub fn read_record<R: Read>(stream: &mut R, buf: &mut Vec<u8>) -> Result<usize, TransportError> {
+    read_frame(stream, buf)
 }
 
 fn read_frame<R: Read>(stream: &mut R, buf: &mut Vec<u8>) -> Result<usize, TransportError> {

@@ -18,30 +18,31 @@
 //! session, and teardown always releases input, hides the strip and
 //! unregisters.
 
-use std::net::{SocketAddr, TcpStream};
+use std::net::{Shutdown, SocketAddr, TcpStream};
 use std::sync::mpsc;
 use std::sync::Arc;
 use std::time::Duration;
 
 use rhydesk_directory::{AccessError, ScopeFlag, ScopeFlags};
 use rhydesk_identity::{DeviceId, VerifyingKey};
-use rhydesk_transport::{accept, Session, SessionConfig, TransportError};
+use rhydesk_transport::{accept, read_record, Session, SessionConfig, TransportError};
 
 use crate::consent::{parse_scope_names, scope_names, ConsentRequest};
 use crate::hub::DaemonHub;
 use crate::protocol::{
     endpoint_hints, hex_decode, message_kind, read_bounded, write_bounded, ConsentResult,
-    EndpointList, Hello, HelloAck, InputEvent, SessionRequest, ENDPOINTS_MAX_BYTES,
+    EndpointList, Frame, Hello, HelloAck, InputEvent, SessionRequest, ENDPOINTS_MAX_BYTES,
     HELLO_MAX_BYTES, HELLO_VERSION, KIND_CONSENT, KIND_ENDPOINTS, KIND_FRAME, KIND_INPUT,
     KIND_REQUEST,
 };
-use crate::source::{FrameSource, InputSink};
+use crate::source::{FrameSource, FrameWakeSender, InputSink, PumpWake};
 use crate::ui::HostUi;
 use crate::DaemonError;
 
-/// How long one stream wait blocks before the pump checks for a stop, a
-/// frame or a revocation. The same budget guards the handshake: a peer that
-/// stalls this long is dropped, never held.
+/// How long the handshake and the session request may block on a stream wait
+/// before the peer is dropped (task rd33): streaming itself has no timeout -
+/// the pump wakes on frame production and controller records, and the hub's
+/// cut or the peer's close ends the watch.
 const STREAM_TIMEOUT: Duration = Duration::from_millis(500);
 
 /// Run one controller session to completion over `stream`.
@@ -99,8 +100,12 @@ pub fn handle_connection(
     // proves the controller holds the claimed key (task rd20). A duplicate of
     // the stream is kept for the hub: shutting it down unblocks the pump at
     // once, so a stop, a revoke or an expiry lands in well under 300 ms even
-    // while the pump is blocked on a send over a slow link (task rd22).
+    // while the pump is blocked on a send over a slow link (task rd22). A
+    // second duplicate feeds the session's socket watcher (task rd33), and a
+    // third cuts the watcher at session end.
     let control = stream.try_clone()?;
+    let watch = stream.try_clone()?;
+    let watch_cut = stream.try_clone()?;
     // The daemon's own port, captured before accept consumes the stream: the
     // endpoint hints name concrete addresses at this port.
     let service_port = stream.local_addr()?.port();
@@ -153,6 +158,17 @@ pub fn handle_connection(
         granted_names.join(", ")
     );
 
+    // The pump never blocks on the socket (task rd33, issue #6): the
+    // handshake's read budget ends here, the socket watcher frames the
+    // controller's records off its duplicate, and the frame source signals
+    // every queued frame, so the pump waits on one wake channel. Streaming
+    // has no timeout of its own - the hub's cut or the peer's close ends the
+    // watch.
+    session.set_read_timeout(None)?;
+    let (wake_tx, wake_rx) = mpsc::channel();
+    source.set_wake(Some(wake_tx.clone()));
+    let watcher = std::thread::spawn(move || watch_stream(watch, wake_tx));
+
     let mut dropped_input = 0u64;
     let mut frames_streamed = 0u64;
     let outcome = pump(
@@ -163,6 +179,7 @@ pub fn handle_connection(
         source.as_ref(),
         sink.as_ref(),
         &stop_rx,
+        &wake_rx,
         &mut dropped_input,
         &mut frames_streamed,
     );
@@ -171,6 +188,11 @@ pub fn handle_connection(
     // Teardown always releases input and hides the strip, whatever ended it.
     sink.release_all();
     ui.hide_strip();
+    // Detach the wake sender and end the socket watcher: its read returns at
+    // once and the thread joins cleanly (task rd33).
+    source.set_wake(None);
+    let _ = watch_cut.shutdown(Shutdown::Both);
+    let _ = watcher.join();
     match outcome {
         Ok(()) => println!(
             "session with {name} ({device}) ended: {frames_streamed} frames streamed, {dropped_input} input events dropped"
@@ -324,6 +346,12 @@ fn consent_phase(
 /// (task rd21). Input without Control is dropped. Frames larger than one
 /// transport message are cut into bounded chunks (task rd22), and a stop
 /// landing mid-frame ends the send at the next chunk.
+///
+/// The pump never blocks on the socket (task rd33, issue #6): it waits on the
+/// wake channel the frame producer and the socket watcher feed, so video is
+/// paced by the capture and input is applied the moment it arrives. The first
+/// pass drains the frames the handshake left queued; later passes send one
+/// frame each, so a stop, a revoke and input stay responsive under load.
 #[allow(clippy::too_many_arguments)]
 fn pump(
     session: &mut Session<TcpStream>,
@@ -333,9 +361,12 @@ fn pump(
     source: &dyn FrameSource,
     sink: &dyn InputSink,
     stop_rx: &mpsc::Receiver<()>,
+    wake_rx: &mpsc::Receiver<PumpWake>,
     dropped_input: &mut u64,
     frames_streamed: &mut u64,
 ) -> Result<(), DaemonError> {
+    let mut message = Vec::new();
+    let mut first_pass = true;
     loop {
         if stop_rx.try_recv().is_ok() {
             return Ok(());
@@ -352,56 +383,110 @@ fn pump(
         }
 
         if scope.has(ScopeFlag::View) {
-            while let Some(frame) = source.try_frame() {
-                for chunk in frame.chunks() {
-                    if let Err(error) = session.send(&chunk) {
-                        return transport_fault(stop_rx, error);
-                    }
-                    if stop_rx.try_recv().is_ok() {
-                        return Ok(());
-                    }
+            if first_pass {
+                while let Some(frame) = source.try_frame() {
+                    send_frame(session, frame, stop_rx, frames_streamed)?;
                 }
-                *frames_streamed += 1;
+            } else if let Some(frame) = source.try_frame() {
+                send_frame(session, frame, stop_rx, frames_streamed)?;
             }
         }
+        first_pass = false;
 
-        let mut message = Vec::new();
-        match session.recv(&mut message) {
-            Ok(()) => {
-                let kind = message_kind(&message)?;
-                match kind {
-                    KIND_INPUT => {
-                        if scope.has(ScopeFlag::Control) {
-                            let event = InputEvent::decode(&message[1..])?;
-                            sink.apply(&event);
-                        } else {
-                            // View only drops input: never accept input from
-                            // a remote session that was not granted Control.
-                            *dropped_input += 1;
-                        }
-                    }
-                    KIND_REQUEST => {
-                        return Err(DaemonError::Protocol("a session requests once".into()));
-                    }
-                    KIND_FRAME => {
-                        return Err(DaemonError::Protocol("the controller sent a frame".into()));
-                    }
-                    KIND_CONSENT => {
-                        return Err(DaemonError::Protocol(
-                            "the controller sent a consent".into(),
-                        ));
-                    }
-                    other => {
-                        return Err(DaemonError::Protocol(format!(
-                            "unknown message kind {other}"
-                        )));
-                    }
-                }
-            }
-            Err(TransportError::Io(error)) if error.kind() == std::io::ErrorKind::WouldBlock => {
+        // Block on the wake channel (task rd33): the frame producer's signal,
+        // a controller record the socket watcher framed, or the end of the
+        // stream. A hub cut reaches the watcher too: it shuts the stream down,
+        // so the watcher's read ends and reports it.
+        match wake_rx.recv() {
+            Ok(PumpWake::Frame) => {
+                source.serve_wake();
                 continue;
             }
-            Err(error) => return transport_fault(stop_rx, error),
+            Ok(PumpWake::Record(record)) => match session.recv_record(&record, &mut message) {
+                Ok(true) => {
+                    let kind = message_kind(&message)?;
+                    match kind {
+                        KIND_INPUT => {
+                            if scope.has(ScopeFlag::Control) {
+                                let event = InputEvent::decode(&message[1..])?;
+                                sink.apply(&event);
+                            } else {
+                                // View only drops input: never accept input from
+                                // a remote session that was not granted Control.
+                                *dropped_input += 1;
+                            }
+                        }
+                        KIND_REQUEST => {
+                            return Err(DaemonError::Protocol("a session requests once".into()));
+                        }
+                        KIND_FRAME => {
+                            return Err(DaemonError::Protocol(
+                                "the controller sent a frame".into(),
+                            ));
+                        }
+                        KIND_CONSENT => {
+                            return Err(DaemonError::Protocol(
+                                "the controller sent a consent".into(),
+                            ));
+                        }
+                        other => {
+                            return Err(DaemonError::Protocol(format!(
+                                "unknown message kind {other}"
+                            )));
+                        }
+                    }
+                }
+                // A rekey control record carries no application data.
+                Ok(false) => continue,
+                Err(error) => return transport_fault(stop_rx, error),
+            },
+            Ok(PumpWake::End(error)) => return transport_fault(stop_rx, error),
+            // The wake channel is gone: the session is over either way.
+            Err(_) => return Ok(()),
+        }
+    }
+}
+
+/// Send one frame in bounded chunks, ending the send at the next chunk when a
+/// stop lands mid-frame (task rd22).
+fn send_frame(
+    session: &mut Session<TcpStream>,
+    frame: Frame,
+    stop_rx: &mpsc::Receiver<()>,
+    frames_streamed: &mut u64,
+) -> Result<(), DaemonError> {
+    for chunk in frame.chunks() {
+        if let Err(error) = session.send(&chunk) {
+            return transport_fault(stop_rx, error);
+        }
+        if stop_rx.try_recv().is_ok() {
+            return Ok(());
+        }
+    }
+    *frames_streamed += 1;
+    Ok(())
+}
+
+/// The session's socket watcher (task rd33): frame the controller's records
+/// off the stream duplicate and forward them to the pump, which owns the
+/// Noise state. The read has no timeout of its own - the socket is shared
+/// across the duplicates, so the hub's cut or the session-end cut ends it -
+/// and the end of the stream is reported as [`PumpWake::End`].
+fn watch_stream(mut watch: TcpStream, wake_tx: FrameWakeSender) {
+    let mut record = Vec::new();
+    loop {
+        match read_record(&mut watch, &mut record) {
+            Ok(len) => {
+                record.truncate(len);
+                if wake_tx.send(PumpWake::Record(record)).is_err() {
+                    return;
+                }
+                record = Vec::new();
+            }
+            Err(error) => {
+                let _ = wake_tx.send(PumpWake::End(error));
+                return;
+            }
         }
     }
 }
