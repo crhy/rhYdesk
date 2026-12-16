@@ -175,7 +175,12 @@ fn terminal_viewer(
                     out.flush()?;
                 }
             }
-            Err(TransportError::Io(error)) if error.kind() == std::io::ErrorKind::WouldBlock => {
+            Err(TransportError::Io(error))
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
                 continue;
             }
             Err(TransportError::Closed) => break,

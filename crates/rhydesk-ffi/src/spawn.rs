@@ -44,12 +44,14 @@ static PIPED_OVERRIDE: Mutex<Option<Box<PipedSpawner>>> = Mutex::new(None);
 
 /// Tests only: replace the real process spawn with a recorder.
 #[cfg(test)]
+#[cfg_attr(not(unix), allow(dead_code))] // only the #[cfg(unix)] tests use it
 pub fn set_spawn_override(override_fn: Option<Box<Spawner>>) {
     *SPAWN_OVERRIDE.lock().unwrap() = override_fn;
 }
 
 /// Tests only: replace the real piped spawn with a recorder.
 #[cfg(test)]
+#[cfg_attr(not(unix), allow(dead_code))] // only the #[cfg(unix)] tests use it
 pub fn set_piped_override(override_fn: Option<Box<PipedSpawner>>) {
     *PIPED_OVERRIDE.lock().unwrap() = override_fn;
 }
@@ -186,7 +188,9 @@ mod tests {
         let _lock = super::ENV_LOCK.lock().unwrap();
         let dir = std::env::temp_dir().join(format!("rhydesk-ffi-bin-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let program = dir.join("rhydesk-fake");
+        // Spell the fake the way the platform does (rhydesk-fake.exe on
+        // Windows), since that is the name resolve_binary looks for.
+        let program = dir.join(program_name("rhydesk-fake"));
         std::fs::write(&program, "#!/bin/sh\nexit 0\n").unwrap();
         #[cfg(unix)]
         {

@@ -181,7 +181,12 @@ pub fn establish(
                 }
                 break;
             }
-            Err(TransportError::Io(error)) if error.kind() == std::io::ErrorKind::WouldBlock => {
+            Err(TransportError::Io(error))
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
                 if Instant::now() >= deadline {
                     return Err(CoreError::Protocol(
                         "no consent decision from the host".into(),

@@ -131,6 +131,9 @@ fn spawn(dir: &Path, args: &[&str]) -> Proc {
     command
         .args(args)
         .env("XDG_DATA_HOME", dir)
+        // Windows keeps state under LOCALAPPDATA, so point it at the
+        // scratch dir too or the tests share the runner's real state.
+        .env("LOCALAPPDATA", dir)
         .env("HOME", dir)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -143,6 +146,9 @@ fn run(dir: &Path, args: &[&str]) -> (String, String, bool) {
     let output = Command::new(BIN)
         .args(args)
         .env("XDG_DATA_HOME", dir)
+        // Windows keeps state under LOCALAPPDATA, so point it at the
+        // scratch dir too or the tests share the runner's real state.
+        .env("LOCALAPPDATA", dir)
         .env("HOME", dir)
         .output()
         .expect("run rhydesk");

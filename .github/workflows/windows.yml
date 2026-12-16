@@ -45,21 +45,28 @@ jobs:
         run: cargo fmt --all --check
       - name: cargo clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
-      # RHYDESK_REQUIRE_WINDOWS_DESKTOP=1 turns the desktop-dependent skip into
-      # a failure, so CI cannot go green by silently skipping the capture and
-      # injection tests (docs/WINDOWS.md).
+      # GitHub's hosted Windows runners have no interactive desktop ("the
+      # virtual screen reports no size"), so RHYDESK_REQUIRE_WINDOWS_DESKTOP is
+      # left unset here and the capture and injection tests skip with a
+      # message. They run on a Windows machine with a desktop instead, with the
+      # variable set (docs/WINDOWS.md "Testing on a Windows desktop").
+      #
+      # The 1080p encode-speed gate measures the encoder, which a debug build
+      # can't show (0.4 fps on this runner), so it runs on its own in release.
       - name: cargo test
-        run: |
-          $env:RHYDESK_REQUIRE_WINDOWS_DESKTOP = "1"
-          cargo test --workspace
+        run: cargo test --workspace -- --skip encode_1080p_reaches_20_frames_per_second
+      - name: cargo test (1080p encode speed, release)
+        run: cargo test --release -p rhydesk-session encode_1080p_reaches_20_frames_per_second
       - name: flutter analyze
         working-directory: app
         run: |
           flutter pub get
           flutter analyze
+      # The golden screenshots are rendered on Linux and checked there
+      # (release.yml); Windows draws text a few pixels differently.
       - name: flutter test
         working-directory: app
-        run: flutter test
+        run: flutter test --exclude-tags golden
 
   package:
     name: Windows bundle (zip + installer)

@@ -755,13 +755,22 @@ mod tests {
         assert_eq!(got2, b"world");
 
         let payload: Vec<u8> = (0..1024 * 1024).map(|i| (i % 251) as u8).collect();
-        a.send(&payload).unwrap();
+        // Send from another thread: 1 MiB is more than a loopback socket
+        // buffers on Windows (about 64 KiB), so a send on this thread would
+        // block forever waiting for the recv below. Linux buffers it all,
+        // which is why this passed there.
+        let sent = payload.clone();
+        let sender = thread::spawn(move || {
+            a.send(&sent).unwrap();
+            a
+        });
         let mut received = Vec::new();
         while received.len() < payload.len() {
             let mut chunk = Vec::new();
             b.recv(&mut chunk).unwrap();
             received.extend_from_slice(&chunk);
         }
+        sender.join().unwrap();
         assert_eq!(received, payload);
     }
 

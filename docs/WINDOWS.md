@@ -86,7 +86,18 @@ Then, as on Linux:
 
 Tests that need an interactive desktop (capture, injection) **skip** when the desktop cannot be opened,
 the same rule as `RHYDESK_REQUIRE_XVFB` on Linux. `RHYDESK_REQUIRE_WINDOWS_DESKTOP=1` turns that skip
-into a failure, so CI cannot go green by silently skipping them.
+into a failure. GitHub's hosted Windows runners have no interactive desktop, so the workflow leaves it unset
+and those tests skip there; they run on a Windows machine with a desktop instead (below).
+
+### Testing on a Windows desktop
+
+On a Windows machine or VM with a signed-in desktop session (not a service or a disconnected session):
+
+    set RHYDESK_REQUIRE_WINDOWS_DESKTOP=1
+    cargo test -p rhydesk-session
+
+Then install the `rhYdesk-windows` artifact from the latest workflow run and work through "Not verified
+yet" below.
 
 `scripts/check-platforms.sh` compiles the workspace for both cross targets from Linux; it excludes
 `rhydesk-ffi` for the reason above.
