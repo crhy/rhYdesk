@@ -87,49 +87,54 @@ Result (`build/installed-acceptance/run-two-vm.log`): two-VM regression PASS in 
 
 ### android-spaced — pass
 
-The emulator phone (Android 16, SDK 36, 1080x2340) drives the installed release APK
-against one Spaced Linux VM host. Manual-paste pairing is used because a real
-camera QR scan is device-only; the camera path is recorded as pending below.
+The emulator phone (Android 16, SDK 36, 1080x2340) drives the installed
+release-signed APK (task rd42, sha256 `0d03c6db1673d4f3...`) against one Spaced
+Linux VM host running the installed .deb. Manual-paste pairing is used because
+a real camera QR scan is device-only; the camera path is recorded as pending
+below.
 
 ```
 bash scripts/installed-app-acceptance android
 ```
 
-Result (`build/installed-acceptance/run-android-rd30b.log`, the run that passed
-with the repaired expiry ordering; earlier `run-android-rerun*.log` are the failed
-iterations kept for the record, and `android-2026-12-15-rd30-refuted/` holds the
-first run whose expired step was refuted — it proved revocation, not expiry):
+Result (`build/installed-acceptance/rd42-run-android3.log`, the rd42 run
+against the release APK; the day's first attempt failed at the session's consent
+step — the guest daemon had picked the zenity consent UI since rd36, which logs
+no prompt line and never reads the runner's FIFO; fixed in 8b53ef3 by starting
+the guest daemon with a restricted PATH, the same fix 79dfe0d made to the
+gate's guest setup. The failed attempt is kept in
+`android-2026-12-16-fail-consent/` and `rd42-run-android2.log`):
 
 - Fresh first run: the app was cleared, then the phone name was entered and
-  `Continue` tapped; first run completed in 17s.
-- Pairing: the protected invitation was pasted and linked in 41s (dialog to
-  linked: 24s).
-- Session: opened in 51s total; pointer fit residual 0.22px; a centre tap at
+  `Continue` tapped; first run completed in 13s.
+- Pairing: the protected invitation was pasted and linked in 44s (dialog to
+  linked: 31s).
+- Session: opened in 52s total; pointer fit residual 0.22px; a centre tap at
   (540,1293) landed at (640,400) against a target of (640.0,400.0); the phone
   typed into the VM's terminal.
-- Disconnect ended: 293 frames streamed, 0 input events dropped.
+- Disconnect ended: 535 frames streamed, 0 input events dropped.
 - Reconnect on the saved row streamed again (2 sessions ended so far).
 - Denial: answering `n` at the consent prompt refused the connection in plain
   words.
 - Malformed invitation: refused in plain words, no link and no dead end. The
   refusal names the reason on screen (evidence
-  `android-2026-12-15/ocr-malformed-refusal.txt`).
-- Expired invitation: genuinely expired this time. The step runs before the
-  revoke step, so the paired-but-unrevoked phone's claim reaches the host's
-  expiry check; the host refused it with the 300s expiry — its own log carries
+  `android-2026-12-16/ocr-malformed-refusal.txt`).
+- Expired invitation: genuinely expired. The step runs before the revoke step,
+  so the paired-but-unrevoked phone's claim reaches the host's expiry check;
+  the host refused it with the expiry reason — its own log carries
   `claim refused: invitation expired`
-  (`android-2026-12-15/share-expired-claim.log`) and the phone panel shows the
-  same reason (`android-2026-12-15/ocr-expired-panel.txt`,
-  `android-2026-12-15/08-expired-failed.png`). The runner now fails the step
-  unless the evidence names the expiry and never a revocation, so this claim
-  can no longer be a revoked refusal in disguise.
+  (`android-2026-12-16/share-expired-claim.log`) and the phone panel shows the
+  same reason (`android-2026-12-16/ocr-expired-panel.txt`,
+  `android-2026-12-16/08-expired-failed.png`). The runner fails the step unless
+  the evidence names the expiry and never a revocation, so this claim can no
+  longer be a revoked refusal in disguise.
 - Revocation: a revoked device was refused before any consent prompt
-  (`android-2026-12-15/revoked-daemon.log` shows no consent prompt for it).
+  (`android-2026-12-16/revoked-daemon.log` shows no consent prompt for it).
 - Unreachable direct route: refused plainly with no fallback; the build has none
-  (`android-2026-12-15/09-unreachable.png`). The card offers "Update address".
+  (`android-2026-12-16/09-unreachable.png`). The card offers "Update address".
 
 Screenshots for every state are in
-`build/installed-acceptance/android-2026-12-15/`. The runner redacts every QR and
+`build/installed-acceptance/android-2026-12-16/`. The runner redacts every QR and
 twelve-word payload before writing evidence; `--verify` re-checks that no
 `qr:`/`words:` line or `RHYD1` payload survives in any evidence text file.
 
@@ -151,14 +156,14 @@ No Windows host exists in the fleet. Recorded by
 
 ## User-friendliness
 
-Measured from the passing android run (`run-android-rd30b.log`). Every error
+Measured from the passing android run (`rd42-run-android3.log`). Every error
 shown during acceptance names the next action rather than a code.
 
 | Step | Time | What the user sees |
 | --- | --- | --- |
-| First run (name + Continue) | 17s | A plain "Continue" button; no jargon |
-| Paste invitation, link | 41s (24s dialog→linked) | "Enter 12 words" dialog with a Cancel and a Connect |
-| Session opens | 51s total | A connected card naming the machine |
+| First run (name + Continue) | 13s | A plain "Continue" button; no jargon |
+| Paste invitation, link | 44s (31s dialog→linked) | "Enter 12 words" dialog with a Cancel and a Connect |
+| Session opens | 52s total | A connected card naming the machine |
 | Pointer | 0.22px residual | The remote cursor follows the finger |
 | Disconnect | clean | "Disconnect" ends the session; frames counted, none dropped |
 | Reconnect | streamed again | The saved row reconnects without re-pairing |

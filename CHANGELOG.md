@@ -73,7 +73,7 @@ route. No sign-up, no relay, no cloud, no telemetry.
   scripts for `headscale` and `tailscaled` ship in `packaging/sysvinit`, and
   [docs/REMOTE.md](docs/REMOTE.md) walks through it in five steps.
 - **Packaging and release** (rd19): the Linux desktop bundle as tar.gz plus a .deb carrying the sysvinit
-  script and the XDG autostart entry, the Android APK (debug-signed for 0.1.0), sha256 for every artefact,
+  script and the XDG autostart entry, the Android APK (release-signed for 0.1.0), sha256 for every artefact,
   and `.github/workflows/release.yml` on `v*` tags (Rust fmt/clippy/test, `flutter test`, both bundles,
   checksums attached to the GitHub release). The .deb's libvpx dependency is the package that provides the
   soname the daemon links - libvpx12 on Spaced, libvpx9 on Linux Mint 22 / Ubuntu 24.04 - so one script
@@ -97,7 +97,9 @@ route. No sign-up, no relay, no cloud, no telemetry.
 
 - The invitation and transport formats are not frozen: an independent security review is required before
   freezing them (design section 03).
-- The Android APK is debug-signed and carries the Rust bridge (`librhydesk_ffi.so`) for arm64-v8a and
-  x86_64; the companion flow was driven on the emulator against a Spaced Linux host
-  ([docs/INSTALLED-ACCEPTANCE.md](docs/INSTALLED-ACCEPTANCE.md)), but no real-phone run has happened yet -
-  live camera QR scan is device-only (design milestone 04). See [docs/RELEASE.md](docs/RELEASE.md).
+- The Android APK is release-signed (the local release keystore, never committed) and carries the Rust
+  bridge (`librhydesk_ffi.so`) for arm64-v8a and x86_64; the companion flow was driven on the emulator
+  against a Spaced Linux host ([docs/INSTALLED-ACCEPTANCE.md](docs/INSTALLED-ACCEPTANCE.md)), but no
+  real-phone run has happened yet - live camera QR scan is device-only (design milestone 04). The
+  tag-triggered CI build is debug-signed until the keystore becomes a CI secret. See
+  [docs/RELEASE.md](docs/RELEASE.md).

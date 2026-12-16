@@ -118,9 +118,11 @@ jobs:
           echo "RHYDESK_VERSION=$ver" >> "$GITHUB_ENV"
       - name: Build the Android bridge and static libvpx into jniLibs
         run: bash app/scripts/build-android-libs.sh
-      # 0.1.0 ships a DEBUG-SIGNED APK on purpose (no key.properties in CI):
-      # the companion flow is proven on the emulator (docs/INSTALLED-ACCEPTANCE.md);
-      # a store signature comes with the Android delivery milestone.
+      # The CI build is DEBUG-SIGNED: the release keystore is not a CI secret, so
+      # key.properties is absent and Gradle falls back to the debug key. The
+      # release-signed 0.1.0 APK is the locally built dist/ artefact (docs/RELEASE.md);
+      # until the keystore is added as a CI secret, attach it to the release by hand.
+      # The companion flow is proven on the emulator (docs/INSTALLED-ACCEPTANCE.md).
       - name: flutter build apk
         working-directory: app
         run: |
