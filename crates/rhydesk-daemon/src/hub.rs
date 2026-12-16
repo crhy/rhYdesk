@@ -20,7 +20,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, SystemTime};
 
-use rhydesk_directory::{Access, AccessError, Clock, Grant, SystemClock};
+use rhydesk_directory::{Access, AccessError, Clock, Grant, GrantStore, SystemClock};
 use rhydesk_identity::{DeviceId, Identity};
 use rhydesk_transport::StaticKeys;
 
@@ -39,6 +39,9 @@ pub use rhydesk_core::DEFAULT_PORT;
 
 /// File name of the inbound list inside the directory folder.
 const ACCESS_FILE: &str = "access.json";
+
+/// Every grant's unattended window, by controller.
+type UnattendedWindows = Vec<(DeviceId, Option<u64>)>;
 
 /// The one active controller session.
 pub struct ActiveSession {
@@ -71,6 +74,11 @@ pub struct DaemonHub {
     close_request: Arc<Mutex<Option<DeviceId>>>,
     watch: Arc<Mutex<GrantWatch>>,
     clock: Arc<dyn Clock>,
+    /// Every grant's unattended window as it stood when the live session
+    /// started. An approval that appears or grows while a remote controller is
+    /// connected is withdrawn: the design never accepts an approval made with
+    /// input that may come from a remote session (design 06).
+    unattended_snapshot: Arc<Mutex<Option<UnattendedWindows>>>,
 }
 
 impl DaemonHub {
@@ -98,6 +106,7 @@ impl DaemonHub {
             close_request: Arc::new(Mutex::new(None)),
             watch: Arc::new(Mutex::new(GrantWatch::default())),
             clock,
+            unattended_snapshot: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -212,6 +221,56 @@ impl DaemonHub {
         access.authorize(device).cloned()
     }
 
+    /// Whether `device` may be served without the consent prompt now: a fresh
+    /// read of its grant is live and carries an open unattended window on the
+    /// hub's clock (design 06, `Grant::is_unattended_at`).
+    pub fn is_unattended(&self, device: &DeviceId) -> bool {
+        self.authorize_fresh(device)
+            .is_ok_and(|grant| grant.is_unattended_at(self.clock.now_unix_secs()))
+    }
+
+    /// Every grant's unattended window, read fresh from disk.
+    fn unattended_windows(&self) -> UnattendedWindows {
+        Access::open_with(&self.data_dir, self.clock.clone())
+            .map(|access| {
+                access
+                    .list()
+                    .iter()
+                    .map(|grant| (grant.subject(), grant.unattended_until()))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Withdraw every unattended window that appeared or grew since the live
+    /// session started: it may have been typed by the remote controller.
+    fn withdraw_unattended_added_during_session(&self) {
+        let snapshot = lock_state(&self.unattended_snapshot, "unattended snapshot").clone();
+        let Some(snapshot) = snapshot else {
+            return;
+        };
+        for (device, until) in self.unattended_windows() {
+            let Some(until) = until else {
+                continue;
+            };
+            let before = snapshot
+                .iter()
+                .find(|(known, _)| *known == device)
+                .and_then(|(_, before)| *before);
+            if before.is_some_and(|before| until <= before) {
+                continue;
+            }
+            println!(
+                "unattended access for {device} was approved during a remote session; withdrawn"
+            );
+            let withdrawn = GrantStore::open(&self.data_dir)
+                .and_then(|store| store.set_unattended(&device, None, self.clock.now_unix_secs()));
+            if let Err(error) = withdrawn {
+                println!("could not withdraw unattended access for {device}: {error}");
+            }
+        }
+    }
+
     /// Become the one active controller; fails when a session is active.
     /// `stream` is a duplicate of the session's TCP stream, kept so the hub
     /// can cut it directly (task rd22).
@@ -234,6 +293,8 @@ impl DaemonHub {
             stop,
             stream,
         });
+        *lock_state(&self.unattended_snapshot, "unattended snapshot") =
+            Some(self.unattended_windows());
         Ok(())
     }
 
@@ -245,6 +306,10 @@ impl DaemonHub {
             .is_some_and(|active| active.device == *device)
         {
             *active = None;
+            drop(active);
+            // A write that landed after the last tick is caught here.
+            self.withdraw_unattended_added_during_session();
+            *lock_state(&self.unattended_snapshot, "unattended snapshot") = None;
         }
     }
 
@@ -276,6 +341,10 @@ impl DaemonHub {
             let mut watch = lock_state(&self.watch, "grant watch");
             if mtime != watch.mtime {
                 watch.mtime = mtime;
+                drop(watch);
+                self.withdraw_unattended_added_during_session();
+                watch = lock_state(&self.watch, "grant watch");
+                watch.mtime = file_mtime(&self.data_dir);
                 match Access::open_with(&self.data_dir, self.clock.clone()) {
                     Ok(access) => watch.access = Some(access),
                     Err(error) => println!("watch: cannot read the access list: {error}"),
@@ -710,6 +779,176 @@ mod tests {
             rx.recv_timeout(Duration::from_secs(1)).is_err(),
             "a view-only session must drop input"
         );
+
+        let _ = session.close();
+        hub.stop();
+        testutil::cleanup(&dir);
+    }
+
+    #[test]
+    fn an_unattended_grant_connects_without_asking_the_host() {
+        // design 06: unattended control skips the prompt for a controller the
+        // host approved locally with an expiry. The UI here would deny, so an
+        // approved session proves the prompt was never consulted.
+        let dir = testutil::temp_dir("unattended-skip");
+        let host = Identity::generate();
+        let host_key = host.public_key();
+        let host_keys = StaticKeys::generate();
+        let controller = Identity::generate();
+        let controller_id = *controller.device_id();
+        let store = GrantStore::open(&dir).unwrap();
+        store
+            .issue(
+                *host.device_id(),
+                controller_id,
+                "Road laptop",
+                view_and_control(),
+                None,
+            )
+            .unwrap();
+        let now = SystemClock.now_unix_secs();
+        store
+            .set_unattended(&controller_id, Some(now + 3_600), now)
+            .unwrap();
+
+        let (tx, rx) = mpsc::channel();
+        let sink = Arc::new(ChannelSink { tx });
+        let ui = Arc::new(FixedHostUi::new(ConsentDecision::denied("nobody is here")));
+        let (hub, addr) = spawn_hub(&dir, host, &host_keys, ui, Arc::new(NullFrameSource), sink);
+
+        let (mut session, consent) = establish(
+            &addr,
+            &controller,
+            host_key,
+            host_keys.public(),
+            &["view", "control"],
+        )
+        .unwrap();
+        assert!(
+            consent.is_approved(),
+            "unattended must not ask: {consent:?}"
+        );
+        assert_eq!(
+            consent.granted,
+            vec!["view".to_string(), "control".to_string()]
+        );
+        let event = InputEvent::PointerMove { x: 1, y: 2 };
+        send_input(&mut session, &event);
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), event);
+
+        let _ = session.close();
+        hub.stop();
+        testutil::cleanup(&dir);
+    }
+
+    #[test]
+    fn an_expired_unattended_window_asks_the_host_again() {
+        let dir = testutil::temp_dir("unattended-expired");
+        let host = Identity::generate();
+        let host_key = host.public_key();
+        let host_keys = StaticKeys::generate();
+        let controller = Identity::generate();
+        let controller_id = *controller.device_id();
+        let store = GrantStore::open(&dir).unwrap();
+        store
+            .issue(
+                *host.device_id(),
+                controller_id,
+                "Road laptop",
+                view_and_control(),
+                None,
+            )
+            .unwrap();
+        store
+            .set_unattended(&controller_id, Some(2_000), 1_000)
+            .unwrap();
+        // The hub's clock is past the window: the prompt (here: deny) decides.
+        let clock = Arc::new(FixedClock::new(2_000));
+        let (tx, _rx) = mpsc::channel();
+        let ui = Arc::new(FixedHostUi::new(ConsentDecision::denied("not approved")));
+        let (hub, addr) = spawn_hub_with_clock(
+            &dir,
+            host,
+            &host_keys,
+            clock,
+            ui,
+            Arc::new(NullFrameSource),
+            Arc::new(ChannelSink { tx }),
+        );
+        let (_session, consent) =
+            establish(&addr, &controller, host_key, host_keys.public(), &["view"]).unwrap();
+        assert!(!consent.is_approved());
+        hub.stop();
+        testutil::cleanup(&dir);
+    }
+
+    #[test]
+    fn unattended_approved_during_a_remote_session_is_withdrawn() {
+        // design 06: never accept an approval made with input that may come
+        // from a remote session. An unattended window written while a
+        // controller is connected is withdrawn by the hub.
+        let dir = testutil::temp_dir("unattended-during-session");
+        let host = Identity::generate();
+        let host_key = host.public_key();
+        let host_keys = StaticKeys::generate();
+        let controller = Identity::generate();
+        let controller_id = *controller.device_id();
+        let store = GrantStore::open(&dir).unwrap();
+        store
+            .issue(
+                *host.device_id(),
+                controller_id,
+                "Road laptop",
+                view_and_control(),
+                None,
+            )
+            .unwrap();
+
+        let (tx, _rx) = mpsc::channel();
+        let ui = Arc::new(FixedHostUi::new(ConsentDecision::approved(
+            view_and_control(),
+        )));
+        let (hub, addr) = spawn_hub(
+            &dir,
+            host,
+            &host_keys,
+            ui,
+            Arc::new(NullFrameSource),
+            Arc::new(ChannelSink { tx }),
+        );
+        let (mut session, consent) = establish(
+            &addr,
+            &controller,
+            host_key,
+            host_keys.public(),
+            &["view", "control"],
+        )
+        .unwrap();
+        assert!(consent.is_approved());
+
+        // The controller types `rhydesk unattended ... --yes` on the host.
+        let now = SystemClock.now_unix_secs();
+        GrantStore::open(&dir)
+            .unwrap()
+            .set_unattended(&controller_id, Some(now + 86_400), now)
+            .unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let window = Access::open(&dir)
+                .unwrap()
+                .get(&controller_id)
+                .and_then(|grant| grant.unattended_until());
+            if window.is_none() {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the approval made during the session was not withdrawn"
+            );
+            std::thread::yield_now();
+        }
+        assert!(!hub.is_unattended(&controller_id));
 
         let _ = session.close();
         hub.stop();

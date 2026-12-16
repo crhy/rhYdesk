@@ -98,6 +98,16 @@ pub struct Grant {
     pub(crate) scope: ScopeFlags,
     pub(crate) expiry: Option<u64>,
     pub(crate) revoked: bool,
+    /// Unattended access: until this Unix second the host serves this
+    /// controller without the consent prompt (design 06: "Unattended control
+    /// requires a separate local administrator confirmation per controller, an
+    /// explicit expiry choice and a working protected key store"). The window
+    /// is that explicit expiry: it always has an end, and never outlasts the
+    /// grant's own expiry. When it ends the device is asked again - it does
+    /// not lose access. Only [`crate::GrantStore::set_unattended`] writes it;
+    /// absent in files written before it existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) unattended_until: Option<u64>,
 }
 
 impl Grant {
@@ -130,10 +140,29 @@ impl Grant {
     pub fn is_revoked(&self) -> bool {
         self.revoked
     }
+
+    /// The end of the unattended window in Unix seconds, if one was approved.
+    pub fn unattended_until(&self) -> Option<u64> {
+        self.unattended_until
+    }
+
+    /// Whether the host may serve this controller without asking at `now`:
+    /// the grant is live, an unattended window was approved, and neither the
+    /// window nor the grant (when it expires) has run out.
+    pub fn is_unattended_at(&self, now: u64) -> bool {
+        if self.revoked {
+            return false;
+        }
+        let Some(until) = self.unattended_until else {
+            return false;
+        };
+        now < until && self.expiry.is_none_or(|expiry| now < expiry)
+    }
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rhydesk_identity::DeviceId;
 
     #[test]
     fn scope_flags_combine_and_serialize_as_canonical_names() {
@@ -169,6 +198,57 @@ mod tests {
             ScopeFlags::VIEW.intersect(ScopeFlags::EMPTY),
             ScopeFlags::EMPTY
         );
+    }
+
+    fn grant(expiry: Option<u64>, unattended_until: Option<u64>, revoked: bool) -> Grant {
+        let id = DeviceId::from_public_key(&[7; 32]);
+        Grant {
+            issuer: id,
+            subject: id,
+            subject_name: "Road".to_string(),
+            scope: ScopeFlags::from_flags([ScopeFlag::View, ScopeFlag::Control]),
+            expiry,
+            revoked,
+            unattended_until,
+        }
+    }
+
+    #[test]
+    fn unattended_works_on_a_grant_that_never_expires_until_its_window_ends() {
+        let g = grant(None, Some(2_000), false);
+        assert!(g.is_unattended_at(1_000));
+        assert!(!g.is_unattended_at(2_000));
+    }
+
+    #[test]
+    fn unattended_ends_at_its_window_or_the_grant_expiry() {
+        let g = grant(Some(3_000), Some(2_000), false);
+        assert!(g.is_unattended_at(1_999));
+        assert!(!g.is_unattended_at(2_000));
+        let g = grant(Some(1_500), Some(2_000), false);
+        assert!(!g.is_unattended_at(1_500));
+    }
+
+    #[test]
+    fn a_revoked_grant_is_never_unattended() {
+        assert!(!grant(Some(3_000), Some(2_000), true).is_unattended_at(1_000));
+    }
+
+    #[test]
+    fn a_grant_without_an_unattended_window_always_asks() {
+        assert!(!grant(Some(3_000), None, false).is_unattended_at(1_000));
+    }
+
+    #[test]
+    fn grants_written_before_unattended_existed_still_load() {
+        let id = DeviceId::from_public_key(&[7; 32]);
+        let json = format!(
+            r#"{{"issuer":"{id}","subject":"{id}","subject_name":"Road","scope":["view"],"expiry":null,"revoked":false}}"#
+        );
+        let g: Grant = serde_json::from_str(&json).unwrap();
+        assert_eq!(g.unattended_until(), None);
+        // And an unset window is not written, so older readers see the same file.
+        assert!(!serde_json::to_string(&g).unwrap().contains("unattended"));
     }
 
     #[test]

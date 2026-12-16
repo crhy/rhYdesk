@@ -35,6 +35,9 @@ pub enum GrantStoreError {
         "access list changed under this writer (expected generation {expected}, found {actual})"
     )]
     Conflict { expected: u64, actual: u64 },
+    /// An unattended approval was refused; the reason names the rule.
+    #[error("{0}")]
+    Unattended(String),
 }
 
 /// The one writer of `access.json` (design section 06, task rd21).
@@ -137,6 +140,7 @@ impl GrantStore {
             scope,
             expiry,
             revoked: false,
+            unattended_until: None,
         };
         self.compare_and_swap(expected, |grants| {
             grants.retain(|existing| existing.subject != subject);
@@ -144,6 +148,66 @@ impl GrantStore {
             true
         })?;
         Ok(grant)
+    }
+
+    /// Approve (`Some(until)`) or withdraw (`None`) unattended access for
+    /// `subject` (design 06). Approval needs a live grant and a window that ends
+    /// in the future - the explicit expiry choice, never open-ended - and the
+    /// window may not outlast a grant that expires. Re-issuing a grant drops the window, so every pairing starts
+    /// attended. Withdrawing is always allowed and never fails for a missing
+    /// window. `now` is the caller's clock, so tests never sleep.
+    pub fn set_unattended(
+        &self,
+        subject: &DeviceId,
+        until: Option<u64>,
+        now: u64,
+    ) -> Result<u64, GrantStoreError> {
+        let expected = self.generation();
+        let mut refusal: Option<GrantStoreError> = None;
+        let generation = self.compare_and_swap(expected, |grants| {
+            let Some(grant) = grants.iter_mut().find(|grant| grant.subject == *subject) else {
+                if until.is_some() {
+                    refusal = Some(GrantStoreError::Unattended(format!(
+                        "device {subject} has no access grant"
+                    )));
+                }
+                return false;
+            };
+            match until {
+                None => {
+                    let changed = grant.unattended_until.is_some();
+                    grant.unattended_until = None;
+                    changed
+                }
+                Some(until) => {
+                    let problem = if grant.revoked {
+                        Some("its access is revoked".to_string())
+                    } else if grant.expiry.is_some_and(|expiry| now >= expiry) {
+                        Some("its access has expired".to_string())
+                    } else if let Some(expiry) = grant.expiry.filter(|expiry| until > *expiry) {
+                        Some(format!(
+                            "the window would outlast the grant, which expires at {expiry}"
+                        ))
+                    } else if until <= now {
+                        Some("the window must end in the future".to_string())
+                    } else {
+                        None
+                    };
+                    if let Some(problem) = problem {
+                        refusal = Some(GrantStoreError::Unattended(format!(
+                            "cannot allow unattended access for {subject}: {problem}"
+                        )));
+                        return false;
+                    }
+                    grant.unattended_until = Some(until);
+                    true
+                }
+            }
+        })?;
+        match refusal {
+            Some(error) => Err(error),
+            None => Ok(generation),
+        }
     }
 
     /// Revoke `subject` immediately and return the device IDs whose sessions
@@ -245,6 +309,95 @@ mod tests {
         // The generation survives a re-open: it is persisted, not memory.
         let reloaded = GrantStore::open(&dir).unwrap();
         assert_eq!(reloaded.generation(), 2);
+        testutil::cleanup(&dir);
+    }
+
+    #[test]
+    fn unattended_needs_a_window_that_ends_in_the_future() {
+        let dir = testutil::temp_dir("unattended-window");
+        let store = GrantStore::open(&dir).unwrap();
+        let (host, road) = (device_id(9), device_id(1));
+        store
+            .issue(host, road, "Road", ScopeFlags::VIEW, None)
+            .unwrap();
+        assert!(matches!(
+            store.set_unattended(&road, Some(1_000), 1_000),
+            Err(GrantStoreError::Unattended(_))
+        ));
+        assert_eq!(
+            read_access(&dir).get(&road).unwrap().unattended_until(),
+            None
+        );
+        // A grant that never expires takes a bounded window.
+        store.set_unattended(&road, Some(2_000), 1_000).unwrap();
+        assert_eq!(
+            read_access(&dir).get(&road).unwrap().unattended_until(),
+            Some(2_000)
+        );
+        testutil::cleanup(&dir);
+    }
+
+    #[test]
+    fn unattended_window_cannot_outlast_the_grant() {
+        let dir = testutil::temp_dir("unattended-outlast");
+        let store = GrantStore::open(&dir).unwrap();
+        let (host, road) = (device_id(9), device_id(1));
+        store
+            .issue(host, road, "Road", ScopeFlags::VIEW, Some(5_000))
+            .unwrap();
+        assert!(store.set_unattended(&road, Some(5_001), 1_000).is_err());
+        assert!(store.set_unattended(&road, Some(900), 1_000).is_err());
+        store.set_unattended(&road, Some(5_000), 1_000).unwrap();
+        assert_eq!(
+            read_access(&dir).get(&road).unwrap().unattended_until(),
+            Some(5_000)
+        );
+        testutil::cleanup(&dir);
+    }
+
+    #[test]
+    fn unattended_is_refused_for_revoked_or_missing_grants() {
+        let dir = testutil::temp_dir("unattended-revoked");
+        let store = GrantStore::open(&dir).unwrap();
+        let (host, road, other) = (device_id(9), device_id(1), device_id(2));
+        assert!(store.set_unattended(&other, Some(2_000), 1_000).is_err());
+        store
+            .issue(host, road, "Road", ScopeFlags::VIEW, Some(5_000))
+            .unwrap();
+        store.revoke(&road).unwrap();
+        assert!(store.set_unattended(&road, Some(2_000), 1_000).is_err());
+        testutil::cleanup(&dir);
+    }
+
+    #[test]
+    fn withdrawing_unattended_and_reissuing_both_return_to_asking() {
+        let dir = testutil::temp_dir("unattended-withdraw");
+        let store = GrantStore::open(&dir).unwrap();
+        let (host, road) = (device_id(9), device_id(1));
+        store
+            .issue(host, road, "Road", ScopeFlags::VIEW, Some(5_000))
+            .unwrap();
+        store.set_unattended(&road, Some(4_000), 1_000).unwrap();
+        store.set_unattended(&road, None, 1_000).unwrap();
+        assert_eq!(
+            read_access(&dir).get(&road).unwrap().unattended_until(),
+            None
+        );
+        // Withdrawing twice changes nothing and is not an error.
+        let generation = store.generation();
+        assert_eq!(
+            store.set_unattended(&road, None, 1_000).unwrap(),
+            generation
+        );
+
+        store.set_unattended(&road, Some(4_000), 1_000).unwrap();
+        store
+            .issue(host, road, "Road", ScopeFlags::VIEW, Some(5_000))
+            .unwrap();
+        assert_eq!(
+            read_access(&dir).get(&road).unwrap().unattended_until(),
+            None
+        );
         testutil::cleanup(&dir);
     }
 

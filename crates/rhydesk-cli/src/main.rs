@@ -7,9 +7,9 @@ use std::process::ExitCode;
 
 use rhydesk_cli::{
     data_dir, local_hostname, run_access, run_add, run_connect, run_init, run_list, run_receipt,
-    run_revoke, run_route_add, run_route_list, run_route_remove, run_share, run_status, AddOptions,
-    CliError, ConnectOptions, ReceiptOptions, ShareOptions, StatusOptions, DEFAULT_PORT,
-    DEFAULT_TIMEOUT_SECS,
+    run_revoke, run_route_add, run_route_list, run_route_remove, run_share, run_status,
+    run_unattended, AddOptions, CliError, ConnectOptions, ReceiptOptions, ShareOptions,
+    StatusOptions, UnattendedChange, DEFAULT_PORT, DEFAULT_TIMEOUT_SECS,
 };
 
 fn main() -> ExitCode {
@@ -43,6 +43,66 @@ fn run(args: &[String]) -> Result<(), CliError> {
                 .parse()
                 .map_err(|_| CliError::Argument(format!("invalid device id: {id}")))?;
             run_revoke(&data_dir, &device_id, &mut stdout)
+        }
+        "unattended" => {
+            let usage = || {
+                CliError::Argument(
+                    "usage: rhydesk unattended <device-id> (--days N | --off) [--yes]".into(),
+                )
+            };
+            let id = args.get(1).ok_or_else(usage)?;
+            let device_id = id
+                .parse()
+                .map_err(|_| CliError::Argument(format!("invalid device id: {id}")))?;
+            let mut change = None;
+            let mut assume_yes = false;
+            let mut index = 2;
+            while index < args.len() {
+                match args[index].as_str() {
+                    "--off" => change = Some(UnattendedChange::Off),
+                    "--yes" => assume_yes = true,
+                    "--days" => {
+                        let days = args
+                            .get(index + 1)
+                            .and_then(|value| value.parse().ok())
+                            .ok_or_else(|| {
+                                CliError::Argument("--days needs a whole number".into())
+                            })?;
+                        change = Some(UnattendedChange::AllowForDays(days));
+                        index += 1;
+                    }
+                    other => {
+                        return Err(CliError::Argument(format!(
+                            "unknown unattended option: {other}"
+                        )))
+                    }
+                }
+                index += 1;
+            }
+            let change = change.ok_or_else(usage)?;
+            let mut confirm = |question: &str| -> io::Result<String> {
+                if assume_yes {
+                    return Ok("yes".to_string());
+                }
+                use std::io::Write as _;
+                print!("{question}");
+                io::stdout().flush()?;
+                let mut answer = String::new();
+                io::stdin().read_line(&mut answer)?;
+                Ok(answer)
+            };
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|elapsed| elapsed.as_secs())
+                .unwrap_or(0);
+            run_unattended(
+                &data_dir,
+                &device_id,
+                change,
+                &mut confirm,
+                now,
+                &mut stdout,
+            )
         }
         "share" | "new-qr" => {
             let options = parse_share_args(&args[1..])?;
@@ -329,6 +389,10 @@ usage:
                                                 probe paired computers over real routes
   rhydesk list                                   show paired computers
   rhydesk access                                 show inbound grants
-  rhydesk revoke <device-id>                     revoke a device's access now"#
+  rhydesk revoke <device-id>                     revoke a device's access now
+  rhydesk unattended <device-id> --days N [--yes]
+                                                let a paired device connect without the prompt
+                                                for N days (run on the host, never during a session)
+  rhydesk unattended <device-id> --off           ask that device for every session again"#
     );
 }

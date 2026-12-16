@@ -37,6 +37,7 @@ use rhydesk_core::routes;
 pub use client::{run_add, run_receipt, AddOptions, ReceiptOptions};
 pub use commands::{
     run_access, run_init, run_list, run_revoke, run_route_add, run_route_list, run_route_remove,
+    run_unattended, UnattendedChange, MAX_UNATTENDED_DAYS,
 };
 pub use connect::{run_connect, ConnectOptions};
 pub use discovery::{discovered_host, DISCOVER_TIMEOUT};

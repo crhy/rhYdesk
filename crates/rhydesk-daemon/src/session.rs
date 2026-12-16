@@ -27,7 +27,7 @@ use rhydesk_directory::{AccessError, ScopeFlag, ScopeFlags};
 use rhydesk_identity::{DeviceId, VerifyingKey};
 use rhydesk_transport::{accept, read_record, Session, SessionConfig, TransportError};
 
-use crate::consent::{parse_scope_names, scope_names, ConsentRequest};
+use crate::consent::{parse_scope_names, scope_names, ConsentDecision, ConsentRequest};
 use crate::hub::DaemonHub;
 use crate::protocol::{
     endpoint_hints, hex_decode, message_kind, read_bounded, write_bounded, ConsentResult,
@@ -278,12 +278,24 @@ fn consent_phase(
         return Ok(None);
     }
 
-    // The host UI asks; no answer within the window denies (task rd12).
-    let decision = ui.ask_consent(&ConsentRequest {
-        name: name.to_string(),
-        fingerprint: device.short_fingerprint(),
-        requested: scope_names(requested),
-    });
+    // An unattended grant (design 06: approved locally per controller, with an
+    // expiry) is served without the prompt; the grant is still re-checked
+    // below and on every pump pass, and the strip still shows the controller.
+    // Otherwise the host UI asks; no answer within the window denies (task
+    // rd12).
+    let decision = if hub.is_unattended(&device) {
+        println!("unattended session for {name} ({device})");
+        ConsentDecision::approved(ScopeFlags::from_flags([
+            ScopeFlag::View,
+            ScopeFlag::Control,
+        ]))
+    } else {
+        ui.ask_consent(&ConsentRequest {
+            name: name.to_string(),
+            fingerprint: device.short_fingerprint(),
+            requested: scope_names(requested),
+        })
+    };
     if decision.is_denied() {
         let reason = decision.reason.unwrap_or_else(|| "denied".to_string());
         send_consent(session, &ConsentResult::denied(reason.clone()))?;

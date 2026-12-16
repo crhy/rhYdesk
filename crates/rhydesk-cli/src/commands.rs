@@ -79,10 +79,14 @@ pub fn run_access(data_dir: &Path, out: &mut impl Write) -> Result<(), CliError>
         writeln!(out, "no inbound grants")?;
     } else {
         for grant in &grants {
+            let now = unix_now();
             let state = if grant.is_revoked() {
-                "revoked"
+                "revoked".to_string()
+            } else if grant.is_unattended_at(now) {
+                let days = grant.unattended_until().unwrap_or(now).saturating_sub(now) / 86_400;
+                format!("active, unattended for {days} more days")
             } else {
-                "active"
+                "active".to_string()
             };
             writeln!(
                 out,
@@ -123,6 +127,84 @@ pub fn run_revoke(
     }
     out.flush()?;
     Ok(())
+}
+
+/// What `rhydesk unattended` should do for one device.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UnattendedChange {
+    /// Serve the device without the consent prompt for this many days.
+    AllowForDays(u64),
+    /// Ask again for every session.
+    Off,
+}
+
+/// Longest unattended window the CLI accepts, in days. The window is the
+/// explicit expiry choice of design 06; it is never open-ended.
+pub const MAX_UNATTENDED_DAYS: u64 = 366;
+
+/// Run `rhydesk unattended <device-id> --days N | --off` on the host: approve
+/// or withdraw unattended access for one controller (design 06: a separate
+/// local confirmation per controller with an explicit expiry). `confirm` is
+/// the owner's answer to the printed question; anything but `yes` changes
+/// nothing. An approval made while a remote session is live is withdrawn by
+/// the daemon, so a remote controller can never approve itself.
+pub fn run_unattended(
+    data_dir: &Path,
+    device_id: &DeviceId,
+    change: UnattendedChange,
+    confirm: &mut dyn FnMut(&str) -> std::io::Result<String>,
+    now: u64,
+    out: &mut impl Write,
+) -> Result<(), CliError> {
+    let access = Access::open(data_dir)?;
+    let Some(grant) = access.get(device_id).cloned() else {
+        return Err(CliError::Argument(format!("no grant for {device_id}")));
+    };
+    let store = GrantStore::open(data_dir)?;
+    match change {
+        UnattendedChange::Off => {
+            store.set_unattended(device_id, None, now)?;
+            writeln!(
+                out,
+                "{} ({device_id}) will be asked for every session again",
+                grant.subject_name()
+            )?;
+        }
+        UnattendedChange::AllowForDays(days) => {
+            if days == 0 || days > MAX_UNATTENDED_DAYS {
+                return Err(CliError::Argument(format!(
+                    "--days must be between 1 and {MAX_UNATTENDED_DAYS}"
+                )));
+            }
+            let question = format!(
+                "Allow {} ({}, fingerprint {}) to view and control this computer WITHOUT asking, for {days} days?\nNobody here will be asked. Type yes to allow: ",
+                grant.subject_name(),
+                device_id,
+                device_id.short_fingerprint()
+            );
+            let answer = confirm(&question)?;
+            if answer.trim() != "yes" {
+                writeln!(out, "not changed")?;
+                out.flush()?;
+                return Ok(());
+            }
+            store.set_unattended(device_id, Some(now + days * 86_400), now)?;
+            writeln!(
+                out,
+                "{} may connect unattended for {days} days; `rhydesk unattended {device_id} --off` or `rhydesk revoke {device_id}` ends it",
+                grant.subject_name()
+            )?;
+        }
+    }
+    out.flush()?;
+    Ok(())
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs())
+        .unwrap_or(0)
 }
 
 /// Run `rhydesk route add <name> <endpoint>`: store a manual route for a
