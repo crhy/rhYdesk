@@ -388,7 +388,10 @@ mod tests {
             clock,
         );
         let listener = DaemonHub::bind(0).unwrap();
-        let addr = listener.local_addr().unwrap();
+        // The hub listens on 0.0.0.0. Linux lets a client connect to that
+        // address, Windows refuses it (os error 10049), so dial loopback.
+        let mut addr = listener.local_addr().unwrap();
+        addr.set_ip(std::net::Ipv4Addr::LOCALHOST.into());
         let thread_hub = hub.clone();
         std::thread::spawn(move || {
             let _ = thread_hub.run(listener, ui, source, sink);
