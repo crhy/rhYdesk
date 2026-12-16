@@ -1,0 +1,34 @@
+#!/bin/sh
+### BEGIN INIT INFO
+# Provides:          tailscaled
+# Required-Start:    $network $remote_fs $syslog
+# Required-Stop:     $network $remote_fs $syslog
+# Default-Start:     2 3 4 5
+# Default-Stop:      0 1 6
+# Short-Description: Tailscale client for the rhYdesk mesh
+# Description:       The member's mesh client, enrolled against the owner PC's
+#                    Headscale. Install on Spaced Linux with
+#                    update-rc.d tailscaled defaults; sysvinit only, there
+#                    is no systemd unit.
+### END INIT INFO
+# Modelled on bigboy's /etc/init.d/tailscaled (task rd38): on the member PC
+# the client keeps the WireGuard session to the owner up across reboots.
+DAEMON=${RHYDESK_TAILSCALED:-/usr/local/sbin/tailscaled}
+PIDFILE=${RHYDESK_TAILSCALED_PIDFILE:-/run/tailscaled.pid}
+STATE=${RHYDESK_TAILSCALED_STATE:-/var/lib/tailscale/tailscaled.state}
+SOCKET=${RHYDESK_TAILSCALED_SOCKET:-/run/tailscale/tailscaled.sock}
+PORT=${RHYDESK_TAILSCALED_PORT:-41641}
+. /lib/lsb/init-functions
+case "$1" in
+  start) log_daemon_msg "Starting tailscaled" tailscaled
+         mkdir -p "$(dirname "$STATE")" "$(dirname "$SOCKET")"
+         start-stop-daemon --start --quiet --background --make-pidfile --pidfile $PIDFILE --exec $DAEMON -- \
+           --state="$STATE" --socket="$SOCKET" --port="$PORT" >/dev/null 2>&1
+         log_end_msg $? ;;
+  stop)  log_daemon_msg "Stopping tailscaled" tailscaled
+         start-stop-daemon --stop --quiet --retry 10 --pidfile $PIDFILE; r=$?; rm -f $PIDFILE
+         $DAEMON --cleanup >/dev/null 2>&1; log_end_msg $r ;;
+  restart|force-reload) $0 stop; $0 start ;;
+  status) status_of_proc -p $PIDFILE $DAEMON tailscaled ;;
+  *) echo "Usage: $0 {start|stop|restart|status}"; exit 1 ;;
+esac
