@@ -132,6 +132,9 @@ impl Encoder {
         if width == 0 || height == 0 {
             return Err(SessionError::Backend("zero-sized video dimensions".into()));
         }
+        // SAFETY: these are libvpx's static `extern` encoder-interface symbols;
+        // a shared reference to them is sound and they live for the program's
+        // lifetime.
         let iface: *const vpx::vpx_codec_iface_t = unsafe {
             match codec {
                 VideoCodec::Vp8 => &vpx::vpx_codec_vp8_cx_algo,
@@ -140,7 +143,13 @@ impl Encoder {
         };
         let mut cfg = vpx::vpx_codec_enc_cfg_t::default();
         check(
-            unsafe { vpx::vpx_codec_enc_config_default(iface, &mut cfg, 0) },
+            unsafe {
+                // SAFETY: iface is a valid static encoder interface (obtained
+                // above) and `&mut cfg` points to a local default-initialized
+                // config that lives for the call; libvpx fills the defaults and
+                // retains nothing.
+                vpx::vpx_codec_enc_config_default(iface, &mut cfg, 0)
+            },
             "vpx_codec_enc_config_default",
         )?;
 
@@ -160,6 +169,9 @@ impl Encoder {
         let mut ctx = vpx::vpx_codec_ctx_t::default();
         check(
             unsafe {
+                // SAFETY: ctx is a local zero-initialized context, iface a valid
+                // static interface and `&cfg` a config that lives for the call;
+                // libvpx initializes the codec state inside ctx.
                 vpx::vpx_codec_enc_init_ver(&mut ctx, iface, &cfg, 0, vpx::VPX_ENCODER_ABI_VERSION)
             },
             "vpx_codec_enc_init_ver",
@@ -169,21 +181,40 @@ impl Encoder {
             VideoCodec::Vp9 => {
                 // Live-encoding speed and multi-threading (RustDesk).
                 check(
-                    unsafe { vpx::vpx_codec_control_(&mut ctx, vpx::VP8E_SET_CPUUSED, 7) },
+                    unsafe {
+                        // SAFETY: ctx is a live encoder (init above succeeded)
+                        // and the control's value type matches
+                        // VP8E_SET_CPUUSED; the call retains nothing.
+                        vpx::vpx_codec_control_(&mut ctx, vpx::VP8E_SET_CPUUSED, 7)
+                    },
                     "VP8E_SET_CPUUSED",
                 )?;
                 check(
-                    unsafe { vpx::vpx_codec_control_(&mut ctx, vpx::VP9E_SET_ROW_MT, 1u32) },
+                    unsafe {
+                        // SAFETY: ctx is a live encoder and the value matches
+                        // the VP9E_SET_ROW_MT control; the call retains nothing.
+                        vpx::vpx_codec_control_(&mut ctx, vpx::VP9E_SET_ROW_MT, 1u32)
+                    },
                     "VP9E_SET_ROW_MT",
                 )?;
                 check(
-                    unsafe { vpx::vpx_codec_control_(&mut ctx, vpx::VP9E_SET_TILE_COLUMNS, 4) },
+                    unsafe {
+                        // SAFETY: ctx is a live encoder and the value matches
+                        // the VP9E_SET_TILE_COLUMNS control; the call retains
+                        // nothing.
+                        vpx::vpx_codec_control_(&mut ctx, vpx::VP9E_SET_TILE_COLUMNS, 4)
+                    },
                     "VP9E_SET_TILE_COLUMNS",
                 )?;
             }
             VideoCodec::Vp8 => {
                 check(
-                    unsafe { vpx::vpx_codec_control_(&mut ctx, vpx::VP8E_SET_CPUUSED, 12) },
+                    unsafe {
+                        // SAFETY: ctx is a live encoder and 12 is the documented
+                        // cpu-used maximum for VP8E_SET_CPUUSED; the call
+                        // retains nothing.
+                        vpx::vpx_codec_control_(&mut ctx, vpx::VP8E_SET_CPUUSED, 12)
+                    },
                     "VP8E_SET_CPUUSED",
                 )?;
             }
@@ -195,6 +226,10 @@ impl Encoder {
         // to read them without a buffer (vpx_image.h).
         let mut probe = vpx::vpx_image_t::default();
         unsafe {
+            // SAFETY: probe is a local default-initialized image; the dangling
+            // sentinel is never dereferenced - libvpx only computes the layout
+            // from the dimensions (non-zero, checked at the top of this
+            // function) and STRIDE_ALIGN.
             vpx::vpx_img_wrap(
                 &mut probe,
                 vpx::VPX_IMG_FMT_I420,
@@ -244,6 +279,10 @@ impl Encoder {
             &mut self.yuv,
         );
         unsafe {
+            // SAFETY: self.image is a local vpx_image_t owned by this Encoder;
+            // the data pointer is the head of self.yuv - a Vec<u8> sized to the
+            // probed I420 layout, which lives as long as the Encoder - and the
+            // dimensions are the non-zero width/height validated in new.
             vpx::vpx_img_wrap(
                 &mut self.image,
                 vpx::VPX_IMG_FMT_I420,
@@ -255,6 +294,10 @@ impl Encoder {
         }
         check(
             unsafe {
+                // SAFETY: ctx is a live encoder (initialized in new) and
+                // `&self.image` was just wrapped around the self.yuv buffer,
+                // which lives for the call; the encoder reads exactly those
+                // bytes.
                 vpx::vpx_codec_encode(
                     &mut self.ctx,
                     &self.image,
@@ -273,6 +316,9 @@ impl Encoder {
     pub fn flush(&mut self) -> Result<Vec<Packet>> {
         check(
             unsafe {
+                // SAFETY: ctx is a live encoder; a null image with pts -1 is
+                // libvpx's documented way to drain pending packets without
+                // supplying a new frame.
                 vpx::vpx_codec_encode(&mut self.ctx, ptr::null(), -1, 1, 0, vpx::VPX_DL_REALTIME)
             },
             "vpx_codec_encode (flush)",
@@ -284,6 +330,10 @@ impl Encoder {
 impl Drop for Encoder {
     fn drop(&mut self) {
         unsafe {
+            // SAFETY: self.ctx belongs to this Encoder; it was initialized by
+            // vpx_codec_enc_init_ver in new (or left zero-initialized if that
+            // failed, in which case destroy is a no-op returning OK). Drop runs
+            // exactly once, so the codec state is released exactly once.
             let result = vpx::vpx_codec_destroy(&mut self.ctx);
             if result != vpx::VPX_CODEC_OK {
                 panic!("failed to destroy vpx codec");
@@ -307,6 +357,9 @@ impl Decoder {
     }
 
     fn new(codec: VideoCodec) -> Result<Decoder> {
+        // SAFETY: these are libvpx's static `extern` decoder-interface symbols;
+        // a shared reference to them is sound and they live for the program's
+        // lifetime.
         let iface: *const vpx::vpx_codec_iface_t = unsafe {
             match codec {
                 VideoCodec::Vp8 => &vpx::vpx_codec_vp8_dx_algo,
@@ -321,6 +374,9 @@ impl Decoder {
         };
         check(
             unsafe {
+                // SAFETY: ctx is a local zero-initialized context, iface a valid
+                // static interface and `&cfg` a config that lives for the call
+                // (w/h 0 means the dimensions come from the stream).
                 vpx::vpx_codec_dec_init_ver(&mut ctx, iface, &cfg, 0, vpx::VPX_DECODER_ABI_VERSION)
             },
             "vpx_codec_dec_init_ver",
@@ -332,6 +388,9 @@ impl Decoder {
     pub fn decode(&mut self, packet: &[u8]) -> Result<Vec<DecodedFrame>> {
         check(
             unsafe {
+                // SAFETY: ctx is a live decoder (initialized in new); the
+                // packet pointer and length describe the caller's slice, which
+                // lives for the call, and the null user_priv is unused here.
                 vpx::vpx_codec_decode(
                     &mut self.ctx,
                     packet.as_ptr(),
@@ -348,7 +407,11 @@ impl Decoder {
     /// Drain the decoder's pending frames (call after the last packet).
     pub fn flush(&mut self) -> Result<Vec<DecodedFrame>> {
         check(
-            unsafe { vpx::vpx_codec_decode(&mut self.ctx, ptr::null(), 0, ptr::null_mut(), 0) },
+            unsafe {
+                // SAFETY: ctx is a live decoder; a null packet of length 0 is
+                // libvpx's documented way to drain pending frames.
+                vpx::vpx_codec_decode(&mut self.ctx, ptr::null(), 0, ptr::null_mut(), 0)
+            },
             "vpx_codec_decode (flush)",
         )?;
         collect_frames(&mut self.ctx)
@@ -358,6 +421,10 @@ impl Decoder {
 impl Drop for Decoder {
     fn drop(&mut self) {
         unsafe {
+            // SAFETY: self.ctx belongs to this Decoder; it was initialized by
+            // vpx_codec_dec_init_ver in new (or left zero-initialized if that
+            // failed, in which case destroy is a no-op returning OK). Drop runs
+            // exactly once, so the codec state is released exactly once.
             let result = vpx::vpx_codec_destroy(&mut self.ctx);
             if result != vpx::VPX_CODEC_OK {
                 panic!("failed to destroy vpx codec");
@@ -370,11 +437,18 @@ fn collect_packets(ctx: *mut vpx::vpx_codec_ctx_t) -> Result<Vec<Packet>> {
     let mut out = Vec::new();
     let mut iter: *const raw::c_void = ptr::null();
     loop {
+        // SAFETY: ctx is a live encoder context (the caller passes its own
+        // &mut self.ctx); `&mut iter` points to a local initialized to null,
+        // which libvpx advances and returns NULL once exhausted.
         let pkt = unsafe { vpx::vpx_codec_get_cx_data(ctx, &mut iter) };
         if pkt.is_null() {
             return Ok(out);
         }
         unsafe {
+            // SAFETY: pkt is non-null (checked above) and points into the
+            // codec's output state, valid until the next get_cx_data call; for
+            // a CX_FRAME packet, frame_buf/frame_sz describe the packet bytes,
+            // which are copied out immediately.
             if (*pkt).kind == vpx::VPX_CODEC_CX_FRAME_PKT {
                 out.push(Packet {
                     data: slice::from_raw_parts((*pkt).frame_buf, (*pkt).frame_sz as usize)
@@ -392,11 +466,19 @@ fn collect_frames(ctx: *mut vpx::vpx_codec_ctx_t) -> Result<Vec<DecodedFrame>> {
     let mut out = Vec::new();
     let mut iter: *const raw::c_void = ptr::null();
     loop {
+        // SAFETY: ctx is a live decoder context; `&mut iter` points to a local
+        // initialized to null, which libvpx advances and returns NULL once
+        // exhausted.
         let img = unsafe { vpx::vpx_codec_get_frame(ctx, &mut iter) };
         if img.is_null() {
             return Ok(out);
         }
         unsafe {
+            // SAFETY: img is non-null (checked above) and points into the
+            // decoder state; d_w/d_h, the strides and the plane pointers are
+            // set by vpx_codec_get_frame for a decoded frame, and each plane
+            // covers stride*rows bytes. The frame is only valid until the next
+            // call, so the planes are copied into packed I420 right away.
             let width = (*img).d_w as u32;
             let height = (*img).d_h as u32;
             let cw = (width as usize).div_ceil(2);

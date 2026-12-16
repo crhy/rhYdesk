@@ -33,8 +33,16 @@ impl X11Backend {
     /// explicitly (tests use a private Xvfb name and never `$DISPLAY`).
     pub fn open(display: Option<&str>) -> Result<Self> {
         let dpy = crate::open_display(display)?;
-        let screen = unsafe { ffi::XDefaultScreen(dpy) };
-        let root = unsafe { ffi::XDefaultRootWindow(dpy) };
+        let screen = unsafe {
+            // SAFETY: dpy is a live display (open_display errors on null);
+            // XDefaultScreen only reads the screen number.
+            ffi::XDefaultScreen(dpy)
+        };
+        let root = unsafe {
+            // SAFETY: dpy is the same live display; XDefaultRootWindow
+            // returns its root window id.
+            ffi::XDefaultRootWindow(dpy)
+        };
         Ok(Self { dpy, screen, root })
     }
 
@@ -47,6 +55,8 @@ impl X11Backend {
 impl Backend for X11Backend {
     fn move_pointer(&mut self, x: i32, y: i32) -> Result<()> {
         unsafe {
+            // SAFETY: self.dpy is the live connection this backend opened and
+            // owns; XTestFakeMotionEvent and XFlush take no other state.
             ffi::XTestFakeMotionEvent(self.dpy, self.screen, x, y, 0);
             ffi::XFlush(self.dpy);
         }
@@ -62,6 +72,8 @@ impl Backend for X11Backend {
         let mut win_y = 0;
         let mut mask = 0u32;
         let ok = unsafe {
+            // SAFETY: self.dpy and self.root are live (open set them from the
+            // same display); every out-parameter is a valid &mut local.
             ffi::XQueryPointer(
                 self.dpy,
                 self.root,
@@ -82,6 +94,8 @@ impl Backend for X11Backend {
 
     fn button_event(&mut self, button: u32, down: bool) -> Result<()> {
         unsafe {
+            // SAFETY: self.dpy is the live connection this backend opened and
+            // owns; XTestFakeButtonEvent and XFlush take no other state.
             ffi::XTestFakeButtonEvent(self.dpy, button, raw::c_int::from(down), 0);
             ffi::XFlush(self.dpy);
         }
@@ -89,11 +103,18 @@ impl Backend for X11Backend {
     }
 
     fn key_event(&mut self, keysym: u64, down: bool) -> Result<()> {
-        let keycode = unsafe { ffi::XKeysymToKeycode(self.dpy, keysym) };
+        let keycode = unsafe {
+            // SAFETY: self.dpy is the live connection; XKeysymToKeycode only
+            // reads the keymap and returns 0 when the keysym is unmapped.
+            ffi::XKeysymToKeycode(self.dpy, keysym)
+        };
         if keycode == 0 {
             return Err(SessionError::KeysymNotInKeymap(keysym));
         }
         unsafe {
+            // SAFETY: self.dpy is the live connection this backend opened and
+            // owns; the keycode came from the same display's keymap and the
+            // XTest call takes no other state.
             ffi::XTestFakeKeyEvent(
                 self.dpy,
                 raw::c_uint::from(keycode),
@@ -110,6 +131,8 @@ impl Drop for X11Backend {
     fn drop(&mut self) {
         if !self.dpy.is_null() {
             unsafe {
+                // SAFETY: the guard above ensures dpy is non-null; this Drop
+                // runs once and closes the connection this backend opened.
                 ffi::XCloseDisplay(self.dpy);
             }
         }
@@ -376,7 +399,12 @@ mod tests {
             Key::F12,
         ];
         for key in keys {
-            let keycode = unsafe { ffi::XKeysymToKeycode(backend.display(), key.keysym()) };
+            let keycode = unsafe {
+                // SAFETY: backend.display() is the live private-Xvfb connection
+                // this test holds under x_access; the call only reads the
+                // keymap.
+                ffi::XKeysymToKeycode(backend.display(), key.keysym())
+            };
             assert_ne!(keycode, 0, "{key:?} has no keycode in the Xvfb keymap");
         }
     }

@@ -16,7 +16,7 @@ use std::net::{Shutdown, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, SystemTime};
 
@@ -152,7 +152,7 @@ impl DaemonHub {
 
     /// Close the active session now: the strip's "Stop sharing" shortcut.
     pub fn stop_active(&self) {
-        let active = self.active.lock().unwrap();
+        let active = lock_state(&self.active, "active session");
         if let Some(active) = active.as_ref() {
             signal_close(active);
         }
@@ -161,14 +161,12 @@ impl DaemonHub {
     /// Mark `device` for closing: the next tick closes its session. The CLI
     /// revoke path lands here through the `access.json` watch instead.
     pub fn revoke_now(&self, device: DeviceId) {
-        *self.close_request.lock().unwrap() = Some(device);
+        *lock_state(&self.close_request, "close request") = Some(device);
     }
 
     /// The active controller, if any (one controller at a time).
     pub fn active_device(&self) -> Option<DeviceId> {
-        self.active
-            .lock()
-            .unwrap()
+        lock_state(&self.active, "active session")
             .as_ref()
             .map(|active| active.device)
     }
@@ -195,7 +193,7 @@ impl DaemonHub {
     /// or an expiry reaches the live session (task rd21). The loaded list is
     /// refreshed by the tick whenever `access.json` changes.
     pub fn current_grant(&self, device: &DeviceId) -> Result<Grant, AccessError> {
-        let mut watch = self.watch.lock().unwrap();
+        let mut watch = lock_state(&self.watch, "grant watch");
         if watch.access.is_none() {
             watch.mtime = file_mtime(&self.data_dir);
             watch.access = Access::open_with(&self.data_dir, self.clock.clone()).ok();
@@ -224,7 +222,7 @@ impl DaemonHub {
         stop: mpsc::Sender<()>,
         stream: TcpStream,
     ) -> Result<(), DaemonError> {
-        let mut active = self.active.lock().unwrap();
+        let mut active = lock_state(&self.active, "active session");
         if active.is_some() {
             return Err(DaemonError::Argument(
                 "another controller is connected".into(),
@@ -241,7 +239,7 @@ impl DaemonHub {
 
     /// Drop the active slot once `device`'s session ends.
     pub fn unregister(&self, device: &DeviceId) {
-        let mut active = self.active.lock().unwrap();
+        let mut active = lock_state(&self.active, "active session");
         if active
             .as_ref()
             .is_some_and(|active| active.device == *device)
@@ -252,7 +250,7 @@ impl DaemonHub {
 
     /// Close the active session when it belongs to `device`.
     fn close_active_if(&self, device: &DeviceId) {
-        let active = self.active.lock().unwrap();
+        let active = lock_state(&self.active, "active session");
         if let Some(active) = active.as_ref() {
             if active.device == *device {
                 signal_close(active);
@@ -262,7 +260,7 @@ impl DaemonHub {
 
     /// Service a direct close request from [`DaemonHub::revoke_now`].
     fn service_close_request(&self) {
-        if let Some(device) = self.close_request.lock().unwrap().take() {
+        if let Some(device) = lock_state(&self.close_request, "close request").take() {
             self.close_active_if(&device);
         }
     }
@@ -275,7 +273,7 @@ impl DaemonHub {
     fn watch_access(&self) {
         let mtime = file_mtime(&self.data_dir);
         {
-            let mut watch = self.watch.lock().unwrap();
+            let mut watch = lock_state(&self.watch, "grant watch");
             if mtime != watch.mtime {
                 watch.mtime = mtime;
                 match Access::open_with(&self.data_dir, self.clock.clone()) {
@@ -285,10 +283,7 @@ impl DaemonHub {
             }
         }
 
-        let device = self
-            .active
-            .lock()
-            .unwrap()
+        let device = lock_state(&self.active, "active session")
             .as_ref()
             .map(|active| active.device);
         let Some(device) = device else {
@@ -315,6 +310,27 @@ fn file_mtime(data_dir: &Path) -> Option<SystemTime> {
     std::fs::metadata(data_dir.join(ACCESS_FILE))
         .ok()
         .and_then(|metadata| metadata.modified().ok())
+}
+
+/// Lock one of the hub's state mutexes, recovering from poison with a
+/// diagnostic (issue #9): every lock here holds derived, bounded state, so a
+/// panicking holder must not cascade into a dead daemon where every later
+/// `lock()` panics with no diagnostic. The recovered state is always sound:
+/// `register`/`unregister` only ever write whole `Option<ActiveSession>`
+/// values, a close request is a single `DeviceId`, and a stale `GrantWatch`
+/// is corrected by the tick's reload (its mtime moved) or by the next
+/// `current_grant` re-read. So the next acquirer logs a warn and carries on;
+/// the happy path is unchanged. The poison is then cleared, so the diagnostic
+/// fires once per panic rather than on every later tick.
+fn lock_state<'a, T>(lock: &'a Mutex<T>, what: &str) -> MutexGuard<'a, T> {
+    match lock.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => {
+            eprintln!("warning: the {what} state lock was poisoned; recovering its state");
+            lock.clear_poison();
+            poisoned.into_inner()
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1515,6 +1531,110 @@ mod tests {
         );
 
         hub.stop();
+        testutil::cleanup(&dir);
+    }
+
+    /// Issue #9: a panic while a hub state lock is held must not cascade into
+    /// a dead daemon. Every hub lock is taken through `lock_state`, which
+    /// recovers the inner state, logs one diagnostic naming the lock, and
+    /// clears the poison so every later acquirer gets a clean lock.
+    ///
+    /// The test harness captures `eprintln!` through an io-level sink, so the
+    /// diagnostic is only observable on a real fd 2: the scenario runs in a
+    /// `--nocapture` subprocess of this test binary, and this process checks
+    /// the child passed and that each lock's diagnostic appeared on its
+    /// stderr exactly once - the second acquirer of every lock stayed silent.
+    #[test]
+    fn a_panicking_holder_poisons_a_hub_state_lock_which_the_next_acquirer_recovers_and_logs() {
+        const TEST_NAME: &str = "hub::tests::a_panicking_holder_poisons_a_hub_state_lock_which_the_next_acquirer_recovers_and_logs";
+        if std::env::var_os("RHYDESK_POISON_CHILD").is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", TEST_NAME, "--nocapture"])
+                .env("RHYDESK_POISON_CHILD", "1")
+                .output()
+                .unwrap();
+            let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+            assert!(
+                output.status.success(),
+                "the poisoned-lock child must pass: {stderr}"
+            );
+            for diagnostic in [
+                "test state lock was poisoned",
+                "active session state lock was poisoned",
+                "close request state lock was poisoned",
+                "grant watch state lock was poisoned",
+            ] {
+                assert_eq!(
+                    stderr.matches(diagnostic).count(),
+                    1,
+                    "expected exactly one [{diagnostic}] on the child's stderr: {stderr}"
+                );
+            }
+            return;
+        }
+
+        // The child: the harness capture is off (--nocapture), so the
+        // diagnostics `lock_state` prints land on the child's real stderr.
+        // Poison a standalone lock the way a panicking connection thread
+        // would: write the state, then panic while still holding the lock.
+        let standalone = Arc::new(Mutex::new(None::<u32>));
+        let target = Arc::clone(&standalone);
+        let panicking = std::thread::spawn(move || {
+            let mut guard = target.lock().unwrap();
+            *guard = Some(42);
+            panic!("poison on purpose");
+        });
+        assert!(panicking.join().is_err());
+        assert!(
+            standalone.lock().is_err(),
+            "a panic while holding the lock must poison it"
+        );
+
+        // The first acquirer recovers the written state and logs the poison;
+        // the second gets a clean lock and stays silent.
+        assert_eq!(*lock_state(&standalone, "test"), Some(42));
+        assert_eq!(*lock_state(&standalone, "test"), Some(42));
+
+        // The same recovery covers the hub's own three state locks: poison all
+        // three, then exercise the hub paths that take them.
+        let dir = testutil::temp_dir("poisoned-hub-locks");
+        let hub = DaemonHub::new_with_clock(
+            Identity::generate(),
+            StaticKeys::generate(),
+            dir.clone(),
+            Arc::new(SystemClock),
+        );
+        let active = Arc::clone(&hub.active);
+        let panicking = std::thread::spawn(move || {
+            let _guard = active.lock().unwrap();
+            panic!("poison on purpose");
+        });
+        assert!(panicking.join().is_err());
+        let close_request = Arc::clone(&hub.close_request);
+        let panicking = std::thread::spawn(move || {
+            let _guard = close_request.lock().unwrap();
+            panic!("poison on purpose");
+        });
+        assert!(panicking.join().is_err());
+        let watch = Arc::clone(&hub.watch);
+        let panicking = std::thread::spawn(move || {
+            let _guard = watch.lock().unwrap();
+            panic!("poison on purpose");
+        });
+        assert!(panicking.join().is_err());
+
+        let device = *Identity::generate().device_id();
+        // Every hub path recovers its lock and keeps working: the active slot
+        // reads as empty, a close request lands, and the grant check against
+        // the empty directory answers NoGrant rather than panicking.
+        assert_eq!(hub.active_device(), None);
+        hub.stop_active();
+        hub.revoke_now(device);
+        assert!(matches!(
+            hub.current_grant(&device),
+            Err(AccessError::NoGrant(_))
+        ));
+
         testutil::cleanup(&dir);
     }
 }

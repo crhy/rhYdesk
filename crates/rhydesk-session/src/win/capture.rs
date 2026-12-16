@@ -28,6 +28,8 @@ use crate::{Result, SessionError};
 pub(crate) fn virtual_screen() -> ScreenRect {
     ffi::make_dpi_aware();
     unsafe {
+        // SAFETY: GetSystemMetrics takes constant index arguments and returns
+        // plain integers; no pointers or handles are involved.
         ScreenRect {
             x: ffi::GetSystemMetrics(ffi::SM_XVIRTUALSCREEN),
             y: ffi::GetSystemMetrics(ffi::SM_YVIRTUALSCREEN),
@@ -99,7 +101,11 @@ impl WindowsCapturer {
         let width = self.screen.width;
         let height = self.screen.height;
         unsafe {
-            // ensure_objects has set every handle by now.
+            // SAFETY: ensure_objects has set every handle by now, so the
+            // unwraps are Some; the handles belong to this capturer's thread
+            // and the BitBlt/GetDIBits calls below use them in the documented
+            // GDI order with valid sizes (the screen rectangle and the bitmap
+            // created to match it).
             let dc = self.dc.unwrap();
             let mem_dc = self.mem_dc.unwrap();
             let bitmap = self.bitmap.unwrap();
@@ -161,6 +167,10 @@ impl WindowsCapturer {
             return Ok(());
         }
         unsafe {
+            // SAFETY: GetDesktopWindow/GetDC and the compatible-object calls
+            // take no pointers from untrusted sources; every failure path
+            // releases what it already created before returning an error, and
+            // the handles stored in `self` are the ones Drop deletes.
             let desktop = ffi::GetDesktopWindow();
             let dc = ffi::GetDC(desktop);
             if dc.is_null() {
@@ -197,8 +207,10 @@ impl WindowsCapturer {
 impl Drop for WindowsCapturer {
     fn drop(&mut self) {
         unsafe {
-            // Restore the old bitmap before the memory DC dies, then delete
-            // every object this capturer created.
+            // SAFETY: every handle here was created by ensure_objects on this
+            // capturer's thread; the Option::take calls run once, so each
+            // object is deleted exactly once, and the old bitmap is restored
+            // before the memory DC dies.
             if let Some(mem_dc) = self.mem_dc.take() {
                 if let Some(old) = self.old_object.take() {
                     ffi::SelectObject(mem_dc, old);

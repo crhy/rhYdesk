@@ -60,6 +60,9 @@ impl WinInputBackend {
     /// honest error (UIPI can block injection into higher-integrity windows).
     fn send(&self, events: &[ffi::INPUT]) -> Result<()> {
         let sent = unsafe {
+            // SAFETY: `events` is a valid slice owned by the caller for the
+            // duration of the call; SendInput copies the events before it
+            // returns and only reads them.
             ffi::SendInput(
                 events.len() as u32,
                 events.as_ptr(),
@@ -131,7 +134,12 @@ impl Backend for WinInputBackend {
 
     fn pointer_position(&mut self) -> Result<(i32, i32)> {
         let mut point = ffi::POINT { x: 0, y: 0 };
-        if unsafe { ffi::GetCursorPos(&mut point) } == 0 {
+        if unsafe {
+            // SAFETY: `point` is a live POINT owned by this scope; GetCursorPos
+            // only writes into it and returns 0 on failure.
+            ffi::GetCursorPos(&mut point)
+        } == 0
+        {
             return Err(super::backend_error("GetCursorPos"));
         }
         // GetCursorPos reports virtual-screen coordinates — the same space the

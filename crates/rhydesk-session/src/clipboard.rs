@@ -48,7 +48,11 @@ struct Conn {
 impl Conn {
     fn open(display: Option<&str>) -> Result<Self> {
         let dpy = crate::open_display(display)?;
+        // SAFETY: dpy is a live connection to the X server (open_display
+        // checked it), so the root-window query against it is valid.
         let root = unsafe { ffi::XDefaultRootWindow(dpy) };
+        // SAFETY: dpy is live and root is its root window (queried above);
+        // the new 1x1 window belongs to this connection.
         let window = unsafe { ffi::XCreateSimpleWindow(dpy, root, 0, 0, 1, 1, 0, 0, 0) };
         let clipboard = intern(dpy, "CLIPBOARD");
         let utf8 = intern(dpy, "UTF8_STRING");
@@ -68,6 +72,8 @@ impl Conn {
 impl Drop for Conn {
     fn drop(&mut self) {
         if !self.dpy.is_null() {
+            // SAFETY: self.dpy is the connection open_display opened; the
+            // null check above guarantees it is live, and drop runs once.
             unsafe {
                 ffi::XCloseDisplay(self.dpy);
             }
@@ -77,6 +83,8 @@ impl Drop for Conn {
 
 fn intern(dpy: *mut ffi::Display, name: &str) -> ffi::Atom {
     let c = std::ffi::CString::new(name).expect("atom name is a static string");
+    // SAFETY: dpy is live and `c.as_ptr()` points to a NUL-terminated string
+    // that lives for the whole call; only_copy=0 means Xlib does not retain it.
     unsafe { ffi::XInternAtom(dpy, c.as_ptr(), 0) }
 }
 
@@ -118,6 +126,8 @@ impl SessionClipboard {
         self.grant = ClipboardGrant::Denied;
         if self.owns {
             if let Some(conn) = &self.conn {
+                // SAFETY: conn.dpy is this Conn's live connection and
+                // conn.clipboard is interned on it; owner 0 releases it.
                 unsafe {
                     ffi::XSetSelectionOwner(conn.dpy, conn.clipboard, 0, ffi::CURRENT_TIME);
                     ffi::XFlush(conn.dpy);
@@ -142,6 +152,8 @@ impl SessionClipboard {
             self.conn = Some(Conn::open(self.display.as_deref())?);
         }
         let conn = self.conn.as_mut().expect("connection opened above");
+        // SAFETY: conn.dpy is live and conn.window and conn.clipboard belong
+        // to it (Conn::open created both), so the ownership claim is valid.
         unsafe {
             ffi::XSetSelectionOwner(conn.dpy, conn.clipboard, conn.window, ffi::CURRENT_TIME);
             ffi::XFlush(conn.dpy);
@@ -162,6 +174,7 @@ impl SessionClipboard {
             self.conn = Some(Conn::open(self.display.as_deref())?);
         }
         let conn = self.conn.as_mut().expect("connection opened above");
+        // SAFETY: conn.dpy is live and conn.clipboard is interned on it.
         let owner = unsafe { ffi::XGetSelectionOwner(conn.dpy, conn.clipboard) };
         if owner == 0 {
             return Ok(None);
@@ -182,6 +195,8 @@ impl Drop for SessionClipboard {
         // not stay on the display after the session ends.
         if self.owns {
             if let Some(conn) = &self.conn {
+                // SAFETY: conn.dpy is this Conn's live connection and
+                // conn.clipboard is interned on it; owner 0 releases it.
                 unsafe {
                     ffi::XSetSelectionOwner(conn.dpy, conn.clipboard, 0, ffi::CURRENT_TIME);
                     ffi::XFlush(conn.dpy);
@@ -194,6 +209,9 @@ impl Drop for SessionClipboard {
 
 /// Ask the selection owner for `target` and pump events until the answer.
 fn request_text(conn: &mut Conn, text: Option<&[u8]>, target: ffi::Atom) -> Result<Option<String>> {
+    // SAFETY: conn.dpy is live; the selection, target atoms and window all
+    // belong to this connection (Conn::open created them), so the conversion
+    // request is well-formed.
     unsafe {
         ffi::XConvertSelection(
             conn.dpy,
@@ -210,12 +228,15 @@ fn request_text(conn: &mut Conn, text: Option<&[u8]>, target: ffi::Atom) -> Resu
         if Instant::now() >= deadline {
             return Ok(None);
         }
+        // SAFETY: conn.dpy is live; the connection number is its transport fd.
         let fd = unsafe { ffi::XConnectionNumber(conn.dpy) };
         let mut pf = ffi::PollFd {
             fd,
             events: ffi::POLLIN,
             revents: 0,
         };
+        // SAFETY: `&mut pf` points to the local PollFd, which lives for the
+        // whole call; nfds=1 matches the single entry and fd is conn's live one.
         let ready = unsafe { ffi::poll(&mut pf, 1, POLL_SLICE_MS) };
         if ready < 0 {
             return Ok(None);
@@ -223,15 +244,24 @@ fn request_text(conn: &mut Conn, text: Option<&[u8]>, target: ffi::Atom) -> Resu
         if ready == 0 {
             continue;
         }
+        // SAFETY: conn.dpy is live; the pending count is read from its queue.
         while unsafe { ffi::XPending(conn.dpy) } > 0 {
             let mut buf = [0u64; 24];
+            // SAFETY: conn.dpy is live and `buf.as_mut_ptr()` points to a
+            // local [u64; 24] buffer - an XEvent's size - that lives for the
+            // whole call.
             unsafe {
                 ffi::XNextEvent(conn.dpy, buf.as_mut_ptr() as *mut raw::c_void);
             }
+            // SAFETY: XNextEvent above filled buf, and every XEvent starts
+            // with its `type` field, so the first c_int is the event type.
             let event_type = unsafe { *(buf.as_ptr() as *const raw::c_int) };
             if event_type == ffi::SELECTION_REQUEST {
                 serve_selection_request(conn, text, &buf);
             } else if event_type == ffi::SELECTION_NOTIFY {
+                // SAFETY: event_type was checked to be SELECTION_NOTIFY just
+                // above, so buf holds a SelectionNotify; the reference borrows
+                // the caller's buffer, which lives for the whole loop body.
                 let notify = unsafe { &*(buf.as_ptr() as *const ffi::SelectionEvent) };
                 if notify.property != 0 {
                     return read_property(conn, notify.property, notify.requestor);
@@ -244,6 +274,9 @@ fn request_text(conn: &mut Conn, text: Option<&[u8]>, target: ffi::Atom) -> Resu
 
 /// Answer a SelectionRequest from the stored session text (we are the owner).
 fn serve_selection_request(conn: &Conn, text: Option<&[u8]>, buf: &[u64; 24]) {
+    // SAFETY: the caller only calls this for SELECTION_REQUEST events, so buf
+    // holds a SelectionRequestEvent; the reference borrows the caller's
+    // buffer, which lives for the whole call.
     let req = unsafe { &*(buf.as_ptr() as *const ffi::SelectionRequestEvent) };
     let supported = req.target == conn.utf8
         || req.target == conn.text_target
@@ -255,6 +288,9 @@ fn serve_selection_request(conn: &Conn, text: Option<&[u8]>, buf: &[u64; 24]) {
     };
     let notify_property = if supported {
         if let Some(bytes) = text {
+            // SAFETY: conn.dpy is live and req.requestor is the window the
+            // server addressed us on; `bytes.as_ptr()` points to the stored
+            // text, which lives for the whole call (it is the caller's slice).
             unsafe {
                 ffi::XChangeProperty(
                     conn.dpy,
@@ -282,6 +318,9 @@ fn serve_selection_request(conn: &Conn, text: Option<&[u8]>, buf: &[u64; 24]) {
         notify_property,
         ffi::CURRENT_TIME,
     );
+    // SAFETY: conn.dpy is live; `&notify` points to the local SelectionEvent,
+    // which lives for the whole call, and req.requestor is the window the
+    // server addressed us on.
     unsafe {
         ffi::XSendEvent(
             conn.dpy,
@@ -301,9 +340,12 @@ fn read_property(conn: &Conn, property: ffi::Atom, window: ffi::Window) -> Resul
     let mut nitems: raw::c_ulong = 0;
     let mut bytes_after: raw::c_ulong = 0;
     let mut data: *mut raw::c_uchar = std::ptr::null_mut();
-    // XGetWindowProperty's return is not a reliable success flag on this Xlib
-    // (it returns 0 even for a good read), so success is judged from the data
-    // the call filled in: a null pointer means no property came back.
+    // SAFETY: conn.dpy is live and window/property are IDs from the selection
+    // notify; every output pointer is an initialized local, and the length is
+    // bounded by CLIPBOARD_MAX_BYTES (untrusted input). XGetWindowProperty's
+    // return is not a reliable success flag on this Xlib (it returns 0 even
+    // for a good read), so success is judged from the data the call filled
+    // in: a null pointer means no property came back.
     unsafe {
         ffi::XGetWindowProperty(
             conn.dpy,
@@ -325,6 +367,8 @@ fn read_property(conn: &Conn, property: ffi::Atom, window: ffi::Window) -> Resul
     }
     if actual_format != 8 {
         if !data.is_null() {
+            // SAFETY: data was allocated by XGetWindowProperty above (the
+            // null check guarantees it is live); XFree releases it once.
             unsafe {
                 ffi::XFree(data as *mut raw::c_void);
             }
@@ -333,13 +377,20 @@ fn read_property(conn: &Conn, property: ffi::Atom, window: ffi::Window) -> Resul
     }
     if bytes_after > 0 {
         if !data.is_null() {
+            // SAFETY: data was allocated by XGetWindowProperty above (the
+            // null check guarantees it is live); XFree releases it once.
             unsafe {
                 ffi::XFree(data as *mut raw::c_void);
             }
         }
         return Err(SessionError::TooLarge);
     }
+    // SAFETY: data points to nitems 8-bit items XGetWindowProperty allocated
+    // (actual_format == 8 and bytes_after == 0 were checked above), so the
+    // slice is exactly the property's bytes.
     let bytes = unsafe { std::slice::from_raw_parts(data, nitems as usize) }.to_vec();
+    // SAFETY: data was allocated by XGetWindowProperty above and copied out
+    // just now; XFree releases it exactly once.
     unsafe {
         ffi::XFree(data as *mut raw::c_void);
     }
@@ -461,6 +512,8 @@ mod tests {
         let mut fresh = SessionClipboard::new(Some(&xserver.display), ClipboardGrant::Granted);
         assert_eq!(fresh.get_text().unwrap(), None);
         let conn = TestConn::open(&xserver.display).unwrap();
+        // SAFETY: conn.dpy is TestConn's live connection and the atom is
+        // interned on the same display just before the query.
         let owner = unsafe { ffi::XGetSelectionOwner(conn.dpy, intern(conn.dpy, "CLIPBOARD")) };
         assert_eq!(
             owner, 0,
