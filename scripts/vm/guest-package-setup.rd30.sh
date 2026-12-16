@@ -302,7 +302,13 @@ mkfifo /tmp/rd30-consent-in
 # The writer's stderr goes to /dev/null: a process that inherits the SSH
 # stderr would hold the session's channel open and the runner would hang.
 setsid tail -f /dev/null >/tmp/rd30-consent-in 2>/dev/null &
-setsid rhydeskd </tmp/rd30-consent-in >/tmp/rhydeskd.log 2>&1 &
+# The runner answers consent over the daemon's stdio FIFO, so the daemon must
+# not pick the zenity fallback (issue #13): a PATH without /usr/bin keeps
+# zenity_on_path() false and the selection falls through to stdio, exactly as
+# before rd36 (the same fix 79dfe0d made to the gate's guest-setup.sh). The
+# daemon execs nothing else, so the restricted PATH costs it nothing.
+setsid env PATH=/usr/local/bin /usr/bin/rhydeskd \
+    </tmp/rd30-consent-in >/tmp/rhydeskd.log 2>&1 &
 for _ in $(seq 1 60); do
     grep -q "listening on" /tmp/rhydeskd.log 2>/dev/null && break
     grep -q "cannot capture the desktop" /tmp/rhydeskd.log 2>/dev/null && {
