@@ -1,0 +1,57 @@
+name: ci
+
+# PR/main validation (task rd31b step 2, issue #5): fmt, clippy, the workspace
+# tests under Xvfb and Flutter analyze/test - the checks that must be green on
+# a pull request and on main before anything is tagged. The release workflow
+# (release.yml, v* tags + dispatch dry-run) runs the same Rust gate plus the
+# bundle jobs; windows.yml is informational until the Windows libvpx link is
+# fixed (issue #8, task rd32) and is NOT a required check for 0.1.0.
+#
+# Actions are pinned to commit SHAs (task rd31b step 8): a mutable tag is not
+# a trust root. The pinned version is named in the trailing comment.
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  rust:
+    name: Rust checks (fmt, clippy, tests)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          components: clippy, rustfmt
+      - name: System packages (docs/BUILDING.md)
+        run: sudo apt-get update && sudo apt-get install -y libvpx-dev libx11-dev libxext-dev libxtst-dev xvfb
+      - name: cargo fmt --check
+        run: cargo fmt --all --check
+      - name: cargo clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      # RHYDESK_REQUIRE_XVFB=1 turns the Xvfb skip into a failure, so CI can
+      # never go green by silently skipping the X11 tests (docs/BUILDING.md).
+      - name: cargo test
+        run: RHYDESK_REQUIRE_XVFB=1 cargo test --workspace
+
+  flutter:
+    name: Flutter analyze + test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: subosito/flutter-action@65e5822761c45b7f5db6a348c78e39e77e3ff2dc # v2
+        with:
+          channel: stable
+          cache: true
+      - name: flutter analyze
+        working-directory: app
+        run: |
+          flutter pub get
+          flutter analyze
+      - name: flutter test
+        working-directory: app
+        run: flutter test

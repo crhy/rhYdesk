@@ -54,10 +54,14 @@ Spaced Linux VMs on an isolated LAN with no internet that pair and control each 
 
 ## What does not yet work
 
-- **Android on a device.** The APK builds and is debug-signed (see below), but the Rust bridge
-  (`librhydesk_ffi.so`) is not yet packaged into the Android APK, so the companion wallet does not run on a
-  phone in 0.1.0. Android delivery - scan, link, transfer QR (design milestones 04 and 08) - is implemented
-  in the crates and tested, but unverified on real hardware. Treat the Android artefact as a build preview.
+- **Android on real hardware.** The APK builds and is debug-signed, and it carries the Rust bridge
+  (`librhydesk_ffi.so`) for arm64-v8a and x86_64, so the companion app is no longer a bare build preview: the
+  installed APK was driven on the Android emulator against a Spaced Linux host - first run, pairing, a full
+  session, pointer and typing, and the denial, malformed, expired and revoked paths
+  ([docs/INSTALLED-ACCEPTANCE.md](INSTALLED-ACCEPTANCE.md)). What is still unproven is a real phone: a live
+  camera QR scan is device-only (the emulator has no usable camera path), so pairing there was proven by manual
+  paste, and no physical-device run has happened yet. A store-ready signed build comes with the Android
+  delivery milestone.
 - **Clipboard.** The session-scoped clipboard exists and is refused by default, but the host UI does not yet
   offer a clipboard grant, so 0.1.0 sessions move no clipboard text.
 - **Unattended access.** Disabled unless the OS provides secure key storage; every session is attended and
@@ -69,13 +73,18 @@ Spaced Linux VMs on an isolated LAN with no internet that pair and control each 
   pairing on real hardware is unproven. Pair by QR, words or a manual route.
 - **The standalone GTK4 consent prompt.** Feature-gated off (it needs `libgtk-4-dev`); consent is shown by the
   Flutter app over the daemon control channel.
-- **Windows.** The host is implemented but unproven on hardware: GDI screen capture, SendInput input and a
+- **Windows is unsupported in 0.1.0.** The host is implemented - GDI screen capture, SendInput input and a
   DPAPI-sealed identity vault compile clean for `x86_64-pc-windows-gnu` (workspace minus the bridge) and pass
   the Linux gate, and the installer plus the Windows CI checks exist (`scripts/package-windows.ps1`,
-  `packaging/windows/rhydesk.iss`, `.github/workflows/windows.yml`) - but no Windows machine is in the fleet,
-  so clean install, QR pairing, capture, pointer/typing, revocation, restart and the uninstaller are all
-  unrun. See [docs/WINDOWS.md](WINDOWS.md) for what is and is not verified. macOS, iOS and Wayland remain
-  unshipped; the mockups' Mint screens illustrate the intended experience, not shipped code.
+  `packaging/windows/rhydesk.iss`, `.github/workflows/windows.yml`) - but no Windows machine is in the fleet and
+  the Windows CI is RED on this chain: the MSVC link fails with 14 unresolved libvpx externals
+  (`__imp_vpx_codec_*` / `__imp_vpx_img_wrap`) building `rhydesk_ffi.dll`, so the package job then fails on the
+  missing `rhydesk.exe`. Windows is therefore scoped OUT of the required 0.1.0 checks - the workflow is
+  informational and the release carries no Windows artefact - and the proper libvpx-for-MSVC fix is tracked in
+  issue #8 and follow-up task rd32; issue #4 stays open. Clean install, QR pairing, capture, pointer/typing,
+  revocation, restart and the uninstaller are all unrun. See [docs/WINDOWS.md](WINDOWS.md) for what is and is
+  not verified. macOS, iOS and Wayland remain unshipped; the mockups' Mint screens illustrate the intended
+  experience, not shipped code.
 - **The invitation and transport formats are not frozen.** An independent security review is required before
   freezing them (design section 03); expect possible breaking changes after 0.1.0.
 - **Measured limits.** The 1080p encode test reaches the 20 fps target in CI, but first-frame latency, CPU,
@@ -153,9 +162,9 @@ artefact attached to the GitHub release:
   daemon, and the sysvinit script in `/etc/init.d/rhydeskd`. The service is **not** started automatically:
   attended desktop use goes through the autostart entry, and the sysvinit script is for a headless boot
   (`update-rc.d rhydeskd defaults` to enable it). It runs on Spaced/Devuan without systemd.
-- `rhydesk-0.1.0-android.apk` - **debug-signed**. Debug signing is acceptable for 0.1.0 because the APK is a
-  build preview, not a usable companion yet (see above); a store-ready signed build comes with the Android
-  delivery milestone.
+- `rhydesk-0.1.0-android.apk` - **debug-signed**, carrying the Rust bridge for arm64-v8a and x86_64. The
+  companion app is proven on the emulator (see above) but not on real hardware yet; a store-ready signed build
+  comes with the Android delivery milestone.
 - `SHA256SUMS` - one line per artefact.
 
 The workflow also runs the honest gates before building anything: `cargo fmt --check`, `cargo clippy

@@ -1,6 +1,7 @@
 #!/bin/bash
 # guest-package-setup.rd30.sh: prepare one Spaced 12.26.1 VM for the
-# installed-package acceptance (task rd30, installed-app-acceptance runner).
+# installed-package acceptance (task rd30, installed-app-acceptance runner;
+# extended for rd31b).
 #
 # Runs on the guest as root (the runner reaches it over SSH). Arguments:
 #   $1  the LAN address for this VM's second NIC, or "none" for the single-NIC
@@ -9,19 +10,23 @@
 #       this machine's loopback, where it forwards them to the guest. The guest
 #       must not own the slirp gateway 10.0.2.2: doing so makes it deliver its
 #       own replies locally and the host loses it entirely.
-#   $2  the .deb produced by scripts/package-linux.sh
+#   $2  the payload produced by scripts/package-linux.sh: either the .deb
+#       (installed with dpkg -i) or the .tar.gz (installed by hand the way
+#       its INSTALL note says, so the acceptance covers both release forms).
 #
-# Installs the produced package, hashes every file it places, stops avahi,
+# Installs the produced payload, hashes every file it places, stops avahi,
 # removes the WAN default route (the guest must not phone home), creates this
-# install's identity, starts the daemon with its consent on a FIFO (the runner
-# answers each prompt by writing one line to /tmp/rd30-consent-in) and opens a
-# maximized focused terminal for the typing proof. The daemon, the FIFO writer
-# and the terminal are setsid-detached so they outlive this SSH session.
-# Exit 0 when ready, nonzero on any failure.
+# install's identity, proves the sysvinit service (start, port, stop) and the
+# session autostart entry (a lightdm session restart brings the daemon up as
+# the logged-in user), then starts the daemon with its consent on a FIFO (the
+# runner answers each prompt by writing one line to /tmp/rd30-consent-in) and
+# opens a maximized focused terminal for the typing proof. The daemon, the
+# FIFO writer and the terminal are setsid-detached so they outlive this SSH
+# session. Exit 0 when ready, nonzero on any failure.
 set -u
 
-LAN_IP=${1:?usage: guest-package-setup.rd30.sh LAN_IP|none DEB}
-DEB=${2:?usage: guest-package-setup.rd30.sh LAN_IP|none DEB}
+LAN_IP=${1:?usage: guest-package-setup.rd30.sh LAN_IP|none PAYLOAD}
+PAYLOAD=${2:?usage: guest-package-setup.rd30.sh LAN_IP|none PAYLOAD}
 
 export DISPLAY=:0
 export XAUTHORITY=/home/user/.Xauthority
@@ -36,12 +41,47 @@ log() {
 }
 die() { log "FATAL: $*"; exit 1; }
 
-# 1. Install the produced package.
-[ -f "$DEB" ] || die "$DEB missing (the runner must copy it first)"
-dpkg -i "$DEB" >/tmp/rd30-dpkg.log 2>&1 || { tail -5 /tmp/rd30-dpkg.log; die "dpkg -i failed"; }
-VERSION=$(dpkg -s rhydesk | sed -n 's/^Version: //p')
-[ -n "$VERSION" ] || die "rhydesk is not installed after dpkg"
-log "package installed: version $VERSION"
+# Port liveness on the guest: python3 is present (the runner's xwin-list.py
+# needs it) and its socket connect needs no extra package, unlike a /dev/tcp
+# probe whose availability depends on how bash was compiled.
+port_open() {
+    python3 -c "import socket, sys
+s = socket.socket(); s.settimeout(1)
+sys.exit(0 if s.connect_ex(('127.0.0.1', $1)) == 0 else 1)" 2>/dev/null
+}
+
+# 1. Install the produced payload: the .deb with dpkg, or the .tar.gz by hand
+#    exactly the way its INSTALL note says (cp -a usr / plus the two /etc
+#    files), so the acceptance drives the same tree the release ships.
+case "$PAYLOAD" in
+    *.tar.gz)
+        [ -f "$PAYLOAD" ] || die "$PAYLOAD missing (the runner must copy it first)"
+        VERSION=$(basename "$PAYLOAD" .tar.gz | sed 's/^rhydesk-//; s/-linux-x86_64$//')
+        [ -n "$VERSION" ] || die "cannot read the version from $PAYLOAD"
+        SCRATCH=/tmp/rhydesk-payload-$$
+        rm -rf "$SCRATCH"; mkdir -p "$SCRATCH"
+        tar -xzf "$PAYLOAD" -C "$SCRATCH" || { rm -rf "$SCRATCH"; die "tar -xzf $PAYLOAD failed"; }
+        TOP=$(ls -d "$SCRATCH"/rhydesk-*-linux-x86_64 2>/dev/null | head -1)
+        [ -n "$TOP" ] || { rm -rf "$SCRATCH"; die "no rhydesk-* tree after extraction"; }
+        cp -a "$TOP/usr" / || { rm -rf "$SCRATCH"; die "cp -a usr / failed"; }
+        install -m 0644 "$TOP/etc/xdg/autostart/rhydeskd.desktop" /etc/xdg/autostart/rhydeskd.desktop ||
+            { rm -rf "$SCRATCH"; die "installing the autostart entry failed"; }
+        install -m 0755 "$TOP/etc/init.d/rhydeskd" /etc/init.d/rhydeskd ||
+            { rm -rf "$SCRATCH"; die "installing the sysvinit script failed"; }
+        rm -rf "$SCRATCH"
+        log "tar.gz payload installed by hand: version $VERSION"
+        ;;
+    *.deb)
+        [ -f "$PAYLOAD" ] || die "$PAYLOAD missing (the runner must copy it first)"
+        dpkg -i "$PAYLOAD" >/tmp/rd30-dpkg.log 2>&1 || { tail -5 /tmp/rd30-dpkg.log; die "dpkg -i failed"; }
+        VERSION=$(dpkg -s rhydesk | sed -n 's/^Version: //p')
+        [ -n "$VERSION" ] || die "rhydesk is not installed after dpkg"
+        log "package installed: version $VERSION"
+        ;;
+    *)
+        die "$PAYLOAD is neither a .deb nor a .tar.gz"
+        ;;
+esac
 
 # 2. Placement: hash every file the package puts on the system so the runner
 #    can prove the installed bits are exactly the built bits.
@@ -168,11 +208,88 @@ else
     log "default route removed"
 fi
 
-# 6. Create this install's identity in the default data dir.
+# 5. Create this install's identity in the default data dir.
 rhydesk init >/tmp/rhydesk-init.log 2>&1 || { cat /tmp/rhydesk-init.log; die "rhydesk init failed"; }
 log "identity created"
 
-# 7. Start the daemon (port 21001, default data dir) with its consent stdin on
+# 6. Prove the sysvinit service the tar/.deb both install: start it with a
+#    private pidfile/lock and root's vault as the data dir, confirm the daemon
+#    listens on 21001, then stop it and confirm the port is closed and the
+#    pidfile is gone. Headless by design: no DISPLAY is needed (the stdio
+#    consent UI is the headless path) and no session is started here, so no
+#    prompt appears.
+export RHYDESKD_DATA_DIR=/root/.local/share/rhydesk
+export RHYDESKD_PIDFILE=/tmp/rhydeskd-sysvinit.pid
+export RHYDESKD_LOCK=/tmp/rhydeskd-sysvinit.lock
+rm -f "$RHYDESKD_PIDFILE" "$RHYDESKD_LOCK"
+/etc/init.d/rhydeskd start || die "/etc/init.d/rhydeskd start failed"
+SYSVINIT_UP=0
+for _ in $(seq 1 30); do
+    port_open 21001 && { SYSVINIT_UP=1; break; }
+    sleep 1
+done
+[ "$SYSVINIT_UP" = 1 ] || die "the sysvinit daemon did not listen on 21001"
+log "sysvinit service: daemon listening on 21001"
+/etc/init.d/rhydeskd stop || die "/etc/init.d/rhydeskd stop failed"
+for _ in $(seq 1 15); do
+    port_open 21001 || break
+    sleep 1
+done
+port_open 21001 && die "the sysvinit daemon still listens after stop"
+[ ! -e "$RHYDESKD_PIDFILE" ] || die "pidfile $RHYDESKD_PIDFILE survived stop"
+unset RHYDESKD_DATA_DIR RHYDESKD_PIDFILE RHYDESKD_LOCK
+log "sysvinit service: stop closed the port and removed the pidfile"
+
+# 7. Prove the XDG autostart entry the package installs: the packaged desktop
+#    session (lightdm autologin -> mate-session) runs
+#    /etc/xdg/autostart/rhydeskd.desktop, which starts rhydeskd as the logged-in
+#    user. The live ISO has no persistence, so a reboot would wipe the install;
+#    the proof is therefore a session restart, not a reboot. Give the session
+#    user its own vault, restart the display manager, and wait for the daemon to
+#    appear under the user before handing the port back to the runner's daemon.
+[ -x /etc/init.d/lightdm ] || die "no lightdm init script on this guest"
+su - user -c 'rhydesk init' >/tmp/rhydesk-init-user.log 2>&1 || {
+    cat /tmp/rhydesk-init-user.log; die "user rhydesk init failed"; }
+[ -f /home/user/.local/share/rhydesk/identity.bin ] || die "the user identity was not created"
+service lightdm restart >/tmp/lightdm-restart.log 2>&1 || {
+    /etc/init.d/lightdm stop >/dev/null 2>&1 || true
+    sleep 2
+    /etc/init.d/lightdm start >/dev/null 2>&1 || {
+        cat /tmp/lightdm-restart.log; die "lightdm restart failed"; }
+}
+DESKTOP_UP=0
+for _ in $(seq 1 90); do
+    pgrep -x mate-panel >/dev/null 2>&1 && { DESKTOP_UP=1; break; }
+    sleep 1
+done
+[ "$DESKTOP_UP" = 1 ] || die "the desktop session did not come back after the lightdm restart"
+log "desktop session restored after the lightdm restart"
+AUTOSTART_UP=0
+for _ in $(seq 1 60); do
+    pgrep -xu user rhydeskd >/dev/null 2>&1 && { AUTOSTART_UP=1; break; }
+    sleep 1
+done
+[ "$AUTOSTART_UP" = 1 ] || die "the session autostart entry did not start rhydeskd as the user"
+port_open 21001 || die "the autostart daemon is not listening on 21001"
+log "session autostart: rhydeskd running as the user on 21001"
+# The runner's FIFO daemon (root) needs port 21001, so hand the port back: stop
+# the user daemon and wait for the port to be free again.
+pkill -xu user rhydeskd 2>/dev/null || true
+for _ in $(seq 1 15); do
+    port_open 21001 || break
+    sleep 1
+done
+port_open 21001 && die "port 21001 is still held after stopping the autostart daemon"
+# The restart rebuilt the X session; make sure the display the terminal step and
+# the runner's capture rely on is reachable again before moving on.
+for _ in $(seq 1 30); do
+    xdotool getdisplaygeometry >/dev/null 2>&1 && break
+    sleep 1
+done
+xdotool getdisplaygeometry >/dev/null 2>&1 || die "the X display is unreachable after the session restart"
+log "X display reachable after the session restart"
+
+# 8. Start the daemon (port 21001, default data dir) with its consent stdin on
 #    a FIFO. A persistent writer (tail -f /dev/null) holds the FIFO open so the
 #    daemon never sees EOF; the runner answers each prompt by writing one line
 #    to the FIFO, and a prompt nobody answers denies after the consent timeout.
@@ -195,7 +312,7 @@ done
 grep -q "listening on" /tmp/rhydeskd.log 2>/dev/null || { cat /tmp/rhydeskd.log; die "daemon did not start listening"; }
 log "daemon listening: $(grep 'capturing' /tmp/rhydeskd.log | head -1)"
 
-# 8. Open a maximized, focused terminal for the typing proof. The window is
+# 9. Open a maximized, focused terminal for the typing proof. The window is
 #    found by the process that owns it: the desktop does not publish a client
 #    list until it has settled, and a title is not set yet this early.
 BEFORE_PIDS=$(pgrep -x mate-terminal 2>/dev/null | tr '\n' ' ')
@@ -222,8 +339,8 @@ xdotool windowactivate --sync "$WIN" 2>/dev/null || true
 printf '%s\n' "$WIN" >/tmp/rd30-win-id
 log "terminal window $WIN (pid $TERM_PID) focused"
 
-# 9. Wake the display. The live session boots with its screen blank (only the
-#    pointer is drawn), and a black screen would make every capture useless.
+# 10. Wake the display. The live session boots with its screen blank (only the
+#     pointer is drawn), and a black screen would make every capture useless.
 xset s reset >/dev/null 2>&1 || true
 xset dpms force on >/dev/null 2>&1 || true
 xdotool mousemove 640 400 >/dev/null 2>&1 || true

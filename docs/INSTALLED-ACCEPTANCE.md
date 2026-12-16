@@ -2,9 +2,9 @@
 
 This records acceptance of the packages that the build actually produced, on the
 machines the fleet can reach. It is distinct from the copied-binary regression
-(`scripts/vm/two-vm-gate.sh`): here the installed `.deb`/`.apk` are the thing under
-test, and every claim below comes from running the installed app, not from a
-rebuilt or patched copy.
+(`scripts/vm/two-vm-gate.sh`): here the release payloads — the `.deb`, the
+`.tar.gz` and the `.apk` — are the thing under test, and every claim below comes
+from running the installed app, not from a rebuilt or patched copy.
 
 Nothing here is a relay, a rendezvous or a fallback. Network access is only to the
 peers the test chose; a refused route stays refused.
@@ -31,25 +31,48 @@ hashes and invalidate the recorded Linux results.
 
 ### linux-package — pass
 
-Install the `.deb` on a Spaced Linux 12.26.1 guest, launch the installed GUI app,
-and run one full session with the installed binaries.
+Install the exact release payloads in two clean Spaced Linux 12.26.1 guests and
+drive the installed packaged UI through one full session with the installed
+binaries. A takes the `.tar.gz`, installed by hand the way its INSTALL note
+says; B takes the `.deb`, installed with `dpkg -i`.
 
 ```
 bash scripts/installed-app-acceptance smoke
 ```
 
-Result (`build/installed-acceptance/run-smoke.log`):
+Result (evidence in `build/installed-acceptance/smoke-2026-12-15/`):
 
-- Installed binaries match the build outputs on both guests (placement proven).
-- Both guests isolated: no default route, internet unreachable.
-- GUI app window 1280x800 on the controller guest.
-- Paired by a protected invitation (QR + twelve words); connected with scope
-  view+control over the direct LAN route.
-- Pointer at (640,399) matched the requested move; the host received mouse and
-  typing from the installed viewer.
-- Disconnect ended cleanly: 272 frames streamed, 0 input events dropped.
-- Frame fidelity SSIM 0.996541; viewer SSIM 0.996410.
-- A revoked device was refused on the next connect.
+- Both payloads installed from the exact artifacts above; the installed binaries
+  match the build outputs on both guests (`placement-a.log`, `placement-b.log`,
+  seven files hashed).
+- The sysvinit service (`/etc/init.d/rhydeskd`) starts the daemon on 21001 and
+  its stop closes the port and removes the pidfile — proven on both guests
+  (`setup-A.log`, `setup-B.log`).
+- Session autostart via the XDG entry (`/etc/xdg/autostart/rhydeskd.desktop`):
+  after a lightdm restart the daemon runs as the user on 21001 and the X display
+  is reachable — proven on both guests.
+- Both guests isolated: no default route, internet unreachable (`isolation-A.log`,
+  `isolation-B.log`); the direct LAN route A<->B works (`lan-a-to-b.log`).
+- Menu launch (`gio launch /usr/share/applications/rhydesk.desktop`) opened the
+  rhYdesk window (1080x720, `gui-app.ppm`) on A; closing it removed the window
+  before the session started.
+- First run: with a clean data dir the packaged app showed its first-run page;
+  naming the machine wrote the identity (`machine.json`) into that dir
+  (`first-run.ppm`), proving the packaged FFI and not a copied binary.
+- B shared a protected invitation (QR + twelve words, `share-b.log`); A paired by
+  it (`pair-a.log`). The verification phrase matched on both sides
+  (`enrich cook coil motion attend`), and the host's consent prompt was approved
+  (`share-b-after-pair.log`: "approved rd30-a"). Every QR and twelve-word payload
+  is redacted before the evidence is written.
+- Connected with scope view+control over the direct LAN route
+  (192.168.77.11:21001).
+- Pointer at (640,399) matched the requested move; B received mouse and typing
+  from A's installed viewer (`mouse-on-b.log`).
+- Disconnect ended cleanly: 163 frames streamed, 0 input events dropped. Frame
+  fidelity SSIM 0.996260 (`ssim-frame.log`); viewer SSIM 0.995707
+  (`ssim-viewer.log`).
+- A revoked device was refused on the next connect (`revoke.log`,
+  `reconnect-after-revoke.log`).
 
 ### linux-two-vm — pass
 

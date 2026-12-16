@@ -485,10 +485,12 @@ build_android_apk() {
 
 mode_smoke() {
     [ -f "$EVIDENCE" ] || record init
-    local version deb
+    local version deb tgz
     version=$(workspace_version)
     deb="$REPO_ROOT/build/release/rhydesk_${version}_amd64.deb"
+    tgz="$REPO_ROOT/build/release/rhydesk-${version}-linux-x86_64.tar.gz"
     [ -f "$deb" ] || fail "no .deb in build/release; run: scripts/installed-app-acceptance build"
+    [ -f "$tgz" ] || fail "no .tar.gz in build/release; run: scripts/installed-app-acceptance build"
     preflight
     local wd="$WORKBASE/rd30-smoke"
     local ev today
@@ -517,18 +519,26 @@ mode_smoke() {
     wait_desktop "$SMOKE_B_SSH" B || fail "VM B desktop timeout"
     log "both VMs up (A controller SSH :$SMOKE_A_SSH, B host SSH :$SMOKE_B_SSH)"
 
-    # Install the produced package on both guests.
-    local name port ip deb_base
-    deb_base=$(basename "$deb")
+    # Install the produced payloads: A takes the .tar.gz (installed by hand the
+    # way its INSTALL note says), B takes the .deb, so the acceptance drives both
+    # release forms the pipeline ships. The guest setup script branches on the
+    # payload's extension and proves the sysvinit service and the session
+    # autostart entry on each guest.
+    local name port ip payload payload_base
     for name in A B; do
-        if [ "$name" = A ]; then port=$SMOKE_A_SSH; ip=$A_IP; else port=$SMOKE_B_SSH; ip=$B_IP; fi
-        push_vm "$port" "$deb" "$VM_SCRIPTS/guest-package-setup.rd30.sh" "$VM_SCRIPTS/xwin-list.py" \
+        if [ "$name" = A ]; then
+            port=$SMOKE_A_SSH; ip=$A_IP; payload=$tgz
+        else
+            port=$SMOKE_B_SSH; ip=$B_IP; payload=$deb
+        fi
+        payload_base=$(basename "$payload")
+        push_vm "$port" "$payload" "$VM_SCRIPTS/guest-package-setup.rd30.sh" "$VM_SCRIPTS/xwin-list.py" \
             root@127.0.0.1:/tmp/ >>"$RUN_LOG" 2>&1 || fail "VM $name: copying files failed"
-        ssh_vm "$port" "bash /tmp/guest-package-setup.rd30.sh $ip /tmp/$deb_base" \
+        ssh_vm "$port" "bash /tmp/guest-package-setup.rd30.sh $ip /tmp/$payload_base" \
             >"$ev/setup-$name.log" 2>&1 || {
             tail -8 "$ev/setup-$name.log"
             fail "VM $name: package install/setup failed (see setup-$name.log)"; }
-        log "VM $name: package installed, setup ok"
+        log "VM $name: $payload_base installed, setup ok"
     done
     wake_screen "$SMOKE_A_SSH" "$wd/qmp-a.sock" A "$ev"
     wake_screen "$SMOKE_B_SSH" "$wd/qmp-b.sock" B "$ev"
@@ -552,6 +562,18 @@ mode_smoke() {
     grep -q "^$built_bridge  /usr/lib/rhydesk/lib/librhydesk_ffi.so$" "$ev/placement-a.log" || fail "installed bridge does not match the built cdylib"
     log "placement: installed binaries match the build outputs on both guests"
 
+    # The guest setup script proved the sysvinit service (start, port, stop,
+    # pidfile gone) and the session autostart entry (a lightdm session restart
+    # brings rhydeskd up as the user on 21001) on each guest. Confirm the proof
+    # markers are in each setup log so the evidence stands on its own.
+    for name in A B; do
+        grep -q "sysvinit service: stop closed the port and removed the pidfile" "$ev/setup-$name.log" ||
+            fail "VM $name: the sysvinit service proof is missing from its setup log"
+        grep -q "session autostart: rhydeskd running as the user on 21001" "$ev/setup-$name.log" ||
+            fail "VM $name: the session autostart proof is missing from its setup log"
+    done
+    log "sysvinit service start/stop and session autostart proved on both guests"
+
     # Isolation parity with the rd23 gate.
     for name in A B; do
         if [ "$name" = A ]; then port=$SMOKE_A_SSH; else port=$SMOKE_B_SSH; fi
@@ -564,33 +586,88 @@ mode_smoke() {
     ssh_vm "$SMOKE_B_SSH" "ping -c2 -W2 $A_IP" >"$ev/lan-b-to-a.log" 2>&1 || fail "VM B cannot reach VM A on the LAN"
     log "LAN link A<->B working"
 
-    # The installed GUI app opens a window titled rhYdesk (design 08 shell).
+    # Menu launch: the package installs /usr/share/applications/rhydesk.desktop,
+    # the entry the desktop menu shows. Activate it the way the menu does (gio
+    # launch from the desktop file); a guest whose gio will not bring a window up
+    # falls back to the entry's own Exec, which is what the menu ultimately runs.
+    # Either way the installed GUI app must open a window titled rhYdesk.
     ssh_vm "$SMOKE_A_SSH" "$XENV; python3 /tmp/xwin-list.py" >"$ev/wins-before-gui" 2>/dev/null || fail "window listing failed"
-    ssh_vm "$SMOKE_A_SSH" 'rm -f /tmp/gui-app.log /tmp/gui-app.pid' >/dev/null 2>&1
-    ssh_vm "$SMOKE_A_SSH" "setsid sh -c 'echo \$\$ >/tmp/gui-app.pid; $XENV; exec /usr/lib/rhydesk/rhydesk' </dev/null >/tmp/gui-app.log 2>&1 &" >/dev/null 2>&1
-    local gui_wh="" _
-    for _ in $(seq 1 40); do
+    ssh_vm "$SMOKE_A_SSH" 'rm -f /tmp/gui-app.log' >/dev/null 2>&1
+    ssh_vm "$SMOKE_A_SSH" "$XENV; setsid sh -c 'gio launch /usr/share/applications/rhydesk.desktop' </dev/null >/tmp/gui-app.log 2>&1 &" >/dev/null 2>&1
+    local gui_wh="" _ menu_launch=gio
+    for _ in $(seq 1 30); do
         gui_wh=$(ssh_vm "$SMOKE_A_SSH" "$XENV; python3 /tmp/xwin-list.py 2>/dev/null" 2>/dev/null | awk -F '\t' '
             NR == FNR { seen[$1] = 1; next }
             !($1 in seen) && $6 ~ /rhYdesk/ { print $4; exit }' "$ev/wins-before-gui" -)
         [ -n "$gui_wh" ] && break
         sleep 0.5
     done
-    [ -n "$gui_wh" ] || { ssh_vm "$SMOKE_A_SSH" 'cat /tmp/gui-app.log' >>"$RUN_LOG" 2>&1; fail "the installed GUI app opened no rhYdesk window"; }
+    if [ -z "$gui_wh" ]; then
+        menu_launch=exec
+        ssh_vm "$SMOKE_A_SSH" 'pkill -f "gio launch" 2>/dev/null; true' >/dev/null 2>&1
+        ssh_vm "$SMOKE_A_SSH" "$XENV; setsid sh -c 'exec /usr/lib/rhydesk/rhydesk' </dev/null >/tmp/gui-app.log 2>&1 &" >/dev/null 2>&1
+        for _ in $(seq 1 40); do
+            gui_wh=$(ssh_vm "$SMOKE_A_SSH" "$XENV; python3 /tmp/xwin-list.py 2>/dev/null" 2>/dev/null | awk -F '\t' '
+                NR == FNR { seen[$1] = 1; next }
+                !($1 in seen) && $6 ~ /rhYdesk/ { print $4; exit }' "$ev/wins-before-gui" -)
+            [ -n "$gui_wh" ] && break
+            sleep 0.5
+        done
+    fi
+    [ -n "$gui_wh" ] || { ssh_vm "$SMOKE_A_SSH" 'cat /tmp/gui-app.log' >>"$RUN_LOG" 2>&1; fail "the menu entry opened no rhYdesk window"; }
     local gw=${gui_wh%x*} gh=${gui_wh#*x}
     { [ "$gw" -ge 200 ] && [ "$gh" -ge 200 ]; } || fail "GUI window too small: $gui_wh"
     python3 "$VM_SCRIPTS/qmp-screendump.py" "$wd/qmp-a.sock" "$ev/gui-app.ppm" >>"$RUN_LOG" 2>&1 || fail "gui screendump failed"
-    log "GUI app window $gui_wh on A"
-    ssh_vm "$SMOKE_A_SSH" 'kill "$(cat /tmp/gui-app.pid)" 2>/dev/null; true' >/dev/null 2>&1
-    # find_viewer matches the viewer by title alone, so the GUI window must be
-    # gone from the listing before the session starts.
-    local _
+    log "menu launch ($menu_launch) opened the rhYdesk window $gui_wh on A"
+    # Close the app (however gio or the Exec started it) and wait for its window
+    # to go: find_viewer matches the viewer by title alone, so no rhYdesk window
+    # may remain before the session starts.
+    ssh_vm "$SMOKE_A_SSH" 'pkill -f /usr/lib/rhydesk/rhydesk 2>/dev/null; true' >/dev/null 2>&1
     for _ in $(seq 1 20); do
         ssh_vm "$SMOKE_A_SSH" "$XENV; python3 /tmp/xwin-list.py 2>/dev/null" 2>/dev/null | grep -q rhYdesk || break
         sleep 0.5
     done
     ssh_vm "$SMOKE_A_SSH" "$XENV; python3 /tmp/xwin-list.py 2>/dev/null" 2>/dev/null | grep -q rhYdesk &&
-        fail "the GUI app window did not close before the session"
+        fail "the menu-launched app window did not close before the session"
+
+    # First run: with a clean data directory the packaged app must show its
+    # first-run page (design 01). Naming this machine there drives the packaged
+    # UI and proves the packaged FFI writes the identity into the clean data
+    # directory. The name field is autofocused, so the keyboard alone completes
+    # it; the identity file is the deterministic proof.
+    ssh_vm "$SMOKE_A_SSH" 'rm -rf /tmp/rd31-fr; mkdir -p /tmp/rd31-fr' >/dev/null 2>&1
+    ssh_vm "$SMOKE_A_SSH" "$XENV; python3 /tmp/xwin-list.py" >"$ev/wins-before-firstrun" 2>/dev/null || fail "window listing failed"
+    ssh_vm "$SMOKE_A_SSH" 'rm -f /tmp/first-run.log /tmp/first-run.pid' >/dev/null 2>&1
+    ssh_vm "$SMOKE_A_SSH" "setsid sh -c 'echo \$\$ >/tmp/first-run.pid; $XENV; XDG_DATA_HOME=/tmp/rd31-fr exec /usr/lib/rhydesk/rhydesk' </dev/null >/tmp/first-run.log 2>&1 &" >/dev/null 2>&1
+    local fr_wh=""
+    for _ in $(seq 1 40); do
+        fr_wh=$(ssh_vm "$SMOKE_A_SSH" "$XENV; python3 /tmp/xwin-list.py 2>/dev/null" 2>/dev/null | awk -F '\t' '
+            NR == FNR { seen[$1] = 1; next }
+            !($1 in seen) && $6 ~ /rhYdesk/ { print $1; exit }' "$ev/wins-before-firstrun" -)
+        [ -n "$fr_wh" ] && break
+        sleep 0.5
+    done
+    [ -n "$fr_wh" ] || { ssh_vm "$SMOKE_A_SSH" 'cat /tmp/first-run.log' >>"$RUN_LOG" 2>&1; fail "the first-run app opened no rhYdesk window"; }
+    ssh_vm "$SMOKE_A_SSH" "$XENV; xdotool windowactivate --sync $fr_wh >/dev/null 2>&1; sleep 3; xdotool type --delay 40 'rd31 acceptance'; xdotool key Return" >/dev/null 2>&1
+    local fr_ok=0
+    for _ in $(seq 1 20); do
+        ssh_vm "$SMOKE_A_SSH" '[ -f /tmp/rd31-fr/rhydesk/machine.json ]' >/dev/null 2>&1 && { fr_ok=1; break; }
+        sleep 0.5
+    done
+    [ "$fr_ok" = 1 ] || {
+        ssh_vm "$SMOKE_A_SSH" 'cat /tmp/first-run.log' >>"$RUN_LOG" 2>&1
+        ssh_vm "$SMOKE_A_SSH" "$XENV; xdotool getactivewindow 2>/dev/null; wmctrl -l 2>/dev/null" >>"$RUN_LOG" 2>&1
+        fail "the first-run page did not create the identity in the clean data dir"
+    }
+    python3 "$VM_SCRIPTS/qmp-screendump.py" "$wd/qmp-a.sock" "$ev/first-run.ppm" >>"$RUN_LOG" 2>&1 || fail "first-run screendump failed"
+    log "first run: the packaged app named this machine and wrote the identity"
+    ssh_vm "$SMOKE_A_SSH" 'kill "$(cat /tmp/first-run.pid)" 2>/dev/null; pkill -f /usr/lib/rhydesk/rhydesk 2>/dev/null; true' >/dev/null 2>&1
+    for _ in $(seq 1 20); do
+        ssh_vm "$SMOKE_A_SSH" "$XENV; python3 /tmp/xwin-list.py 2>/dev/null" 2>/dev/null | grep -q rhYdesk || break
+        sleep 0.5
+    done
+    ssh_vm "$SMOKE_A_SSH" "$XENV; python3 /tmp/xwin-list.py 2>/dev/null" 2>/dev/null | grep -q rhYdesk &&
+        fail "the first-run app window did not close before the session"
 
     # B shares a protected invitation with the installed CLI.
     ssh_vm "$SMOKE_B_SSH" 'rm -f /tmp/rd-share.log; printf "y\n" >/tmp/rd-share-answer' >/dev/null 2>&1
@@ -611,6 +688,17 @@ mode_smoke() {
     grep -q "paired with" "$ev/pair-a.log" || fail "pairing not confirmed"
     pull_redact "$SMOKE_B_SSH" /tmp/rd-share.log "$ev/share-b-after-pair.log"
     grep -q "approved" "$ev/share-b-after-pair.log" || fail "B did not approve A"
+    # Phrase verification: the controller (A) and the host (B) must derive the
+    # same verification phrase from the same invitation. Both logs carry it; the
+    # equality is the proof the pairing was verified, not merely connected. The
+    # phrase is a human-readable check, not the invitation secret (the qr:/words:
+    # lines stay redacted), so it may sit in the evidence.
+    local phrase_a phrase_b
+    phrase_a=$(sed -n 's/^verification phrase: //p' "$ev/pair-a.log" | head -1)
+    phrase_b=$(sed -n 's/^verification phrase: //p' "$ev/share-b-after-pair.log" | head -1)
+    [ -n "$phrase_a" ] && [ "$phrase_a" = "$phrase_b" ] ||
+        fail "verification phrase mismatch: A='$phrase_a' B='$phrase_b'"
+    log "phrase verification matches on both sides: $phrase_a"
     ssh_vm "$SMOKE_B_SSH" "pkill -x rhydesk 2>/dev/null; true" >/dev/null 2>&1
     log "A paired with B by the protected invitation"
 
@@ -704,17 +792,23 @@ mode_smoke() {
         redact "$f" >"$f.scrub" && mv "$f.scrub" "$f"
     done
 
-    record platform linux-package pass "$(python3 - "$ev" "$A_W" "$A_H" "$B_W" "$B_H" "$SESS" <<'PY'
+    record platform linux-package pass "$(python3 - "$ev" "$A_W" "$A_H" "$B_W" "$B_H" "$SESS" "$menu_launch" <<'PY'
 import json, sys
-ev, aw, ah, bw, bh, sess = sys.argv[1:7]
+ev, aw, ah, bw, bh, sess, menu_launch = sys.argv[1:8]
 print(json.dumps({
     "evidence": ev,
-    "guests": f"Spaced 12.26.1 x86_64: A {aw}x{ah} (controller), B {bw}x{bh} (host)",
-    "package": "the .deb built by scripts/package-linux.sh, installed with dpkg -i",
-    "checks": ["dpkg install", "placement hashes match the build outputs",
+    "guests": f"Spaced 12.26.1 x86_64: A {aw}x{ah} (controller, .tar.gz payload), B {bw}x{bh} (host, .deb payload)",
+    "package": "scripts/package-linux.sh payloads: A installed the .tar.gz by hand per its INSTALL note, B installed the .deb with dpkg -i",
+    "menu_launch": menu_launch,
+    "checks": ["payload install (A .tar.gz by hand, B .deb via dpkg)",
+               "placement hashes match the build outputs",
+               "sysvinit service start/stop proof",
+               "session autostart via the XDG entry (lightdm restart)",
                "isolation (no default route, internet unreachable)",
-               "installed GUI app opens a rhYdesk window",
+               "menu launch opens a rhYdesk window",
+               "first run names the machine and writes the identity in a clean data dir",
                "protected share, pairing, consent",
+               "verification phrase matches on both sides",
                "pointer within tolerance", "typing reaches the host",
                "frame SSIM", "viewer SSIM", "disconnect",
                "revoke refusal on reconnect"],
