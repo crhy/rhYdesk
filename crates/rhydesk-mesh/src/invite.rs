@@ -1,0 +1,327 @@
+//! Inviting a member to the owner's mesh (task rd38, issue #15): the owner
+//! creates one mesh user and one single-use preauth key for the member
+//! through the pinned headscale CLI on its unix socket, and prints the exact
+//! command the member runs to enroll.
+//!
+//! The member command is the whole point: one copy-paste line on the member,
+//! `sudo tailscale up --login-server https://<name> --authkey <key>
+//! --hostname <n> --accept-dns=false`, with the owner's own name as the login
+//! server and no DNS takeover. The key expires after [`INVITE_KEY_EXPIRY`]
+//! and is single use (the CLI creates it non-reusable).
+
+use std::path::Path;
+use std::process::Command;
+
+use crate::pin::verify_binary;
+use crate::MeshError;
+
+/// How long an invite key stays valid: twelve hours (task rd38). The key is
+/// single use - the headscale CLI creates it non-reusable unless asked
+/// otherwise, and nothing here asks.
+pub const INVITE_KEY_EXPIRY: &str = "12h";
+
+/// Invite one member to the owner's mesh. `binary` is the pinned headscale
+/// program (verified against `expected_sha256` before it runs, like every
+/// other start in this crate), `config_path` the owner configuration the CLI
+/// reads its unix socket and server URL from, and `name` the member's mesh
+/// name and hostname. Returns the exact command the member runs to enroll.
+pub fn invite_member(
+    binary: &Path,
+    config_path: &Path,
+    name: &str,
+    expected_sha256: &str,
+) -> Result<String, MeshError> {
+    verify_binary(binary, expected_sha256)?;
+    validate_member_name(name)?;
+    let config = std::fs::read_to_string(config_path)?;
+    let server_url = config_string_value(&config, "server_url").ok_or_else(|| {
+        MeshError::Argument(format!(
+            "{} has no server_url - run the owner setup first",
+            config_path.display()
+        ))
+    })?;
+    let user = headscale_cli(binary, config_path, &["users", "create", name])?;
+    let user_id = json_u64(&user, "id").ok_or_else(|| {
+        MeshError::Argument("the headscale CLI did not report the new user's id".to_string())
+    })?;
+    let key = headscale_cli(
+        binary,
+        config_path,
+        &[
+            "preauthkeys",
+            "create",
+            "--user",
+            &user_id.to_string(),
+            "--expiration",
+            INVITE_KEY_EXPIRY,
+        ],
+    )?;
+    let key = json_str(&key, "key")
+        .ok_or_else(|| MeshError::Argument("the headscale CLI did not report the preauth key".to_string()))?;
+    Ok(member_command(login_server(&server_url), &key, name))
+}
+
+/// The exact command the member runs to enroll (task rd38): the owner's name
+/// as the login server, the single-use invite key, the member's hostname, and
+/// no DNS takeover.
+pub fn member_command(login_server: &str, key: &str, name: &str) -> String {
+    format!(
+        "sudo tailscale up --login-server {login_server} --authkey {key} --hostname {name} --accept-dns=false"
+    )
+}
+
+/// The member's login server: the owner's enroll URL. `tailscale up` takes
+/// the default https port implicitly, so a public owner's `:443` is dropped
+/// and the command reads `--login-server https://<name>` (task rd38); any
+/// other port stays as the owner configured it.
+fn login_server(server_url: &str) -> &str {
+    server_url.strip_suffix(":443").unwrap_or(server_url)
+}
+
+/// The mesh name must pass headscale's username rule before the CLI is asked
+/// to create anything: two characters or more, starting with a letter, then
+/// letters, digits, hyphens, dots and underscores (the rule
+/// [`crate::policy::mesh_username`] is built for). A name that fails here
+/// never reaches the server.
+fn validate_member_name(name: &str) -> Result<(), MeshError> {
+    let starts_with_letter = name.chars().next().is_some_and(|c| c.is_ascii_alphabetic());
+    let valid = starts_with_letter
+        && name.chars().count() >= 2
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_'));
+    if valid {
+        Ok(())
+    } else {
+        Err(MeshError::Argument(format!(
+            "{name:?} is not a valid mesh name: two characters or more, starting with a letter, then letters, digits, hyphens, dots or underscores"
+        )))
+    }
+}
+
+/// Run the headscale CLI against the owner configuration (its unix socket
+/// comes from the config), with JSON output. The binary is the one
+/// [`invite_member`] already verified.
+fn headscale_cli(binary: &Path, config_path: &Path, args: &[&str]) -> Result<String, MeshError> {
+    let output = Command::new(binary)
+        .arg("-c")
+        .arg(config_path)
+        .arg("-o")
+        .arg("json")
+        .args(args)
+        .output()
+        .map_err(|error| {
+            MeshError::Argument(format!("could not run the headscale CLI: {error}"))
+        })?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stderr = stderr.trim();
+        let detail = if stderr.is_empty() {
+            output.status.to_string()
+        } else {
+            stderr.to_string()
+        };
+        return Err(MeshError::Argument(format!("the headscale CLI failed: {detail}")));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+/// Read one `key: "value"` line from a configuration this crate rendered.
+fn config_string_value(config: &str, key: &str) -> Option<String> {
+    config
+        .lines()
+        .find_map(|line| line.strip_prefix(&format!("{key}: \"")))
+        .map(|rest| rest.trim_end_matches('"').to_string())
+}
+
+fn json_u64(text: &str, field: &str) -> Option<u64> {
+    serde_json::from_str::<serde_json::Value>(text)
+        .ok()?
+        .get(field)?
+        .as_u64()
+}
+
+fn json_str(text: &str, field: &str) -> Option<String> {
+    serde_json::from_str::<serde_json::Value>(text)
+        .ok()?
+        .get(field)?
+        .as_str()
+        .map(str::to_string)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sha256_of;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::PathBuf;
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "mesh-invite-{name}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// A fake headscale CLI (task rd38, the existing fake headscale pattern):
+    /// a shell script that records every argument it receives and answers
+    /// with canned JSON, so the tests never need the network or the real
+    /// binary.
+    fn fake_headscale(dir: &Path, record: &Path) -> PathBuf {
+        let binary = dir.join("fake-headscale");
+        std::fs::write(
+            &binary,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" >> {}\ncase \"$*\" in\n  *\"users create\"*) echo '{{\"id\": 7, \"name\": \"{{NAME}}\"}}' ;;\n  *preauthkeys*) echo '{{\"id\": 1, \"key\": \"nodekey-abc\", \"reusable\": false}}' ;;\nesac\n",
+                record.display()
+            ),
+        )
+        .unwrap();
+        let mut permissions = std::fs::metadata(&binary).unwrap().permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&binary, permissions).unwrap();
+        binary
+    }
+
+    fn owner_config(dir: &Path, server_url: &str) -> PathBuf {
+        let config = dir.join("config.yaml");
+        std::fs::write(
+            &config,
+            format!("server_url: \"{server_url}\"\nunix_socket: \"{}/headscale.sock\"\n", dir.display()),
+        )
+        .unwrap();
+        config
+    }
+
+    fn recorded(record: &Path) -> Vec<String> {
+        std::fs::read_to_string(record)
+            .unwrap()
+            .lines()
+            .map(str::to_string)
+            .collect()
+    }
+
+    #[test]
+    fn invite_member_creates_a_single_use_key_and_prints_the_member_command() {
+        let dir = temp_dir("invite");
+        let record = dir.join("args.txt");
+        let binary = fake_headscale(&dir, &record);
+        let config = owner_config(&dir, "https://owner.example:443");
+        let expected = sha256_of(&binary).unwrap();
+        let command = invite_member(&binary, &config, "laptop", &expected).unwrap();
+        assert_eq!(
+            command,
+            "sudo tailscale up --login-server https://owner.example --authkey nodekey-abc --hostname laptop --accept-dns=false"
+        );
+        assert_eq!(
+            recorded(&record),
+            vec![
+                "-c",
+                config.to_str().unwrap(),
+                "-o",
+                "json",
+                "users",
+                "create",
+                "laptop",
+                "-c",
+                config.to_str().unwrap(),
+                "-o",
+                "json",
+                "preauthkeys",
+                "create",
+                "--user",
+                "7",
+                "--expiration",
+                "12h",
+            ],
+            "the CLI must create the user and one single-use 12 h key on the unix socket"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn invite_member_keeps_a_non_default_port_in_the_login_server() {
+        let dir = temp_dir("port");
+        let record = dir.join("args.txt");
+        let binary = fake_headscale(&dir, &record);
+        let config = owner_config(&dir, "https://127.0.0.1:8443");
+        let expected = sha256_of(&binary).unwrap();
+        let command = invite_member(&binary, &config, "laptop", &expected).unwrap();
+        assert!(
+            command.contains("--login-server https://127.0.0.1:8443 "),
+            "only the default https port is dropped:\n{command}"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn invite_member_refuses_a_binary_that_is_not_the_pin() {
+        let dir = temp_dir("tamper");
+        let record = dir.join("args.txt");
+        let binary = fake_headscale(&dir, &record);
+        let config = owner_config(&dir, "https://owner.example:443");
+        match invite_member(&binary, &config, "laptop", crate::HEADSCALE_SHA256) {
+            Err(MeshError::HashMismatch { .. }) => {}
+            other => panic!("a non-pinned binary must be refused, got {other:?}"),
+        }
+        assert!(
+            !record.exists(),
+            "the CLI must never run a binary that is not the pin"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn invite_member_refuses_a_name_headscale_would_reject() {
+        let dir = temp_dir("name");
+        let record = dir.join("args.txt");
+        let binary = fake_headscale(&dir, &record);
+        let config = owner_config(&dir, "https://owner.example:443");
+        let expected = sha256_of(&binary).unwrap();
+        for name in ["1aptop", "x", "lap top"] {
+            match invite_member(&binary, &config, name, &expected) {
+                Err(MeshError::Argument(_)) => {}
+                other => panic!("{name:?} must be refused as a mesh name, got {other:?}"),
+            }
+        }
+        assert!(
+            !record.exists(),
+            "an invalid name must never reach the headscale CLI"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn invite_member_reports_a_cli_failure_instead_of_a_fake_key() {
+        let dir = temp_dir("fail");
+        let record = dir.join("args.txt");
+        let binary = dir.join("fake-headscale");
+        std::fs::write(
+            &binary,
+            "#!/bin/sh\necho \"user laptop already exists\" >&2\nexit 1\n",
+        )
+        .unwrap();
+        let mut permissions = std::fs::metadata(&binary).unwrap().permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&binary, permissions).unwrap();
+        let config = owner_config(&dir, "https://owner.example:443");
+        let expected = sha256_of(&binary).unwrap();
+        match invite_member(&binary, &config, "laptop", &expected) {
+            Err(MeshError::Argument(message)) => {
+                assert!(
+                    message.contains("user laptop already exists"),
+                    "the CLI's own error must surface: {message}"
+                );
+            }
+            other => panic!("a failing CLI must be reported, got {other:?}"),
+        }
+        let _ = record;
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}

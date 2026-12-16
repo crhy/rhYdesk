@@ -22,11 +22,13 @@
 //! false; [`service`] starts the owner process only through an explicit call.
 
 pub mod config;
+pub mod invite;
 pub mod pin;
 pub mod policy;
 pub mod service;
 
 pub use config::{MeshSettings, OwnerConfig};
+pub use invite::invite_member;
 pub use pin::{verify_binary, HEADSCALE_SHA256, HEADSCALE_VERSION};
 pub use policy::{
     mesh_username, policy_for_directory, policy_for_directory_with_clock, render_policy, MeshRule,
