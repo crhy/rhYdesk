@@ -6,7 +6,8 @@ without it. Direct by default: it works on your LAN and across networks when the
 sign-up, no relay, no cloud, no telemetry.
 
 This document states what 0.1.0 works, what it does not yet do, the security contract every pairing runs
-through, how to pair two machines, and the licences that ship with it.
+through, how to install it, how to pair two machines, how to reach one from anywhere, and the licences that
+ship with it.
 
 ## What works
 
@@ -37,7 +38,8 @@ Spaced Linux VMs on an isolated LAN with no internet that pair and control each 
   ([docs/REMOTE.md](REMOTE.md)). rhYdesk never opens router ports automatically and never falls back to a
   relay silently.
 - **The desktop app.** The Flutter app on Spaced Linux (X11): first run, Computers and Access tabs, share,
-  pairing and consent screens, the wallet tab, dark and light themes, driven through the Rust FFI bridge that
+  pairing and consent screens, the in-app session screen (fit / actual-size zoom, real OS full screen, touch
+  gestures and wheel scroll), the wallet tab, dark and light themes, driven through the Rust FFI bridge that
   spawns the same `rhydesk`/`rhydeskd` binaries the gate uses. 84 app tests plus the workspace suite run in
   CI and in the release workflow.
 - **The wallet.** Public desktop cards (device ID, public key, name, platform, endpoint hints - no secrets),
@@ -47,7 +49,12 @@ Spaced Linux VMs on an isolated LAN with no internet that pair and control each 
   at fetch and at runtime) on one owner PC you own, a default-deny ACL generated from your directory, the
   owner's own embedded DERP and no public DERP. The mesh gate proves a direct WireGuard path between members,
   no third-party traffic, and that a mesh peer without an rhYdesk grant is refused at hello
-  ([docs/MESH.md](docs/MESH.md), `scripts/vm/mesh-gate.sh`). Mesh membership never authorizes control.
+  ([docs/MESH.md](docs/MESH.md), `scripts/vm/mesh-gate.sh`). Mesh membership never authorizes control. The
+  owner can also serve the mesh publicly (issue #15): `rhydesk-meshd owner --public-host <name>` certifies
+  with Let's Encrypt (TLS-ALPN-01) on the owner's own DDNS name - embedded DERP only, no public DERP - and
+  `rhydesk-meshd invite-member` prints the single-use `tailscale up` command for a new member; sysvinit
+  scripts for `headscale` and `tailscaled` ship in `packaging/sysvinit` and
+  [docs/REMOTE.md](docs/REMOTE.md) walks through it in five steps.
 - **The daemon on Spaced.** `rhydeskd` runs from the XDG autostart entry inside your desktop session or from
   the sysvinit script for a headless boot. Both run `rhydeskd --supervise` (issue #14): the supervisor holds
   a single-instance lock (`$XDG_RUNTIME_DIR/rhydeskd-supervise.lock`, so a second login or manual start
@@ -104,7 +111,8 @@ Spaced Linux VMs on an isolated LAN with no internet that pair and control each 
   Windows machine is in the fleet, the live acceptance list is unrun (clean install, QR pairing, capture,
   pointer/typing, revocation, restart, uninstaller), so the 0.1.0 tag release carries no Windows artefact and
   issue #4 stays open. See [docs/WINDOWS.md](WINDOWS.md) for what is and is not verified. macOS, iOS and
-  Wayland remain unshipped; the mockups' Mint screens illustrate the intended experience, not shipped code.
+  Wayland remain unshipped; the mockups' Mint screens illustrate the intended experience, not shipped code -
+  the .deb itself does install on Mint 22 / Ubuntu 24.04 (see Install above).
 - **The invitation and transport formats are not frozen.** An independent security review is required before
   freezing them (design section 03); expect possible breaking changes after 0.1.0.
 - **Measured limits.** The 1080p encode test reaches the 20 fps target in CI, but first-frame latency, CPU,
@@ -140,6 +148,28 @@ work" for its key-storage exception).
   only to peers the user chose and to LAN discovery the user enabled. The isolated two-VM gate proves it with
   in-guest packet captures: only A<->B traffic on the wire.
 
+## Install
+
+Both Linux releases install from the same package:
+
+    sudo apt install ./rhydesk_0.1.0_amd64.deb
+
+The .deb puts `/usr/bin/rhydesk` (CLI) and `/usr/bin/rhydeskd` (daemon) on PATH, the app under
+`/usr/lib/rhydesk/`, the XDG autostart entry for the daemon and the sysvinit script in
+`/etc/init.d/rhydeskd`. Its libvpx dependency is the package that provides the soname the daemon
+links - libvpx12 on Spaced Linux, libvpx9 on Linux Mint 22 / Ubuntu 24.04 - chosen at build time, so
+`scripts/package-linux.sh` produces an installable package on both; it also recommends `zenity`, so
+the consent dialog stays visible when the GTK4 prompt is feature-gated off. The service is **not**
+started automatically: attended desktop use goes through the autostart entry, and the sysvinit
+script is for a headless boot (`update-rc.d rhydeskd defaults` to enable it). Nothing here needs
+systemd. The installed .deb was driven through a full session on clean Spaced Linux 12.26.1
+guests ([docs/INSTALLED-ACCEPTANCE.md](INSTALLED-ACCEPTANCE.md)); no Mint/Ubuntu machine has run
+the acceptance list yet.
+
+The portable form is the tar.gz: unpack `rhydesk-0.1.0-linux-x86_64.tar.gz` and run the app from
+its tree, or copy it onto the system. The Windows installer is built in CI but not yet proven on a
+real machine ([docs/WINDOWS.md](WINDOWS.md)).
+
 ## How to pair two machines
 
 Both machines run rhYdesk on Spaced Linux. Install the .deb (or unpack the tar.gz), then either use the app
@@ -172,6 +202,26 @@ authorizes control.
 connect; Revoke all and New QR code cancel every outstanding invitation. Each asks "Are you sure?" naming
 exactly what changes first.
 
+## Remote access from anywhere
+
+rhYdesk reaches a host across networks whenever there is a direct route - no relay, no rendezvous, no
+silent fallback. Three ways, all written up in [docs/REMOTE.md](REMOTE.md):
+
+- **A manual route.** Store a reachable address the host listens on - `rhydesk route add studio
+  203.0.113.10:21001` (IPv4, IPv6 or a DNS name) - with the router's port forward to the host already
+  in place. rhYdesk never opens router ports for you.
+- **A learned address.** After any verified session the host's current endpoint is remembered; address
+  changes are learned only from a verified session, never from an unauthenticated hello.
+- **The owner's own mesh, served publicly** (issue #15). Run the pinned Headscale on a PC you own with
+  `rhydesk-meshd owner --public-host <your-ddns-name>` (forward 443/tcp, 3478/udp and 41641/udp to it),
+  enroll the home machines, then `rhydesk-meshd invite-member` prints the single-use `tailscale up`
+  command for a laptop on the road. The path stays direct WireGuard between members - embedded DERP on
+  the owner only, no public DERP. [docs/REMOTE.md](REMOTE.md) walks through it in five steps;
+  [docs/MESH.md](MESH.md) covers the mesh itself.
+
+Two restrictive NATs with no forward may have no direct route; rhYdesk will not relay and reports
+"Unreachable" rather than reaching out to a server you did not choose.
+
 ## What ships, and how it is built
 
 The release workflow (`.github/workflows/release.yml`) runs on `v*` tags and produces, with a sha256 for each
@@ -183,7 +233,8 @@ artefact attached to the GitHub release:
   `/usr/bin/rhydeskd` (daemon) on PATH, the app under `/usr/lib/rhydesk/`, the XDG autostart entry for the
   daemon, and the sysvinit script in `/etc/init.d/rhydeskd`. The service is **not** started automatically:
   attended desktop use goes through the autostart entry, and the sysvinit script is for a headless boot
-  (`update-rc.d rhydeskd defaults` to enable it). It runs on Spaced/Devuan without systemd.
+  (`update-rc.d rhydeskd defaults` to enable it). It runs on Spaced Linux, Linux Mint and Ubuntu -
+  nothing here needs systemd.
 - `rhydesk-0.1.0-android.apk` - **debug-signed**, carrying the Rust bridge for arm64-v8a and x86_64. The
   companion app is proven on the emulator (see above) but not on real hardware yet; a store-ready signed build
   comes with the Android delivery milestone.
