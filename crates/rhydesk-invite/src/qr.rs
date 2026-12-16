@@ -96,6 +96,32 @@ mod tests {
         assert_eq!(decoded.pairing_secret(), invitation.pairing_secret());
     }
 
+    /// The exact QR text `rhydesk share --name rd42-cam` printed during the
+    /// Android release task (rd42). The emulator's virtual camera could not
+    /// present it in a decodable form, so this fixture proves the strict decode
+    /// path against a real host share: the QR image itself was independently
+    /// decoded (zxing-cpp) to exactly this text. The share is ephemeral and
+    /// long expired by the time this runs; the fixture carries only the public
+    /// invitation material and a one-time secret that never worked again.
+    const LIVE_SHARE_QR: &str = "RHYD1:AgE3Axstn6yz-skdz6fBD6wm0-A96O2Qvk0hNjlQgajAKQtv7qIphspWGhBz8B24k1TD-PbKb1OxPKl2vwUkPsSgye7PfpYwrxnxu15G3QPEUgAIcmQ0Mi1jYW0DBMCoWNpSCARkQAABUggG_XoRXKHgAAAAAAAAAAAAAVIIASwAAAAAAAAAAQMLzjTpYh5OioA5hueaIoYYIcQROD2gSo_JQcaWdGqdkCHTvwWMipMEr6LPlG8FoEfjhnzx5TpzOVO83ImCODqid-FLvkaCBlJXyhcIybmQAQ";
+
+    #[test]
+    fn decode_qr_accepts_the_real_host_share_qr() {
+        let decoded = decode_qr(LIVE_SHARE_QR).expect("live share QR must decode");
+        assert_eq!(decoded.version(), INVITE_VERSION);
+        assert_eq!(decoded.mode(), Mode::Quick);
+        assert_eq!(decoded.display_name(), "rd42-cam");
+        assert_eq!(decoded.expires_in_secs(), 300);
+        assert_eq!(
+            decoded.permissions(),
+            Permissions::VIEW | Permissions::CONTROL
+        );
+        assert!(decoded
+            .hints()
+            .contains(&EndpointHint::new(IpAddr::from([192, 168, 88, 218]), 21000)));
+        assert_eq!(decoded.hints().len(), 3);
+    }
+
     #[test]
     fn input_over_1024_bytes_is_rejected_before_decoding() {
         let too_long = format!(
