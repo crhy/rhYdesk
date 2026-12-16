@@ -32,6 +32,9 @@ pub mod hub;
 pub mod session;
 pub mod source;
 pub mod ui;
+// The visible consent fallback for a desktop session without GTK4 (issue #13);
+// pure std, so it compiles on every target and simply finds no zenity there.
+pub mod zenity_ui;
 
 pub use rhydesk_core::iface;
 pub use rhydesk_core::protocol;

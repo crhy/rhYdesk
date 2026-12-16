@@ -17,12 +17,17 @@ use rhydesk_daemon::desktop::{
     DesktopFrameSource, DesktopInputSink, VIDEO_BITRATE_KBPS, VIDEO_INTERVAL,
 };
 use rhydesk_daemon::{
+    consent::CONSENT_TIMEOUT_SECS,
     control::{spawn, AppHostUi, DEFAULT_UI_PORT},
     data_dir,
     hub::{DaemonHub, DEFAULT_PORT},
     load_identity,
     source::{FrameSource, InputSink, NoopInputSink, NullFrameSource},
-    ui::{desktop_session, select_fallback_ui, FallbackUi, HostUi, StdioHostUi, UiAvailability},
+    ui::{
+        desktop_session, select_fallback_ui, visible_consent_prompt, zenity_on_path, FallbackUi,
+        HostUi, StdioHostUi, UiAvailability,
+    },
+    zenity_ui::ZenityHostUi,
     DaemonError,
 };
 use rhydesk_transport::StaticKeys;
@@ -135,8 +140,10 @@ fn run(args: &[String]) -> Result<(), DaemonError> {
     let sink: Arc<dyn InputSink> = Arc::new(NoopInputSink);
 
     // The local consent UI for when no desktop app is connected: the GTK4
-    // prompt when it runs, stdio otherwise - the selection seam issue #13's
-    // repro pins; the visible chain extends it.
+    // prompt when it runs, a visible zenity dialog on a desktop session, else
+    // stdio (issue #13). A desktop session where no visual prompt is possible
+    // gets the loud startup message below: never a silent stdio deny inside a
+    // session.
     #[cfg(feature = "gtk4")]
     let gtk4_ui: Option<Arc<dyn HostUi>> = match gtk4::init() {
         Ok(()) => {
@@ -154,14 +161,30 @@ fn run(args: &[String]) -> Result<(), DaemonError> {
     #[cfg(not(feature = "gtk4"))]
     let gtk4_ui: Option<Arc<dyn HostUi>> = None;
 
-    let fallback: Arc<dyn HostUi> = match select_fallback_ui(UiAvailability {
+    let availability = UiAvailability {
         gtk4: gtk4_ui.is_some(),
         display: desktop_session(),
-    }) {
+        zenity: zenity_on_path(),
+    };
+    if availability.display && !visible_consent_prompt(availability) {
+        eprintln!(
+            "WARNING: this desktop session has no visible consent UI - install zenity \
+             (or build rhYdesk with the gtk4 feature); until then consent prompts go \
+             to the log and deny after {CONSENT_TIMEOUT_SECS} s if nobody answers."
+        );
+    }
+    let fallback: Arc<dyn HostUi> = match select_fallback_ui(availability) {
         FallbackUi::Gtk4 => match &gtk4_ui {
             Some(gtk4) => Arc::clone(gtk4),
             None => unreachable!("the GTK4 prompt was selected but did not start"),
         },
+        FallbackUi::Zenity => {
+            let stop = {
+                let hub = hub.clone();
+                Arc::new(move || hub.stop_active())
+            };
+            Arc::new(ZenityHostUi::new(stop))
+        }
         FallbackUi::Stdio => Arc::new(StdioHostUi::new()),
     };
     // The connected app drives the prompts and the strip (task rd15); the
