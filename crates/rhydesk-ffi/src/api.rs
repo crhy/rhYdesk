@@ -655,6 +655,9 @@ fn now_unix_secs() -> u64 {
 }
 
 #[cfg(test)]
+// Most of these tests spawn Unix scripts and are #[cfg(unix)]; their shared
+// helpers are unused on Windows, where clippy runs with -D warnings.
+#[cfg_attr(not(unix), allow(dead_code, unused_imports))]
 mod tests {
     use super::*;
     use std::io::Write as _;
