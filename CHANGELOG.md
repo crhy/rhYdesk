@@ -38,6 +38,18 @@ route. No sign-up, no relay, no cloud, no telemetry.
   only with Control; revoke and New QR close live sessions at once through an `access.json` watch. Ships with
   the Spaced sysvinit script (`packaging/sysvinit`) and the XDG autostart entry (`packaging/xdg-autostart`);
   no systemd anywhere.
+- **Unattended access** (a21b8cf): a per-controller window (1-366 days) approved on the host -
+  `rhydesk unattended <device-id> --days N` with the owner typing `yes`, or the Access tab's Unattended
+  toggle (issue #16) - served without the consent prompt; `--off`, `revoke` or re-pairing end it, and an
+  approval written while a remote session is live is withdrawn, so a remote controller can never approve
+  itself. The identity stays in the owner-only 0600 vault file, a deliberate exception to design section 03
+  recorded in [docs/RELEASE.md](docs/RELEASE.md).
+- **Supervise** (`rhydeskd --supervise`, issue #14): a flock-guarded restart loop with a 10-exits/60 s
+  backoff cap and SIGTERM forwarding; the sysvinit script and the XDG autostart entry both run it, so an
+  xrandr change that once ended the daemon no longer locks out an unattended host until the next login.
+- **Visible consent** (issue #13): with the GTK4 consent prompt feature-gated off, the daemon falls back to
+  a visible `zenity` dialog on a desktop session (the .deb recommends `zenity`) and warns loudly at startup
+  when no visual prompt is possible.
 - **CLI** (`rhydesk-cli`, `rhydesk`): `init`, `share`/`new-qr` (QR or twelve words), `add` (QR, words, file,
   `--discover`), `list`, `access`, `revoke`, `connect`, `receipt`, `status` and `route add|remove|list`
   (manual IPv4/IPv6/DNS routes).
@@ -45,27 +57,47 @@ route. No sign-up, no relay, no cloud, no telemetry.
   only learned from a verified session, one route resolver for pairing, status and Connect, and the
   Unreachable ("No direct route from here") vs Offline distinction.
 - **Flutter desktop app** (`app/`): Computers and Access tabs, first run, share, pairing and consent screens,
-  the wallet tab, dark and light themes from the design, driven through the `rhydesk-ffi` bridge that spawns
-  the same `rhydesk`/`rhydeskd` binaries the gate uses; 45 widget/unit tests.
+  the in-app session screen (fit / actual-size zoom, real OS full screen, touch gestures - drag moves the
+  pointer, tap clicks, long-press right-clicks - and wheel scroll), the wallet tab, dark and light themes from
+  the design, driven through the `rhydesk-ffi` bridge that spawns the same `rhydesk`/`rhydeskd` binaries the
+  gate uses; 84 widget/unit tests.
 - **Wallet** (`rhydesk-wallet`): public wallet cards (device ID, public key, name, platform, endpoint hints -
   no secrets), signed one/some/all desktop bundles with a five-minute expiry, client import as Pending,
   the one-time phone link, and a 257-entry send/import limit.
 - **Managed mesh** (`rhydesk-mesh`, optional, off by default): version-pinned Headscale (v0.29.8, sha256
   recorded and verified at fetch and at runtime) on one owner PC, a default-deny ACL generated from the
   directory, embedded DERP on the owner only and no public DERP; mesh membership never authorizes control.
+  The owner can serve the mesh publicly (issue #15): `rhydesk-meshd owner --public-host <name>` certifies
+  with Let's Encrypt (TLS-ALPN-01) on the owner's own DDNS name, embedded DERP only and no public DERP, and
+  `rhydesk-meshd invite-member` prints the single-use `tailscale up` command for a new member - sysvinit
+  scripts for `headscale` and `tailscaled` ship in `packaging/sysvinit`, and
+  [docs/REMOTE.md](docs/REMOTE.md) walks through it in five steps.
 - **Packaging and release** (rd19): the Linux desktop bundle as tar.gz plus a .deb carrying the sysvinit
   script and the XDG autostart entry, the Android APK (debug-signed for 0.1.0), sha256 for every artefact,
   and `.github/workflows/release.yml` on `v*` tags (Rust fmt/clippy/test, `flutter test`, both bundles,
-  checksums attached to the GitHub release).
+  checksums attached to the GitHub release). The .deb's libvpx dependency is the package that provides the
+  soname the daemon links - libvpx12 on Spaced, libvpx9 on Linux Mint 22 / Ubuntu 24.04 - so one script
+  builds an installable package on both (424f36f).
 - **Gates**: two fresh Spaced Linux VMs on an isolated LAN with no internet pair and control each other in
   both directions - pointer landing, typing, frame match (SSIM >= 0.9), view-only input dropped, revoke
   ending live sessions, no stuck modifier, isolation proven by in-guest packet capture
   (`scripts/vm/two-vm-gate.sh`, `docs/GATE.md`); the mesh gate proves a direct WireGuard path with no public
   DERP and default-deny over the mesh (`scripts/vm/mesh-gate.sh`).
 
+### Fixed
+
+- **The host survives resolution changes** (346b567): Xlib's default error handler used to exit the daemon
+  on the BadMatch a resolution change caused; a counting handler replaces it, the capturer checks the root
+  size before each grab and reports GeometryChanged, and the capture thread reopens the screen at the new
+  size. The viewer also keeps the previous frame painted while the next decodes (no more flicker) and
+  forwards named keys and shortcuts (Backspace, Delete, Home/End, Page Up/Down, Insert, F1-F12,
+  Ctrl/Alt/Super) as keysyms.
+
 ### Notes
 
 - The invitation and transport formats are not frozen: an independent security review is required before
   freezing them (design section 03).
-- The Android APK is debug-signed and the Rust bridge is not yet packaged into it; the on-device companion
-  flow is unverified (design milestone 04). See [docs/RELEASE.md](docs/RELEASE.md).
+- The Android APK is debug-signed and carries the Rust bridge (`librhydesk_ffi.so`) for arm64-v8a and
+  x86_64; the companion flow was driven on the emulator against a Spaced Linux host
+  ([docs/INSTALLED-ACCEPTANCE.md](docs/INSTALLED-ACCEPTANCE.md)), but no real-phone run has happened yet -
+  live camera QR scan is device-only (design milestone 04). See [docs/RELEASE.md](docs/RELEASE.md).
