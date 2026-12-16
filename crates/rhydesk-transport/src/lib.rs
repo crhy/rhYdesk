@@ -25,5 +25,6 @@ pub use error::TransportError;
 pub use keys::{StaticKeys, STATIC_KEY_LEN};
 pub use phrase::{verification_phrase, PHRASE_WORD_COUNT};
 pub use session::{
-    accept, connect, dial, Session, SessionConfig, MAX_FRAME_BYTES, MAX_PAYLOAD_BYTES, REKEY_AFTER,
+    accept, connect, dial, read_record, Session, SessionConfig, MAX_FRAME_BYTES, MAX_PAYLOAD_BYTES,
+    REKEY_AFTER,
 };

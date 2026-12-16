@@ -8,14 +8,87 @@
 //! otherwise.
 
 use std::collections::VecDeque;
+use std::sync::mpsc;
 use std::sync::Mutex;
 
+use rhydesk_transport::TransportError;
+
 use crate::protocol::{Frame, InputEvent};
+
+/// What wakes the session pump (task rd33, issue #6): the frame producer
+/// signals a queued frame, the socket watcher delivers a controller record or
+/// the end of the stream. The pump blocks on this one channel, so video is
+/// paced by the capture, input is applied the moment it arrives, and an idle
+/// session never spins on a receive timeout.
+pub enum PumpWake {
+    /// A frame was queued: drain the source.
+    Frame,
+    /// One complete framed record from the controller, still encrypted.
+    Record(Vec<u8>),
+    /// The controller stream ended, or its framing failed: the transport's
+    /// verdict on how.
+    End(TransportError),
+}
+
+/// The pump's wake sender, installed on a [`FrameSource`] for the session's
+/// duration (task rd33).
+pub type FrameWakeSender = mpsc::Sender<PumpWake>;
+
+/// The frame producer's wake signal, shared by the queue backends (task
+/// rd33): a queued frame wakes the pump with at most one token in flight, so
+/// controller records are never held behind a frame backlog and a slow link
+/// costs the input no more than one frame's send.
+#[derive(Default)]
+pub struct FrameWaker {
+    sender: Option<FrameWakeSender>,
+    pending: bool,
+}
+
+impl FrameWaker {
+    /// Install or remove the pump's wake sender (task rd33). Installing
+    /// clears any coalesced signal: the pump's first pass drains the backlog
+    /// anyway.
+    pub fn set(&mut self, wake: Option<FrameWakeSender>) {
+        self.sender = wake;
+        self.pending = false;
+    }
+
+    /// Signal a queued frame. While a token is in flight the signal is
+    /// coalesced: the pump serves one frame per token and re-checks the queue
+    /// every pass, so extra tokens would only build a backlog (issue #6).
+    pub fn notify(&mut self) {
+        if self.pending {
+            return;
+        }
+        self.pending = true;
+        if let Some(sender) = self.sender.as_ref() {
+            let _ = sender.send(PumpWake::Frame);
+        }
+    }
+
+    /// Serve a [`PumpWake::Frame`] token: clear the coalesced signal so the
+    /// next queued frame wakes the pump again (task rd33).
+    pub fn served(&mut self) {
+        self.pending = false;
+    }
+}
 
 /// The encoded frames the daemon streams to the controller.
 pub trait FrameSource: Send + Sync {
     /// The next frame ready to stream, or `None` when there is none yet.
     fn try_frame(&self) -> Option<Frame>;
+
+    /// Install or remove the session pump's wake sender (task rd33): a source
+    /// that queues frames signals [`PumpWake::Frame`] on every push, so the
+    /// pump wakes the moment a frame lands and video delivery is paced by the
+    /// capture, never by the receive timeout. The default does nothing, for
+    /// sources that never queue.
+    fn set_wake(&self, _wake: Option<FrameWakeSender>) {}
+
+    /// Clear the coalesced frame wake after serving a [`PumpWake::Frame`]
+    /// token, so the next queued frame wakes the pump again (task rd33). The
+    /// default does nothing, for sources that never queue.
+    fn serve_wake(&self) {}
 }
 
 /// Where granted input events are applied on the host.
@@ -49,10 +122,12 @@ impl InputSink for NoopInputSink {
 }
 
 /// A queue of frames a test (or a real backend) pushes; [`FrameSource`] pops
-/// them in order.
+/// them in order. While a session pump is attached, every push also wakes it
+/// (task rd33).
 #[derive(Default)]
 pub struct FrameQueue {
     frames: Mutex<VecDeque<Frame>>,
+    wake: Mutex<FrameWaker>,
 }
 
 impl FrameQueue {
@@ -61,15 +136,24 @@ impl FrameQueue {
         Self::default()
     }
 
-    /// Queue one frame to stream.
+    /// Queue one frame to stream and wake the attached pump (task rd33).
     pub fn push(&self, frame: Frame) {
         self.frames.lock().unwrap().push_back(frame);
+        self.wake.lock().unwrap().notify();
     }
 }
 
 impl FrameSource for FrameQueue {
     fn try_frame(&self) -> Option<Frame> {
         self.frames.lock().unwrap().pop_front()
+    }
+
+    fn set_wake(&self, wake: Option<FrameWakeSender>) {
+        self.wake.lock().unwrap().set(wake);
+    }
+
+    fn serve_wake(&self) {
+        self.wake.lock().unwrap().served();
     }
 }
 

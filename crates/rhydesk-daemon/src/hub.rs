@@ -321,6 +321,7 @@ fn file_mtime(data_dir: &Path) -> Option<SystemTime> {
 mod tests {
     use std::net::{SocketAddr, TcpStream};
     use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::mpsc;
     use std::sync::Arc;
     use std::time::{Duration, Instant};
@@ -1177,6 +1178,207 @@ mod tests {
             "stop sharing took {elapsed:?}; the task bounds it at 300 ms"
         );
 
+        hub.stop();
+        testutil::cleanup(&dir);
+    }
+
+    #[test]
+    fn a_frame_queued_during_idle_viewing_is_sent_without_waiting_for_the_receive_timeout() {
+        // task rd33, issue #6: an idle viewing session must not pace newly
+        // captured frames with the old 500 ms receive budget. The pump wakes
+        // on the frame producer's signal, so a frame queued with no controller
+        // input in flight reaches the controller at once.
+        let dir = testutil::temp_dir("idle-frame-wake");
+        let host = Identity::generate();
+        let host_key = host.public_key();
+        let host_keys = StaticKeys::generate();
+        let controller = Identity::generate();
+        let controller_id = *controller.device_id();
+
+        GrantStore::open(&dir)
+            .unwrap()
+            .issue(
+                *host.device_id(),
+                controller_id,
+                "Road laptop",
+                ScopeFlags::VIEW,
+                None,
+            )
+            .unwrap();
+
+        // The clock never advances: only the pump's wake can move this session.
+        let clock = Arc::new(FixedClock::new(1000));
+        let queue = Arc::new(FrameQueue::new());
+        let ui = Arc::new(FixedHostUi::new(ConsentDecision::approved(
+            ScopeFlags::VIEW,
+        )));
+        let (hub, addr) = spawn_hub_with_clock(
+            &dir,
+            host,
+            &host_keys,
+            clock,
+            ui,
+            queue.clone(),
+            Arc::new(RecordingSink::new()),
+        );
+
+        let (mut session, consent) =
+            establish(&addr, &controller, host_key, host_keys.public(), &["view"]).unwrap();
+        assert!(consent.is_approved());
+
+        // The session is idle: nothing queued, no controller input in flight.
+        // A frame queued now must reach the controller well inside the old
+        // 500 ms receive budget (task rd33).
+        let frame = Frame::new(0, 0, 640, 480, vec![0x5A; 200_000]);
+        let started = Instant::now();
+        queue.push(frame.clone());
+
+        let mut assembler = FrameAssembler::new();
+        let mut done = None;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while done.is_none() {
+            assert!(
+                Instant::now() < deadline,
+                "the idle frame never arrived within the deadline"
+            );
+            let mut buffer = Vec::new();
+            match session.recv(&mut buffer) {
+                Ok(()) => done = assembler.feed(&buffer).unwrap().or(done),
+                Err(_) => break,
+            }
+        }
+        let elapsed = started.elapsed();
+        assert_eq!(done, Some(frame));
+        assert!(
+            elapsed < Duration::from_millis(250),
+            "an idle frame took {elapsed:?} to arrive; the pump must wake on \
+             the frame producer, never wait out the old 500 ms receive budget"
+        );
+
+        let _ = session.close();
+        hub.stop();
+        testutil::cleanup(&dir);
+    }
+
+    #[test]
+    fn continuous_capture_with_slow_writes_cannot_starve_input() {
+        // task rd33, issue #6: a producer that keeps the frame queue busy,
+        // with slow writes backpressuring the pump, must not delay controller
+        // input. The pump budgets one frame per turn and serves the wake
+        // channel in order, so input lands while capture runs; the old pump
+        // drained the queue before every read and starved input indefinitely
+        // while the producer kept the queue nonempty.
+        let dir = testutil::temp_dir("capture-starve");
+        let host = Identity::generate();
+        let host_key = host.public_key();
+        let host_keys = StaticKeys::generate();
+        let controller = Identity::generate();
+        let controller_id = *controller.device_id();
+
+        GrantStore::open(&dir)
+            .unwrap()
+            .issue(
+                *host.device_id(),
+                controller_id,
+                "Road laptop",
+                view_and_control(),
+                None,
+            )
+            .unwrap();
+
+        let clock = Arc::new(FixedClock::new(1000));
+        let queue = Arc::new(FrameQueue::new());
+        let (tx, rx) = mpsc::channel();
+        let sink = Arc::new(ChannelSink { tx });
+        let ui = Arc::new(FixedHostUi::new(ConsentDecision::approved(
+            view_and_control(),
+        )));
+        let (hub, addr) =
+            spawn_hub_with_clock(&dir, host, &host_keys, clock, ui, queue.clone(), sink);
+
+        let (mut session, consent) = establish(
+            &addr,
+            &controller,
+            host_key,
+            host_keys.public(),
+            &["view", "control"],
+        )
+        .unwrap();
+        assert!(consent.is_approved());
+
+        // A capture thread keeps the queue busy for the whole measurement
+        // (task rd33): small frames paced just fast enough that the queue
+        // stays nonempty while the controller reads slowly below.
+        let stop = Arc::new(AtomicBool::new(false));
+        let producer = {
+            let queue = queue.clone();
+            let stop = stop.clone();
+            std::thread::spawn(move || {
+                let mut seq = 0u32;
+                while !stop.load(Ordering::Relaxed) {
+                    queue.push(Frame::new(
+                        seq,
+                        u64::from(seq) * 5,
+                        320,
+                        240,
+                        vec![0x5A; 2048],
+                    ));
+                    seq = seq.wrapping_add(1);
+                    std::thread::sleep(Duration::from_micros(500));
+                }
+            })
+        };
+
+        // Let the load build: the controller reads slowly (simulated slow
+        // writes, issue #6) while the producer keeps the queue busy. The load
+        // outlasts the old 500 ms receive budget, so the old pump is committed
+        // to draining the queue by the time the input below lands.
+        let mut assembler = FrameAssembler::new();
+        let mut buffer = Vec::new();
+        let load_deadline = Instant::now() + Duration::from_millis(700);
+        while Instant::now() < load_deadline {
+            match session.recv(&mut buffer) {
+                Ok(()) => {
+                    let _ = assembler.feed(&buffer);
+                }
+                Err(_) => break,
+            }
+            // Pace the reads: slow writes backpressure the pump (issue #6).
+            std::thread::sleep(Duration::from_millis(1));
+        }
+
+        // Input under continuous capture must land within a bounded time
+        // (task rd33); the old pump could starve it indefinitely here.
+        let event = InputEvent::PointerMove { x: 5, y: 6 };
+        let started = Instant::now();
+        send_input(&mut session, &event);
+        let mut applied = None;
+        while applied.is_none() {
+            assert!(
+                started.elapsed() < Duration::from_secs(2),
+                "input under continuous capture took over 2 s; the old pump \
+                 could starve it indefinitely while the queue stayed busy"
+            );
+            match session.recv(&mut buffer) {
+                Ok(()) => {
+                    let _ = assembler.feed(&buffer);
+                }
+                Err(_) => break,
+            }
+            if let Ok(applied_event) = rx.try_recv() {
+                applied = Some(applied_event);
+            }
+        }
+        let elapsed = started.elapsed();
+        assert_eq!(applied, Some(event));
+        assert!(
+            elapsed < Duration::from_millis(1500),
+            "input under continuous capture took {elapsed:?}"
+        );
+
+        stop.store(true, Ordering::Relaxed);
+        let _ = producer.join();
+        let _ = session.close();
         hub.stop();
         testutil::cleanup(&dir);
     }
