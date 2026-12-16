@@ -398,7 +398,12 @@ fn pump(
                     }
                 }
             }
-            Err(TransportError::Io(error)) if error.kind() == std::io::ErrorKind::WouldBlock => {
+            Err(TransportError::Io(error))
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
                 continue;
             }
             Err(error) => return transport_fault(stop_rx, error),

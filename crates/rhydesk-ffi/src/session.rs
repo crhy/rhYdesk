@@ -537,7 +537,11 @@ fn pump(
                     }
                 }
             }
-            Err(TransportError::Io(error)) if error.kind() == std::io::ErrorKind::WouldBlock => {}
+            Err(TransportError::Io(error))
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) => {}
             Err(error) => return PumpOutcome::Failed(error),
         }
     }
@@ -804,7 +808,10 @@ mod tests {
                 match session.recv(&mut buffer) {
                     Ok(()) => break,
                     Err(TransportError::Io(error))
-                        if error.kind() == std::io::ErrorKind::WouldBlock =>
+                        if matches!(
+                            error.kind(),
+                            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                        ) =>
                     {
                         assert!(
                             Instant::now() < deadline,
@@ -832,7 +839,10 @@ mod tests {
                             break InputEvent::decode(&buffer[1..]).unwrap();
                         }
                         Err(TransportError::Io(error))
-                            if error.kind() == std::io::ErrorKind::WouldBlock =>
+                            if matches!(
+                                error.kind(),
+                                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                            ) =>
                         {
                             assert!(Instant::now() < deadline, "timed out waiting for input");
                         }
@@ -849,7 +859,10 @@ mod tests {
                     Ok(()) => {}
                     Err(TransportError::Closed) => break,
                     Err(TransportError::Io(error))
-                        if error.kind() == std::io::ErrorKind::WouldBlock =>
+                        if matches!(
+                            error.kind(),
+                            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                        ) =>
                     {
                         assert!(
                             Instant::now() < deadline,
@@ -901,7 +914,10 @@ mod tests {
             match session.recv(&mut buffer) {
                 Ok(()) => break,
                 Err(TransportError::Io(error))
-                    if error.kind() == std::io::ErrorKind::WouldBlock =>
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) =>
                 {
                     assert!(
                         Instant::now() < deadline,
@@ -979,7 +995,11 @@ mod tests {
                                     break InputEvent::decode(&buffer[1..]).unwrap();
                                 }
                                 Err(TransportError::Io(error))
-                                    if error.kind() == std::io::ErrorKind::WouldBlock =>
+                                    if matches!(
+                                        error.kind(),
+                                        std::io::ErrorKind::WouldBlock
+                                            | std::io::ErrorKind::TimedOut
+                                    ) =>
                                 {
                                     assert!(
                                         Instant::now() < deadline,
@@ -999,7 +1019,10 @@ mod tests {
                         Ok(()) => {}
                         Err(TransportError::Closed) => break,
                         Err(TransportError::Io(error))
-                            if error.kind() == std::io::ErrorKind::WouldBlock =>
+                            if matches!(
+                                error.kind(),
+                                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                            ) =>
                         {
                             assert!(
                                 Instant::now() < deadline,

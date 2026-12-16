@@ -632,7 +632,10 @@ impl Window {
                     }
                     Err(TransportError::Closed) => break,
                     Err(TransportError::Io(error))
-                        if error.kind() == std::io::ErrorKind::WouldBlock => {}
+                        if matches!(
+                            error.kind(),
+                            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                        ) => {}
                     Err(error) => return Err(error.into()),
                 }
             }
@@ -1520,7 +1523,10 @@ mod tests {
                     break;
                 }
                 Err(TransportError::Io(error))
-                    if error.kind() == std::io::ErrorKind::WouldBlock =>
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) =>
                 {
                     assert!(
                         Instant::now() < deadline,
@@ -1552,7 +1558,10 @@ mod tests {
             match session.recv(&mut message) {
                 Ok(()) => {}
                 Err(TransportError::Io(error))
-                    if error.kind() == std::io::ErrorKind::WouldBlock =>
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) =>
                 {
                     assert!(
                         Instant::now() < deadline,
