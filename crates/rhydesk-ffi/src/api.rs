@@ -105,6 +105,9 @@ pub struct AccessRow {
     pub expires_at_secs: Option<u32>,
     /// Revoked grants close sessions at once.
     pub revoked: bool,
+    /// End of the unattended window in Unix seconds, `None` when the device
+    /// is asked for every session (design 06, issue #16).
+    pub unattended_until_secs: Option<u32>,
 }
 
 /// A fresh invitation for "Share this computer" (design 03).
@@ -361,6 +364,48 @@ pub(crate) fn revoke_all_access_in(dir: &Path) -> Result<Vec<String>, FfiError> 
         .collect())
 }
 
+/// Allow or withdraw unattended access for one controller (design 06, issue
+/// #16): `days` is None to ask again for every session, or 1..=366 to serve
+/// the device without the consent prompt for that many days. The app's
+/// confirmation dialog stands in for the CLI's `yes`; a window written while
+/// a remote session is live is withdrawn by the daemon, as with the CLI.
+#[frb(sync)]
+pub fn set_unattended(device_id: &str, days: Option<u32>) -> Result<(), FfiError> {
+    set_unattended_in(&machine::data_dir()?, device_id, days)
+}
+
+/// Set unattended access against an explicit directory (tests).
+pub(crate) fn set_unattended_in(
+    dir: &Path,
+    device_id: &str,
+    days: Option<u32>,
+) -> Result<(), FfiError> {
+    let id = parse_device_id(device_id)?;
+    let store = GrantStore::open(dir).map_err(FfiError::new)?;
+    let now = now_unix_secs();
+    match days {
+        None => {
+            store
+                .set_unattended(&id, None, now)
+                .map_err(FfiError::new)?;
+        }
+        Some(days) => {
+            let days = u64::from(days);
+            if days == 0 || days > rhydesk_cli::MAX_UNATTENDED_DAYS {
+                return Err(FfiError::new(format!(
+                    "the unattended window must be between 1 and {}",
+                    rhydesk_cli::MAX_UNATTENDED_DAYS
+                )));
+            }
+            let until = now + days * 86_400;
+            store
+                .set_unattended(&id, Some(until), now)
+                .map_err(FfiError::new)?;
+        }
+    }
+    Ok(())
+}
+
 /// "Share this computer": issue a fresh invitation (design 03). `protected`
 /// seals it into an envelope and returns the twelve words separately.
 #[frb(sync)]
@@ -572,6 +617,9 @@ fn access_row_from(grant: &rhydesk_directory::Grant) -> AccessRow {
         scopes: grant.scope().flags().into_iter().map(scope_word).collect(),
         expires_at_secs: grant.expiry().and_then(|secs| u32::try_from(secs).ok()),
         revoked: grant.is_revoked(),
+        unattended_until_secs: grant
+            .unattended_until()
+            .and_then(|secs| u32::try_from(secs).ok()),
     }
 }
 
@@ -839,6 +887,44 @@ mod tests {
         assert!(after[0].revoked);
         // Revoke-all reports nothing further for an already revoked client.
         assert!(revoke_all_access_in(&dir).unwrap().is_empty());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn unattended_access_is_set_and_withdrawn_per_device() {
+        let dir = temp_dir("unattended");
+        complete_first_run_in(&dir, "Road").unwrap();
+        let issuer = Identity::generate();
+        let subject = Identity::generate();
+        GrantStore::open(&dir)
+            .unwrap()
+            .issue(
+                *issuer.device_id(),
+                *subject.device_id(),
+                "Studio PC",
+                rhydesk_directory::ScopeFlags::from_flags([ScopeFlag::View]),
+                None,
+            )
+            .unwrap();
+        let word = subject.device_id().to_string();
+        // The list starts attended: no unattended window.
+        assert_eq!(list_access_in(&dir).unwrap()[0].unattended_until_secs, None);
+        // A window outside 1..=366 days is refused before anything is written.
+        assert!(set_unattended_in(&dir, &word, Some(0)).is_err());
+        assert!(set_unattended_in(&dir, &word, Some(367)).is_err());
+        assert!(set_unattended_in(&dir, "not-an-id", Some(90)).is_err());
+        // Approving a bounded window writes it onto the grant.
+        set_unattended_in(&dir, &word, Some(90)).unwrap();
+        let until = list_access_in(&dir).unwrap()[0]
+            .unattended_until_secs
+            .unwrap();
+        let now = now_unix_secs() as u32;
+        assert!(until > now);
+        assert!(until <= now + 90 * 86_400);
+        // Withdrawing always succeeds, even without a window to withdraw.
+        set_unattended_in(&dir, &word, None).unwrap();
+        assert_eq!(list_access_in(&dir).unwrap()[0].unattended_until_secs, None);
+        set_unattended_in(&dir, &word, None).unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

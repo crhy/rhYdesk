@@ -9,7 +9,7 @@ import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
 import 'session.dart';
 
-// These functions are ignored because they are not marked as `pub`: `access_row_from`, `complete_first_run_in`, `computer_row_from`, `forget_computer_in`, `is_local_address`, `issue_invitation_in`, `list_access_in`, `list_computers_in`, `machine_info_for`, `machine_info_in`, `now_unix_secs`, `parse_device_id`, `rename_computer_in`, `require_config`, `revoke_access_in`, `revoke_all_access_in`, `route_path`, `scope_word`, `search_computers_in`, `set_incoming_enabled_in`, `set_pinned_in`, `set_theme_in`, `status_for`, `update_computer_route_in`
+// These functions are ignored because they are not marked as `pub`: `access_row_from`, `complete_first_run_in`, `computer_row_from`, `forget_computer_in`, `is_local_address`, `issue_invitation_in`, `list_access_in`, `list_computers_in`, `machine_info_for`, `machine_info_in`, `now_unix_secs`, `parse_device_id`, `rename_computer_in`, `require_config`, `revoke_access_in`, `revoke_all_access_in`, `route_path`, `scope_word`, `search_computers_in`, `set_incoming_enabled_in`, `set_pinned_in`, `set_theme_in`, `set_unattended_in`, `status_for`, `update_computer_route_in`
 // These functions are ignored because they have generic arguments: `new`
 // These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `clone`, `clone`, `clone`, `clone`, `clone`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`
 
@@ -73,6 +73,14 @@ List<String> revokeAccess({required String deviceId}) =>
 List<String> revokeAllAccess() =>
     RustLib.instance.api.crateApiRevokeAllAccess();
 
+/// Allow or withdraw unattended access for one controller (design 06, issue
+/// #16): `days` is None to ask again for every session, or 1..=366 to serve
+/// the device without the consent prompt for that many days. The app's
+/// confirmation dialog stands in for the CLI's `yes`; a window written while
+/// a remote session is live is withdrawn by the daemon, as with the CLI.
+void setUnattended({required String deviceId, int? days}) =>
+    RustLib.instance.api.crateApiSetUnattended(deviceId: deviceId, days: days);
+
 /// "Share this computer": issue a fresh invitation (design 03). `protected`
 /// seals it into an envelope and returns the twelve words separately.
 InvitationInfo shareComputer({required bool protected}) =>
@@ -134,6 +142,10 @@ class AccessRow {
   /// Revoked grants close sessions at once.
   final bool revoked;
 
+  /// End of the unattended window in Unix seconds, `None` when the device
+  /// is asked for every session (design 06, issue #16).
+  final int? unattendedUntilSecs;
+
   const AccessRow({
     required this.subject,
     required this.subjectName,
@@ -141,6 +153,7 @@ class AccessRow {
     required this.scopes,
     this.expiresAtSecs,
     required this.revoked,
+    this.unattendedUntilSecs,
   });
 
   @override
@@ -150,7 +163,8 @@ class AccessRow {
       fingerprint.hashCode ^
       scopes.hashCode ^
       expiresAtSecs.hashCode ^
-      revoked.hashCode;
+      revoked.hashCode ^
+      unattendedUntilSecs.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -162,7 +176,8 @@ class AccessRow {
           fingerprint == other.fingerprint &&
           scopes == other.scopes &&
           expiresAtSecs == other.expiresAtSecs &&
-          revoked == other.revoked;
+          revoked == other.revoked &&
+          unattendedUntilSecs == other.unattendedUntilSecs;
 }
 
 /// One row of the Computers list (design 01).

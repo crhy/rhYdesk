@@ -38,7 +38,7 @@ Spaced Linux VMs on an isolated LAN with no internet that pair and control each 
   relay silently.
 - **The desktop app.** The Flutter app on Spaced Linux (X11): first run, Computers and Access tabs, share,
   pairing and consent screens, the wallet tab, dark and light themes, driven through the Rust FFI bridge that
-  spawns the same `rhydesk`/`rhydeskd` binaries the gate uses. 45 app tests plus the workspace suite run in
+  spawns the same `rhydesk`/`rhydeskd` binaries the gate uses. 84 app tests plus the workspace suite run in
   CI and in the release workflow.
 - **The wallet.** Public desktop cards (device ID, public key, name, platform, endpoint hints - no secrets),
   signed one/some/all bundles with a five-minute expiry, client import as Pending, the one-time phone link,
@@ -82,7 +82,9 @@ Spaced Linux VMs on an isolated LAN with no internet that pair and control each 
   built for reboots itself and logs in automatically, and a keyring that stays locked after autologin would
   keep the daemon from starting at all. The 0600 file protects the identity the way OpenSSH protects its host
   keys: anyone who can read the owner's files can take it. The design's security review must cover this
-  before unattended access is called finished. There is no app toggle yet; the CLI is the only way to set it.
+  before unattended access is called finished. The Access tab's per-grant Unattended
+  toggle (issue #16) configures the same window with a confirmation dialog; the CLI is
+  the other way to set it.
 - **File transfer, audio, terminal access, tunneling, remote privilege elevation.** Disabled in the first
   release by design (design section 06).
 - **LAN discovery over live multicast.** mDNS discovery with rotating opaque tokens is implemented and unit
@@ -148,7 +150,8 @@ or the CLI; the CLI names are the ones the gate uses.
    words, `--advertise` to announce on the LAN while the window is open). In the app: the bottom strip's
    "Show QR code". The invitation is single-use and expires in five minutes.
 3. **The client claims.** On Road: `rhydesk add "<qr-text>"` (or `--words "..."` for a protected envelope,
-   `--discover` to find the host on the LAN, `--host ip:port` when neither works). In the app: Add computer,
+   `--discover` to find the host on the LAN, `--host ip:port` when neither works; `--name` labels the claimant —
+   Road itself — as the host will see it, while `share --name` is the host's own name). In the app: Add computer,
    then scan or paste.
 4. **Verify and approve.** Road contacts Studio and proves possession of its key; both machines print the
    same five-word phrase - compare them in person. Studio approves (View only or Allow control) and picks the

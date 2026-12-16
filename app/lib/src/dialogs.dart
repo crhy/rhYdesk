@@ -134,7 +134,9 @@ class _AddDialogState extends State<_AddDialog> {
       children: [
         Text(
           'Add computer connects this machine to another. Paste the invitation '
-          'from the other computer; it never changes trust.',
+          'from the other computer; it never changes trust. The host sees this '
+          'machine under its display name; on the CLI, `add --name` labels the '
+          'claimant — this machine — as the host will see it.',
           style: Theme.of(context).textTheme.bodyMedium,
         ),
         const SizedBox(height: 16),

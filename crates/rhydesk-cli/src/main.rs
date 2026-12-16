@@ -375,9 +375,11 @@ fn print_usage() {
 usage:
   rhydesk init                                   create this install's identity
   rhydesk share [--words] [--advertise] [--port N] [--name NAME] [--timeout SECS]
+                                                --name is the host's own name, shown in the invitation
   rhydesk new-qr                                 a fresh invitation, like share
   rhydesk add <qr-text> [--discover] [--host ip:port] [--name NAME]
   rhydesk add <protected-qr> --words "..." [--discover] [--host ip:port] [--name NAME]
+                                                --name labels this machine (the claimant), as the host will see it
   rhydesk connect <name> [--host ip:port] [--port N] [--save-frame PATH]
                                                 open a session with a paired computer
   rhydesk route add <name> <endpoint>            add a manual route: ip:port, [ipv6]:port or a DNS name

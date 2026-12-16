@@ -1,5 +1,6 @@
 import 'package:flutter_test/flutter_test.dart';
-import 'package:material_ui/material_ui.dart' show FilledButton, AlertDialog;
+import 'package:material_ui/material_ui.dart'
+    show FilledButton, AlertDialog, Switch, ValueKey;
 import 'package:rhydesk/src/app.dart';
 import 'package:rhydesk/src/controller.dart';
 import 'package:rhydesk/src/fake_backend.dart';
@@ -143,5 +144,125 @@ void main() {
       find.text('Stopped — start it to serve incoming connections.'),
       findsOneWidget,
     );
+  });
+
+  // Issue #16: the unattended toggle exists in the app, not only the CLI.
+  testWidgets('the unattended toggle approves a bounded window and shows it',
+      (tester) async {
+    final backend = FakeBackend(
+      machine: machine(),
+      clock: () => now,
+      access: [
+        testGrant(subject: 'studio', subjectName: 'Studio PC'),
+      ],
+    );
+    final controller = await openAccess(backend, tester);
+
+    // No window yet: the switch is off and no unattended text is shown.
+    expect(find.textContaining('unattended for'), findsNothing);
+    expect(tester.widget<Switch>(find.byKey(const ValueKey('unattended-toggle-studio'))).value, isFalse);
+
+    await tester.tap(find.byKey(const ValueKey('unattended-toggle-studio')));
+    await tester.pumpAndSettle();
+    // Design 06: an explicit expiry choice with a day picker, default 90.
+    expect(
+      find.text('Allow Studio PC to connect without asking?'),
+      findsOneWidget,
+    );
+    expect(find.text('90'), findsOneWidget);
+    await confirm(tester, 'Allow unattended');
+
+    expect(
+      controller.access.first.unattendedUntilSecs,
+      nowSecs + 90 * 86_400,
+    );
+    expect(find.textContaining('unattended for 90 more days'), findsOneWidget);
+    expect(tester.widget<Switch>(find.byKey(const ValueKey('unattended-toggle-studio'))).value, isTrue);
+  });
+
+  testWidgets('the unattended toggle withdraws an open window after confirming',
+      (tester) async {
+    final backend = FakeBackend(
+      machine: machine(),
+      clock: () => now,
+      access: [
+        testGrant(
+          subject: 'studio',
+          subjectName: 'Studio PC',
+          unattendedUntilSecs: nowSecs + 90 * 86_400,
+        ),
+      ],
+    );
+    final controller = await openAccess(backend, tester);
+
+    expect(find.textContaining('unattended for 90 more days'), findsOneWidget);
+    expect(tester.widget<Switch>(find.byKey(const ValueKey('unattended-toggle-studio'))).value, isTrue);
+
+    await tester.tap(find.byKey(const ValueKey('unattended-toggle-studio')));
+    await tester.pumpAndSettle();
+    expect(find.text('Are you sure?'), findsOneWidget);
+    expect(
+      find.text('Studio PC will be asked for every session again.'),
+      findsOneWidget,
+    );
+    await confirm(tester, 'Turn off');
+
+    expect(controller.access.first.unattendedUntilSecs, isNull);
+    expect(find.textContaining('unattended for'), findsNothing);
+    expect(tester.widget<Switch>(find.byKey(const ValueKey('unattended-toggle-studio'))).value, isFalse);
+  });
+
+  testWidgets('the unattended text counts the window down and revoked grants show none',
+      (tester) async {
+    final backend = FakeBackend(
+      machine: machine(),
+      clock: () => now,
+      access: [
+        testGrant(
+          subject: 'studio',
+          subjectName: 'Studio PC',
+          unattendedUntilSecs: nowSecs + 3 * 86_400,
+        ),
+        testGrant(
+          subject: 'phone',
+          subjectName: 'rhY phone',
+          scopes: ['View'],
+          revoked: true,
+          unattendedUntilSecs: nowSecs + 3 * 86_400,
+        ),
+      ],
+    );
+    await openAccess(backend, tester);
+
+    // Only the live grant carries the countdown.
+    expect(find.textContaining('unattended for 3 more days'), findsOneWidget);
+  });
+
+  testWidgets('the unattended dialog carries the live-session guard; Cancel changes nothing',
+      (tester) async {
+    final backend = FakeBackend(
+      machine: machine(),
+      clock: () => now,
+      access: [
+        testGrant(subject: 'studio', subjectName: 'Studio PC'),
+      ],
+    );
+    final controller = await openAccess(backend, tester);
+
+    await tester.tap(find.byKey(const ValueKey('unattended-toggle-studio')));
+    await tester.pumpAndSettle();
+    // Issue #16: the guard is spelled out — a window written during a live
+    // session from this device is withdrawn by the daemon.
+    expect(
+      find.textContaining(
+        'A window set during a live session from this device is withdrawn',
+      ),
+      findsOneWidget,
+    );
+
+    await tester.tap(find.text('Cancel'));
+    await tester.pumpAndSettle();
+    expect(controller.access.first.unattendedUntilSecs, isNull);
+    expect(find.textContaining('unattended for'), findsNothing);
   });
 }

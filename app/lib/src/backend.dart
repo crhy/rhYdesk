@@ -57,6 +57,12 @@ abstract class Backend {
   /// Revoke every client now; returns the device IDs whose sessions close.
   List<String> revokeAllAccess();
 
+  /// Allow or withdraw unattended access for one controller (design 06,
+  /// issue #16): `days` null asks again for every session, otherwise the
+  /// window is 1-366 days and never open-ended. A window written while a
+  /// remote session is live is withdrawn by the daemon.
+  void setUnattended(String deviceId, int? days);
+
   /// "Share this computer": a fresh invitation.
   InvitationInfo shareComputer({required bool protected});
 

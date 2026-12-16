@@ -340,6 +340,13 @@ class Controller extends ChangeNotifier {
     backend.revokeAllAccess();
   });
 
+  /// Allow or withdraw unattended access for one controller (design 06,
+  /// issue #16): `days` null asks again for every session, otherwise the
+  /// window is 1-366 days. The caller has already confirmed with the user.
+  void setUnattended(String deviceId, int? days) => _apply(() {
+    backend.setUnattended(deviceId, days);
+  });
+
   /// "Share this computer" / "Show QR code" (design 03): open the share
   /// window, restarting it only when none is open or the last one is spent
   /// (closed, failed or approved). Closing the dialog does not stop the
@@ -588,6 +595,19 @@ class Controller extends ChangeNotifier {
     if (seconds < 3600) return 'Expires in ${seconds ~/ 60} min';
     if (seconds < 86400) return 'Expires in ${seconds ~/ 3600} h';
     return 'Expires in ${seconds ~/ 86400} d';
+  }
+
+  /// The unattended state of one grant (issue #16): "unattended for N more
+  /// days" while a window is open, null when the device is asked for every
+  /// session. The window counts down with the grant's expiry.
+  String? describeUnattended(AccessRow row) {
+    if (row.revoked) return null;
+    final secs = row.unattendedUntilSecs;
+    if (secs == null) return null;
+    final until = DateTime.fromMillisecondsSinceEpoch(secs * 1000, isUtc: true)
+        .difference(_clock());
+    if (until.isNegative) return null;
+    return 'unattended for ${until.inSeconds ~/ 86400} more days';
   }
 
   String _ago(int unixSecs) {
