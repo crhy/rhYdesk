@@ -146,3 +146,21 @@ their pcap-check output, the default-deny probe logs, and the PASS marker.
   store were untouched; the script's cleanup trap stopped the soak daemons
   and controller, and the stores remain under build/soak-2026-12-16/ as
   evidence (gitignored).
+
+### 2026-12-16 - task rd38b (bring-in of the rd38 mesh public mode)
+
+- The five rd38 commits (846a753 0a21e13 707b182 baa7d6d d628f0f) cherry-picked
+  onto the release line (origin/parked/rd40-rhydesk-release-010-prep-050156)
+  all resolved to the base: the base already carried the rd38 work (merge
+  7a0eebe) plus the rd40 port fixes, so the tree is unchanged by this task and
+  the run below proves the same code the rd40 entry recorded.
+- Mesh gate: `bash scripts/vm/mesh-gate.sh` - PASS at 08:00:53
+  (build/mesh-gate/2026-12-16/PASS). The owner was ready in 1s, its users and
+  preauth keys were created, both VMs enrolled (100.64.0.1 and 100.64.0.2),
+  the direct WireGuard path answered `pong ... via 192.168.77.11:34992 in
+  1ms`, the mesh session over 100.64.0.2:21001 streamed 110 frames with 0
+  dropped, default-deny held (SSH refused, the desk port allowed), the LAN
+  pcap saw 444 IPv4 packets (WireGuard only) and the WAN pcaps 9944/7856
+  IPv4 packets, all inside the slirp subnet. The same-date evidence directory
+  now holds this re-run's output; the rd40 run's numbers above stay as
+  recorded.
