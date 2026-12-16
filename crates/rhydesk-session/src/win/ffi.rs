@@ -175,8 +175,11 @@ pub fn make_dpi_aware() {
         // value -4 cast into the context pointer.
         const PER_MONITOR_AWARE_V2: isize = -4;
         unsafe {
+            // SAFETY: user32 is loaded (this crate imports its functions
+            // directly); the names are static NUL-terminated strings and the
+            // transmute below matches the exact signature
+            // SetProcessDpiAwarenessContext exports (winbase.h).
             let name = c"SetProcessDpiAwarenessContext";
-            // user32 is loaded: this crate imports its functions directly.
             let user32 = GetModuleHandleA(c"user32".as_ptr());
             if !user32.is_null() {
                 if let Some(raw_fn) = GetProcAddress(user32, name.as_ptr()) {

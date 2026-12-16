@@ -228,18 +228,32 @@ extern "C" {
 // that can be UB if zeroed; libvpx fills them on init.
 impl Default for vpx_codec_ctx_t {
     fn default() -> Self {
-        unsafe { std::mem::zeroed() }
+        unsafe {
+            // SAFETY: the struct has no field that is UB when zeroed; libvpx
+            // fills the context in vpx_codec_enc_init (the RustDesk pattern).
+            std::mem::zeroed()
+        }
     }
 }
 
 impl Default for vpx_codec_enc_cfg_t {
     fn default() -> Self {
-        unsafe { std::mem::zeroed() }
+        unsafe {
+            // SAFETY: the struct has no field that is UB when zeroed; libvpx
+            // fills the configuration in vpx_codec_enc_init (the RustDesk
+            // pattern).
+            std::mem::zeroed()
+        }
     }
 }
 
 impl Default for vpx_image_t {
     fn default() -> Self {
-        unsafe { std::mem::zeroed() }
+        unsafe {
+            // SAFETY: the struct has no field that is UB when zeroed; libvpx
+            // fills the image in vpx_img_alloc/vpx_img_wrap (the RustDesk
+            // pattern).
+            std::mem::zeroed()
+        }
     }
 }

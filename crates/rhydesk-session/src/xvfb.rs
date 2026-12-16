@@ -137,6 +137,9 @@ extern "C" {
 /// with this.
 pub fn fill_rect(conn: &TestConn, x: i32, y: i32, width: u32, height: u32, rgb: u32) {
     unsafe {
+        // SAFETY: conn.dpy is a live connection the test opened; the GC is
+        // created and freed within this block and every drawing call takes
+        // only valid arguments from it.
         let root = ffi::XDefaultRootWindow(conn.dpy);
         let gc = XCreateGC(conn.dpy, root, 0, std::ptr::null_mut());
         XSetForeground(conn.dpy, gc, rgb as raw::c_ulong);
@@ -227,7 +230,12 @@ impl Xvfb {
     fn spawn(access: Option<std::sync::MutexGuard<'static, ()>>) -> Option<Xvfb> {
         init_x_threads();
         let mut fds: [raw::c_int; 2] = [0; 2];
-        if unsafe { pipe(fds.as_mut_ptr()) } != 0 {
+        if unsafe {
+            // SAFETY: fds is a valid [c_int; 2] owned by this scope; pipe(2)
+            // writes two file descriptors into it and returns 0 on success.
+            pipe(fds.as_mut_ptr())
+        } != 0
+        {
             return missing("pipe(2) failed");
         }
         // The write end becomes the child's stdin: Xvfb writes the display
@@ -243,6 +251,12 @@ impl Xvfb {
         // -noreset keeps the server serving. The tests' assertions do not
         // depend on the reset - selection ownership is released when the
         // client disconnects either way.
+        let stdin_file = unsafe {
+            // SAFETY: pipe(2) succeeded above, so fds[1] is a valid write-end
+            // fd owned by this scope; ownership transfers to the child's
+            // stdin, which is the displayfd channel.
+            std::fs::File::from_raw_fd(fds[1])
+        };
         let child = Command::new("Xvfb")
             .arg("-displayfd")
             .arg("0")
@@ -250,7 +264,7 @@ impl Xvfb {
             .arg("-screen")
             .arg("0")
             .arg("1024x768x24")
-            .stdin(Stdio::from(unsafe { std::fs::File::from_raw_fd(fds[1]) }))
+            .stdin(Stdio::from(stdin_file))
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn();
@@ -258,7 +272,11 @@ impl Xvfb {
             Ok(child) => child,
             Err(_) => return missing("Xvfb could not be started (is it installed?)"),
         };
-        let mut announced = unsafe { std::fs::File::from_raw_fd(fds[0]) };
+        let mut announced = unsafe {
+            // SAFETY: pipe(2) succeeded, so fds[0] is a valid read-end fd;
+            // ownership transfers to this File for the announcement read.
+            std::fs::File::from_raw_fd(fds[0])
+        };
         match read_announced_display(&mut announced) {
             Some(number) => Some(Xvfb {
                 child,
@@ -331,7 +349,11 @@ fn read_announced_display(announced: &mut std::fs::File) -> Option<u32> {
             events: ffi::POLLIN,
             revents: 0,
         };
-        let ready = unsafe { ffi::poll(&mut pf, 1, 250) };
+        let ready = unsafe {
+            // SAFETY: pf is a live PollFd owned by this scope; poll reads
+            // exactly one entry, as told.
+            ffi::poll(&mut pf, 1, 250)
+        };
         if ready < 0 {
             return None;
         }
@@ -378,6 +400,9 @@ impl Drop for TestConn {
     fn drop(&mut self) {
         if !self.dpy.is_null() {
             unsafe {
+                // SAFETY: the guard above ensures dpy is non-null and this
+                // Drop runs once; the connection was opened by open_raw and
+                // is not shared.
                 ffi::XCloseDisplay(self.dpy);
             }
         }
@@ -386,7 +411,11 @@ impl Drop for TestConn {
 
 pub fn open_raw(display: &str) -> Option<*mut ffi::Display> {
     let name = std::ffi::CString::new(display).ok()?;
-    let dpy = unsafe { ffi::XOpenDisplay(name.as_ptr()) };
+    let dpy = unsafe {
+        // SAFETY: name is a live CString owned by this scope and outlives the
+        // call; XOpenDisplay copies the name.
+        ffi::XOpenDisplay(name.as_ptr())
+    };
     if dpy.is_null() {
         None
     } else {
@@ -401,10 +430,20 @@ pub struct TestWindow {
 
 impl TestWindow {
     pub fn new(conn: &TestConn) -> TestWindow {
-        let root = unsafe { ffi::XDefaultRootWindow(conn.dpy) };
-        let window = unsafe { ffi::XCreateSimpleWindow(conn.dpy, root, 40, 40, 300, 200, 0, 0, 0) };
+        let root = unsafe {
+            // SAFETY: conn.dpy is a live connection the test opened under
+            // x_access; XDefaultRootWindow only reads the screen.
+            ffi::XDefaultRootWindow(conn.dpy)
+        };
+        let window = unsafe {
+            // SAFETY: root came from the same live connection; the window is
+            // created on it with valid geometry.
+            ffi::XCreateSimpleWindow(conn.dpy, root, 40, 40, 300, 200, 0, 0, 0)
+        };
         let mask = KEY_PRESS_MASK | KEY_RELEASE_MASK | BUTTON_PRESS_MASK | BUTTON_RELEASE_MASK;
         unsafe {
+            // SAFETY: window was just created on the same live connection and
+            // the test holds x_access, so no other thread is inside Xlib.
             XSelectInput(conn.dpy, window, mask);
             XMapWindow(conn.dpy, window);
             XSync(conn.dpy, 0);
@@ -420,13 +459,29 @@ pub struct RawEvent([u64; 24]);
 
 impl RawEvent {
     pub fn event_type(&self) -> raw::c_int {
-        unsafe { *(self.0.as_ptr() as *const raw::c_int) }
+        unsafe {
+            // SAFETY: self.0 is a valid RawEvent buffer that next_event filled
+            // via XNextEvent; the first 4 bytes are the event type field of
+            // the XEvent union (repr(C) layout, Xlib.h).
+            *(self.0.as_ptr() as *const raw::c_int)
+        }
     }
     pub fn key(&self) -> &KeyEvent {
-        unsafe { &*(self.0.as_ptr() as *const KeyEvent) }
+        unsafe {
+            // SAFETY: as in event_type: the buffer came from XNextEvent into
+            // a valid union, KeyEvent matches the repr(C) layout of the
+            // union's key-event member, and the reference lives as long as
+            // &self.
+            &*(self.0.as_ptr() as *const KeyEvent)
+        }
     }
     pub fn button(&self) -> &ButtonEvent {
-        unsafe { &*(self.0.as_ptr() as *const ButtonEvent) }
+        unsafe {
+            // SAFETY: as in key(): the buffer came from XNextEvent and
+            // ButtonEvent matches the repr(C) layout of the union's
+            // button-event member; the reference lives as long as &self.
+            &*(self.0.as_ptr() as *const ButtonEvent)
+        }
     }
     fn as_ptr(&self) -> *mut raw::c_void {
         self.0.as_ptr() as *mut raw::c_void
@@ -437,6 +492,9 @@ impl RawEvent {
 pub fn next_event(conn: &TestConn) -> RawEvent {
     let ev = RawEvent([0; 24]);
     unsafe {
+        // SAFETY: conn.dpy is a live connection the test opened under
+        // x_access and ev.as_ptr() points at the 192-byte RawEvent buffer;
+        // XNextEvent fills exactly that union.
         ffi::XNextEvent(conn.dpy, ev.as_ptr());
     }
     ev
@@ -444,7 +502,11 @@ pub fn next_event(conn: &TestConn) -> RawEvent {
 
 /// True when at least one event is queued.
 pub fn pending(conn: &TestConn) -> bool {
-    unsafe { ffi::XPending(conn.dpy) > 0 }
+    unsafe {
+        // SAFETY: conn.dpy is a live connection the test opened under
+        // x_access; XPending only reads the event queue.
+        ffi::XPending(conn.dpy) > 0
+    }
 }
 
 /// XLookupString on a raw event: the text and keysym the server resolved.
@@ -453,6 +515,9 @@ pub fn lookup_string(ev: &RawEvent) -> (String, u64) {
     let mut keysym: ffi::KeySym = 0;
     let mut status = [0u64; 8];
     let count = unsafe {
+        // SAFETY: ev.as_ptr() is the live RawEvent buffer, buf and status are
+        // valid locals of the sizes told to the call, and the return value is
+        // bounded by bytes_buffer so len stays within buf.
         XLookupString(
             ev.as_ptr(),
             buf.as_mut_ptr() as *mut raw::c_char,

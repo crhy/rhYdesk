@@ -140,6 +140,9 @@ pub(crate) fn open_display(display: Option<&str>) -> Result<*mut ffi::Display> {
         None => None,
     };
     let dpy = unsafe {
+        // SAFETY: `name` is a live CString that outlives the call and
+        // XOpenDisplay copies the name; a null pointer means `$DISPLAY` per
+        // the Xlib contract.
         ffi::XOpenDisplay(match &name {
             Some(c) => c.as_ptr(),
             None => std::ptr::null(),

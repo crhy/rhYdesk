@@ -301,7 +301,12 @@ static X_THREADS: std::sync::Once = std::sync::Once::new();
 /// first; without it, concurrent XOpenDisplay/XCloseDisplay race inside Xlib
 /// and corrupt its state (crashes and spurious connect failures).
 pub fn init_x_threads() {
-    X_THREADS.call_once(|| unsafe {
-        XInitThreads();
+    X_THREADS.call_once(|| {
+        // SAFETY: XInitThreads takes no arguments; calling it once before any
+        // other Xlib call installs the process-wide lock it guards (see the
+        // doc comment above).
+        unsafe {
+            XInitThreads();
+        }
     });
 }

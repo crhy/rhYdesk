@@ -51,6 +51,8 @@ impl Capturer {
         match Capturer::init(dpy, timestamps) {
             Ok(capturer) => Ok(capturer),
             Err(err) => {
+                // SAFETY: dpy is the connection open_display just opened;
+                // closing it here releases it exactly once on the error path.
                 unsafe {
                     ffi::XCloseDisplay(dpy);
                 }
@@ -60,9 +62,9 @@ impl Capturer {
     }
 
     fn init(dpy: *mut ffi::Display, timestamps: Box<dyn TimestampSource>) -> Result<Capturer> {
+        // SAFETY: dpy is a live connection to the X server (open_display
+        // checked it), so the root-window query against it is valid.
         let root = unsafe { ffi::XDefaultRootWindow(dpy) };
-        // XGetGeometry stores through every output pointer without checking
-        // it, so all seven must be valid even when the values are unused.
         let mut root_return: ffi::Window = 0;
         let mut x = 0;
         let mut y = 0;
@@ -70,6 +72,10 @@ impl Capturer {
         let mut height = 0u32;
         let mut border_width = 0;
         let mut depth = 0u32;
+        // SAFETY: dpy is live and root is its root window (queried above).
+        // XGetGeometry stores through every output pointer without checking
+        // it, so all seven must be valid even when the values are unused;
+        // they are all initialized above.
         let got = unsafe {
             ffi::XGetGeometry(
                 dpy,
@@ -91,6 +97,8 @@ impl Capturer {
                 "screen depth {depth} is not a 32-bit packed format"
             )));
         }
+        // SAFETY: dpy is live; the extension query is a read-only probe
+        // against the connection.
         if unsafe { ffi::XShmQueryExtension(dpy) } == 0 {
             return Err(SessionError::Backend(
                 "the MIT-SHM extension is unavailable".into(),
@@ -98,12 +106,18 @@ impl Capturer {
         }
 
         let size = width as usize * height as usize * 4;
+        // SAFETY: shmget is a plain syscall: the key is IPC_PRIVATE and the
+        // size is the width*height*4 bytes the geometry query above reported.
         let shmid = unsafe { ffi::shmget(ffi::IPC_PRIVATE, size, ffi::IPC_CREAT | 0o777) };
         if shmid < 0 {
             return Err(backend_from_os("shmget"));
         }
+        // SAFETY: shmid is the segment shmget just created; attaching it
+        // read-only maps it into this process, where it lives until shmdt.
         let addr = unsafe { ffi::shmat(shmid, ptr::null(), ffi::SHM_RDONLY) };
         if addr as isize == -1 {
+            // SAFETY: shmid is the segment shmget created; on the attach
+            // failure path it is removed exactly once here.
             unsafe {
                 ffi::shmctl(shmid, ffi::IPC_RMID, ptr::null_mut());
             }
@@ -116,7 +130,12 @@ impl Capturer {
             shmaddr: addr as *mut raw::c_char,
             read_only: 0,
         });
+        // SAFETY: dpy is live; shminfo describes the segment shmat just
+        // mapped (shmaddr is its valid mapping, shmid its identifier), so
+        // the server-side attach is well-formed.
         if unsafe { ffi::XShmAttach(dpy, &mut *shminfo) } == 0 {
+            // SAFETY: addr is the mapping shmat returned and shmid its
+            // segment; both are valid and released exactly once here.
             unsafe {
                 ffi::shmdt(addr);
                 ffi::shmctl(shmid, ffi::IPC_RMID, ptr::null_mut());
@@ -124,8 +143,17 @@ impl Capturer {
             return Err(SessionError::Backend("XShmAttach failed".into()));
         }
 
+        // SAFETY: dpy is live; the default-screen index is read from its
+        // connection state.
         let screen = unsafe { ffi::XDefaultScreen(dpy) };
+        // SAFETY: dpy is live and screen is its default screen (queried
+        // immediately above), so the returned visual pointer is valid for
+        // this connection.
         let visual = unsafe { ffi::XDefaultVisual(dpy, screen) };
+        // SAFETY: dpy is live and visual belongs to it (default screen);
+        // `&mut *shminfo` points into the heap box that must outlive the
+        // image (see the struct docs), and the data pointer is the mapping
+        // shmat returned for the segment.
         let image = unsafe {
             ffi::XShmCreateImage(
                 dpy,
@@ -139,6 +167,8 @@ impl Capturer {
             )
         };
         if image.is_null() {
+            // SAFETY: all three resources were created above and are live;
+            // each is detached, unmapped and removed exactly once here.
             unsafe {
                 ffi::XShmDetach(dpy, &mut *shminfo);
                 ffi::shmdt(addr);
@@ -170,13 +200,21 @@ impl Capturer {
     /// the request completes, so the pixels are readable as soon as this
     /// returns (verified against Xvfb).
     pub fn frame(&mut self) -> Result<Frame<'_>> {
-        let got =
-            unsafe { ffi::XShmGetImage(self.dpy, self.root, self.image, 0, 0, ffi::ALL_PLANES) };
+        let got = unsafe {
+            // SAFETY: self.dpy is the live connection this capturer opened and
+            // self.image was created from it with the attached segment, so the
+            // grab is well-formed and writes into the shared-memory segment.
+            ffi::XShmGetImage(self.dpy, self.root, self.image, 0, 0, ffi::ALL_PLANES)
+        };
         if got == 0 {
             return Err(SessionError::Backend("XShmGetImage failed".into()));
         }
         let size = self.width as usize * self.height as usize * 4;
         Ok(Frame {
+            // SAFETY: shmaddr points to the width*height*4 bytes of the
+            // attached segment (the size shmget created and the grab just
+            // filled); the mapping lives as long as this capturer, which
+            // outlives the returned frame borrow.
             data: unsafe { std::slice::from_raw_parts(self.shminfo.shmaddr as *const u8, size) },
             pts_ms: self.timestamps.timestamp_ms(),
         })
@@ -185,6 +223,9 @@ impl Capturer {
 
 impl Drop for Capturer {
     fn drop(&mut self) {
+        // SAFETY: every handle here was created by Capturer::init and is
+        // owned by this capturer; drop runs exactly once, so each resource
+        // is released exactly once.
         unsafe {
             // XDestroyImage frees the XImage but leaves the mapping to the
             // client (verified), so detach, unmap and remove it here.
