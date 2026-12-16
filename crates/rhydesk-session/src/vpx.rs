@@ -166,8 +166,10 @@ pub const VP9E_SET_TILE_COLUMNS: raw::c_int = 33;
 // vcpkg builds libvpx only as a static library (vpx.lib has no DLL behind it),
 // so on Windows the symbols must be linked statically: the default dylib kind
 // makes MSVC look for `__imp_vpx_*` import thunks that do not exist (task rd29,
-// first windows.yml run, LNK2019).
-#[cfg_attr(windows, link(name = "vpx", kind = "static"))]
+// first windows.yml run, LNK2019). `-bundle` hands vpx.lib to link.exe at the
+// final link instead of copying it into this rlib, which left the symbols
+// unresolved; link.exe reads MSVC-built archives natively.
+#[cfg_attr(windows, link(name = "vpx", kind = "static", modifiers = "-bundle"))]
 #[cfg_attr(not(windows), link(name = "vpx"))]
 extern "C" {
     pub static vpx_codec_vp8_cx_algo: vpx_codec_iface_t;
