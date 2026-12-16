@@ -9,8 +9,8 @@
 # Short-Description: rhYdesk mesh owner (pinned Headscale 0.29.8)
 # Description:       The owner PC's mesh service, run in public mode by
 #                    rhydesk-meshd owner. Install on Spaced Linux with
-#                    update-rc.d headscale defaults; sysvinit only, there
-#                    is no systemd unit.
+#                    update-rc.d headscale defaults. Spaced Linux is
+#                    sysvinit-only.
 ### END INIT INFO
 # Modelled on bigboy's /etc/init.d/headscale (task rd38). The service runs
 # rhydesk-meshd owner, which verifies the pinned headscale binary, writes the

@@ -8,8 +8,8 @@
 # Short-Description: Tailscale client for the rhYdesk mesh
 # Description:       The member's mesh client, enrolled against the owner PC's
 #                    Headscale. Install on Spaced Linux with
-#                    update-rc.d tailscaled defaults; sysvinit only, there
-#                    is no systemd unit.
+#                    update-rc.d tailscaled defaults. Spaced Linux is
+#                    sysvinit-only.
 ### END INIT INFO
 # Modelled on bigboy's /etc/init.d/tailscaled (task rd38): on the member PC
 # the client keeps the WireGuard session to the owner up across reboots.

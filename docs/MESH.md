@@ -10,7 +10,8 @@ direct path, and it never authorizes control.
 Off by default. Nothing in rhYdesk starts a mesh process by itself; the mesh
 exists only when a user runs the owner setup or enrolls a member
 (`crates/rhydesk-mesh`, settings record `mesh.json` with `enabled: false`
-until the owner is started).
+until the owner is started). To reach the owner from anywhere, see
+[REMOTE.md](REMOTE.md), "Away from home in five steps".
 
 ## The pieces
 
