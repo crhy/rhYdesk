@@ -1,10 +1,10 @@
 # Changelog
 
 All notable changes to rhYdesk. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
-versions follow semantic versioning. The first release targets Spaced Linux on both ends, with Android as the
-pairing companion ([docs/RELEASE.md](docs/RELEASE.md) lists what works and what does not yet).
+versions follow semantic versioning. The first release targets Spaced Linux on both ends and ships an
+Android controller ([docs/RELEASE.md](docs/RELEASE.md) lists what works and what does not yet).
 
-## 0.1.0 - 2026-12-14
+## 0.1.0 - 2026-12-16
 
 First public release: remote desktop between your own computers, with no servers. Open rhYdesk, pick the
 computer, click Connect. A phone can carry an invitation from one computer to another; after that the two
@@ -98,8 +98,14 @@ route. No sign-up, no relay, no cloud, no telemetry.
 - The invitation and transport formats are not frozen: an independent security review is required before
   freezing them (design section 03).
 - The Android APK is release-signed (the local release keystore, never committed) and carries the Rust
-  bridge (`librhydesk_ffi.so`) for arm64-v8a and x86_64; the companion flow was driven on the emulator
-  against a Spaced Linux host ([docs/INSTALLED-ACCEPTANCE.md](docs/INSTALLED-ACCEPTANCE.md)), but no
-  real-phone run has happened yet - live camera QR scan is device-only (design milestone 04). The
-  tag-triggered CI build is debug-signed until the keystore becomes a CI secret. See
-  [docs/RELEASE.md](docs/RELEASE.md).
+  bridge (`librhydesk_ffi.so`) for arm64-v8a and x86_64, so the phone is a real controller and not only a
+  pairing companion; the full controller flow was driven on the emulator against a Spaced Linux host
+  ([docs/INSTALLED-ACCEPTANCE.md](docs/INSTALLED-ACCEPTANCE.md)), but no real-phone run has happened
+  yet - live camera QR scan is device-only (design milestone 04). The tag-triggered CI build is
+  debug-signed until the keystore becomes a CI secret. See [docs/RELEASE.md](docs/RELEASE.md).
+- Windows is built and packaged in CI, but no Windows machine is in the fleet: the live acceptance list
+  is unrun and issue #4 stays open, so 0.1.0 carries no Windows artefact and anything Windows is unproven
+  on real hardware ([docs/WINDOWS.md](docs/WINDOWS.md)).
+- The .deb is built installable on Linux Mint 22 / Ubuntu 24.04 as well (its libvpx dependency follows
+  the soname the daemon links), but no Mint/Ubuntu machine has run the installed acceptance list yet -
+  only clean Spaced Linux 12.26.1 guests are proven.

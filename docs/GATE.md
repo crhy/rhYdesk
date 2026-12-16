@@ -164,3 +164,18 @@ their pcap-check output, the default-deny probe logs, and the PASS marker.
   IPv4 packets, all inside the slirp subnet. The same-date evidence directory
   now holds this re-run's output; the rd40 run's numbers above stay as
   recorded.
+
+### 2026-12-16 - task rd41 (release 0.1.0 draft build)
+
+- Two-VM gate: `bash scripts/vm/two-vm-gate.sh` - PASS at 10:23:06
+  (build/two-vm-gate/2026-12-16/PASS), run against the release tree
+  (origin/strata/rd42-rhydesk-android-release, c5d4a31) whose artefacts are
+  the dist/ ones of this task. Pointer moves exact in both rounds (640,399),
+  session SSIM 0.999239 (S1) and 0.999541 (S2), viewer SSIM 0.998931/0.999142,
+  view-only S3 (171 frames, 1 input event dropped), the manual route S7
+  carried the session, revoke ended the live session and refused the next
+  connect (S4), a revoke during consent was refused (S6), no stuck modifier
+  after the viewer died mid-press (S5), and the LAN pcap saw 3258 IPv4
+  packets, A<->B only.
+- The mesh section and the rd40/rd38b run-log entries above were re-appended
+  after this run: two-vm-gate.sh rewrites this file wholesale on PASS.
