@@ -387,6 +387,7 @@ class _DetailsColumn extends StatelessWidget {
   Widget _machineDetails(BuildContext context) {
     final machine = controller.machine;
     if (machine == null) return const SizedBox.shrink();
+    final startup = controller.startup;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
@@ -398,6 +399,31 @@ class _DetailsColumn extends StatelessWidget {
         Text('Fingerprint: ${machine.fingerprint}'),
         Text('Device ID: ${machine.deviceId}'),
         Text('Incoming: ${machine.incomingEnabled ? 'on' : 'off'}'),
+        if (startup != null) ...[
+          const SizedBox(height: 8),
+          Row(
+            children: [
+              Switch(
+                value: startup.enabled,
+                onChanged: controller.setStartupEnabled,
+              ),
+              const SizedBox(width: 8),
+              const Text('Start at sign-in'),
+            ],
+          ),
+          Text(
+            startup.registered
+                ? 'Registered: ${startup.mechanism}.'
+                : 'Not registered yet.',
+            style: Theme.of(context).textTheme.bodySmall,
+          ),
+          if (startup.note != null)
+            Text(startup.note!, style: Theme.of(context).textTheme.bodySmall),
+          Text(
+            'Requires you to sign in; access before sign-in is not included.',
+            style: Theme.of(context).textTheme.bodySmall,
+          ),
+        ],
       ],
     );
   }

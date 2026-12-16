@@ -117,12 +117,14 @@ produces a ZIP payload plus, when Inno Setup 6.3+ (`iscc.exe`) is installed, the
 - `%LOCALAPPDATA%\rhydesk\` — the identity vault and the machine record (never roaming, so the identity
   does not follow the account to another machine)
 
-Startup is a logon entry in the user's session (the installer writes the user's Run key), not a service: the
-daemon must be in the interactive desktop to capture and inject. Stopping it is the app's Stop sharing / quit,
-which ends the daemon process; the uninstaller stops the daemon, removes the program files, the Run entry and
-`RHYDESK_BIN_DIR`, and **keeps** `%LOCALAPPDATA%\rhydesk` unless the user deletes it, so a reinstall keeps its
-identity and its grants. One caveat: an environment variable only reaches processes after the shell refreshes,
-so sign out and back in once after installing before the app is asked to spawn the programs.
+Startup is a logon entry in the user's session, not a service: the daemon must be in the interactive desktop
+to capture and inject. The app owns that entry — the sign-in startup setting (issue #7) writes the user's HKCU
+Run value `rhYdesk` at first run, and the Details toggle rewrites it; the installer no longer writes a Run
+entry. Stopping it is the app's Stop sharing / quit, which ends the daemon process; the uninstaller stops the
+daemon, removes the program files, the Run entry the app wrote and `RHYDESK_BIN_DIR`, and **keeps**
+`%LOCALAPPDATA%\rhydesk` unless the user deletes it, so a reinstall keeps its identity and its grants. One
+caveat: an environment variable only reaches processes after the shell refreshes, so sign out and back in
+once after installing before the app is asked to spawn the programs.
 
 ## Not verified yet
 
@@ -131,10 +133,10 @@ and package, but have never run rhYdesk as a desktop app. The packaging script a
 the zip + installer + SHA256SUMS on the ci branch's green run (49702941006); the pinned-libvpx workflow
 takes its first run on the push of the branch carrying it. The live acceptance list is:
 
-1. Clean install, then first run: display name, incoming disabled, identity vault sealed.
+1. Clean install, then first run: display name, incoming disabled, identity vault sealed, and the sign-in startup entry is registered (default on).
 2. `rhydesk share` offers the QR; the Android companion pairs and the grant appears in `rhydesk access`.
 3. A session streams the desktop; the pointer lands where asked and typing reaches the focused window.
 4. Multi-monitor: the whole virtual screen is captured and the pointer maps across both.
 5. Revocation closes a live session; restarting the daemon reloads the same identity.
 6. An elevated target window is refused honestly (UIPI) and the session stays alive.
-7. The uninstaller removes the program files, the Run entry and `RHYDESK_BIN_DIR`, and keeps the vault.
+7. The uninstaller removes the program files, the Run entry the app wrote and `RHYDESK_BIN_DIR`, and keeps the vault.

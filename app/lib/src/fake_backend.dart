@@ -4,6 +4,7 @@ import 'backend.dart';
 import 'native/api.dart';
 import 'native/flows.dart';
 import 'native/session.dart';
+import 'native/startup.dart';
 import 'native/wallet.dart';
 
 /// The in-memory backend widget tests and screenshots run against: the same
@@ -13,6 +14,8 @@ import 'native/wallet.dart';
 class FakeBackend implements Backend {
   FakeBackend({
     this.machine,
+    this.startup =
+        const StartupStatus(enabled: false, registered: false, mechanism: 'xdg-autostart'),
     List<ComputerRow> computers = const [],
     List<AccessRow> access = const [],
     List<WalletRow> wallet = const [],
@@ -30,6 +33,10 @@ class FakeBackend implements Backend {
 
   /// This machine's record, null before first run.
   MachineInfo? machine;
+
+  /// The sign-in startup registration (issue #7); tests set it directly to
+  /// drive the details column, and [setStartupEnabled] keeps it current.
+  StartupStatus startup;
   final List<ComputerRow> _computers;
   final List<AccessRow> _access;
 
@@ -93,6 +100,15 @@ class FakeBackend implements Backend {
         incomingEnabled: enabled,
         theme: current.theme,
       ));
+
+  @override
+  StartupStatus startupStatus() => startup;
+
+  @override
+  void setStartupEnabled(bool enabled) {
+    startup = StartupStatus(
+        enabled: enabled, registered: true, mechanism: 'xdg-autostart');
+  }
 
   void _updateMachine(MachineInfo Function(MachineInfo) update) {
     final current = machine;

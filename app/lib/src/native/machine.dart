@@ -24,14 +24,25 @@ class MachineConfig {
   /// The theme choice.
   final ThemeChoice theme;
 
+  /// The sign-in startup setting (issue #7): whether the host daemon is
+  /// registered to start when the user signs in. `None` is the pre-setting
+  /// state: the first status read reconciles it with what the OS mechanism
+  /// actually does, so an upgrade keeps the user's effective choice
+  /// (including an entry the OS has disabled) while a fresh install starts
+  /// On, matching the packaging's autostart entry.
+  final bool? startupEnabled;
+
   const MachineConfig({
     required this.version,
     required this.displayName,
     required this.incomingEnabled,
     required this.theme,
+    this.startupEnabled,
   });
 
-  /// The first-run record: a display name, incoming disabled, system theme.
+  /// The first-run record: a display name, incoming disabled, system theme,
+  /// and startup On - the packaging ships the daemon with autostart, so the
+  /// setting preserves that behavior (issue #7).
   static Future<MachineConfig> firstRun({required String displayName}) =>
       RustLib.instance.api.crateMachineMachineConfigFirstRun(
         displayName: displayName,
@@ -42,7 +53,8 @@ class MachineConfig {
       version.hashCode ^
       displayName.hashCode ^
       incomingEnabled.hashCode ^
-      theme.hashCode;
+      theme.hashCode ^
+      startupEnabled.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -52,7 +64,8 @@ class MachineConfig {
           version == other.version &&
           displayName == other.displayName &&
           incomingEnabled == other.incomingEnabled &&
-          theme == other.theme;
+          theme == other.theme &&
+          startupEnabled == other.startupEnabled;
 }
 
 /// The theme choice: follow the desktop, or a persistent manual override

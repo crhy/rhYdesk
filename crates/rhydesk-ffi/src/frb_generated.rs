@@ -39,7 +39,7 @@ flutter_rust_bridge::frb_generated_boilerplate!(
     default_rust_auto_opaque = RustAutoOpaqueMoi,
 );
 pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_VERSION: &str = "2.13.0";
-pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_CONTENT_HASH: i32 = 1170830727;
+pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_CONTENT_HASH: i32 = -1549472991;
 
 // Section: executor
 
@@ -1164,6 +1164,36 @@ fn wire__crate__api__set_pinned_impl(
         },
     )
 }
+fn wire__crate__startup__set_startup_enabled_impl(
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) -> flutter_rust_bridge::for_generated::WireSyncRust2DartSse {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_sync::<flutter_rust_bridge::for_generated::SseCodec, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "set_startup_enabled",
+            port: None,
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Sync,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_enabled = <bool>::sse_decode(&mut deserializer);
+            deserializer.end();
+            transform_result_sse::<_, crate::api::FfiError>((move || {
+                let output_ok = crate::startup::set_startup_enabled(api_enabled)?;
+                std::result::Result::Ok(output_ok)
+            })())
+        },
+    )
+}
 fn wire__crate__api__set_theme_impl(
     ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
     rust_vec_len_: i32,
@@ -1370,6 +1400,35 @@ fn wire__crate__flows__start_sharing_impl(
             deserializer.end();
             transform_result_sse::<_, crate::api::FfiError>((move || {
                 let output_ok = crate::flows::start_sharing(api_protected)?;
+                std::result::Result::Ok(output_ok)
+            })())
+        },
+    )
+}
+fn wire__crate__startup__startup_status_impl(
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) -> flutter_rust_bridge::for_generated::WireSyncRust2DartSse {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_sync::<flutter_rust_bridge::for_generated::SseCodec, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "startup_status",
+            port: None,
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Sync,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            deserializer.end();
+            transform_result_sse::<_, crate::api::FfiError>((move || {
+                let output_ok = crate::startup::startup_status()?;
                 std::result::Result::Ok(output_ok)
             })())
         },
@@ -2273,11 +2332,13 @@ impl SseDecode for crate::machine::MachineConfig {
         let mut var_displayName = <String>::sse_decode(deserializer);
         let mut var_incomingEnabled = <bool>::sse_decode(deserializer);
         let mut var_theme = <crate::machine::ThemeChoice>::sse_decode(deserializer);
+        let mut var_startupEnabled = <Option<bool>>::sse_decode(deserializer);
         return crate::machine::MachineConfig {
             version: var_version,
             display_name: var_displayName,
             incoming_enabled: var_incomingEnabled,
             theme: var_theme,
+            startup_enabled: var_startupEnabled,
         };
     }
 }
@@ -2305,6 +2366,17 @@ impl SseDecode for Option<String> {
     fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
         if (<bool>::sse_decode(deserializer)) {
             return Some(<String>::sse_decode(deserializer));
+        } else {
+            return None;
+        }
+    }
+}
+
+impl SseDecode for Option<bool> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        if (<bool>::sse_decode(deserializer)) {
+            return Some(<bool>::sse_decode(deserializer));
         } else {
             return None;
         }
@@ -2505,6 +2577,22 @@ impl SseDecode for crate::flows::ShareState {
     }
 }
 
+impl SseDecode for crate::startup::StartupStatus {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut var_enabled = <bool>::sse_decode(deserializer);
+        let mut var_registered = <bool>::sse_decode(deserializer);
+        let mut var_mechanism = <String>::sse_decode(deserializer);
+        let mut var_note = <Option<String>>::sse_decode(deserializer);
+        return crate::startup::StartupStatus {
+            enabled: var_enabled,
+            registered: var_registered,
+            mechanism: var_mechanism,
+            note: var_note,
+        };
+    }
+}
+
 impl SseDecode for crate::flows::StripInfo {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
@@ -2642,10 +2730,10 @@ fn pde_ffi_dispatcher_primary_impl(
         }
         21 => wire__crate__flows__pair_state_default_impl(port, ptr, rust_vec_len, data_len),
         32 => wire__crate__session__session_state_default_impl(port, ptr, rust_vec_len, data_len),
-        40 => wire__crate__flows__share_state_default_impl(port, ptr, rust_vec_len, data_len),
-        47 => wire__crate__machine__theme_choice_as_str_impl(port, ptr, rust_vec_len, data_len),
-        48 => wire__crate__machine__theme_choice_parse_impl(port, ptr, rust_vec_len, data_len),
-        49 => wire__crate__flows__ui_state_default_impl(port, ptr, rust_vec_len, data_len),
+        41 => wire__crate__flows__share_state_default_impl(port, ptr, rust_vec_len, data_len),
+        49 => wire__crate__machine__theme_choice_as_str_impl(port, ptr, rust_vec_len, data_len),
+        50 => wire__crate__machine__theme_choice_parse_impl(port, ptr, rust_vec_len, data_len),
+        51 => wire__crate__flows__ui_state_default_impl(port, ptr, rust_vec_len, data_len),
         _ => unreachable!(),
     }
 }
@@ -2689,29 +2777,31 @@ fn pde_ffi_dispatcher_sync_impl(
         35 => wire__crate__api__set_android_data_dir_impl(ptr, rust_vec_len, data_len),
         36 => wire__crate__api__set_incoming_enabled_impl(ptr, rust_vec_len, data_len),
         37 => wire__crate__api__set_pinned_impl(ptr, rust_vec_len, data_len),
-        38 => wire__crate__api__set_theme_impl(ptr, rust_vec_len, data_len),
-        39 => wire__crate__api__share_computer_impl(ptr, rust_vec_len, data_len),
-        41 => wire__crate__flows__share_status_impl(ptr, rust_vec_len, data_len),
-        42 => wire__crate__api__start_daemon_impl(ptr, rust_vec_len, data_len),
-        43 => wire__crate__flows__start_pairing_impl(ptr, rust_vec_len, data_len),
-        44 => wire__crate__flows__start_sharing_impl(ptr, rust_vec_len, data_len),
-        45 => wire__crate__api__stop_daemon_impl(ptr, rust_vec_len, data_len),
-        46 => wire__crate__flows__stop_sharing_impl(ptr, rust_vec_len, data_len),
-        50 => wire__crate__api__update_computer_route_impl(ptr, rust_vec_len, data_len),
-        51 => wire__crate__wallet__wallet_add_file_impl(ptr, rust_vec_len, data_len),
-        52 => wire__crate__wallet__wallet_add_qr_impl(ptr, rust_vec_len, data_len),
-        53 => wire__crate__wallet__wallet_import_file_impl(ptr, rust_vec_len, data_len),
-        54 => wire__crate__wallet__wallet_import_qr_impl(ptr, rust_vec_len, data_len),
-        55 => wire__crate__wallet__wallet_link_approve_impl(ptr, rust_vec_len, data_len),
-        56 => wire__crate__wallet__wallet_link_cancel_impl(ptr, rust_vec_len, data_len),
-        57 => wire__crate__wallet__wallet_link_join_impl(ptr, rust_vec_len, data_len),
-        58 => wire__crate__wallet__wallet_link_start_impl(ptr, rust_vec_len, data_len),
-        59 => wire__crate__wallet__wallet_link_status_impl(ptr, rust_vec_len, data_len),
-        60 => wire__crate__wallet__wallet_list_impl(ptr, rust_vec_len, data_len),
-        61 => wire__crate__wallet__wallet_remove_impl(ptr, rust_vec_len, data_len),
-        62 => wire__crate__wallet__wallet_rename_impl(ptr, rust_vec_len, data_len),
-        63 => wire__crate__wallet__wallet_send_impl(ptr, rust_vec_len, data_len),
-        64 => wire__crate__wallet__wallet_wipe_impl(ptr, rust_vec_len, data_len),
+        38 => wire__crate__startup__set_startup_enabled_impl(ptr, rust_vec_len, data_len),
+        39 => wire__crate__api__set_theme_impl(ptr, rust_vec_len, data_len),
+        40 => wire__crate__api__share_computer_impl(ptr, rust_vec_len, data_len),
+        42 => wire__crate__flows__share_status_impl(ptr, rust_vec_len, data_len),
+        43 => wire__crate__api__start_daemon_impl(ptr, rust_vec_len, data_len),
+        44 => wire__crate__flows__start_pairing_impl(ptr, rust_vec_len, data_len),
+        45 => wire__crate__flows__start_sharing_impl(ptr, rust_vec_len, data_len),
+        46 => wire__crate__startup__startup_status_impl(ptr, rust_vec_len, data_len),
+        47 => wire__crate__api__stop_daemon_impl(ptr, rust_vec_len, data_len),
+        48 => wire__crate__flows__stop_sharing_impl(ptr, rust_vec_len, data_len),
+        52 => wire__crate__api__update_computer_route_impl(ptr, rust_vec_len, data_len),
+        53 => wire__crate__wallet__wallet_add_file_impl(ptr, rust_vec_len, data_len),
+        54 => wire__crate__wallet__wallet_add_qr_impl(ptr, rust_vec_len, data_len),
+        55 => wire__crate__wallet__wallet_import_file_impl(ptr, rust_vec_len, data_len),
+        56 => wire__crate__wallet__wallet_import_qr_impl(ptr, rust_vec_len, data_len),
+        57 => wire__crate__wallet__wallet_link_approve_impl(ptr, rust_vec_len, data_len),
+        58 => wire__crate__wallet__wallet_link_cancel_impl(ptr, rust_vec_len, data_len),
+        59 => wire__crate__wallet__wallet_link_join_impl(ptr, rust_vec_len, data_len),
+        60 => wire__crate__wallet__wallet_link_start_impl(ptr, rust_vec_len, data_len),
+        61 => wire__crate__wallet__wallet_link_status_impl(ptr, rust_vec_len, data_len),
+        62 => wire__crate__wallet__wallet_list_impl(ptr, rust_vec_len, data_len),
+        63 => wire__crate__wallet__wallet_remove_impl(ptr, rust_vec_len, data_len),
+        64 => wire__crate__wallet__wallet_rename_impl(ptr, rust_vec_len, data_len),
+        65 => wire__crate__wallet__wallet_send_impl(ptr, rust_vec_len, data_len),
+        66 => wire__crate__wallet__wallet_wipe_impl(ptr, rust_vec_len, data_len),
         _ => unreachable!(),
     }
 }
@@ -2941,6 +3031,7 @@ impl flutter_rust_bridge::IntoDart for crate::machine::MachineConfig {
             self.display_name.into_into_dart().into_dart(),
             self.incoming_enabled.into_into_dart().into_dart(),
             self.theme.into_into_dart().into_dart(),
+            self.startup_enabled.into_into_dart().into_dart(),
         ]
         .into_dart()
     }
@@ -3053,6 +3144,26 @@ impl flutter_rust_bridge::IntoDart for crate::flows::ShareState {
 impl flutter_rust_bridge::for_generated::IntoDartExceptPrimitive for crate::flows::ShareState {}
 impl flutter_rust_bridge::IntoIntoDart<crate::flows::ShareState> for crate::flows::ShareState {
     fn into_into_dart(self) -> crate::flows::ShareState {
+        self
+    }
+}
+// Codec=Dco (DartCObject based), see doc to use other codecs
+impl flutter_rust_bridge::IntoDart for crate::startup::StartupStatus {
+    fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
+        [
+            self.enabled.into_into_dart().into_dart(),
+            self.registered.into_into_dart().into_dart(),
+            self.mechanism.into_into_dart().into_dart(),
+            self.note.into_into_dart().into_dart(),
+        ]
+        .into_dart()
+    }
+}
+impl flutter_rust_bridge::for_generated::IntoDartExceptPrimitive for crate::startup::StartupStatus {}
+impl flutter_rust_bridge::IntoIntoDart<crate::startup::StartupStatus>
+    for crate::startup::StartupStatus
+{
+    fn into_into_dart(self) -> crate::startup::StartupStatus {
         self
     }
 }
@@ -3370,6 +3481,7 @@ impl SseEncode for crate::machine::MachineConfig {
         <String>::sse_encode(self.display_name, serializer);
         <bool>::sse_encode(self.incoming_enabled, serializer);
         <crate::machine::ThemeChoice>::sse_encode(self.theme, serializer);
+        <Option<bool>>::sse_encode(self.startup_enabled, serializer);
     }
 }
 
@@ -3390,6 +3502,16 @@ impl SseEncode for Option<String> {
         <bool>::sse_encode(self.is_some(), serializer);
         if let Some(value) = self {
             <String>::sse_encode(value, serializer);
+        }
+    }
+}
+
+impl SseEncode for Option<bool> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <bool>::sse_encode(self.is_some(), serializer);
+        if let Some(value) = self {
+            <bool>::sse_encode(value, serializer);
         }
     }
 }
@@ -3541,6 +3663,16 @@ impl SseEncode for crate::flows::ShareState {
         <Option<u64>>::sse_encode(self.timeout_secs, serializer);
         <Option<crate::flows::ClaimInfo>>::sse_encode(self.claim, serializer);
         <Option<String>>::sse_encode(self.error, serializer);
+    }
+}
+
+impl SseEncode for crate::startup::StartupStatus {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <bool>::sse_encode(self.enabled, serializer);
+        <bool>::sse_encode(self.registered, serializer);
+        <String>::sse_encode(self.mechanism, serializer);
+        <Option<String>>::sse_encode(self.note, serializer);
     }
 }
 

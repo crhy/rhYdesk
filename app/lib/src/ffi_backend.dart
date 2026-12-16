@@ -12,6 +12,8 @@ import 'native/flows.dart'
 import 'native/frb_generated.dart';
 import 'native/session.dart' as session;
 import 'native/session.dart' show FrameImage, SessionState;
+import 'native/startup.dart' as startup;
+import 'native/startup.dart' show StartupStatus;
 import 'native/wallet.dart' as wallet;
 import 'native/wallet.dart'
     show ImportInfo, LinkState, SendInfo, WalletAdded, WalletRow, WalletSendRequest;
@@ -56,6 +58,13 @@ class FfiBackend implements Backend {
   @override
   void setIncomingEnabled(bool enabled) =>
       api.setIncomingEnabled(enabled: enabled);
+
+  @override
+  StartupStatus startupStatus() => startup.startupStatus();
+
+  @override
+  void setStartupEnabled(bool enabled) =>
+      startup.setStartupEnabled(enabled: enabled);
 
   @override
   List<ComputerRow> listComputers() => api.listComputers();

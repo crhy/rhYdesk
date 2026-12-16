@@ -1,6 +1,7 @@
 import 'native/api.dart';
 import 'native/flows.dart';
 import 'native/session.dart';
+import 'native/startup.dart';
 import 'native/wallet.dart';
 
 /// The bridge the UI talks to. The real implementation loads the Rust library
@@ -22,6 +23,15 @@ abstract class Backend {
 
   /// The incoming policy of the bottom strip.
   void setIncomingEnabled(bool enabled);
+
+  /// The sign-in startup registration (issue #7): the effective setting, the
+  /// registration that was read back, the mechanism and a limitation note.
+  StartupStatus startupStatus();
+
+  /// Set the sign-in startup preference: the platform mechanism is updated
+  /// and read back before this returns; the daemon process is never spawned
+  /// or stopped here.
+  void setStartupEnabled(bool enabled);
 
   /// The Computers list.
   List<ComputerRow> listComputers();
