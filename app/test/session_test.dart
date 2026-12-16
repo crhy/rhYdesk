@@ -15,7 +15,10 @@ import 'package:rhydesk/src/session_overlay.dart';
 /// every pump deterministic (never sleep in tests).
 
 const int nowSecs = 1700000000;
-final DateTime now = DateTime.fromMillisecondsSinceEpoch(nowSecs * 1000, isUtc: true);
+final DateTime now = DateTime.fromMillisecondsSinceEpoch(
+  nowSecs * 1000,
+  isUtc: true,
+);
 
 FakeBackend seededBackend() => FakeBackend(
   machine: MachineInfo(
@@ -41,7 +44,9 @@ FakeBackend seededBackend() => FakeBackend(
 /// is live from here, so tests pump explicitly and only settle after the
 /// session ends, leaving no pending timer behind.
 Future<Controller> openConnected(
-    WidgetTester tester, FakeBackend backend) async {
+  WidgetTester tester,
+  FakeBackend backend,
+) async {
   final controller = Controller(backend: backend, clock: () => now)..refresh();
   await tester.pumpWidget(RhYdeskApp(controller: controller));
   await tester.pumpAndSettle();
@@ -52,25 +57,32 @@ Future<Controller> openConnected(
 }
 
 void main() {
-  testWidgets('Connecting, Waiting for host approval, Viewing, Disconnect',
-      (tester) async {
+  testWidgets('Connecting, Waiting for host approval, Viewing, Disconnect', (
+    tester,
+  ) async {
     final backend = seededBackend();
     final controller = await openConnected(tester, backend);
 
     // Connecting: the card names the target and offers one Disconnect.
     expect(find.text('Connecting to Studio PC'), findsOneWidget);
     expect(
-        find.text('Dialling the computer over its direct route.'),
-        findsOneWidget);
+      find.text('Dialling the computer over its direct route.'),
+      findsOneWidget,
+    );
     expect(find.text('Disconnect'), findsOneWidget);
 
     // The host received the request and waits for its answer.
     backend.session = const SessionState(
-        phase: 'waiting_for_approval', granted: [], control: false);
+      phase: 'waiting_for_approval',
+      granted: [],
+      control: false,
+    );
     await tester.pump(const Duration(seconds: 1));
     expect(find.text('Waiting for host approval on Studio PC'), findsOneWidget);
-    expect(find.text('Accept the request on the host computer.'),
-        findsOneWidget);
+    expect(
+      find.text('Accept the request on the host computer.'),
+      findsOneWidget,
+    );
 
     // Approved with control: frames flow and the screen shows them.
     backend.session = const SessionState(
@@ -86,6 +98,19 @@ void main() {
     expect(find.text('Viewing Studio PC'), findsOneWidget);
     expect(find.text('view, control'), findsOneWidget);
     expect(find.byType(Image), findsOneWidget);
+    // The previous frame stays painted while the next decodes: without
+    // gapless playback every frame blanked the view (the flicker rhY saw).
+    expect(tester.widget<Image>(find.byType(Image)).gaplessPlayback, isTrue);
+
+    // Backspace travels as its key only: never also as its character (0x08),
+    // which the host cannot type ("no keycode for keysym 0x8").
+    final beforeKeys = backend.spawned.length;
+    await tester.sendKeyEvent(LogicalKeyboardKey.backspace);
+    final sent = backend.spawned.sublist(beforeKeys);
+    expect(sent, [
+      ['key', '${0xff08}', 'true'],
+      ['key', '${0xff08}', 'false'],
+    ]);
 
     // One clear Disconnect ends the run: the screen closes and nothing
     // polls, so the test settles without a pending timer.
@@ -97,8 +122,9 @@ void main() {
     await tester.pumpAndSettle();
   });
 
-  testWidgets('a view-only session shows the note and forwards no input',
-      (tester) async {
+  testWidgets('a view-only session shows the note and forwards no input', (
+    tester,
+  ) async {
     final backend = seededBackend();
     await openConnected(tester, backend);
 
@@ -119,7 +145,8 @@ void main() {
     // never sees a refusal. The gesture presses the frame surface itself.
     final before = backend.spawned.length;
     final gesture = await tester.startGesture(
-        tester.getRect(find.byType(SessionOverlay)).center);
+      tester.getRect(find.byType(SessionOverlay)).center,
+    );
     await gesture.up();
     await tester.pump();
     await tester.sendKeyDownEvent(LogicalKeyboardKey.arrowUp);
@@ -133,8 +160,9 @@ void main() {
     await tester.pumpAndSettle();
   });
 
-  testWidgets('pointer moves and keys flow while viewing with control',
-      (tester) async {
+  testWidgets('pointer moves and keys flow while viewing with control', (
+    tester,
+  ) async {
     final backend = seededBackend();
     await openConnected(tester, backend);
 
@@ -153,42 +181,53 @@ void main() {
     // tap clicks); the exact host pixel depends on the fit, so the test pins
     // that moves were forwarded and no button fired.
     final gesture = await tester.startGesture(
-        tester.getRect(find.byType(SessionOverlay)).center);
+      tester.getRect(find.byType(SessionOverlay)).center,
+    );
     await gesture.moveBy(const Offset(24, 24));
     await gesture.up();
     await tester.pump();
     expect(
-        backend.spawned.where((call) => call[0] == 'pointer-move'),
-        isNotEmpty);
-    expect(
-        backend.spawned.where((call) => call[0] == 'button'),
-        isEmpty);
+      backend.spawned.where((call) => call[0] == 'pointer-move'),
+      isNotEmpty,
+    );
+    expect(backend.spawned.where((call) => call[0] == 'button'), isEmpty);
 
     // A mapped key sends its X11 keysym on press and release.
     await tester.sendKeyDownEvent(LogicalKeyboardKey.arrowUp);
     await tester.sendKeyUpEvent(LogicalKeyboardKey.arrowUp);
     await tester.pump();
-    expect(backend.spawned, containsAllInOrder(<List<String>>[
-      ['key', '65362', 'true'],
-      ['key', '65362', 'false'],
-    ]));
+    expect(
+      backend.spawned,
+      containsAllInOrder(<List<String>>[
+        ['key', '65362', 'true'],
+        ['key', '65362', 'false'],
+      ]),
+    );
 
     await tester.tap(find.text('Disconnect'));
     await tester.pump();
     await tester.pumpAndSettle();
   });
 
-  testWidgets('a failed session shows the friendly reason and closes',
-      (tester) async {
+  testWidgets('a failed session shows the friendly reason and closes', (
+    tester,
+  ) async {
     final backend = seededBackend();
     final controller = await openConnected(tester, backend);
 
     // The bridge's error is mapped to friendly language once (task rd28:
     // "Ended: <reason>", never a code or a protocol word), with one Close.
     backend.session = const SessionState(
-        phase: 'failed', error: 'host denied: not today', granted: [], control: false);
+      phase: 'failed',
+      error: 'host denied: not today',
+      granted: [],
+      control: false,
+    );
     await tester.pump(const Duration(seconds: 1));
-    expect(find.text('Ended: The computer declined the request.'), findsOneWidget);
+    expect(
+      find.text('Ended: The computer declined the request.'),
+      findsOneWidget,
+    );
     expect(find.textContaining('host denied'), findsNothing);
     expect(find.text('Close'), findsOneWidget);
     expect(find.text('Disconnect'), findsNothing);
@@ -196,7 +235,10 @@ void main() {
     await tester.tap(find.text('Close'));
     await tester.pump();
     expect(controller.session!.phase, 'idle');
-    expect(find.text('Ended: The computer declined the request.'), findsNothing);
+    expect(
+      find.text('Ended: The computer declined the request.'),
+      findsNothing,
+    );
     await tester.pumpAndSettle();
   });
 }

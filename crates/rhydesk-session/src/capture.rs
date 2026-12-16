@@ -196,10 +196,43 @@ impl Capturer {
         self.height
     }
 
+    /// The root window's current size, asked of the server.
+    pub fn screen_size(&self) -> Result<(u32, u32)> {
+        let mut root_return: ffi::Window = 0;
+        let (mut x, mut y, mut border_width) = (0, 0, 0);
+        let (mut width, mut height, mut depth) = (0u32, 0u32, 0u32);
+        // SAFETY: self.dpy is the live connection this capturer opened and
+        // self.root its root window; every output pointer is a valid local.
+        let got = unsafe {
+            ffi::XGetGeometry(
+                self.dpy,
+                self.root,
+                &mut root_return,
+                &mut x,
+                &mut y,
+                &mut width,
+                &mut height,
+                &mut border_width,
+                &mut depth,
+            )
+        };
+        if got == 0 {
+            return Err(SessionError::Backend("XGetGeometry failed".into()));
+        }
+        Ok((width, height))
+    }
+
     /// Grab the next full-screen frame. The server writes the segment before
     /// the request completes, so the pixels are readable as soon as this
-    /// returns (verified against Xvfb).
+    /// returns (verified against Xvfb). When the screen changed size since
+    /// the capturer opened, nothing is grabbed and the new size is returned as
+    /// [`SessionError::GeometryChanged`]: grabbing the old size from a smaller
+    /// root fails with BadMatch.
     pub fn frame(&mut self) -> Result<Frame<'_>> {
+        let (width, height) = self.screen_size()?;
+        if (width, height) != (self.width, self.height) {
+            return Err(SessionError::GeometryChanged { width, height });
+        }
         let got = unsafe {
             // SAFETY: self.dpy is the live connection this capturer opened and
             // self.image was created from it with the attached segment, so the
@@ -292,6 +325,49 @@ mod tests {
         assert_eq!(pixel(&frame, 1024, 120, 120), 0x00FF_FFFF); // white
         assert_eq!(pixel(&frame, 1024, 220, 220), 0x0000_00FF); // blue
         assert_eq!(pixel(&frame, 1024, 0, 0), 0x0000_0000); // black root
+    }
+
+    #[test]
+    fn a_resolution_change_is_reported_instead_of_grabbed() {
+        // The host daemon died when bigboy went from 4K to 1080p: the capturer
+        // kept grabbing its old size. It now checks the root size first and
+        // reports the new one, so the daemon can reopen at that size.
+        let Some(xvfb) = Xvfb::start() else { return };
+        let mut capturer = Capturer::new(Some(&xvfb.display)).expect("capture");
+        // Pretend the capturer opened a larger screen than the root is now.
+        capturer.width = 3840;
+        capturer.height = 2160;
+        match capturer.frame() {
+            Err(SessionError::GeometryChanged { width, height }) => {
+                assert_eq!((width, height), (1024, 768));
+            }
+            Err(other) => panic!("expected GeometryChanged, got {other}"),
+            Ok(_) => panic!("expected GeometryChanged, got a frame"),
+        }
+    }
+
+    #[test]
+    fn an_x_protocol_error_does_not_exit_the_process() {
+        // Xlib's default handler exits on any protocol error. Grabbing a full
+        // screen image at an offset is a BadMatch; with the rhYdesk handler
+        // the request fails, the error is counted, and the process lives on.
+        let Some(xvfb) = Xvfb::start() else { return };
+        let capturer = Capturer::new(Some(&xvfb.display)).expect("capture");
+        let errors_before = crate::x_error_count();
+        // SAFETY: the display, root and image all belong to the live capturer.
+        let got = unsafe {
+            ffi::XShmGetImage(
+                capturer.dpy,
+                capturer.root,
+                capturer.image,
+                512,
+                512,
+                ffi::ALL_PLANES,
+            )
+        };
+        assert_eq!(got, 0, "an out-of-bounds grab must fail");
+        assert!(crate::x_error_count() > errors_before);
+        drop(capturer);
     }
 
     #[test]

@@ -133,40 +133,53 @@ impl DesktopFrameSource {
         interval: Duration,
         bitrate_kbps: u32,
     ) -> Result<JoinHandle<()>, DaemonError> {
-        let capturer = open_capturer(display)?;
-        let width = capturer.width();
-        let height = capturer.height();
-        let encoder = match codec {
-            VideoCodec::Vp8 => Encoder::vp8(width, height, bitrate_kbps)?,
-            VideoCodec::Vp9 => Encoder::vp9(width, height, bitrate_kbps)?,
-        };
+        let display = display.map(str::to_string);
+        let mut worker = CaptureWorker::open(display.as_deref(), codec, bitrate_kbps)?;
         let codec_byte = match codec {
             VideoCodec::Vp8 => CODEC_VP8,
             VideoCodec::Vp9 => CODEC_VP9,
         };
-        let mut worker = CaptureWorker { capturer, encoder };
         let source = Arc::clone(self);
         Ok(std::thread::spawn(move || {
             let mut seq: u32 = 0;
+            let mut retry = CAPTURE_RETRY_MIN;
             while !source.stopped.load(Ordering::Relaxed) {
                 let started = Instant::now();
                 match worker.next_packets() {
                     Ok(packets) => {
+                        retry = CAPTURE_RETRY_MIN;
                         for packet in packets {
                             source.push(Frame::with_codec(
                                 codec_byte,
                                 seq,
                                 packet.pts as u64,
-                                width,
-                                height,
+                                worker.width,
+                                worker.height,
                                 packet.data,
                             ));
                             seq = seq.wrapping_add(1);
                         }
                     }
                     Err(error) => {
-                        eprintln!("capture failed: {error}");
-                        break;
+                        // A resolution change, or a lost grab: reopen the
+                        // screen at its current size instead of ending the
+                        // stream. The new encoder starts on a key frame, and
+                        // every frame names its own size, so the viewer follows.
+                        eprintln!("capture failed: {error}; reopening the screen");
+                        match CaptureWorker::open(display.as_deref(), codec, bitrate_kbps) {
+                            Ok(reopened) => {
+                                eprintln!("capturing {}x{}", reopened.width, reopened.height);
+                                worker = reopened;
+                            }
+                            Err(error) => {
+                                eprintln!(
+                                    "cannot reopen the screen: {error}; retrying in {retry:?}"
+                                );
+                                std::thread::sleep(retry);
+                                retry = (retry * 2).min(CAPTURE_RETRY_MAX);
+                            }
+                        }
+                        continue;
                     }
                 }
                 let elapsed = started.elapsed();
@@ -182,8 +195,8 @@ impl DesktopFrameSource {
                             codec_byte,
                             seq,
                             packet.pts as u64,
-                            width,
-                            height,
+                            worker.width,
+                            worker.height,
                             packet.data,
                         ));
                         seq = seq.wrapping_add(1);
@@ -216,7 +229,14 @@ impl FrameSource for DesktopFrameSource {
 struct CaptureWorker {
     capturer: ScreenCapturer,
     encoder: Encoder,
+    width: u32,
+    height: u32,
 }
+
+/// The first and the longest wait between attempts to reopen a screen that
+/// cannot be captured (no display yet, or one that is going away).
+const CAPTURE_RETRY_MIN: Duration = Duration::from_millis(250);
+const CAPTURE_RETRY_MAX: Duration = Duration::from_secs(5);
 
 // SAFETY: `CaptureWorker` is moved into exactly one thread and never shared;
 // the capturer's screen handle is private to it (the input backend opens its
@@ -227,6 +247,27 @@ struct CaptureWorker {
 unsafe impl Send for CaptureWorker {}
 
 impl CaptureWorker {
+    /// Open the screen and an encoder sized to it.
+    fn open(
+        display: Option<&str>,
+        codec: VideoCodec,
+        bitrate_kbps: u32,
+    ) -> Result<Self, DaemonError> {
+        let capturer = open_capturer(display)?;
+        let width = capturer.width();
+        let height = capturer.height();
+        let encoder = match codec {
+            VideoCodec::Vp8 => Encoder::vp8(width, height, bitrate_kbps)?,
+            VideoCodec::Vp9 => Encoder::vp9(width, height, bitrate_kbps)?,
+        };
+        Ok(Self {
+            capturer,
+            encoder,
+            width,
+            height,
+        })
+    }
+
     /// Grab one screen frame and encode it into video packets.
     fn next_packets(&mut self) -> Result<Vec<Packet>, DaemonError> {
         let frame = self.capturer.frame()?;

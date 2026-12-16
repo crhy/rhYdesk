@@ -94,6 +94,9 @@ pub enum SessionError {
     TooLarge,
     /// A platform backend call failed.
     Backend(String),
+    /// The screen changed size since the capturer opened it (a resolution
+    /// change): reopen the capturer, and the encoder, at the new size.
+    GeometryChanged { width: u32, height: u32 },
 }
 
 impl std::fmt::Display for SessionError {
@@ -111,6 +114,9 @@ impl std::fmt::Display for SessionError {
                 )
             }
             SessionError::Backend(what) => write!(f, "backend call failed: {what}"),
+            SessionError::GeometryChanged { width, height } => {
+                write!(f, "the screen is now {width}x{height}")
+            }
         }
     }
 }
@@ -128,10 +134,51 @@ pub fn init_x_threads() {
     ffi::init_x_threads();
 }
 
+/// X protocol errors seen since the process started (see
+/// [`install_x_error_handler`]).
+#[cfg(all(unix, not(target_os = "android")))]
+static X_ERRORS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// How many X protocol errors the process has seen. A failed request still
+/// reports its failure through its own return value; this is for diagnostics.
+#[cfg(all(unix, not(target_os = "android")))]
+pub fn x_error_count() -> u64 {
+    X_ERRORS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+#[cfg(all(unix, not(target_os = "android")))]
+unsafe extern "C" fn record_x_error(
+    _dpy: *mut ffi::Display,
+    _event: *mut std::os::raw::c_void,
+) -> std::os::raw::c_int {
+    X_ERRORS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    0
+}
+
+/// Replace Xlib's default error handler, which prints the error and EXITS the
+/// process, with one that only counts it. A host daemon must survive a
+/// protocol error: a resolution change made the next `XShmGetImage` fail with
+/// BadMatch, and the default handler took the whole daemon down. The failing
+/// request still returns its failure status, so callers see an ordinary error.
+/// Installed once, before the first display opens; it is process-wide.
+#[cfg(all(unix, not(target_os = "android")))]
+pub(crate) fn install_x_error_handler() {
+    static INSTALL: std::sync::Once = std::sync::Once::new();
+    INSTALL.call_once(|| {
+        // SAFETY: XSetErrorHandler only stores the function pointer; the
+        // handler is a plain `extern "C"` function with the Xlib signature
+        // that touches nothing but an atomic counter.
+        unsafe {
+            ffi::XSetErrorHandler(Some(record_x_error));
+        }
+    });
+}
+
 /// Open an X display: `None` uses `$DISPLAY`, `Some(name)` opens that display
 /// by name (tests use a private Xvfb and never read `$DISPLAY`).
 #[cfg(all(unix, not(target_os = "android")))]
 pub(crate) fn open_display(display: Option<&str>) -> Result<*mut ffi::Display> {
+    install_x_error_handler();
     let name = match display {
         Some(name) => Some(
             std::ffi::CString::new(name)

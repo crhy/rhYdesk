@@ -205,8 +205,11 @@ impl<B: Backend> InputController<B> {
         self.backend.key_event(keysym, false)
     }
 
-    /// Type text: each character is tapped. `'\n'`/`'\r'` type Return and
-    /// `'\t'` types Tab; other characters go through the keymap and fail with
+    /// Type text: each character is tapped. `'\n'`/`'\r'` type Return,
+    /// `'\t'` Tab, BS (0x08) Backspace, ESC (0x1b) Escape and DEL (0x7f)
+    /// Delete; any other control character is skipped (it has no keysym, and
+    /// a viewer that forwards a key's control character must not end the
+    /// typing). Other characters go through the keymap and fail with
     /// [`SessionError::KeysymNotInKeymap`] when the layout has no keycode for
     /// them (XTEST cannot inject keys the keymap does not know).
     pub fn type_text(&mut self, text: &str) -> Result<()> {
@@ -214,6 +217,10 @@ impl<B: Backend> InputController<B> {
             let key = match ch {
                 '\n' | '\r' => Key::Return,
                 '\t' => Key::Tab,
+                '\u{8}' => Key::Backspace,
+                '\u{1b}' => Key::Escape,
+                '\u{7f}' => Key::Delete,
+                other if other.is_control() => continue,
                 other => Key::Char(other),
             };
             self.tap(key)?;
@@ -653,6 +660,26 @@ mod tests {
                 Call::Key(0xff09, true),
                 Call::Key(0xff09, false),
             ],
+        );
+    }
+
+    #[test]
+    fn type_text_maps_control_characters_to_their_keys() {
+        // The desktop viewer once sent Backspace's character (0x08) as text,
+        // and the host failed with "no keycode for keysym 0x8".
+        let (mut input, backend) = controller();
+        input.type_text("\u{8}\u{1b}\u{7f}\u{3}").unwrap();
+        assert_eq!(
+            backend.calls(),
+            vec![
+                Call::Key(0xff08, true),
+                Call::Key(0xff08, false),
+                Call::Key(0xff1b, true),
+                Call::Key(0xff1b, false),
+                Call::Key(0xffff, true),
+                Call::Key(0xffff, false),
+            ],
+            "Backspace, Escape and Delete are typed; ETX (Ctrl+C's character) is skipped"
         );
     }
 

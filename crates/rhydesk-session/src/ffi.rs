@@ -120,9 +120,15 @@ pub struct ShmSegmentInfo {
     pub read_only: raw::c_int,
 }
 
+/// An Xlib error handler (`XErrorHandler`, Xlib.h). The event is passed as an
+/// opaque pointer: rhYdesk's handler only counts errors and never reads it.
+pub type XErrorHandler =
+    Option<unsafe extern "C" fn(dpy: *mut Display, event: *mut raw::c_void) -> raw::c_int>;
+
 #[link(name = "X11")]
 extern "C" {
     pub fn XInitThreads() -> raw::c_int;
+    pub fn XSetErrorHandler(handler: XErrorHandler) -> XErrorHandler;
     pub fn XOpenDisplay(name: *const raw::c_char) -> *mut Display;
     pub fn XCloseDisplay(dpy: *mut Display) -> raw::c_int;
     pub fn XDefaultScreen(dpy: *mut Display) -> raw::c_int;

@@ -70,8 +70,10 @@ class _ProgressCard extends StatelessWidget {
       _ => 'Connecting to $target',
     };
     final hint = switch (session.phase) {
-      SessionPhase.waitingForApproval => 'Accept the request on the host computer.',
-      SessionPhase.reconnecting => 'The computer closed the session; trying again.',
+      SessionPhase.waitingForApproval =>
+        'Accept the request on the host computer.',
+      SessionPhase.reconnecting =>
+        'The computer closed the session; trying again.',
       _ => 'Dialling the computer over its direct route.',
     };
     return ColoredBox(
@@ -89,9 +91,13 @@ class _ProgressCard extends StatelessWidget {
                 else
                   const CircularProgressIndicator(),
                 const SizedBox(height: 16),
-                Text(title,
-                    style: const TextStyle(
-                        fontSize: 18, fontWeight: FontWeight.w600)),
+                Text(
+                  title,
+                  style: const TextStyle(
+                    fontSize: 18,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
                 const SizedBox(height: 8),
                 Text(hint, style: Theme.of(context).textTheme.bodySmall),
                 const SizedBox(height: 24),
@@ -143,7 +149,9 @@ class _EndedCard extends StatelessWidget {
                   Text(
                     'Ended: $reason',
                     style: const TextStyle(
-                        fontSize: 18, fontWeight: FontWeight.w600),
+                      fontSize: 18,
+                      fontWeight: FontWeight.w600,
+                    ),
                   ),
                   if (routeLost) ...[
                     const SizedBox(height: 8),
@@ -215,8 +223,9 @@ class _UpdateAddressDialog extends StatefulWidget {
 }
 
 class _UpdateAddressDialogState extends State<_UpdateAddressDialog> {
-  late final TextEditingController _route =
-      TextEditingController(text: widget.current ?? '');
+  late final TextEditingController _route = TextEditingController(
+    text: widget.current ?? '',
+  );
 
   @override
   void dispose() {
@@ -227,8 +236,9 @@ class _UpdateAddressDialogState extends State<_UpdateAddressDialog> {
   void _save() {
     final route = _route.text.trim();
     if (route.isEmpty) {
-      widget.controller
-          .notice('Enter the computer\'s address, like 192.168.1.20:21001.');
+      widget.controller.notice(
+        'Enter the computer\'s address, like 192.168.1.20:21001.',
+      );
       return;
     }
     Navigator.of(context).pop();
@@ -307,8 +317,10 @@ class _ViewingScreenState extends State<_ViewingScreen> {
                     name: name,
                     session: session,
                     actualSize: _actualSize,
-                    onToggleFit: () => setState(() => _actualSize = !_actualSize),
-                    onToggleFullscreen: () => setState(() => _fullscreen = true),
+                    onToggleFit: () =>
+                        setState(() => _actualSize = !_actualSize),
+                    onToggleFullscreen: () =>
+                        setState(() => _fullscreen = true),
                     onToggleKeyboard: () =>
                         setState(() => _keyboardOpen = !_keyboardOpen),
                   ),
@@ -383,9 +395,10 @@ class _TopBar extends StatelessWidget {
               session.control ? 'Viewing $name' : 'Viewing $name (view only)',
               overflow: TextOverflow.ellipsis,
               style: const TextStyle(
-                  fontSize: 16,
-                  fontWeight: FontWeight.w600,
-                  color: Colors.white),
+                fontSize: 16,
+                fontWeight: FontWeight.w600,
+                color: Colors.white,
+              ),
             ),
           ),
           if (granted.isNotEmpty) ...[
@@ -446,7 +459,9 @@ class _ViewOnlyBanner extends StatelessWidget {
             child: Text(
               'View only — the host did not grant control.',
               style: const TextStyle(
-                  color: Colors.black, fontWeight: FontWeight.w600),
+                color: Colors.black,
+                fontWeight: FontWeight.w600,
+              ),
             ),
           ),
         ],
@@ -486,6 +501,9 @@ class _FrameAreaState extends State<_FrameArea> {
 
   /// The button bitmask of the last mouse event, to name what changed.
   int _lastButtons = 0;
+  // Keys sent down as keysyms, by the key the user pressed, so the release
+  // sends the same keysym even if a modifier changed in between.
+  final Map<LogicalKeyboardKey, int> _keysDown = <LogicalKeyboardKey, int>{};
 
   // Touch gesture state (task rd28): a press that does not travel is a tap
   // (a click); a press that travels is a drag (pointer moves); a press held
@@ -555,8 +573,9 @@ class _FrameAreaState extends State<_FrameArea> {
           },
           onPointerSignal: (event) {
             if (widget.control && event is PointerScrollEvent) {
-              widget.controller
-                  .sendScroll(delta: _scrollClicks(event.scrollDelta.dy));
+              widget.controller.sendScroll(
+                delta: _scrollClicks(event.scrollDelta.dy),
+              );
             }
           },
           child: Focus(
@@ -568,6 +587,10 @@ class _FrameAreaState extends State<_FrameArea> {
                 child: Image.memory(
                   frame.bmp,
                   fit: widget.actualSize ? BoxFit.none : BoxFit.contain,
+                  // Keep painting the previous frame while the next decodes:
+                  // without it every frame blanks the view (30+ flashes a
+                  // second).
+                  gaplessPlayback: true,
                 ),
               ),
             ),
@@ -578,7 +601,11 @@ class _FrameAreaState extends State<_FrameArea> {
   }
 
   // A touch press: move the pointer to the spot, arm the long-press.
-  void _touchDown(BuildContext context, BoxConstraints constraints, PointerEvent event) {
+  void _touchDown(
+    BuildContext context,
+    BoxConstraints constraints,
+    PointerEvent event,
+  ) {
     _touchOrigin = event.position;
     _touchDragged = false;
     _longPressFired = false;
@@ -594,7 +621,11 @@ class _FrameAreaState extends State<_FrameArea> {
 
   // A touch drag: past the slop the press becomes a move and the long-press
   // is off; the pointer follows the finger.
-  void _touchMove(BuildContext context, BoxConstraints constraints, PointerEvent event) {
+  void _touchMove(
+    BuildContext context,
+    BoxConstraints constraints,
+    PointerEvent event,
+  ) {
     final origin = _touchOrigin;
     if (origin != null && !_touchDragged) {
       if ((event.position - origin).distance > _touchSlop) {
@@ -642,30 +673,51 @@ class _FrameAreaState extends State<_FrameArea> {
         widget.controller.sendButton(button: name, down: false);
       }
     }
+
     check(kPrimaryButton, 'left');
     check(kSecondaryButton, 'right');
     check(kTertiaryButton, 'middle');
   }
 
   KeyEventResult _key(KeyEvent event) {
+    final keyboard = HardwareKeyboard.instance;
+    final shortcut =
+        keyboard.isControlPressed ||
+        keyboard.isAltPressed ||
+        keyboard.isMetaPressed;
+    final keysym = keysymForKey(
+      event.logicalKey,
+      shortcut: shortcut,
+      shift: keyboard.isShiftPressed,
+    );
     if (event is KeyDownEvent || event is KeyRepeatEvent) {
-      final keysym = _keysyms[event.logicalKey];
-      if (keysym != null) widget.controller.sendKey(keysym: keysym, down: true);
-      final character = event.character;
-      if (character != null && character.isNotEmpty) {
-        widget.controller.sendText(text: character);
+      if (keysym != null) {
+        // A named key, a modifier, or a letter under Ctrl/Alt/Super: send the
+        // key itself and never its character as well (Backspace's character is
+        // 0x08, which the host cannot type).
+        _keysDown[event.logicalKey] = keysym;
+        widget.controller.sendKey(keysym: keysym, down: true);
+        return KeyEventResult.handled;
       }
+      final text = printableText(event.character);
+      if (text.isNotEmpty) widget.controller.sendText(text: text);
       return KeyEventResult.handled;
     }
     if (event is KeyUpEvent) {
-      final keysym = _keysyms[event.logicalKey];
-      if (keysym != null) widget.controller.sendKey(keysym: keysym, down: false);
+      final pressed = _keysDown.remove(event.logicalKey) ?? keysym;
+      if (pressed != null) {
+        widget.controller.sendKey(keysym: pressed, down: false);
+      }
       return KeyEventResult.handled;
     }
     return KeyEventResult.ignored;
   }
 
-  void _move(BuildContext context, BoxConstraints constraints, Offset position) {
+  void _move(
+    BuildContext context,
+    BoxConstraints constraints,
+    Offset position,
+  ) {
     final box = context.findRenderObject();
     final frame = widget.frame;
     if (box is! RenderBox || frame.width <= 0 || frame.height <= 0) return;
@@ -712,7 +764,9 @@ class _KeyboardPanelState extends State<_KeyboardPanel> {
   bool _shift = false;
 
   void _letter(String character) {
-    widget.controller.sendText(text: _shift ? character.toUpperCase() : character);
+    widget.controller.sendText(
+      text: _shift ? character.toUpperCase() : character,
+    );
     if (_shift) setState(() => _shift = false);
   }
 
@@ -827,11 +881,68 @@ Offset hostPoint({
 // (XK_* values); text itself travels through the Text event instead.
 final Map<LogicalKeyboardKey, int> _keysyms = <LogicalKeyboardKey, int>{
   LogicalKeyboardKey.enter: 0xff0d,
+  LogicalKeyboardKey.numpadEnter: 0xff8d,
   LogicalKeyboardKey.escape: 0xff1b,
   LogicalKeyboardKey.backspace: 0xff08,
   LogicalKeyboardKey.tab: 0xff09,
+  LogicalKeyboardKey.delete: 0xffff,
+  LogicalKeyboardKey.insert: 0xff63,
+  LogicalKeyboardKey.home: 0xff50,
+  LogicalKeyboardKey.end: 0xff57,
+  LogicalKeyboardKey.pageUp: 0xff55,
+  LogicalKeyboardKey.pageDown: 0xff56,
   LogicalKeyboardKey.arrowLeft: 0xff51,
   LogicalKeyboardKey.arrowUp: 0xff52,
   LogicalKeyboardKey.arrowRight: 0xff53,
   LogicalKeyboardKey.arrowDown: 0xff54,
+  LogicalKeyboardKey.f1: 0xffbe,
+  LogicalKeyboardKey.f2: 0xffbf,
+  LogicalKeyboardKey.f3: 0xffc0,
+  LogicalKeyboardKey.f4: 0xffc1,
+  LogicalKeyboardKey.f5: 0xffc2,
+  LogicalKeyboardKey.f6: 0xffc3,
+  LogicalKeyboardKey.f7: 0xffc4,
+  LogicalKeyboardKey.f8: 0xffc5,
+  LogicalKeyboardKey.f9: 0xffc6,
+  LogicalKeyboardKey.f10: 0xffc7,
+  LogicalKeyboardKey.f11: 0xffc8,
+  LogicalKeyboardKey.f12: 0xffc9,
+  // Ctrl, Alt and Super are forwarded so shortcuts work on the host. Shift is
+  // not: the text it produces already carries the case.
+  LogicalKeyboardKey.controlLeft: 0xffe3,
+  LogicalKeyboardKey.controlRight: 0xffe4,
+  LogicalKeyboardKey.altLeft: 0xffe9,
+  LogicalKeyboardKey.altRight: 0xffea,
+  LogicalKeyboardKey.metaLeft: 0xffeb,
+  LogicalKeyboardKey.metaRight: 0xffec,
 };
+
+/// The keysym to send for [key], or null when the key travels as text. Named
+/// keys and modifiers always map; while Ctrl, Alt or Super is held
+/// ([shortcut]), a letter or digit is sent as its key too (Ctrl+C is the C key
+/// under Control, not text), upper case when Shift is also held.
+int? keysymForKey(
+  LogicalKeyboardKey key, {
+  required bool shortcut,
+  required bool shift,
+}) {
+  final named = _keysyms[key];
+  if (named != null) return named;
+  if (!shortcut) return null;
+  final label = key.keyLabel;
+  if (label.length != 1) return null;
+  final unit = label.toLowerCase().codeUnitAt(0);
+  final isLetter = unit >= 0x61 && unit <= 0x7a;
+  final isDigit = unit >= 0x30 && unit <= 0x39;
+  if (!isLetter && !isDigit) return null;
+  return isLetter && shift ? unit - 0x20 : unit;
+}
+
+/// [character] with every control character removed: those are keys, not
+/// text, and the host has no keysym for them.
+String printableText(String? character) {
+  if (character == null || character.isEmpty) return '';
+  return String.fromCharCodes(
+    character.runes.where((rune) => rune >= 0x20 && rune != 0x7f),
+  );
+}
