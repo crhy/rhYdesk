@@ -371,6 +371,17 @@ mod tests {
         assert_eq!(backoff, 1, "the back-off is logged once");
     }
 
+    /// Upper bound on the probes that wait for the supervisor lock to free
+    /// after its holder drops it. The only thing that can still hold the lock
+    /// past `drop` is a parallel test's forked child: `fork` copies the whole
+    /// fd table and the lock descriptor's `O_CLOEXEC` closes it only at
+    /// `execve`, so that child keeps the open file description - and the flock
+    /// with it - alive for the fork-to-execve window (about a millisecond, the
+    /// test binary's exec). The bound is orders of magnitude past that window,
+    /// so the probe returns the moment the lock is genuinely free and a lock
+    /// that never frees still fails the test rather than spinning forever.
+    const LOCK_RELEASE_PROBES: usize = 100_000;
+
     /// The single-instance rule: the lock admits one supervisor, and a second
     /// attempt finds it held (flock on two descriptors of the same file
     /// contends even within one process); it frees with the holder.
@@ -382,7 +393,18 @@ mod tests {
         let second = lock_in(&dir).unwrap();
         assert!(second.is_none(), "a second supervisor finds it held");
         drop(first);
-        let third = lock_in(&dir).unwrap();
+        // The release is not instantaneous while a parallel test's fork is in
+        // its execve window holding the descriptor (see LOCK_RELEASE_PROBES):
+        // wait on the real release event - the flock itself turning free -
+        // probing it, never sleeping (AGENTS.md: never sleep in tests).
+        let mut third = None;
+        for _ in 0..LOCK_RELEASE_PROBES {
+            third = lock_in(&dir).unwrap();
+            if third.is_some() {
+                break;
+            }
+            std::hint::spin_loop();
+        }
         assert!(third.is_some(), "the lock frees with the holder");
         testutil::cleanup(&dir);
     }
