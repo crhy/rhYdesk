@@ -156,6 +156,7 @@ pub fn run_share(
             Err(error) => return Err(error.into()),
         };
         stream.set_nonblocking(false)?;
+        stream.set_nodelay(true)?;
         writeln!(out, "claim from {peer_addr}")?;
         out.flush()?;
         if let Err(error) = handle_claim(

@@ -133,6 +133,8 @@ impl DaemonHub {
             match listener.accept() {
                 Ok((stream, peer_addr)) => {
                     stream.set_nonblocking(false)?;
+                    // Input and frame tails must not wait on Nagle.
+                    stream.set_nodelay(true)?;
                     let hub = self.clone();
                     let ui = Arc::clone(&ui);
                     let source = Arc::clone(&source);
