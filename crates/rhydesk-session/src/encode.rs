@@ -576,19 +576,31 @@ fn i420_to_bgra(yuv: &[u8], width: usize, height: usize, out: &mut [u8]) {
     let ch = height.div_ceil(2);
     let u_start = width * height;
     let v_start = u_start + cw * ch;
-    for y in 0..height {
-        for x in 0..width {
-            let luma = yuv[y * width + x] as f32 - 16.0;
-            let cb = yuv[u_start + (y / 2) * cw + x / 2] as f32 - 128.0;
-            let cr = yuv[v_start + (y / 2) * cw + x / 2] as f32 - 128.0;
-            let r = (1.164_383 * luma + 1.596_027 * cr).clamp(0.0, 255.0);
-            let g = (1.164_383 * luma - 0.812_968 * cr - 0.391_762 * cb).clamp(0.0, 255.0);
-            let b = (1.164_383 * luma + 2.017_232 * cb).clamp(0.0, 255.0);
-            let i = (y * width + x) * 4;
-            out[i] = b as u8;
-            out[i + 1] = g as u8;
-            out[i + 2] = r as u8;
-            out[i + 3] = 0xFF;
+    // BT.601 limited range in 8-bit fixed point (coefficients x256): the
+    // viewer runs this on every frame, so it avoids floats and per-pixel
+    // bounds checks by walking whole rows.
+    #[inline(always)]
+    fn clamp8(v: i32) -> u8 {
+        v.clamp(0, 255) as u8
+    }
+    for (y, out_row) in out.chunks_exact_mut(width * 4).take(height).enumerate() {
+        let y_row = &yuv[y * width..y * width + width];
+        let u_row = &yuv[u_start + (y / 2) * cw..u_start + (y / 2) * cw + cw];
+        let v_row = &yuv[v_start + (y / 2) * cw..v_start + (y / 2) * cw + cw];
+        for (x, (px, &luma)) in out_row
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(y_row)
+            .enumerate()
+        {
+            let c = 298 * (i32::from(luma) - 16) + 128;
+            let d = i32::from(u_row[x / 2]) - 128;
+            let e = i32::from(v_row[x / 2]) - 128;
+            px[0] = clamp8((c + 516 * d) >> 8);
+            px[1] = clamp8((c - 100 * d - 208 * e) >> 8);
+            px[2] = clamp8((c + 409 * e) >> 8);
+            px[3] = 0xFF;
         }
     }
 }
@@ -623,6 +635,47 @@ pub fn psnr_bgra(reference: &[u8], decoded: &[u8]) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn colour_conversion_matches_bt601_within_one_level() {
+        // Every Y/Cb/Cr combination on a coarse grid, as 2x2 blocks sharing one
+        // chroma sample, against the floating-point BT.601 reference.
+        let levels: Vec<u8> = (0..=255).step_by(5).collect();
+        for &cb in &levels {
+            for &cr in &levels {
+                let (w, h) = (levels.len() * 2, 2);
+                let mut yuv = Vec::new();
+                for _ in 0..h {
+                    for &l in &levels {
+                        yuv.extend_from_slice(&[l, l]);
+                    }
+                }
+                yuv.extend(std::iter::repeat_n(cb, levels.len()));
+                yuv.extend(std::iter::repeat_n(cr, levels.len()));
+                let mut out = vec![0u8; w * h * 4];
+                i420_to_bgra(&yuv, w, h, &mut out);
+                for (x, &l) in levels.iter().enumerate() {
+                    let (luma, b, r) = (l as f32 - 16.0, cb as f32 - 128.0, cr as f32 - 128.0);
+                    let want = [
+                        1.164_383 * luma + 2.017_232 * b,
+                        1.164_383 * luma - 0.812_968 * r - 0.391_762 * b,
+                        1.164_383 * luma + 1.596_027 * r,
+                    ]
+                    .map(|v| v.clamp(0.0, 255.0));
+                    let px = &out[x * 8..x * 8 + 4];
+                    for c in 0..3 {
+                        assert!(
+                            (px[c] as f32 - want[c]).abs() <= 1.0,
+                            "Y{l} Cb{cb} Cr{cr} channel {c}: {} vs {}",
+                            px[c],
+                            want[c]
+                        );
+                    }
+                    assert_eq!(px[3], 0xFF);
+                }
+            }
+        }
+    }
 
     /// A synthetic screen: gradients plus a white block that moves with
     /// `phase`, so consecutive frames differ like real content.
