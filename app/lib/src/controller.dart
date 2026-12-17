@@ -640,11 +640,12 @@ class Controller extends ChangeNotifier {
 
   // Poll once a second while a flow is live: the share window, the pairing
   // flow, an open consent prompt, a running daemon (which may push one), or
-  // a live session. While the session is Viewing the period drops to a tenth
-  // of a second so frames arrive smoothly; it stops the moment nothing is
-  // live, so tests leave no pending timer behind.
+  // a live session. While the session is Viewing the period drops to one
+  // display frame (16 ms), so every frame the host sends (30 fps) is shown
+  // and none waits up to a tenth of a second to be picked up; it stops the
+  // moment nothing is live, so tests leave no pending timer behind.
   static const Duration _slowPoll = Duration(seconds: 1);
-  static const Duration _fastPoll = Duration(milliseconds: 100);
+  static const Duration _fastPoll = Duration(milliseconds: 16);
 
   void _syncPolling() {
     if (!_flowActive()) {
