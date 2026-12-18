@@ -152,7 +152,12 @@ fn json_str(text: &str, field: &str) -> Option<String> {
         .map(str::to_string)
 }
 
-#[cfg(test)]
+// The fake headscale these tests drive is a POSIX shell script run through
+// /bin/sh and made executable (task rd38's pattern, the rd40b write), so
+// every invite test runs on Unix only - the same gate service.rs puts on
+// its fake-owner spawn tests. The production invite flow is unchanged on
+// Windows; its coverage needs a Windows fake CLI the harness does not have.
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use crate::sha256_of;
