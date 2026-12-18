@@ -7,11 +7,12 @@
 //! falls back to the libvpx software encoder.
 //!
 //! Settings are the low-latency streaming ones: preset P1 with the
-//! ultra-low-latency tuning, constant bitrate with a one-frame VBV, no B-frames,
-//! no lookahead, Constrained Baseline profile with CAVLC (so the viewer's
-//! openh264 decoder handles every stream), SPS/PPS repeated on each IDR, and an
-//! IDR every [`KEYFRAME_INTERVAL`] frames so a dropped frame or a late joiner
-//! resyncs, as with the VP8/VP9 encoder.
+//! ultra-low-latency tuning, 60 frames per second, constant bitrate with a
+//! VBV of one 30 fps frame, no B-frames, no lookahead, Constrained Baseline
+//! profile with CAVLC (so the viewer's openh264 decoder handles every stream),
+//! SPS/PPS repeated on each IDR, and an IDR every [`GOP_FRAMES`] frames (the
+//! same two seconds as the VP8/VP9 encoder's [`KEYFRAME_INTERVAL`] at 30 fps)
+//! so a dropped frame or a late joiner resyncs.
 //!
 //! The captured BGRA frame is copied straight into NVENC's ARGB input buffer
 //! (NVENC's word-ordered A8R8G8B8 is B, G, R, A in memory on little-endian),
@@ -77,8 +78,12 @@ const H264_PROFILE_BASELINE_GUID: nv::GUID = nv::GUID {
     Data4: [0x8c, 0x2f, 0xef, 0x3d, 0xff, 0x26, 0x7c, 0x6a],
 };
 
-/// The frame rate NVENC's rate control plans for; the capture interval.
-const FRAME_RATE: u32 = 30;
+/// The frame rate NVENC's rate control plans for: the daemon captures H.264
+/// sessions every 16 ms, so the wait for the next capture halves.
+const FRAME_RATE: u32 = 60;
+
+/// Frames between periodic IDRs: two seconds at [`FRAME_RATE`].
+const GOP_FRAMES: u32 = KEYFRAME_INTERVAL * FRAME_RATE / 30;
 
 // ---- dlopen ---------------------------------------------------------------
 
@@ -384,7 +389,7 @@ impl NvencEncoder {
         let mut config = preset.presetCfg;
         config.version = CONFIG_VER;
         config.profileGUID = H264_PROFILE_BASELINE_GUID;
-        config.gopLength = KEYFRAME_INTERVAL;
+        config.gopLength = GOP_FRAMES;
         config.frameIntervalP = 1; // I and P only: no B-frames
         let bits_per_second = bitrate_kbps.saturating_mul(1000);
         config.rcParams.version = RC_PARAMS_VER;
@@ -392,9 +397,11 @@ impl NvencEncoder {
         config.rcParams.multiPass = nv::_NV_ENC_MULTI_PASS_NV_ENC_MULTI_PASS_DISABLED;
         config.rcParams.averageBitRate = bits_per_second;
         config.rcParams.maxBitRate = bits_per_second;
-        // A one-frame VBV: a frame never waits behind earlier frames' bits.
-        config.rcParams.vbvBufferSize = bits_per_second / FRAME_RATE;
-        config.rcParams.vbvInitialDelay = bits_per_second / FRAME_RATE;
+        // A VBV of one 30 fps frame (two at 60): a frame never waits behind
+        // more than one earlier frame's bits, yet a change still gets the
+        // budget it had at 30 fps.
+        config.rcParams.vbvBufferSize = bits_per_second / 30;
+        config.rcParams.vbvInitialDelay = bits_per_second / 30;
         config.rcParams.lookaheadDepth = 0;
         config.rcParams.set_enableMinQP(1);
         config.rcParams.minQP = nv::NV_ENC_QP {
@@ -405,7 +412,7 @@ impl NvencEncoder {
         // SAFETY: h264Config is the active member of the codec-config union
         // for an H.264 session (the preset filled it for CODEC_H264_GUID).
         let h264 = unsafe { &mut config.encodeCodecConfig.h264Config };
-        h264.idrPeriod = KEYFRAME_INTERVAL;
+        h264.idrPeriod = GOP_FRAMES;
         h264.set_repeatSPSPPS(1);
         h264.maxNumRefFrames = 1;
         h264.entropyCodingMode =
@@ -642,7 +649,7 @@ mod tests {
     }
 
     #[test]
-    fn nvenc_encodes_1080p_faster_than_the_capture_interval() {
+    fn nvenc_encodes_1080p_faster_than_the_60fps_capture_interval() {
         let Some(mut encoder) = encoder_or_skip(1920, 1080) else {
             return;
         };
@@ -655,9 +662,12 @@ mod tests {
         }
         let per_frame = start.elapsed() / 60;
         eprintln!("NVENC 1080p: {per_frame:?} per frame");
+        // The daemon captures H.264 sessions at FRAME_RATE: each frame
+        // must encode well inside one interval.
+        let interval = std::time::Duration::from_secs(1) / FRAME_RATE;
         assert!(
-            per_frame < std::time::Duration::from_millis(33),
-            "NVENC took {per_frame:?} per 1080p frame"
+            per_frame < interval,
+            "NVENC took {per_frame:?} per 1080p frame, over {interval:?}"
         );
     }
 }

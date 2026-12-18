@@ -81,6 +81,11 @@ pub const VIDEO_QUEUE_CAPACITY: usize = 8;
 /// The capture interval: about 30 frames per second.
 pub const VIDEO_INTERVAL: Duration = Duration::from_millis(33);
 
+/// The capture interval while NVENC encodes H.264: about 60 frames per
+/// second. GPU encoding costs ~2 ms a 1080p frame, and the shorter interval
+/// halves the wait between a change on screen and its capture.
+pub const VIDEO_INTERVAL_H264: Duration = Duration::from_millis(16);
+
 /// The target video bitrate in kbps for the libvpx software encoder (CBR).
 pub const VIDEO_BITRATE_KBPS: u32 = 2000;
 
@@ -249,9 +254,13 @@ impl DesktopFrameSource {
                         continue;
                     }
                 }
+                let pace = match worker.encoder.codec() {
+                    StreamCodec::H264 => VIDEO_INTERVAL_H264,
+                    _ => interval,
+                };
                 let elapsed = started.elapsed();
-                if elapsed < interval {
-                    std::thread::sleep(interval - elapsed);
+                if elapsed < pace {
+                    std::thread::sleep(pace - elapsed);
                 }
             }
             // Drain the encoder so the last frames are not lost on stop.
