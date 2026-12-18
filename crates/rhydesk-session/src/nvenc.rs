@@ -49,6 +49,14 @@ const PIC_PARAMS_VER: u32 = struct_version(6) | (1 << 31);
 const LOCK_BITSTREAM_VER: u32 = struct_version(1) | (1 << 31);
 const RC_PARAMS_VER: u32 = struct_version(1);
 
+/// Lowest quantiser the rate control may pick. After a static stretch CBR
+/// drives QP towards 0, and a full-contrast change then produces CAVLC
+/// coefficients whose level_prefix exceeds 15: legal only in High profiles.
+/// openh264 rejects those slices (and every P-frame until the next IDR),
+/// which showed up as ~1 s of frozen screen. QP 16 is near-lossless for
+/// desktop content and keeps levels well inside the Baseline range.
+const MIN_QP: u32 = 16;
+
 /// GUIDs from `nvEncodeAPI.h` (bindgen does not emit `static const` data).
 const CODEC_H264_GUID: nv::GUID = nv::GUID {
     Data1: 0x6bc8_2762,
@@ -388,14 +396,20 @@ impl NvencEncoder {
         config.rcParams.vbvBufferSize = bits_per_second / FRAME_RATE;
         config.rcParams.vbvInitialDelay = bits_per_second / FRAME_RATE;
         config.rcParams.lookaheadDepth = 0;
+        config.rcParams.set_enableMinQP(1);
+        config.rcParams.minQP = nv::NV_ENC_QP {
+            qpInterP: MIN_QP,
+            qpInterB: MIN_QP,
+            qpIntra: MIN_QP,
+        };
         // SAFETY: h264Config is the active member of the codec-config union
         // for an H.264 session (the preset filled it for CODEC_H264_GUID).
         let h264 = unsafe { &mut config.encodeCodecConfig.h264Config };
         h264.idrPeriod = KEYFRAME_INTERVAL;
         h264.set_repeatSPSPPS(1);
+        h264.maxNumRefFrames = 1;
         h264.entropyCodingMode =
             nv::_NV_ENC_H264_ENTROPY_CODING_MODE_NV_ENC_H264_ENTROPY_CODING_MODE_CAVLC;
-        h264.maxNumRefFrames = 1;
 
         let mut init: nv::NV_ENC_INITIALIZE_PARAMS = unsafe { std::mem::zeroed() };
         init.version = INITIALIZE_PARAMS_VER;

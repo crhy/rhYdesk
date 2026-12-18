@@ -193,6 +193,32 @@ mod tests {
         assert!(worst > 30.0, "worst frame {worst:.1} dB");
     }
 
+    /// A static screen lets CBR fall to a very low QP; the next full-contrast
+    /// change must still be a Baseline stream that openh264 accepts.
+    #[test]
+    fn nvenc_output_decodes_after_a_static_screen_flips_to_full_contrast() {
+        let (w, h) = (1920u32, 1080u32);
+        let mut encoder = match VideoEncoder::h264_nvenc(w, h, 4000) {
+            Ok(encoder) => encoder,
+            Err(error) => {
+                eprintln!("skipping: {error}");
+                return;
+            }
+        };
+        let mut decoder = VideoDecoder::new(StreamCodec::H264).unwrap();
+        let size = (w * h * 4) as usize;
+        for i in 0..60u8 {
+            let level = if (i / 15) % 2 == 0 { 0 } else { 255 };
+            let packets = encoder
+                .encode(i64::from(i) * 33, &vec![level; size])
+                .unwrap();
+            for packet in packets {
+                let decoded = decoder.decode(&packet.data);
+                assert!(decoded.is_ok(), "frame {i}: {:?}", decoded.err());
+            }
+        }
+    }
+
     #[test]
     fn a_viewer_advertises_h264_first_on_desktop_builds() {
         assert_eq!(StreamCodec::decodable()[0], StreamCodec::H264);
