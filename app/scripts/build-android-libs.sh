@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build the rhYdesk Android bridge for both phone ABIs and stage it into jniLibs.
+# Build the rhYdesk Android bridge for all three phone ABIs and stage it into jniLibs.
 #
 # The phone-side session decodes VP8/VP9 frames through rhydesk-session's libvpx
 # FFI, so librhydesk_ffi.so links libvpx statically. This script builds static
@@ -8,9 +8,10 @@
 # the stripped .so into app/android/app/src/main/jniLibs/<abi>/.
 #
 # Requirements: an Android SDK with an NDK (ANDROID_HOME or NDK_HOME), a rustup
-# toolchain with aarch64-linux-android and x86_64-linux-android installed
-# (RUSTUP_HOME and CARGO_HOME, or rustup on PATH), and nasm or yasm for the
-# x86_64 ABI (fetched into the scratch directory when missing).
+# toolchain with aarch64-linux-android, armv7-linux-androideabi and
+# x86_64-linux-android installed (RUSTUP_HOME and CARGO_HOME, or rustup on
+# PATH), and nasm or yasm for the x86_64 ABI (fetched into the scratch
+# directory when missing).
 #
 # Environment:
 #   RHYDESK_ANDROID_SCRATCH  cache for libvpx sources and builds (default: repo build/android)
@@ -66,13 +67,17 @@ make_shim "x86_64-linux-android-clang" "$ndk_bin/x86_64-linux-android24-clang"
 make_shim "x86_64-linux-android-clang++" "$ndk_bin/x86_64-linux-android24-clang++"
 make_shim "x86_64-linux-android-ar" "$ndk_bin/llvm-ar"
 make_shim "x86_64-linux-android-ranlib" "$ndk_bin/llvm-ranlib"
+make_shim "armv7-linux-androideabi-clang" "$ndk_bin/armv7a-linux-androideabi24-clang"
+make_shim "armv7-linux-androideabi-clang++" "$ndk_bin/armv7a-linux-androideabi24-clang++"
+make_shim "armv7-linux-androideabi-ar" "$ndk_bin/llvm-ar"
+make_shim "armv7-linux-androideabi-ranlib" "$ndk_bin/llvm-ranlib"
 export PATH="$scratch/ndk-shim:$PATH"
 export ANDROID_NDK_HOME="$ndk"
 export ANDROID_NDK_ROOT="$ndk"
 
 echo "== checking the cross targets are installed =="
 installed="$("$rustup" target list --installed)"
-for t in aarch64-linux-android x86_64-linux-android; do
+for t in aarch64-linux-android armv7-linux-androideabi x86_64-linux-android; do
     if ! grep -qx "$t" <<<"$installed"; then
         echo "error: target $t is not installed; run rustup target add $t" >&2
         exit 1
@@ -147,7 +152,9 @@ build_bridge() {
 
 build_libvpx arm64 arm64-android-gcc aarch64-linux-android24
 build_bridge arm64 arm64-v8a aarch64-linux-android aarch64-linux-android24 "$scratch/vpx-arm64"
+build_libvpx armv7 armv7-android-gcc armv7a-linux-androideabi24
+build_bridge armv7 armeabi-v7a armv7-linux-androideabi armv7a-linux-androideabi24 "$scratch/vpx-armv7"
 build_libvpx x86_64 x86_64-android-gcc x86_64-linux-android24
 build_bridge x86_64 x86_64 x86_64-linux-android x86_64-linux-android24 "$scratch/vpx-x86_64"
 
-echo "done: $jni/arm64-v8a/librhydesk_ffi.so and $jni/x86_64/librhydesk_ffi.so are staged"
+echo "done: $jni/arm64-v8a/librhydesk_ffi.so, $jni/armeabi-v7a/librhydesk_ffi.so and $jni/x86_64/librhydesk_ffi.so are staged"
