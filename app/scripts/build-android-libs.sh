@@ -67,10 +67,12 @@ make_shim "x86_64-linux-android-clang" "$ndk_bin/x86_64-linux-android24-clang"
 make_shim "x86_64-linux-android-clang++" "$ndk_bin/x86_64-linux-android24-clang++"
 make_shim "x86_64-linux-android-ar" "$ndk_bin/llvm-ar"
 make_shim "x86_64-linux-android-ranlib" "$ndk_bin/llvm-ranlib"
-make_shim "armv7-linux-androideabi-clang" "$ndk_bin/armv7a-linux-androideabi24-clang"
-make_shim "armv7-linux-androideabi-clang++" "$ndk_bin/armv7a-linux-androideabi24-clang++"
-make_shim "armv7-linux-androideabi-ar" "$ndk_bin/llvm-ar"
-make_shim "armv7-linux-androideabi-ranlib" "$ndk_bin/llvm-ranlib"
+# cc-rs probes the armv7 target under the `arm-` standalone-toolchain name, not
+# the `armv7-` one the NDK driver uses.
+make_shim "arm-linux-androideabi-clang" "$ndk_bin/armv7a-linux-androideabi24-clang"
+make_shim "arm-linux-androideabi-clang++" "$ndk_bin/armv7a-linux-androideabi24-clang++"
+make_shim "arm-linux-androideabi-ar" "$ndk_bin/llvm-ar"
+make_shim "arm-linux-androideabi-ranlib" "$ndk_bin/llvm-ranlib"
 export PATH="$scratch/ndk-shim:$PATH"
 export ANDROID_NDK_HOME="$ndk"
 export ANDROID_NDK_ROOT="$ndk"
@@ -114,6 +116,13 @@ build_libvpx() {
     tar xzf "$src" -C "$build" --strip-components=1
     (
         cd "$build"
+        # The NDK dropped the standalone GNU assembler in r24, and the host
+        # `as` is x86, so the arm .S files are assembled by clang's internal
+        # assembler (libvpx's configure recognises a *clang AS). x86_64 keeps
+        # the auto-detected nasm.
+        case "$configure_target" in
+            arm*) export AS="$ndk_bin/$api-clang" ;;
+        esac
         CFLAGS="-fPIC -Wno-error=implicit-function-declaration -Wno-implicit-function-declaration" \
             CC="$ndk_bin/$api-clang" CXX="$ndk_bin/$api-clang++" LD="$ndk_bin/$api-clang" \
             AR="$ndk_bin/llvm-ar" RANLIB="$ndk_bin/llvm-ranlib" NM="$ndk_bin/llvm-nm" \
