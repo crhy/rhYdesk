@@ -27,24 +27,20 @@ Builds:
     srclibs:
       - flutter@3.50.1
       - rustup@1.27.1
-    scandelete:
-      - .rustup
-      - .cargo
-      - .cargo-target
-      - .scratch
-      - .pub-cache
-      - .gradle-home
+    prebuild:
+      - export PUB_CACHE=$(pwd)/.pub-cache
+      - $$flutter$$/bin/flutter config --no-analytics
+      - $$flutter$$/bin/flutter pub get --enforce-lockfile
     build:
       - cd ..
-      - export RUSTUP_HOME=$PWD/.rustup CARGO_HOME=$PWD/.cargo CARGO_TARGET_DIR=$PWD/.cargo-target
-      - export RHYDESK_ANDROID_SCRATCH=$PWD/.scratch PUB_CACHE=$PWD/.pub-cache GRADLE_USER_HOME=$PWD/.gradle-home
       - $$rustup$$/rustup-init.sh -y --default-toolchain 1.99.1 --target aarch64-linux-android
         armv7-linux-androideabi x86_64-linux-android
-      - export PATH=$CARGO_HOME/bin:$PATH
+      - export RUSTUP_HOME=$HOME/.rustup CARGO_HOME=$HOME/.cargo PATH=$HOME/.cargo/bin:$PATH
+      - export CARGO_TARGET_DIR=$HOME/rd43-cargo-target RHYDESK_ANDROID_SCRATCH=$HOME/rd43-scratch
+        GRADLE_USER_HOME=$HOME/.gradle
       - export ANDROID_HOME=$$SDK$$ NDK_HOME=$$NDK$$
       - export JAVA_HOME=$(dirname $(dirname $(readlink -f $(command -v java))))
-      - export FLUTTER=$$flutter$$
-      - $FLUTTER/bin/flutter config --no-analytics
+      - export FLUTTER=$$flutter$$ PUB_CACHE=$PWD/app/.pub-cache
       - bash packaging/fdroid/build-commands.sh
     ndk: r28c
 
