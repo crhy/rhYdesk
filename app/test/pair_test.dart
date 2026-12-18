@@ -22,6 +22,7 @@ MachineInfo machine() => MachineInfo(
       displayName: 'Road laptop',
       incomingEnabled: false,
       theme: 'system',
+      notifyConnected: true,
     );
 
 /// Open the Add dialog (Ctrl+N) over a seeded backend.

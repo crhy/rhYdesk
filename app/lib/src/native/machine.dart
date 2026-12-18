@@ -7,7 +7,7 @@ import 'frb_generated.dart';
 
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
-// These functions are ignored because they are not marked as `pub`: `data_dir`, `load_config`, `save_config`, `set_data_dir_override`, `set_owner_only`
+// These functions are ignored because they are not marked as `pub`: `data_dir`, `default_notify_connected`, `load_config`, `save_config`, `set_data_dir_override`, `set_owner_only`
 // These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `clone`, `clone`, `eq`, `fmt`, `fmt`
 
 /// The persisted machine record (`machine.json`).
@@ -32,17 +32,24 @@ class MachineConfig {
   /// On, matching the packaging's autostart entry.
   final bool? startupEnabled;
 
+  /// Whether the host announces connected sessions on the desktop (task
+  /// rd44): default On; a record written before the setting existed has no
+  /// field and loads as On. The daemon reads this record itself.
+  final bool notifyConnected;
+
   const MachineConfig({
     required this.version,
     required this.displayName,
     required this.incomingEnabled,
     required this.theme,
     this.startupEnabled,
+    required this.notifyConnected,
   });
 
   /// The first-run record: a display name, incoming disabled, system theme,
-  /// and startup On - the packaging ships the daemon with autostart, so the
-  /// setting preserves that behavior (issue #7).
+  /// startup On - the packaging ships the daemon with autostart, so the
+  /// setting preserves that behavior (issue #7) - and notifications On
+  /// (task rd44).
   static Future<MachineConfig> firstRun({required String displayName}) =>
       RustLib.instance.api.crateMachineMachineConfigFirstRun(
         displayName: displayName,
@@ -54,7 +61,8 @@ class MachineConfig {
       displayName.hashCode ^
       incomingEnabled.hashCode ^
       theme.hashCode ^
-      startupEnabled.hashCode;
+      startupEnabled.hashCode ^
+      notifyConnected.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -65,7 +73,8 @@ class MachineConfig {
           displayName == other.displayName &&
           incomingEnabled == other.incomingEnabled &&
           theme == other.theme &&
-          startupEnabled == other.startupEnabled;
+          startupEnabled == other.startupEnabled &&
+          notifyConnected == other.notifyConnected;
 }
 
 /// The theme choice: follow the desktop, or a persistent manual override

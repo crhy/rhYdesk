@@ -424,6 +424,21 @@ class _DetailsColumn extends StatelessWidget {
             style: Theme.of(context).textTheme.bodySmall,
           ),
         ],
+        const SizedBox(height: 8),
+        Row(
+          children: [
+            Switch(
+              value: machine.notifyConnected,
+              onChanged: controller.setNotifyConnected,
+            ),
+            const SizedBox(width: 8),
+            const Text('Show when someone is connected'),
+          ],
+        ),
+        Text(
+          'Announces every session on the desktop; the indicator never turns off.',
+          style: Theme.of(context).textTheme.bodySmall,
+        ),
       ],
     );
   }

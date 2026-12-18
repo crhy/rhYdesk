@@ -10,7 +10,8 @@
 #             and the isolation, launch the installed GUI app, and run one
 #             full session with the installed binaries: protected share,
 #             pairing, consent, pointer, typing, frame fidelity, disconnect,
-#             revoke refusal. Platform: linux-package.
+#             the host's connected/disconnected announcements, revoke refusal.
+#             Platform: linux-package.
 #   two-vm    Run scripts/vm/two-vm-gate.sh unmodified (the regression that
 #             controls two VMs with copied binaries). Platform: linux-two-vm.
 #             Kept distinct from package acceptance on purpose.
@@ -702,6 +703,21 @@ mode_smoke() {
     ssh_vm "$SMOKE_B_SSH" "pkill -x rhydesk 2>/dev/null; true" >/dev/null 2>&1
     log "A paired with B by the protected invitation"
 
+    # The host's announcements (task rd44): B's desktop must show
+    # "rd30-a is connected" the moment the session starts and
+    # "rd30-a disconnected" when it ends. Capture the freedesktop
+    # Notifications method calls on the session bus the guest daemon uses:
+    # the guest setup exports XDG_RUNTIME_DIR=/run/user/1000, so the daemon's
+    # zbus finds /run/user/1000/bus, and dbus-monitor reaches the same bus by
+    # address. A missing dbus-monitor, stdbuf or notification service fails
+    # the step loudly rather than passing silently.
+    ssh_vm "$SMOKE_B_SSH" 'command -v dbus-monitor >/dev/null 2>&1 &&
+        command -v stdbuf >/dev/null 2>&1 &&
+        pgrep -x mate-notification-daemon >/dev/null 2>&1' ||
+        fail "VM B lacks dbus-monitor, stdbuf or mate-notification-daemon: nothing can capture or show the host announcement"
+    ssh_vm "$SMOKE_B_SSH" 'rm -f /tmp/rd44-notify.log' >/dev/null 2>&1
+    ssh_vm "$SMOKE_B_SSH" "setsid stdbuf -oL dbus-monitor --address 'unix:path=/run/user/1000/bus' 'interface=org.freedesktop.Notifications,member=Notify' </dev/null >/tmp/rd44-notify.log 2>&1 &" >/dev/null 2>&1
+
     # A controls B with the installed binaries: consent, viewer, pointer, typing.
     ssh_vm "$SMOKE_A_SSH" "$XENV; python3 /tmp/xwin-list.py" >"$ev/wins-before-session" 2>/dev/null || fail "window listing failed"
     python3 "$VM_SCRIPTS/qmp-screendump.py" "$wd/qmp-b.sock" "$ev/desktop-b-pre.ppm" >>"$RUN_LOG" 2>&1 || fail "screendump of B failed"
@@ -713,6 +729,22 @@ mode_smoke() {
     answer_consent "$SMOKE_B_SSH" y
     wait_guest_log "$SMOKE_A_SSH" /tmp/rd30-connect-a.log "connected to" 80 || { ssh_vm "$SMOKE_A_SSH" 'cat /tmp/rd30-connect-a.log' >>"$RUN_LOG" 2>&1; fail "A did not connect to B"; }
     log "$(grep 'connected to' <<<"$GUEST_LOG" | head -1)"
+    # rd44: the host announced the connection on the session bus and showed
+    # it on its desktop. Capture both as evidence while the session is live.
+    local notify_log="" nn
+    for nn in $(seq 1 20); do
+        notify_log=$(ssh_vm "$SMOKE_B_SSH" 'cat /tmp/rd44-notify.log 2>/dev/null')
+        grep -q "rd30-a is connected" <<<"$notify_log" && break
+        sleep 0.5
+    done
+    grep -q "rd30-a is connected" <<<"$notify_log" || {
+        printf '%s\n' "$notify_log" >>"$RUN_LOG"
+        daemon_since "$SMOKE_B_SSH" "$B_OFF" >>"$RUN_LOG" 2>&1
+        fail "the host did not announce the connection on the session bus"
+    }
+    python3 "$VM_SCRIPTS/qmp-screendump.py" "$wd/qmp-b.sock" "$ev/desktop-b-notify.ppm" >>"$RUN_LOG" 2>&1 || fail "screendump of B with the connected notification failed"
+    ssh_vm "$SMOKE_B_SSH" "$XENV; wmctrl -lp 2>/dev/null" >"$ev/wins-with-notification.log" 2>&1 || true
+    log "the host announced the connection: rd30-a is connected (session-bus capture + screendump)"
     wait_viewer "$SMOKE_A_SSH" || fail "the viewer window never appeared on A"
     ssh_vm "$SMOKE_A_SSH" "$XENV; xdotool windowmove $WIN_ID 0 0 >/dev/null 2>&1 || true" >/dev/null 2>&1
     sleep 1
@@ -759,6 +791,20 @@ mode_smoke() {
     FRAMES=$(grep -oE '[0-9]+ frames streamed' <<<"$SESS" | head -1 | awk '{print $1}')
     [ "${FRAMES:-0}" -ge 1 ] || fail "no frames streamed ($SESS)"
     log "disconnect: $SESS"
+    # rd44: the host replaced the connected notification with the disconnect.
+    for nn in $(seq 1 20); do
+        notify_log=$(ssh_vm "$SMOKE_B_SSH" 'cat /tmp/rd44-notify.log 2>/dev/null')
+        grep -q "rd30-a disconnected" <<<"$notify_log" && break
+        sleep 0.5
+    done
+    grep -q "rd30-a disconnected" <<<"$notify_log" || {
+        printf '%s\n' "$notify_log" >>"$RUN_LOG"
+        fail "the host did not announce the disconnect on the session bus"
+    }
+    python3 "$VM_SCRIPTS/qmp-screendump.py" "$wd/qmp-b.sock" "$ev/desktop-b-disconnected.ppm" >>"$RUN_LOG" 2>&1 || fail "screendump of B with the disconnected notification failed"
+    ssh_vm "$SMOKE_B_SSH" 'pkill -x dbus-monitor 2>/dev/null; true' >/dev/null 2>&1
+    pull_vm "$SMOKE_B_SSH" /tmp/rd44-notify.log "$ev/notify-b.log" >/dev/null 2>&1 || fail "could not pull the notification capture"
+    log "the host announced the disconnect: rd30-a disconnected (capture in notify-b.log)"
     pull_vm "$SMOKE_A_SSH" /tmp/rd30-frame.ppm "$ev/frame-a-on-b.ppm" >/dev/null 2>&1 || fail "could not pull the saved frame"
     [ -s "$ev/frame-a-on-b.ppm" ] || fail "saved frame is empty"
     python3 "$VM_SCRIPTS/ssim.py" "$ev/frame-a-on-b.ppm" "$ev/desktop-b.ppm" --min "$SSIM_MIN" \
@@ -811,6 +857,7 @@ print(json.dumps({
                "verification phrase matches on both sides",
                "pointer within tolerance", "typing reaches the host",
                "frame SSIM", "viewer SSIM", "disconnect",
+               "host showed rd30-a connected + disconnected (dbus capture + screendump)",
                "revoke refusal on reconnect"],
     "session": sess,
 }))

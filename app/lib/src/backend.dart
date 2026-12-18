@@ -24,6 +24,11 @@ abstract class Backend {
   /// The incoming policy of the bottom strip.
   void setIncomingEnabled(bool enabled);
 
+  /// The host's "show when someone is connected" notifications (task rd44):
+  /// whether a session start or end announces itself on the desktop. The
+  /// persistent indicator is the one thing this never turns off.
+  void setNotifyConnected(bool enabled);
+
   /// The sign-in startup registration (issue #7): the effective setting, the
   /// registration that was read back, the mechanism and a limitation note.
   StartupStatus startupStatus();

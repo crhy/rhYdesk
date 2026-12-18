@@ -258,6 +258,12 @@ class Controller extends ChangeNotifier {
     _machine = backend.machineInfo();
   });
 
+  /// The host's "show when someone is connected" notifications (task rd44).
+  void setNotifyConnected(bool enabled) => _apply(() {
+    backend.setNotifyConnected(enabled);
+    _machine = backend.machineInfo();
+  });
+
   /// The sign-in startup preference (issue #7): the platform mechanism is
   /// updated and read back; the daemon process is never spawned or stopped.
   void setStartupEnabled(bool enabled) => _apply(() {

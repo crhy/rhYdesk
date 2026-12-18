@@ -33,6 +33,12 @@ thiserror = "2"
 libc = "0.2"
 gtk4 = { version = "0.11", optional = true }
 
+# The session D-Bus notification service (task rd44): the freedesktop
+# Notifications API over zbus. Unix desktop only - Android has no session bus
+# and the Windows host work (parked task rd46) will bring its own toast.
+[target.'cfg(all(unix, not(target_os = "android")))'.dependencies]
+zbus = { version = "5", features = ["blocking-api"] }
+
 [dev-dependencies]
 # The supervisor's integration tests seal a live vault and signal processes.
 libc = "0.2"

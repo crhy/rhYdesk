@@ -24,6 +24,7 @@ use rhydesk_directory::{Access, AccessError, Clock, Grant, GrantStore, SystemClo
 use rhydesk_identity::{DeviceId, Identity};
 use rhydesk_transport::StaticKeys;
 
+use crate::notify::HostNotifier;
 use crate::session;
 use crate::source::{FrameSource, InputSink};
 use crate::ui::HostUi;
@@ -79,6 +80,10 @@ pub struct DaemonHub {
     /// connected is withdrawn: the design never accepts an approval made with
     /// input that may come from a remote session (design 06).
     unattended_snapshot: Arc<Mutex<Option<UnattendedWindows>>>,
+    /// The host's "someone is connected" announcements (task rd44), set by
+    /// the binary once the desktop is up. `None` until then - and in the
+    /// tests that do not care - so a session simply announces nothing.
+    notifier: Arc<Mutex<Option<Arc<dyn HostNotifier>>>>,
 }
 
 impl DaemonHub {
@@ -107,6 +112,7 @@ impl DaemonHub {
             watch: Arc::new(Mutex::new(GrantWatch::default())),
             clock,
             unattended_snapshot: Arc::new(Mutex::new(None)),
+            notifier: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -178,6 +184,17 @@ impl DaemonHub {
         lock_state(&self.active, "active session")
             .as_ref()
             .map(|active| active.device)
+    }
+
+    /// Set the host's connected-notification announcements (task rd44): the
+    /// binary wires the desktop notifier once the daemon is up.
+    pub fn set_notifier(&self, notifier: Arc<dyn HostNotifier>) {
+        *lock_state(&self.notifier, "notifier") = Some(notifier);
+    }
+
+    /// The announcements notifier, if the binary wired one.
+    pub fn notifier(&self) -> Option<Arc<dyn HostNotifier>> {
+        lock_state(&self.notifier, "notifier").clone()
     }
 
     /// The daemon's identity.
@@ -418,12 +435,15 @@ mod tests {
     use rhydesk_transport::{connect, Session, SessionConfig, StaticKeys, TransportError};
 
     use crate::consent::{ConsentDecision, ConsentRequest};
+    use crate::notify::SessionMode;
     use crate::protocol::{
         hex_encode, ConsentResult, EndpointList, Frame, FrameAssembler, Hello, HelloAck,
         InputEvent, MouseButton, SessionRequest, CODEC_VP9, HELLO_MAX_BYTES, HELLO_VERSION,
         KIND_CONSENT, KIND_ENDPOINTS, KIND_INPUT, KIND_REQUEST, MAX_CHUNK_BODY, MAX_ENDPOINTS,
     };
-    use crate::source::{FrameQueue, FrameSource, InputSink, NullFrameSource, RecordingSink};
+    use crate::source::{
+        FrameQueue, FrameSource, InputSink, NoopInputSink, NullFrameSource, RecordingSink,
+    };
     use crate::testutil;
     use crate::ui::{FixedHostUi, HostUi};
 
@@ -589,6 +609,305 @@ mod tests {
 
     fn view_and_control() -> ScopeFlags {
         ScopeFlags::from_flags([ScopeFlag::View, ScopeFlag::Control])
+    }
+
+    /// A notifier that records what the hub announces, so a test waits on a
+    /// signal rather than sleeping (task rd44).
+    struct RecordingNotifier {
+        tx: mpsc::Sender<Announcement>,
+    }
+
+    /// What a session announced to the host (task rd44).
+    enum Announcement {
+        Started(String, SessionMode),
+        Ended(String),
+    }
+
+    impl HostNotifier for RecordingNotifier {
+        fn session_started(&self, name: &str, mode: SessionMode) {
+            let _ = self.tx.send(Announcement::Started(name.to_string(), mode));
+        }
+
+        fn session_ended(&self, name: &str) {
+            let _ = self.tx.send(Announcement::Ended(name.to_string()));
+        }
+    }
+
+    #[test]
+    fn every_session_path_announces_on_the_host_and_the_end_says_disconnected() {
+        // task rd44 step 5: every session start path - consent, existing grant,
+        // unattended - announces itself on the host with the right name and
+        // mode, and every end says disconnected, whatever ended it.
+        let dir = testutil::temp_dir("announce-paths");
+        let host_keys = StaticKeys::generate();
+        let (tx, rx) = mpsc::channel();
+        let notifier = Arc::new(RecordingNotifier { tx }) as Arc<dyn HostNotifier>;
+        let sink: Arc<dyn InputSink> = Arc::new(NoopInputSink);
+
+        // Path 1 - consent: a first-contact controller the host approves at
+        // the prompt. The announcement carries the grant's name and the
+        // controlling mode.
+        let host = Identity::generate();
+        let host_key = host.public_key();
+        let controller = Identity::generate();
+        GrantStore::open(&dir)
+            .unwrap()
+            .issue(
+                *host.device_id(),
+                *controller.device_id(),
+                "Road laptop",
+                view_and_control(),
+                None,
+            )
+            .unwrap();
+        let ui = Arc::new(FixedHostUi::new(ConsentDecision::approved(
+            view_and_control(),
+        )));
+        let (hub, addr) = spawn_hub(
+            &dir,
+            host,
+            &host_keys,
+            ui,
+            Arc::new(NullFrameSource),
+            sink.clone(),
+        );
+        hub.set_notifier(notifier.clone());
+        let (mut session, consent) = establish(
+            &addr,
+            &controller,
+            host_key,
+            host_keys.public(),
+            &["view", "control"],
+        )
+        .unwrap();
+        assert!(consent.is_approved());
+        assert!(
+            matches!(
+                rx.recv_timeout(Duration::from_secs(5)),
+                Ok(Announcement::Started(name, SessionMode::Controlling)) if name == "Road laptop"
+            ),
+            "the consent path must announce a controlling session"
+        );
+        let _ = session.close();
+        assert!(
+            matches!(
+                rx.recv_timeout(Duration::from_secs(5)),
+                Ok(Announcement::Ended(name)) if name == "Road laptop"
+            ),
+            "the end of the consent session must say disconnected"
+        );
+        hub.stop();
+
+        // Path 2 - existing grant: a controller the host already approved,
+        // this time view only. The prompt still decides, and the announcement
+        // carries the view-only mode.
+        let host = Identity::generate();
+        let host_key = host.public_key();
+        let controller = Identity::generate();
+        GrantStore::open(&dir)
+            .unwrap()
+            .issue(
+                *host.device_id(),
+                *controller.device_id(),
+                "Handheld",
+                ScopeFlags::VIEW,
+                None,
+            )
+            .unwrap();
+        let ui = Arc::new(FixedHostUi::new(ConsentDecision::approved(
+            ScopeFlags::VIEW,
+        )));
+        let (hub, addr) = spawn_hub(
+            &dir,
+            host,
+            &host_keys,
+            ui,
+            Arc::new(NullFrameSource),
+            sink.clone(),
+        );
+        hub.set_notifier(notifier.clone());
+        let (mut session, consent) =
+            establish(&addr, &controller, host_key, host_keys.public(), &["view"]).unwrap();
+        assert!(consent.is_approved());
+        assert!(
+            matches!(
+                rx.recv_timeout(Duration::from_secs(5)),
+                Ok(Announcement::Started(name, SessionMode::Viewing)) if name == "Handheld"
+            ),
+            "the existing-grant path must announce a view-only session"
+        );
+        let _ = session.close();
+        assert!(
+            matches!(
+                rx.recv_timeout(Duration::from_secs(5)),
+                Ok(Announcement::Ended(name)) if name == "Handheld"
+            ),
+            "the end of the grant session must say disconnected"
+        );
+        hub.stop();
+
+        // Path 3 - unattended: a grant with an unattended window connects
+        // without the prompt (the UI here would deny). The announcement still
+        // happens, carrying the controlling mode.
+        let host = Identity::generate();
+        let host_key = host.public_key();
+        let controller = Identity::generate();
+        let store = GrantStore::open(&dir).unwrap();
+        store
+            .issue(
+                *host.device_id(),
+                *controller.device_id(),
+                "Workshop PC",
+                view_and_control(),
+                None,
+            )
+            .unwrap();
+        let now = SystemClock.now_unix_secs();
+        store
+            .set_unattended(controller.device_id(), Some(now + 3_600), now)
+            .unwrap();
+        let ui = Arc::new(FixedHostUi::new(ConsentDecision::denied("nobody is here")));
+        let (hub, addr) = spawn_hub(&dir, host, &host_keys, ui, Arc::new(NullFrameSource), sink);
+        hub.set_notifier(notifier.clone());
+        let (mut session, consent) = establish(
+            &addr,
+            &controller,
+            host_key,
+            host_keys.public(),
+            &["view", "control"],
+        )
+        .unwrap();
+        assert!(
+            consent.is_approved(),
+            "unattended must not ask the host: {consent:?}"
+        );
+        assert!(
+            matches!(
+                rx.recv_timeout(Duration::from_secs(5)),
+                Ok(Announcement::Started(name, SessionMode::Controlling)) if name == "Workshop PC"
+            ),
+            "the unattended path must announce a controlling session"
+        );
+        let _ = session.close();
+        assert!(
+            matches!(
+                rx.recv_timeout(Duration::from_secs(5)),
+                Ok(Announcement::Ended(name)) if name == "Workshop PC"
+            ),
+            "the end of the unattended session must say disconnected"
+        );
+        hub.stop();
+
+        testutil::cleanup(&dir);
+    }
+
+    #[cfg(all(unix, not(target_os = "android")))]
+    #[test]
+    fn the_real_notification_bus_carries_the_announcement_and_the_stop_action() {
+        // task rd44 step 5: the loopback integration test - a private
+        // dbus-daemon and a fake notification service on it, the real zbus
+        // backend, and a real session: the connected notification arrives over
+        // the bus with the right name and mode, "Stop sharing" ends the
+        // session through the hub's stop path, and the end replaces the
+        // notification with the disconnect.
+        use crate::notify::dbus_testkit::{Call, FakeBus};
+
+        let Some(fake) = FakeBus::start() else {
+            eprintln!("skipping: no dbus-daemon to run a private bus on");
+            return;
+        };
+
+        let dir = testutil::temp_dir("dbus-announce");
+        let host = Identity::generate();
+        let host_key = host.public_key();
+        let host_keys = StaticKeys::generate();
+        let controller = Identity::generate();
+        GrantStore::open(&dir)
+            .unwrap()
+            .issue(
+                *host.device_id(),
+                *controller.device_id(),
+                "Road laptop",
+                view_and_control(),
+                None,
+            )
+            .unwrap();
+        let ui = Arc::new(FixedHostUi::new(ConsentDecision::approved(
+            view_and_control(),
+        )));
+        let (hub, addr) = spawn_hub(
+            &dir,
+            host,
+            &host_keys,
+            ui,
+            Arc::new(NullFrameSource),
+            Arc::new(NoopInputSink),
+        );
+
+        // The notifier on the private bus, the setting on, and the stop
+        // callback ending the live session exactly like the strip's Stop
+        // sharing (task rd44 step 2: the action ends the session through the
+        // same path).
+        let notifier = crate::notify::DesktopNotifier::on_bus(
+            &fake.address,
+            Arc::new(|| true),
+            {
+                let hub = hub.clone();
+                Arc::new(move || hub.stop_active())
+            },
+            Duration::from_secs(300),
+        );
+        hub.set_notifier(notifier);
+
+        let (mut session, consent) = establish(
+            &addr,
+            &controller,
+            host_key,
+            host_keys.public(),
+            &["view", "control"],
+        )
+        .unwrap();
+        assert!(consent.is_approved());
+
+        // The connected notification arrives over the real bus.
+        assert!(
+            matches!(
+                fake.calls.recv_timeout(Duration::from_secs(10)),
+                Ok(Call::Notify {
+                    replace_id: 0,
+                    summary,
+                    body,
+                    actions,
+                }) if summary == "Road laptop is connected"
+                    && body == "Controlling"
+                    && actions == [
+                        "stop_sharing".to_string(),
+                        "Stop sharing".to_string()
+                    ]
+            ),
+            "the connected notification must arrive over the real bus"
+        );
+
+        // "Stop sharing" on the notification ends the session.
+        fake.press(1, "stop_sharing");
+
+        // The end replaces the connected notification with the disconnect.
+        assert!(
+            matches!(
+                fake.calls.recv_timeout(Duration::from_secs(10)),
+                Ok(Call::Notify {
+                    replace_id: 1,
+                    summary,
+                    body,
+                    ..
+                }) if summary == "Road laptop disconnected" && body.is_empty()
+            ),
+            "the end must replace the connected notification with the disconnect"
+        );
+
+        let _ = session.close();
+        hub.stop();
+        testutil::cleanup(&dir);
     }
 
     #[test]

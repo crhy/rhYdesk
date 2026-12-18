@@ -27,6 +27,14 @@ Spaced Linux VMs on an isolated LAN with no internet that pair and control each 
   grant ends the live session at once and the revoked device is refused on the next connect; a revoke landing
   during the consent prompt is re-checked and refused; a viewer killed mid-keypress leaves no stuck modifier
   on the host.
+- **The host always shows a connection.** Every approved session start on the host - consent, an existing
+  grant or unattended access - shows a desktop notification: "<name> is connected", the session's mode in the
+  body and a "Stop sharing" action that ends the session through the same path as the host strip. Every end,
+  whatever ended it, shows "<name> disconnected". While a session is live the connected notification is
+  re-shown every five minutes - the persistent indicator, and the one thing the host user can never turn
+  off. The host user silences the notifications in the app's settings ("Show when someone is connected",
+  default on); nothing about that state travels to the controller. The notifications ride the session D-Bus
+  on the Linux desktop, with no sound (task rd44).
 - **The computer list and access list.** Computers (outgoing) and Access (inbound) stay independent: sharing
   one computer with another never grants it access here. Rename, pin, search, forget, revoke, and an
   address-book export that carries names and public fingerprints only (it cannot restore access).
@@ -114,7 +122,9 @@ Spaced Linux VMs on an isolated LAN with no internet that pair and control each 
   the pinned form takes its first run on the push of the branch carrying it. What is still missing: no
   Windows machine is in the fleet, the live acceptance list is unrun (clean install, QR pairing, capture,
   pointer/typing, revocation, restart, uninstaller), so the 0.1.0 tag release carries no Windows artefact and
-  issue #4 stays open. See [docs/WINDOWS.md](WINDOWS.md) for what is and is not verified. macOS, iOS and
+  issue #4 stays open. The host's connected/disconnected announcements are Linux session D-Bus only: the
+  Windows toast and tray are not implemented yet, so a Windows host shows no notification when someone
+  connects. See [docs/WINDOWS.md](WINDOWS.md) for what is and is not verified. macOS, iOS and
   Wayland remain unshipped; the mockups' Mint screens illustrate the intended experience, not shipped code -
   the .deb itself does install on Mint 22 / Ubuntu 24.04 (see Install above).
 - **The invitation and transport formats are not frozen.** An independent security review is required before

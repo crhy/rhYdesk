@@ -9,7 +9,7 @@ import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
 import 'session.dart';
 
-// These functions are ignored because they are not marked as `pub`: `access_row_from`, `complete_first_run_in`, `computer_row_from`, `forget_computer_in`, `is_local_address`, `issue_invitation_in`, `list_access_in`, `list_computers_in`, `machine_info_for`, `machine_info_in`, `now_unix_secs`, `parse_device_id`, `rename_computer_in`, `require_config`, `revoke_access_in`, `revoke_all_access_in`, `route_path`, `scope_word`, `search_computers_in`, `set_incoming_enabled_in`, `set_pinned_in`, `set_theme_in`, `set_unattended_in`, `status_for`, `update_computer_route_in`
+// These functions are ignored because they are not marked as `pub`: `access_row_from`, `complete_first_run_in`, `computer_row_from`, `forget_computer_in`, `is_local_address`, `issue_invitation_in`, `list_access_in`, `list_computers_in`, `machine_info_for`, `machine_info_in`, `now_unix_secs`, `parse_device_id`, `rename_computer_in`, `require_config`, `revoke_access_in`, `revoke_all_access_in`, `route_path`, `scope_word`, `search_computers_in`, `set_incoming_enabled_in`, `set_notify_connected_in`, `set_pinned_in`, `set_theme_in`, `set_unattended_in`, `status_for`, `update_computer_route_in`
 // These functions are ignored because they have generic arguments: `new`
 // These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `clone`, `clone`, `clone`, `clone`, `clone`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`
 
@@ -121,6 +121,11 @@ void setTheme({required String theme}) =>
 /// The incoming policy of the bottom strip (design 01).
 void setIncomingEnabled({required bool enabled}) =>
     RustLib.instance.api.crateApiSetIncomingEnabled(enabled: enabled);
+
+/// Whether the host announces connected sessions on the desktop (task rd44):
+/// the host user's setting, default On.
+void setNotifyConnected({required bool enabled}) =>
+    RustLib.instance.api.crateApiSetNotifyConnected(enabled: enabled);
 
 /// One row of the Access tab: who can connect here (design 06).
 class AccessRow {
@@ -359,12 +364,17 @@ class MachineInfo {
   /// The theme word: "system", "light" or "dark".
   final String theme;
 
+  /// Whether the host announces connected sessions on the desktop (task
+  /// rd44): the host user's setting, default On.
+  final bool notifyConnected;
+
   const MachineInfo({
     required this.deviceId,
     required this.fingerprint,
     required this.displayName,
     required this.incomingEnabled,
     required this.theme,
+    required this.notifyConnected,
   });
 
   @override
@@ -373,7 +383,8 @@ class MachineInfo {
       fingerprint.hashCode ^
       displayName.hashCode ^
       incomingEnabled.hashCode ^
-      theme.hashCode;
+      theme.hashCode ^
+      notifyConnected.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -384,5 +395,6 @@ class MachineInfo {
           fingerprint == other.fingerprint &&
           displayName == other.displayName &&
           incomingEnabled == other.incomingEnabled &&
-          theme == other.theme;
+          theme == other.theme &&
+          notifyConnected == other.notifyConnected;
 }

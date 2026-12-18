@@ -23,9 +23,9 @@ pub use api::{
     add_computer, complete_first_run, connect_computer, daemon_status, first_run_needed,
     forget_computer, list_access, list_computers, machine_info, new_qr_code, rename_computer,
     revoke_access, revoke_all_access, search_computers, set_android_data_dir, set_incoming_enabled,
-    set_pinned, set_theme, set_unattended, share_computer, start_daemon, stop_daemon,
-    update_computer_route, AccessRow, ComputerRow, DaemonStatus, FfiError, InvitationInfo,
-    MachineInfo,
+    set_notify_connected, set_pinned, set_theme, set_unattended, share_computer, start_daemon,
+    stop_daemon, update_computer_route, AccessRow, ComputerRow, DaemonStatus, FfiError,
+    InvitationInfo, MachineInfo,
 };
 pub use flows::{
     answer_sharing, cancel_pairing, daemon_ui_answer, daemon_ui_state, daemon_ui_stop_sharing,

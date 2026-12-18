@@ -74,6 +74,12 @@ Result (evidence in `build/installed-acceptance/smoke-2026-12-15/`):
 - A revoked device was refused on the next connect (`revoke.log`,
   `reconnect-after-revoke.log`).
 
+The runner now also captures the host's connected/disconnected announcements
+(task rd44): `dbus-monitor` records the freedesktop Notifications method calls
+on B's session bus into `notify-b.log`, and B's desktop is screendumped while
+each notification is up (`desktop-b-notify.ppm`, `desktop-b-disconnected.ppm`).
+The step is in the runner; its first full run is pending — see Limitations.
+
 ### linux-two-vm — pass
 
 The copied-binary regression, run unmodified, kept distinct from installed-package
@@ -188,3 +194,9 @@ kept verbatim (`ocr-malformed-refusal.txt`) so the wording can be read back.
   gateway address, or it answers its own replies and the host port-forward stops
   reaching sshd. The hint address lives on a dummy interface so it is advertised
   but never routed. This is why the guest installer configures `rhy0` explicitly.
+- **The rd44 host-notification step is added but not yet run.** The Spaced
+  12.26.1 ISO the smoke run needs is no longer on this machine (only 12.26
+  remains) and the root disk is full, so the package rebuild and the two-VM run
+  wait for the next ISO. The behaviour itself is proven by the daemon's own
+  tests: unit tests with a fake notification service, and a loopback
+  integration test on a private dbus-daemon running the real zbus backend.
