@@ -120,8 +120,22 @@ impl DesktopFrameSource {
     /// Queue one encoded frame, dropping and counting the oldest when the
     /// queue is already full, and wake the attached pump (task rd33).
     pub fn push(&self, frame: Frame) {
+        self.push_when(frame, || true);
+    }
+
+    /// Queue a captured frame only while a viewer is attached. The check runs
+    /// under the queue lock and `set_wake(None)` clears the queue after
+    /// clearing `viewing`, so a frame encoded across a detach never lingers.
+    fn push_if_viewing(&self, frame: Frame) {
+        self.push_when(frame, || self.viewing.load(Ordering::SeqCst));
+    }
+
+    fn push_when(&self, frame: Frame, wanted: impl FnOnce() -> bool) {
         {
             let mut queue = self.frames.lock().unwrap();
+            if !wanted() {
+                return;
+            }
             if queue.len() >= VIDEO_QUEUE_CAPACITY {
                 queue.pop_front();
                 self.dropped.fetch_add(1, Ordering::Relaxed);
@@ -196,7 +210,7 @@ impl DesktopFrameSource {
                         retry = CAPTURE_RETRY_MIN;
                         let codec_byte = codec_byte(worker.encoder.codec());
                         for packet in packets {
-                            source.push(Frame::with_codec(
+                            source.push_if_viewing(Frame::with_codec(
                                 codec_byte,
                                 seq,
                                 packet.pts as u64,
@@ -245,7 +259,7 @@ impl DesktopFrameSource {
                 Ok(packets) => {
                     let codec_byte = codec_byte(worker.encoder.codec());
                     for packet in packets {
-                        source.push(Frame::with_codec(
+                        source.push_if_viewing(Frame::with_codec(
                             codec_byte,
                             seq,
                             packet.pts as u64,
@@ -326,12 +340,13 @@ impl FrameSource for DesktopFrameSource {
     fn set_wake(&self, wake: Option<FrameWakeSender>) {
         let attached = wake.is_some();
         if attached {
-            // Frames queued before this viewer are stale and start mid-GOP:
-            // drop them and begin the stream on a fresh keyframe.
-            self.frames.lock().unwrap().clear();
             self.resync.store(true, Ordering::Relaxed);
         }
-        self.viewing.store(attached, Ordering::Relaxed);
+        self.viewing.store(attached, Ordering::SeqCst);
+        // Frames queued before this viewer are stale and start mid-GOP; after
+        // a detach nobody will read them. Either way drop them (and a new
+        // stream begins on a fresh keyframe).
+        self.frames.lock().unwrap().clear();
         self.wake.lock().unwrap().set(wake);
     }
 
@@ -539,8 +554,10 @@ mod tests {
         );
 
         source.set_wake(None);
-        std::thread::sleep(Duration::from_millis(50));
-        while source.try_frame().is_some() {}
+        assert!(
+            source.try_frame().is_none(),
+            "detaching drops queued frames"
+        );
         std::thread::sleep(Duration::from_millis(100));
         assert!(source.try_frame().is_none(), "kept capturing after detach");
         source.stop();
