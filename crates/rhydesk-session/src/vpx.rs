@@ -154,6 +154,8 @@ pub const VPX_CBR: raw::c_uint = 1;
 pub const VPX_KF_AUTO: raw::c_uint = 1;
 pub const VPX_KF_DISABLED: raw::c_uint = 0;
 pub const VPX_DL_REALTIME: raw::c_long = 1;
+/// `VPX_EFLAG_FORCE_KF` (vpx_encoder.h): encode this frame as a keyframe.
+pub const VPX_EFLAG_FORCE_KF: raw::c_long = 1;
 pub const VPX_FRAME_IS_KEY: raw::c_uint = 0x1;
 pub const VPX_ERROR_RESILIENT_DEFAULT: raw::c_uint = 0x1;
 pub const VPX_CODEC_CX_FRAME_PKT: raw::c_int = 0;

@@ -73,6 +73,27 @@ pub const CODEC_VP8: u8 = 1;
 /// Codec byte: the frame was encoded with VP9.
 pub const CODEC_VP9: u8 = 2;
 
+/// Codec byte: the frame is H.264 (Annex B, Constrained Baseline; the host
+/// encodes it on an NVIDIA GPU through NVENC).
+pub const CODEC_H264: u8 = 3;
+
+/// Most codec bytes a session request may list (bounded untrusted input).
+pub const MAX_REQUEST_CODECS: usize = 8;
+
+/// The codecs this build's viewer decodes, best first, as sent in a
+/// [`SessionRequest`]. Desktop builds decode H.264 (openh264); the Android
+/// controller is built without it for now.
+pub fn viewer_codecs() -> &'static [u8] {
+    #[cfg(not(target_os = "android"))]
+    {
+        &[CODEC_H264, CODEC_VP9, CODEC_VP8]
+    }
+    #[cfg(target_os = "android")]
+    {
+        &[CODEC_VP9, CODEC_VP8]
+    }
+}
+
 /// Size of the frame message header: kind, codec, seq, pts, width, height,
 /// chunk count and chunk index (task rd22).
 pub const FRAME_HEADER_LEN: usize = 1 + 1 + 4 + 8 + 4 + 4 + 4 + 4;
@@ -148,14 +169,42 @@ impl HelloAck {
 #[serde(deny_unknown_fields)]
 pub struct SessionRequest {
     pub scope: Vec<String>,
+    /// The codec bytes the viewer can decode, best first. Absent (an older
+    /// viewer, or the phone) means VP8/VP9 only. A host before this field
+    /// refuses a request that carries it (`deny_unknown_fields`), so new
+    /// viewers need hosts from the same release; the formats are not frozen.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub codecs: Vec<u8>,
 }
 
 impl SessionRequest {
-    /// A request for the named scopes.
+    /// A request for the named scopes, with no codec list (VP8/VP9 only).
     pub fn new(scope: &[String]) -> Self {
         Self {
             scope: scope.to_vec(),
+            codecs: Vec::new(),
         }
+    }
+
+    /// A request for the named scopes that lists the codecs this build's
+    /// viewer decodes.
+    pub fn with_viewer_codecs(scope: &[String]) -> Self {
+        Self {
+            scope: scope.to_vec(),
+            codecs: viewer_codecs().to_vec(),
+        }
+    }
+
+    /// Whether the viewer said it decodes `codec`. A list longer than
+    /// [`MAX_REQUEST_CODECS`] is treated as no list at all.
+    pub fn accepts(&self, codec: u8) -> bool {
+        if self.codecs.len() > MAX_REQUEST_CODECS {
+            return codec == CODEC_VP8 || codec == CODEC_VP9;
+        }
+        if self.codecs.is_empty() {
+            return codec == CODEC_VP8 || codec == CODEC_VP9;
+        }
+        self.codecs.contains(&codec)
     }
 }
 
@@ -604,6 +653,32 @@ pub fn hex_decode(text: &str) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_session_request_without_codecs_means_vp8_and_vp9_only() {
+        let old: SessionRequest = serde_json::from_str(r#"{"scope":["view"]}"#).unwrap();
+        assert!(old.accepts(CODEC_VP9) && old.accepts(CODEC_VP8));
+        assert!(!old.accepts(CODEC_H264));
+        // And a request without codecs serializes exactly as before.
+        let json = serde_json::to_string(&SessionRequest::new(&["view".into()])).unwrap();
+        assert_eq!(json, r#"{"scope":["view"]}"#);
+    }
+
+    #[test]
+    fn a_session_request_lists_the_viewer_codecs_and_bounds_them() {
+        let request = SessionRequest::with_viewer_codecs(&["view".into()]);
+        let round: SessionRequest =
+            serde_json::from_slice(&serde_json::to_vec(&request).unwrap()).unwrap();
+        assert_eq!(round.codecs, viewer_codecs());
+        #[cfg(not(target_os = "android"))]
+        assert!(round.accepts(CODEC_H264));
+        let flood = SessionRequest {
+            scope: vec!["view".into()],
+            codecs: vec![CODEC_H264; MAX_REQUEST_CODECS + 1],
+        };
+        assert!(!flood.accepts(CODEC_H264), "an oversized list is ignored");
+        assert!(flood.accepts(CODEC_VP9));
+    }
     use std::io::Cursor;
 
     #[test]

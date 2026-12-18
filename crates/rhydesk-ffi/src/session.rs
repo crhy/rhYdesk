@@ -23,13 +23,13 @@ use std::time::Duration;
 use flutter_rust_bridge::frb;
 use rhydesk_core::client::{establish, ClientOptions, ConnectPhase, Established};
 use rhydesk_core::protocol::{
-    message_kind, FrameAssembler, InputEvent, MouseButton, CODEC_VP8, CODEC_VP9,
+    message_kind, FrameAssembler, InputEvent, MouseButton, CODEC_H264, CODEC_VP8, CODEC_VP9,
     INPUT_TEXT_MAX_BYTES, KIND_FRAME, KIND_INPUT,
 };
 use rhydesk_core::CoreError;
 use rhydesk_directory::Computers;
 use rhydesk_identity::{Identity, Vault, VaultError};
-use rhydesk_session::{bmp::bgra_to_bmp, DecodedFrame, Decoder};
+use rhydesk_session::{bmp::bgra_to_bmp, DecodedFrame, StreamCodec, VideoDecoder};
 use rhydesk_transport::{StaticKeys, TransportError};
 use zeroize::Zeroize;
 
@@ -480,7 +480,7 @@ fn pump(
     inputs_queue: &Arc<Mutex<InputQueue>>,
 ) -> PumpOutcome {
     let mut assembler = FrameAssembler::new();
-    let mut decoder: Option<Decoder> = None;
+    let mut decoder: Option<VideoDecoder> = None;
     let mut codec = 0u8;
     let mut buffer = Vec::new();
     loop {
@@ -520,8 +520,9 @@ fn pump(
                 if decoder.is_none() || codec != frame.codec {
                     codec = frame.codec;
                     decoder = match frame.codec {
-                        CODEC_VP8 => Decoder::vp8().ok(),
-                        CODEC_VP9 => Decoder::vp9().ok(),
+                        CODEC_VP8 => VideoDecoder::new(StreamCodec::Vp8).ok(),
+                        CODEC_VP9 => VideoDecoder::new(StreamCodec::Vp9).ok(),
+                        CODEC_H264 => VideoDecoder::new(StreamCodec::H264).ok(),
                         _ => None,
                     };
                 }

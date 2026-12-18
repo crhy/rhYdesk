@@ -117,6 +117,8 @@ pub struct Encoder {
     yuv: Vec<u8>,
     layout: I420Layout,
     image: vpx::vpx_image_t,
+    /// Encode the next frame as a keyframe (a viewer joined or lost one).
+    force_keyframe: bool,
 }
 
 impl Encoder {
@@ -262,6 +264,7 @@ impl Encoder {
                 uv_stride,
             },
             image: vpx::vpx_image_t::default(),
+            force_keyframe: false,
         })
     }
 
@@ -296,6 +299,11 @@ impl Encoder {
                 self.yuv.as_ptr() as *mut raw::c_uchar,
             );
         }
+        let flags = if std::mem::take(&mut self.force_keyframe) {
+            vpx::VPX_EFLAG_FORCE_KF
+        } else {
+            0
+        };
         check(
             unsafe {
                 // SAFETY: ctx is a live encoder (initialized in new) and
@@ -307,13 +315,19 @@ impl Encoder {
                     &self.image,
                     pts_ms,
                     1,
-                    0,
+                    flags,
                     vpx::VPX_DL_REALTIME,
                 )
             },
             "vpx_codec_encode",
         )?;
         collect_packets(&mut self.ctx)
+    }
+
+    /// Make the next frame a keyframe, so a viewer that joins or lost a frame
+    /// resyncs at once instead of waiting for the periodic keyframe.
+    pub fn request_keyframe(&mut self) {
+        self.force_keyframe = true;
     }
 
     /// Drain the encoder's pending packets (call after the last frame).
@@ -655,6 +669,36 @@ mod tests {
             assert!(
                 !packets.is_empty(),
                 "{codec:?} frame {i} produced no packet: the encoder is holding frames back"
+            );
+        }
+    }
+
+    #[test]
+    fn a_requested_keyframe_is_the_next_frame() {
+        for codec in [VideoCodec::Vp8, VideoCodec::Vp9] {
+            let (w, h) = (320u32, 240u32);
+            let mut encoder = match codec {
+                VideoCodec::Vp8 => Encoder::vp8(w, h, 1000),
+                VideoCodec::Vp9 => Encoder::vp9(w, h, 1000),
+            }
+            .expect("encoder");
+            let frame = |i: u8| vec![i.wrapping_mul(25); (w * h * 4) as usize];
+            assert!(
+                encoder.encode(0, &frame(0)).unwrap()[0].key,
+                "{codec:?}: first"
+            );
+            assert!(
+                !encoder.encode(33, &frame(1)).unwrap()[0].key,
+                "{codec:?}: then a delta"
+            );
+            encoder.request_keyframe();
+            assert!(
+                encoder.encode(66, &frame(2)).unwrap()[0].key,
+                "{codec:?}: requested"
+            );
+            assert!(
+                !encoder.encode(99, &frame(3)).unwrap()[0].key,
+                "{codec:?}: once only"
             );
         }
     }

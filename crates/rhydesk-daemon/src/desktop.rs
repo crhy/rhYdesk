@@ -24,10 +24,13 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use rhydesk_session::{
-    Encoder, InputController, MouseButton as SessionMouseButton, Packet, VideoCodec,
+    InputController, MouseButton as SessionMouseButton, Packet, StreamCodec, VideoCodec,
+    VideoEncoder,
 };
 
-use crate::protocol::{Frame, InputEvent, MouseButton, CODEC_VP8, CODEC_VP9};
+use crate::protocol::{
+    Frame, InputEvent, MouseButton, SessionRequest, CODEC_H264, CODEC_VP8, CODEC_VP9,
+};
 use crate::source::{FrameSource, FrameWakeSender, FrameWaker, InputSink};
 use crate::DaemonError;
 
@@ -78,8 +81,13 @@ pub const VIDEO_QUEUE_CAPACITY: usize = 8;
 /// The capture interval: about 30 frames per second.
 pub const VIDEO_INTERVAL: Duration = Duration::from_millis(33);
 
-/// The target video bitrate in kbps (the encoder runs CBR).
+/// The target video bitrate in kbps for the libvpx software encoder (CBR).
 pub const VIDEO_BITRATE_KBPS: u32 = 2000;
+
+/// The target bitrate in kbps for NVENC H.264. Constrained Baseline needs more
+/// bits than VP9 for the same text quality, and the GPU makes them free to
+/// produce; 4 Mbit/s still fits the slowest relay path measured (~11 Mbit/s).
+pub const VIDEO_BITRATE_H264_KBPS: u32 = 4000;
 
 /// Captures the desktop screen, encodes it and queues the packets for the
 /// session; [`FrameSource`] pops them in order. While a session pump is
@@ -90,6 +98,17 @@ pub struct DesktopFrameSource {
     wake: Mutex<FrameWaker>,
     dropped: AtomicU64,
     stopped: AtomicBool,
+    /// A session pump is attached: capture only then, so an idle host spends
+    /// no CPU (or GPU) grabbing and encoding a screen nobody watches.
+    viewing: AtomicBool,
+    /// The next captured frame must be a keyframe (a viewer attached, or the
+    /// queue overflowed and dropped a frame the decoder needed); the capture
+    /// thread also switches codec here when the viewer's choice changed.
+    resync: AtomicBool,
+    /// The attached viewer decodes H.264, so NVENC is worth trying.
+    h264_wanted: AtomicBool,
+    /// NVENC failed to open on this host once; do not retry every session.
+    nvenc_failed: AtomicBool,
 }
 
 impl DesktopFrameSource {
@@ -106,6 +125,10 @@ impl DesktopFrameSource {
             if queue.len() >= VIDEO_QUEUE_CAPACITY {
                 queue.pop_front();
                 self.dropped.fetch_add(1, Ordering::Relaxed);
+                // The dropped frame was a reference for the ones after it: the
+                // viewer cannot decode again until a keyframe, so make the next
+                // one a keyframe instead of waiting out the periodic interval.
+                self.resync.store(true, Ordering::Relaxed);
             }
             queue.push_back(frame);
         }
@@ -134,20 +157,44 @@ impl DesktopFrameSource {
         bitrate_kbps: u32,
     ) -> Result<JoinHandle<()>, DaemonError> {
         let display = display.map(str::to_string);
-        let mut worker = CaptureWorker::open(display.as_deref(), codec, bitrate_kbps)?;
-        let codec_byte = match codec {
-            VideoCodec::Vp8 => CODEC_VP8,
-            VideoCodec::Vp9 => CODEC_VP9,
+        let settings = EncoderSettings {
+            software: codec,
+            software_kbps: bitrate_kbps,
+            h264_kbps: VIDEO_BITRATE_H264_KBPS,
         };
+        // Open the screen now so a daemon with no display fails at start; the
+        // encoder it opens is software until a viewer asks for H.264.
+        let mut worker =
+            CaptureWorker::open(display.as_deref(), settings.software_stream(), &settings)?;
         let source = Arc::clone(self);
         Ok(std::thread::spawn(move || {
             let mut seq: u32 = 0;
             let mut retry = CAPTURE_RETRY_MIN;
             while !source.stopped.load(Ordering::Relaxed) {
                 let started = Instant::now();
+                if !source.viewing.load(Ordering::Relaxed) {
+                    std::thread::sleep(interval);
+                    continue;
+                }
+                if source.resync.swap(false, Ordering::Relaxed) {
+                    let want = source.wanted_codec(&settings);
+                    if worker.encoder.codec() == want {
+                        worker.encoder.request_keyframe();
+                    } else {
+                        // A new encoder starts on a keyframe by itself.
+                        match source.open_worker(display.as_deref(), want, &settings) {
+                            Ok(reopened) => worker = reopened,
+                            Err(error) => {
+                                eprintln!("cannot switch codec: {error}");
+                                worker.encoder.request_keyframe();
+                            }
+                        }
+                    }
+                }
                 match worker.next_packets() {
                     Ok(packets) => {
                         retry = CAPTURE_RETRY_MIN;
+                        let codec_byte = codec_byte(worker.encoder.codec());
                         for packet in packets {
                             source.push(Frame::with_codec(
                                 codec_byte,
@@ -166,9 +213,15 @@ impl DesktopFrameSource {
                         // stream. The new encoder starts on a key frame, and
                         // every frame names its own size, so the viewer follows.
                         eprintln!("capture failed: {error}; reopening the screen");
-                        match CaptureWorker::open(display.as_deref(), codec, bitrate_kbps) {
+                        let want = source.wanted_codec(&settings);
+                        match source.open_worker(display.as_deref(), want, &settings) {
                             Ok(reopened) => {
-                                eprintln!("capturing {}x{}", reopened.width, reopened.height);
+                                eprintln!(
+                                    "capturing {}x{} ({:?})",
+                                    reopened.width,
+                                    reopened.height,
+                                    reopened.encoder.codec()
+                                );
                                 worker = reopened;
                             }
                             Err(error) => {
@@ -190,6 +243,7 @@ impl DesktopFrameSource {
             // Drain the encoder so the last frames are not lost on stop.
             match worker.encoder.flush() {
                 Ok(packets) => {
+                    let codec_byte = codec_byte(worker.encoder.codec());
                     for packet in packets {
                         source.push(Frame::with_codec(
                             codec_byte,
@@ -206,6 +260,62 @@ impl DesktopFrameSource {
             }
         }))
     }
+
+    /// The codec to stream to the attached viewer: H.264 on the GPU when the
+    /// viewer decodes it and NVENC has not failed here, the software codec
+    /// otherwise.
+    fn wanted_codec(&self, settings: &EncoderSettings) -> StreamCodec {
+        if self.h264_wanted.load(Ordering::Relaxed) && !self.nvenc_failed.load(Ordering::Relaxed) {
+            StreamCodec::H264
+        } else {
+            settings.software_stream()
+        }
+    }
+
+    /// Open the screen and an encoder for `want`, falling back to software
+    /// (and remembering it) when NVENC cannot open.
+    fn open_worker(
+        &self,
+        display: Option<&str>,
+        want: StreamCodec,
+        settings: &EncoderSettings,
+    ) -> Result<CaptureWorker, DaemonError> {
+        match CaptureWorker::open(display, want, settings) {
+            Err(error) if want == StreamCodec::H264 => {
+                eprintln!("NVENC unavailable ({error}); streaming software video");
+                self.nvenc_failed.store(true, Ordering::Relaxed);
+                CaptureWorker::open(display, settings.software_stream(), settings)
+            }
+            other => other,
+        }
+    }
+}
+
+/// The wire byte for a stream codec.
+fn codec_byte(codec: StreamCodec) -> u8 {
+    match codec {
+        StreamCodec::Vp8 => CODEC_VP8,
+        StreamCodec::Vp9 => CODEC_VP9,
+        StreamCodec::H264 => CODEC_H264,
+    }
+}
+
+/// What the capture worker encodes with.
+struct EncoderSettings {
+    /// The libvpx codec for software encoding.
+    software: VideoCodec,
+    software_kbps: u32,
+    h264_kbps: u32,
+}
+
+impl EncoderSettings {
+    /// The software codec as a stream codec.
+    fn software_stream(&self) -> StreamCodec {
+        match self.software {
+            VideoCodec::Vp8 => StreamCodec::Vp8,
+            VideoCodec::Vp9 => StreamCodec::Vp9,
+        }
+    }
 }
 
 impl FrameSource for DesktopFrameSource {
@@ -214,11 +324,24 @@ impl FrameSource for DesktopFrameSource {
     }
 
     fn set_wake(&self, wake: Option<FrameWakeSender>) {
+        let attached = wake.is_some();
+        if attached {
+            // Frames queued before this viewer are stale and start mid-GOP:
+            // drop them and begin the stream on a fresh keyframe.
+            self.frames.lock().unwrap().clear();
+            self.resync.store(true, Ordering::Relaxed);
+        }
+        self.viewing.store(attached, Ordering::Relaxed);
         self.wake.lock().unwrap().set(wake);
     }
 
     fn serve_wake(&self) {
         self.wake.lock().unwrap().served();
+    }
+
+    fn set_viewer_codecs(&self, request: &SessionRequest) {
+        self.h264_wanted
+            .store(request.accepts(CODEC_H264), Ordering::Relaxed);
     }
 }
 
@@ -228,7 +351,7 @@ impl FrameSource for DesktopFrameSource {
 /// the libvpx context is touched by this thread only.
 struct CaptureWorker {
     capturer: ScreenCapturer,
-    encoder: Encoder,
+    encoder: VideoEncoder,
     width: u32,
     height: u32,
 }
@@ -250,15 +373,20 @@ impl CaptureWorker {
     /// Open the screen and an encoder sized to it.
     fn open(
         display: Option<&str>,
-        codec: VideoCodec,
-        bitrate_kbps: u32,
+        want: StreamCodec,
+        settings: &EncoderSettings,
     ) -> Result<Self, DaemonError> {
         let capturer = open_capturer(display)?;
         let width = capturer.width();
         let height = capturer.height();
-        let encoder = match codec {
-            VideoCodec::Vp8 => Encoder::vp8(width, height, bitrate_kbps)?,
-            VideoCodec::Vp9 => Encoder::vp9(width, height, bitrate_kbps)?,
+        let encoder = match want {
+            StreamCodec::H264 => VideoEncoder::h264_nvenc(width, height, settings.h264_kbps)?,
+            StreamCodec::Vp8 => {
+                VideoEncoder::software(VideoCodec::Vp8, width, height, settings.software_kbps)?
+            }
+            StreamCodec::Vp9 => {
+                VideoEncoder::software(VideoCodec::Vp9, width, height, settings.software_kbps)?
+            }
         };
         Ok(Self {
             capturer,
@@ -382,6 +510,45 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn an_idle_source_captures_nothing_until_a_viewer_attaches() {
+        let _access = x_access();
+        let Some(xvfb) = Xvfb::start_unlocked() else {
+            eprintln!("skipping: Xvfb not available");
+            return;
+        };
+        let source = Arc::new(DesktopFrameSource::new());
+        let handle = source
+            .start(
+                Some(&xvfb.display),
+                VideoCodec::Vp8,
+                Duration::from_millis(5),
+                VIDEO_BITRATE_KBPS,
+            )
+            .expect("the desktop source starts");
+        // Many capture intervals pass with nobody viewing: nothing is grabbed.
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(source.try_frame().is_none(), "captured with no viewer");
+
+        let (wake_tx, _wake_rx) = std::sync::mpsc::channel();
+        source.set_wake(Some(wake_tx));
+        let first = wait_for_frame(&source);
+        let mut decoder = Decoder::vp8().expect("decoder");
+        assert!(
+            !decoder.decode(&first.bytes).expect("decode").is_empty(),
+            "the first frame after attaching decodes on its own (a keyframe)"
+        );
+
+        source.set_wake(None);
+        std::thread::sleep(Duration::from_millis(50));
+        while source.try_frame().is_some() {}
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(source.try_frame().is_none(), "kept capturing after detach");
+        source.stop();
+        handle.join().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn the_desktop_source_encodes_the_screen_under_xvfb() {
         let _access = x_access();
         let Some(xvfb) = Xvfb::start_unlocked() else {
@@ -400,6 +567,9 @@ mod tests {
                 VIDEO_BITRATE_KBPS,
             )
             .expect("the desktop source starts");
+        // A session pump attaching is what starts the capture.
+        let (wake_tx, _wake_rx) = std::sync::mpsc::channel();
+        source.set_wake(Some(wake_tx));
         let frame = wait_for_frame(&source);
         source.stop();
         handle.join().unwrap();
