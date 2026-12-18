@@ -13,11 +13,14 @@
 //! ([`resolve_consent`]), and the hub re-checks the grant after the prompt
 //! returns, so a revoke landing during it is caught.
 //!
-//! The tray icon and the toast (task rd44) are deferred: until then the host
-//! strip goes to the log, so a session is never silent. The dialog is a plain
-//! `MessageBoxW` because the daemon has no comctl32 v6 manifest of its own to
-//! opt into `TaskDialogIndirect`; the mapping it forces is written into the
-//! dialog text, which is the only place the human learns it.
+//! The connected announcement and its persistent indicator are the tray's
+//! (task rd46b, [`crate::win_tray`]): a `Shell_NotifyIcon` icon with a "Stop
+//! sharing" menu while a session is live, and a balloon for each
+//! announcement. The strip still goes to the log as well, so a session is
+//! never silent. The dialog is a plain `MessageBoxW` because the daemon has
+//! no comctl32 v6 manifest of its own to opt into `TaskDialogIndirect`; the
+//! mapping it forces is written into the dialog text, which is the only place
+//! the human learns it.
 
 use std::sync::mpsc;
 use std::sync::Arc;
@@ -101,10 +104,11 @@ impl HostUi for WindowsHostUi {
     }
 
     fn show_strip(&self, name: &str, scope: &[String]) {
-        // The tray icon and toast land in rd44; until then the strip goes to
-        // the log, so the session is never silent.
+        // The tray (task rd46b) carries the "Stop sharing" menu while a
+        // session is live; the strip goes to the log as well, so the session
+        // is never silent.
         eprintln!(
-            "being viewed by {name} ({}) - stop sharing by revoking the device or stopping the daemon",
+            "being viewed by {name} ({}) - stop sharing from the tray, by revoking the device or by stopping the daemon",
             scope.join(", ")
         );
     }

@@ -105,9 +105,9 @@ fn run(args: &[String]) -> Result<(), DaemonError> {
 
     let dir = data_dir_arg.unwrap_or(data_dir()?);
     std::fs::create_dir_all(&dir)?;
-    // The desktop notifier reads the host's setting from the data directory
-    // itself, so it keeps its own copy of the path (task rd44).
-    #[cfg(all(unix, not(target_os = "android")))]
+    // The notifier reads the host's setting from the data directory itself,
+    // so it keeps its own copy of the path (task rd44).
+    #[cfg(any(all(unix, not(target_os = "android")), target_os = "windows"))]
     let notify_dir = dir.clone();
     let (identity, static_secret) = load_identity(&dir)?;
     // The vault's static key is the one invitations and directory records
@@ -116,11 +116,13 @@ fn run(args: &[String]) -> Result<(), DaemonError> {
     let hub = DaemonHub::new(identity, keys, dir);
     let listener = DaemonHub::bind(port)?;
 
-    // Task rd44: the host announces every connected session on the desktop's
-    // notification daemon, and the notification's "Stop sharing" action ends
-    // the live session. Desktop Unix only: on Android and Windows nothing is
-    // wired and a session simply says nothing.
-    #[cfg(all(unix, not(target_os = "android")))]
+    // Task rd44 + rd46b: the host announces every connected session, and the
+    // announcement's "Stop sharing" action ends the live session. On desktop
+    // Unix that is the session D-Bus notification service; on Windows it is
+    // the Shell_NotifyIcon tray - the persistent indicator with its menu -
+    // and its balloon. Android has neither: a session there simply says
+    // nothing.
+    #[cfg(any(all(unix, not(target_os = "android")), target_os = "windows"))]
     {
         let stop = {
             let hub = hub.clone();

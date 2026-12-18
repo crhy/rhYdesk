@@ -88,7 +88,7 @@ impl Backend {
                 // and the clipboard is open. On success the clipboard owns the
                 // block and this must not free it; on failure it took no
                 // ownership, so the block is freed below.
-                if unsafe { ffi::SetClipboardData(ffi::CF_UNICODETEXT, handle) }.is_null() {
+                if ffi::SetClipboardData(ffi::CF_UNICODETEXT, handle).is_null() {
                     ffi::GlobalFree(handle);
                     return Err(backend_error("SetClipboardData"));
                 }

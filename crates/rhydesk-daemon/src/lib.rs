@@ -46,6 +46,12 @@ pub mod zenity_ui;
 // runs it everywhere; off Windows the production dialog finds no MessageBoxW
 // and denies, and the chain only selects it on a Windows host.
 pub mod win_ui;
+// The Windows tray backend for the host's connected indicator (task rd46b):
+// the Windows shape of the notifier seam - a Shell_NotifyIcon tray icon with
+// a "Stop sharing" menu and its balloon announcements. Only the Windows
+// notifier builds it, so it is gated with the platform it serves.
+#[cfg(target_os = "windows")]
+pub(crate) mod win_tray;
 
 pub use rhydesk_core::iface;
 pub use rhydesk_core::protocol;

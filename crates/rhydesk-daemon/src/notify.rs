@@ -16,26 +16,38 @@
 //! read fresh from `machine.json` on every event, so the app can turn the
 //! notifications off while the daemon runs.
 
-use std::collections::HashMap;
 use std::path::Path;
 use std::sync::mpsc;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
+
+// The session D-Bus backend below is the only user of these two outside the
+// test module, and that backend is Unix-only, so on Windows an ungated import
+// would be dead weight under -D warnings.
+#[cfg(all(unix, not(target_os = "android")))]
+use std::collections::HashMap;
+#[cfg(all(unix, not(target_os = "android")))]
+use std::sync::Mutex;
 
 /// The app name and icon the notifications carry. The repository ships no
 /// Linux desktop icon asset, so the icon is the app name: a notification
 /// service with no "rhYdesk" icon of its own falls back to its default.
+#[cfg(all(unix, not(target_os = "android")))]
 const APP_NAME: &str = "rhYdesk";
 
 /// The freedesktop notification service: destination, path and interface.
+#[cfg(all(unix, not(target_os = "android")))]
 const NOTIFICATIONS_DESTINATION: &str = "org.freedesktop.Notifications";
+#[cfg(all(unix, not(target_os = "android")))]
 const NOTIFICATIONS_PATH: &str = "/org/freedesktop/Notifications";
+#[cfg(all(unix, not(target_os = "android")))]
 const NOTIFICATIONS_INTERFACE: &str = "org.freedesktop.Notifications";
 
 /// The signal a notification service emits when an action is pressed, and
 /// the action the connected notification carries: the key and its label.
+#[cfg(all(unix, not(target_os = "android")))]
 const ACTION_INVOKED: &str = "ActionInvoked";
-const ACTION_STOP_SHARING: &str = "stop_sharing";
+pub(crate) const ACTION_STOP_SHARING: &str = "stop_sharing";
 const STOP_SHARING_LABEL: &str = "Stop sharing";
 
 /// How long a live session waits before its connected notification is
@@ -44,6 +56,7 @@ const STOP_SHARING_LABEL: &str = "Stop sharing";
 const RE_NOTIFY_INTERVAL: Duration = Duration::from_secs(5 * 60);
 
 /// The action queue capacity of the signal listener: presses are rare.
+#[cfg(all(unix, not(target_os = "android")))]
 const ACTION_QUEUE: usize = 64;
 
 /// The machine record the notification setting lives in.
@@ -82,8 +95,9 @@ pub trait HostNotifier: Send + Sync {
 }
 
 /// The notification service the notifier talks to. The real backend is the
-/// session D-Bus; the tests inject a fake, so the rules are checked without
-/// a desktop (AGENTS.md).
+/// session D-Bus on desktop Unix and the Shell_NotifyIcon tray on Windows;
+/// the tests inject a fake, so the rules are checked without a desktop
+/// (AGENTS.md).
 pub trait NotifyBackend: Send + Sync {
     /// Show or replace a notification and return its id (0 when the service
     /// refused or is absent). `actions` are the key/label pairs the spec's
@@ -92,11 +106,20 @@ pub trait NotifyBackend: Send + Sync {
 
     /// Close the notification `id` showed (the spec's CloseNotification).
     fn close(&self, id: u32);
+
+    /// The persistent indicator: `Some((name, mode))` while a session is
+    /// live, `None` when none is. The default does nothing, for a platform
+    /// with no indicator of its own - there the re-shown notification stays
+    /// the indicator (task rd44 step 4). The Windows backend shows a tray
+    /// icon with a "Stop sharing" menu while a session is live (task
+    /// rd46b), so the host can see and end a session without a notification
+    /// service at all.
+    fn tray(&self, _active: Option<(&str, SessionMode)>) {}
 }
 
 /// One command to the notifier's worker thread: the session never touches
 /// the notification service directly.
-enum NoticeCommand {
+pub(crate) enum NoticeCommand {
     /// A session started.
     Started { name: String, mode: SessionMode },
     /// A session ended.
@@ -130,6 +153,27 @@ impl DesktopNotifier {
     pub fn new(data_dir: &Path, stop: Arc<dyn Fn() + Send + Sync>) -> Arc<Self> {
         let (commands, received) = mpsc::channel();
         let backend = Arc::new(ZbusNotifyBackend::new(commands.clone()));
+        let data_dir = data_dir.to_path_buf();
+        Self::start(
+            backend,
+            received,
+            Arc::new(move || notify_setting(&data_dir)),
+            stop,
+            RE_NOTIFY_INTERVAL,
+            commands,
+        )
+    }
+
+    /// The production Windows notifier (task rd46b): the Shell_NotifyIcon
+    /// tray - the persistent indicator, with a "Stop sharing" menu - and its
+    /// balloon for the announcements, the setting read fresh from
+    /// `machine.json` in `data_dir` on every event, and `stop` closing the
+    /// live session. Windows has no session D-Bus, so this is the whole of
+    /// the host's visible "someone is connected" story there.
+    #[cfg(target_os = "windows")]
+    pub fn new(data_dir: &Path, stop: Arc<dyn Fn() + Send + Sync>) -> Arc<Self> {
+        let (commands, received) = mpsc::channel();
+        let backend = Arc::new(crate::win_tray::TrayBackend::new(commands.clone()));
         let data_dir = data_dir.to_path_buf();
         Self::start(
             backend,
@@ -231,6 +275,9 @@ fn worker(
                 // The session is tracked even when the setting is off: the
                 // indicator still re-shows it (task rd44 step 4).
                 active = Some(ActiveNotice { name, mode, id: 0 });
+                // The indicator is the one thing the setting never turns off,
+                // so the tray goes up whatever the setting says (task rd46b).
+                backend.tray(indicator(active.as_ref()));
                 if enabled() {
                     if let Some(active) = active.as_mut() {
                         active.id = show_connected(&*backend, 0, &active.name, active.mode);
@@ -239,6 +286,8 @@ fn worker(
             }
             Ok(NoticeCommand::Ended { name }) => {
                 let replace_id = active.take().map(|active| active.id).unwrap_or(0);
+                // The session is over, so the indicator comes down with it.
+                backend.tray(None);
                 if enabled() {
                     // The disconnect replaces the connected notification in
                     // place, so its "Stop sharing" action goes away with it.
@@ -265,6 +314,11 @@ fn worker(
             Err(mpsc::RecvTimeoutError::Disconnected) => return,
         }
     }
+}
+
+/// The tray indicator for the live session, or `None` when there is none.
+fn indicator(active: Option<&ActiveNotice>) -> Option<(&str, SessionMode)> {
+    active.map(|active| (active.name.as_str(), active.mode))
 }
 
 /// Show the "is connected" notification for a live session and return its
@@ -608,6 +662,9 @@ mod tests {
     use super::*;
     use crate::testutil;
     use std::sync::atomic::{AtomicU32, Ordering};
+    // The production import is Unix-gated with the zbus backend; the tests'
+    // fake backend runs on every platform and brings its own.
+    use std::sync::Mutex;
 
     /// What the fake notification service saw, in order.
     #[derive(Clone, Debug, PartialEq)]
@@ -621,6 +678,8 @@ mod tests {
         },
         /// A CloseNotification call.
         Close(u32),
+        /// A tray indicator change (task rd46b): the live session, or none.
+        Tray(Option<(String, SessionMode)>),
     }
 
     /// A fake notification service: every call is recorded and reported
@@ -670,6 +729,12 @@ mod tests {
             self.seen.lock().unwrap().push(seen.clone());
             let _ = self.reports.send(seen);
         }
+
+        fn tray(&self, active: Option<(&str, SessionMode)>) {
+            let seen = Seen::Tray(active.map(|(name, mode)| (name.to_string(), mode)));
+            self.seen.lock().unwrap().push(seen.clone());
+            let _ = self.reports.send(seen);
+        }
     }
 
     /// A notifier over the fake service with the setting on and a long
@@ -700,6 +765,13 @@ mod tests {
         );
 
         notifier.session_started("Road laptop", SessionMode::Controlling);
+        assert!(
+            matches!(
+                seen.recv_timeout(Duration::from_secs(5)).unwrap(),
+                Seen::Tray(Some(_))
+            ),
+            "the indicator goes up whatever the setting says"
+        );
         let announced = seen.recv_timeout(Duration::from_secs(5)).unwrap();
         assert_eq!(
             announced,
@@ -720,6 +792,13 @@ mod tests {
             .expect("the action ran the stop path");
 
         notifier.session_ended("Road laptop");
+        assert!(
+            matches!(
+                seen.recv_timeout(Duration::from_secs(5)).unwrap(),
+                Seen::Tray(None)
+            ),
+            "the indicator comes down with the session"
+        );
         let ended = seen.recv_timeout(Duration::from_secs(5)).unwrap();
         assert_eq!(
             ended,
@@ -739,6 +818,10 @@ mod tests {
         let (backend, seen) = RecordingBackend::new();
         let notifier = notifier_with(backend, true, Arc::new(|| {}), Duration::from_secs(60));
         notifier.session_started("Road laptop", SessionMode::Viewing);
+        assert!(matches!(
+            seen.recv_timeout(Duration::from_secs(5)).unwrap(),
+            Seen::Tray(Some(_))
+        ));
         let announced = seen.recv_timeout(Duration::from_secs(5)).unwrap();
         assert!(
             matches!(&announced, Seen::Notify { body, .. } if body == "View only"),
@@ -758,6 +841,13 @@ mod tests {
 
         notifier.session_started("Road laptop", SessionMode::Controlling);
         assert!(
+            matches!(
+                seen.recv_timeout(Duration::from_secs(5)).unwrap(),
+                Seen::Tray(Some(_))
+            ),
+            "the indicator goes up whatever the setting says"
+        );
+        assert!(
             seen.recv_timeout(Duration::from_millis(200)).is_err(),
             "the setting off must silence the start announcement"
         );
@@ -771,6 +861,10 @@ mod tests {
         );
 
         notifier.session_ended("Road laptop");
+        assert!(matches!(
+            seen.recv_timeout(Duration::from_secs(5)).unwrap(),
+            Seen::Tray(None)
+        ));
         let ended = seen.recv_timeout(Duration::from_secs(5)).unwrap();
         assert!(
             matches!(ended, Seen::Close(id) if id == 1),
@@ -779,6 +873,7 @@ mod tests {
         assert_eq!(
             recorder.calls(),
             vec![
+                Seen::Tray(Some(("Road laptop".to_string(), SessionMode::Controlling))),
                 Seen::Notify {
                     replace_id: 0,
                     summary: "Road laptop is connected".to_string(),
@@ -788,10 +883,60 @@ mod tests {
                         STOP_SHARING_LABEL.to_string()
                     ],
                 },
+                Seen::Tray(None),
                 Seen::Close(1),
             ],
-            "the setting off shows nothing but the indicator's re-show and its close"
+            "the setting off shows nothing but the indicator, its re-show and the close"
         );
+    }
+
+    #[test]
+    fn the_tray_indicator_names_the_live_session_and_goes_with_it() {
+        // task rd46b step 2: the tray is the host's persistent indicator. It
+        // goes up when a session starts, naming the session and its mode -
+        // the menu the host reads - and comes down when the session ends,
+        // whatever ended it. Its "Stop sharing" runs the same stop path as
+        // the strip (task rd22), which is what keeps the bound the strip's
+        // stop is held to (task rd22's 300 ms).
+        let (backend, seen) = RecordingBackend::new();
+        let (stop_tx, stop_rx) = mpsc::channel();
+        let notifier = notifier_with(
+            backend,
+            true,
+            Arc::new(move || {
+                let _ = stop_tx.send(());
+            }),
+            Duration::from_secs(60),
+        );
+
+        notifier.session_started("Road laptop", SessionMode::Viewing);
+        assert_eq!(
+            seen.recv_timeout(Duration::from_secs(5)).unwrap(),
+            Seen::Tray(Some(("Road laptop".to_string(), SessionMode::Viewing)))
+        );
+        assert!(matches!(
+            seen.recv_timeout(Duration::from_secs(5)).unwrap(),
+            Seen::Notify {
+                summary,
+                body,
+                ..
+            } if summary == "Road laptop is connected" && body == "View only"
+        ));
+
+        notifier.handle_action(ACTION_STOP_SHARING);
+        stop_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the tray's Stop sharing ran the stop path");
+
+        notifier.session_ended("Road laptop");
+        assert_eq!(
+            seen.recv_timeout(Duration::from_secs(5)).unwrap(),
+            Seen::Tray(None)
+        );
+        assert!(matches!(
+            seen.recv_timeout(Duration::from_secs(5)).unwrap(),
+            Seen::Notify { summary, .. } if summary == "Road laptop disconnected"
+        ));
     }
 
     #[test]
@@ -801,6 +946,10 @@ mod tests {
         let (backend, seen) = RecordingBackend::new();
         let notifier = notifier_with(backend, true, Arc::new(|| {}), Duration::from_millis(20));
         notifier.session_started("Road laptop", SessionMode::Controlling);
+        assert!(matches!(
+            seen.recv_timeout(Duration::from_secs(5)).unwrap(),
+            Seen::Tray(Some(_))
+        ));
         let first = seen.recv_timeout(Duration::from_secs(5)).unwrap();
         let second = seen.recv_timeout(Duration::from_secs(5)).unwrap();
         match (&first, &second) {
