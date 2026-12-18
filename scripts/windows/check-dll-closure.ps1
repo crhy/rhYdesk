@@ -50,7 +50,12 @@ Write-Host "dumpbin: $dumpbin"
 # Windows for. Everything here ships with Windows 10+; the api-ms-win-* /
 # ext-ms-win-* API sets (the UCRT's) are the only wildcards. VCRUNTIME* and
 # MSVCP* are NOT here - they are not part of Windows and must ship app-local
-# (asserted below).
+# (asserted below). The second block was added from the measured imports of
+# the pre-fix bundle (run 50404856312, build/rd46c/repro-run.txt): the
+# Flutter engine imports psapi/rpcrt4/imm32/opengl32/uiautomationcore/
+# oleacc/propsys, the Rust binaries bcryptprimitives (getrandom's
+# BCryptGenRandom path) and the Inno uninstaller imports mpr - every one of
+# them ships with Windows, none is the VC++ runtime.
 $osDlls = @(
     "kernel32.dll", "kernelbase.dll", "user32.dll", "gdi32.dll", "advapi32.dll",
     "shell32.dll", "shlwapi.dll", "ole32.dll", "oleaut32.dll", "comctl32.dll",
@@ -58,7 +63,10 @@ $osDlls = @(
     "dinput8.dll", "xinput1_4.dll", "xinput9_1_0.dll", "uxtheme.dll",
     "shcore.dll", "setupapi.dll", "winmm.dll", "version.dll", "ws2_32.dll",
     "mswsock.dll", "iphlpapi.dll", "bcrypt.dll", "crypt32.dll", "secur32.dll",
-    "userenv.dll", "ntdll.dll", "ucrtbase.dll"
+    "userenv.dll", "ntdll.dll", "ucrtbase.dll",
+    "psapi.dll", "rpcrt4.dll", "imm32.dll", "opengl32.dll",
+    "uiautomationcore.dll", "oleacc.dll", "propsys.dll",
+    "bcryptprimitives.dll", "mpr.dll"
 )
 foreach ($forbidden in @("vcruntime140.dll", "vcruntime140_1.dll", "msvcp140.dll")) {
     if ($osDlls -contains $forbidden) {

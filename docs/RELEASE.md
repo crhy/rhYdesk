@@ -289,3 +289,9 @@ real hardware ([docs/WINDOWS.md](WINDOWS.md)).
   (`ed25519-dalek`, `x25519-dalek`, `chacha20poly1305`, `hkdf`, `sha2`, `snow`, `bip39`, `rand_core`,
   `subtle`, `zeroize`, `mdns-sd`, `serde`, `serde_json`, `base64ct`, `unicode-segmentation`, `thiserror`,
   `libc`) - no hand-rolled crypto.
+- **The Windows bundle ships the VC++ runtime app-local**: VCRUNTIME140.dll, VCRUNTIME140_1.dll and
+  MSVCP140.dll, copied from the build machine's Visual Studio redist next to the programs, because the
+  MSVC-built binaries import them and a clean PC has none of them installed (issue #4). Microsoft's
+  Visual Studio redistribution terms permit shipping these runtime files app-local with the
+  application; the bundle's DLL closure is proven in CI on the zip and on the installed tree
+  (`scripts/windows/check-dll-closure.ps1`).

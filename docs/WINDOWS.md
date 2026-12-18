@@ -140,6 +140,21 @@ produces a ZIP payload plus, when Inno Setup 6.3+ (`iscc.exe`) is installed, the
 - `%LOCALAPPDATA%\rhydesk\` — the identity vault and the machine record (never roaming, so the identity
   does not follow the account to another machine)
 
+The VC++ runtime ships app-local. The MSVC-built binaries in the bundle - the Flutter
+runner rhydesk.exe, the CLI, the daemon and the rhydesk_ffi.dll bridge - import
+VCRUNTIME140.dll, VCRUNTIME140_1.dll and MSVCP140.dll; GitHub's hosted runners have the
+runtime system-wide, which is why CI never saw the problem, and on a clean PC the
+2026-12-18 test build died with "VCRUNTIME140.dll was not found" (issue #4).
+`scripts/package-windows.ps1` therefore copies the three DLLs from the build machine's
+Visual Studio redist next to every exe (the app's directory and `bin\` - Flutter's
+documented app-local deployment), so the zip and the installer both carry them.
+`scripts/windows/check-dll-closure.ps1` runs in the bundle job after packaging and is
+the regression proof: on the extracted zip and on a silent install of the setup.exe it
+lists every import of every .exe/.dll with `dumpbin /dependents`, and every imported DLL
+must ship in the bundle itself or be on the script's explicit OS allowlist - the VC++
+runtime files are never on it, and the script asserts that. A bundle that imports a DLL
+nothing provides fails the job, listing the missing DLL and the importer.
+
 Startup is a logon entry in the user's session, not a service: the daemon must be in the interactive desktop
 to capture and inject. The app owns that entry — the sign-in startup setting (issue #7) writes the user's HKCU
 Run value `rhYdesk` at first run, and the Details toggle rewrites it; the installer no longer writes a Run

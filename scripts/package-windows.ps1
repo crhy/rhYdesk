@@ -20,6 +20,10 @@
 #                          which the FRB loader opens by name)
 #   bin\rhydesk.exe        the CLI
 #   bin\rhydeskd.exe       the host daemon
+#   VCRUNTIME140.dll,      the VC++ runtime, app-local next to every exe
+#   VCRUNTIME140_1.dll,    (issue #4: the MSVC-built binaries import them
+#   MSVCP140.dll           and a clean PC has none of them; the CI runner
+#                          does, which is why only rhY's PC saw it)
 # The CLI and the app cannot share one directory: both are named rhydesk.exe,
 # so the programs live under bin\ and the app finds them through
 # RHYDESK_BIN_DIR (which the installer sets) or PATH.
@@ -86,6 +90,49 @@ Copy-Item "target\release\rhydeskd.exe" (Join-Path $stage "bin\rhydeskd.exe")
 New-Item -ItemType Directory -Force -Path (Join-Path $stage "app") | Out-Null
 Copy-Item (Join-Path $bundle "*") (Join-Path $stage "app") -Recurse -Force
 
+# The VC++ runtime ships app-local (issue #4, task rd46c). The MSVC-built
+# binaries in this bundle - the Flutter runner rhydesk.exe, the CLI, the
+# daemon and the rhydesk_ffi.dll bridge - import VCRUNTIME140.dll,
+# VCRUNTIME140_1.dll and MSVCP140.dll. GitHub's hosted runners have the
+# runtime system-wide, so CI never saw the problem; rhY's clean PC died with
+# "VCRUNTIME140.dll was not found" on the 2026-12-18 test build. Flutter's
+# documented deployment for this is app-local: copy the three DLLs from the
+# build machine's Visual Studio redist next to the exes. The staging tree is
+# what both the ZIP and the installer are built from, so both carry them;
+# scripts/windows/check-dll-closure.ps1 proves the closure in CI.
+Write-Host "== shipping the VC++ runtime app-local (issue #4) =="
+$redistRoot = $null
+if ($env:VCToolsRedistDir) { $redistRoot = $env:VCToolsRedistDir }
+else {
+    $vswhere = Join-Path ${env:ProgramFiles(x86)} "Microsoft Visual Studio\Installer\vswhere.exe"
+    if (Test-Path $vswhere) {
+        $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath | Select-Object -First 1
+        if ($vsPath) { $redistRoot = Join-Path $vsPath "VC\Redist\MSVC" }
+    }
+}
+if (-not $redistRoot -or -not (Test-Path $redistRoot)) {
+    throw "VC++ redist directory not found (VCToolsRedistDir unset and vswhere found no VC\Redist\MSVC); the bundle ships VCRUNTIME140.dll app-local and needs the redist"
+}
+$crt = $null
+if ($env:VCToolsRedistDir) {
+    $crt = Get-ChildItem -Path (Join-Path $redistRoot "x64") -Directory -Filter "Microsoft.VC14*.CRT" -ErrorAction SilentlyContinue | Sort-Object Name -Descending | Select-Object -First 1
+}
+if (-not $crt) {
+    # Newest MSVC redist version first; the per-DLL check below fails loudly
+    # if one of the three is missing from the directory it picks.
+    $crt = Get-ChildItem -Path $redistRoot -Directory -ErrorAction SilentlyContinue | Sort-Object Name -Descending |
+        ForEach-Object { Get-ChildItem -Path (Join-Path $_.FullName "x64") -Directory -Filter "Microsoft.VC14*.CRT" -ErrorAction SilentlyContinue } |
+        Select-Object -First 1
+}
+if (-not $crt) { throw "no Microsoft.VC14*.CRT directory under $redistRoot; the bundle ships the VC++ runtime app-local and needs it" }
+foreach ($dll in @("VCRUNTIME140.dll", "VCRUNTIME140_1.dll", "MSVCP140.dll")) {
+    $src = Join-Path $crt.FullName $dll
+    if (-not (Test-Path $src)) { throw "$src missing in the VS redist ($($crt.FullName)); the bundle ships it app-local (issue #4)" }
+    Copy-Item $src (Join-Path $stage "app") -Force
+    Copy-Item $src (Join-Path $stage "bin") -Force
+    Write-Host "  $dll -> app\ and bin\"
+}
+
 $install = @'
 rhYdesk WINDOWS_VERSION - Windows x86_64
 
@@ -95,6 +142,10 @@ Layout:
   rhydesk.exe        the app (the bridge rhydesk_ffi.dll sits beside it)
   bin\rhydesk.exe    the CLI
   bin\rhydeskd.exe   the host daemon
+
+The VC++ runtime (VCRUNTIME140.dll, VCRUNTIME140_1.dll, MSVCP140.dll)
+ships app-local next to the programs (issue #4), so the bundle runs on
+a clean PC with no Visual Studio runtime installed.
 
 Run the app, then either use it or the CLI. The app finds the CLI and the
 daemon through RHYDESK_BIN_DIR or PATH; unpacked, point it at the bin folder:
