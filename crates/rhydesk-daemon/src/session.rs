@@ -163,8 +163,14 @@ pub fn handle_connection(
     // controller's records off its duplicate, and the frame source signals
     // every queued frame, so the pump waits on one wake channel. Streaming
     // has no timeout of its own - the hub's cut or the peer's close ends the
-    // watch.
+    // watch. The watcher's duplicate clears the read budget itself: on
+    // Windows a try_clone duplicate does not reliably inherit or observe a
+    // later timeout change on the original handle (the handshake's 500 ms
+    // survived into the watch and turned a quiet stream into a session
+    // fault), so each handle states its own timeout. On Linux this is a
+    // no-op - dup shares the timeout and there is no budget to clear.
     session.set_read_timeout(None)?;
+    watch.set_read_timeout(None)?;
     let (wake_tx, wake_rx) = mpsc::channel();
     source.set_wake(Some(wake_tx.clone()));
     let watcher = std::thread::spawn(move || watch_stream(watch, wake_tx));
@@ -481,9 +487,10 @@ fn send_frame(
 
 /// The session's socket watcher (task rd33): frame the controller's records
 /// off the stream duplicate and forward them to the pump, which owns the
-/// Noise state. The read has no timeout of its own - the socket is shared
-/// across the duplicates, so the hub's cut or the session-end cut ends it -
-/// and the end of the stream is reported as [`PumpWake::End`].
+/// Noise state. The read has no timeout of its own - the caller clears the
+/// duplicate's read budget before spawning this thread, and the hub's cut or
+/// the session-end cut ends it - and the end of the stream is reported as
+/// [`PumpWake::End`].
 fn watch_stream(mut watch: TcpStream, wake_tx: FrameWakeSender) {
     let mut record = Vec::new();
     loop {
