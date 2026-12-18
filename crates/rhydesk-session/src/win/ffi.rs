@@ -112,6 +112,10 @@ pub const INPUT_KEYBOARD: u32 = 1;
 pub const KEYEVENTF_KEYUP: u32 = 0x0002;
 pub const KEYEVENTF_UNICODE: u32 = 0x0004;
 
+/// MAPVK_VK_TO_VSC: MapVirtualKeyW's mode translating a virtual-key code to
+/// its hardware scan code in the current keyboard layout (winuser.h).
+pub const MAPVK_VK_TO_VSC: u32 = 0;
+
 #[link(name = "gdi32")]
 extern "system" {
     pub fn GetDC(hwnd: HWND) -> HDC;
@@ -150,6 +154,9 @@ extern "system" {
     pub fn GetCursorPos(point: *mut POINT) -> BOOL;
     pub fn SendInput(count: u32, inputs: *const INPUT, input_size: raw::c_int) -> u32;
     pub fn SetProcessDPIAware() -> BOOL;
+    /// The hardware scan code of a virtual-key code in the current layout, or
+    /// 0 when the layout has no key for it (winuser.h).
+    pub fn MapVirtualKeyW(code: u32, map_type: u32) -> u32;
 }
 
 #[link(name = "kernel32")]

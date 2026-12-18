@@ -16,7 +16,9 @@
 /// What one keysym becomes in a `SendInput` keyboard event.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum KeyInput {
-    /// A virtual-key code, pressed or released as-is.
+    /// A virtual-key code, pressed or released as-is. The backend fills the
+    /// hardware scan code in (`MapVirtualKeyW`) and sets
+    /// `KEYEVENTF_SCANCEXTENDED` when [`is_extended_key`] says so.
     Vk(u16),
     /// A virtual-key code that needs Shift held (shifted punctuation). The
     /// backend presses Shift around it and releases Shift after.
@@ -46,6 +48,8 @@ const VK_SNAPSHOT: u16 = 0x2C;
 const VK_INSERT: u16 = 0x2D;
 const VK_DELETE: u16 = 0x2E;
 const VK_LWIN: u16 = 0x5B;
+const VK_RWIN: u16 = 0x5C;
+const VK_APPS: u16 = 0x5D;
 const VK_NUMPAD0: u16 = 0x60;
 const VK_MULTIPLY: u16 = 0x6A;
 const VK_ADD: u16 = 0x6B;
@@ -59,6 +63,8 @@ const VK_NUMLOCK: u16 = 0x90;
 pub const VK_LSHIFT: u16 = 0xA0;
 const VK_LCONTROL: u16 = 0xA2;
 const VK_LMENU: u16 = 0xA4;
+const VK_RCONTROL: u16 = 0xA3;
+const VK_RMENU: u16 = 0xA5;
 const VK_OEM_1: u16 = 0xBA;
 const VK_OEM_PLUS: u16 = 0xBB;
 const VK_OEM_COMMA: u16 = 0xBC;
@@ -70,6 +76,78 @@ const VK_OEM_4: u16 = 0xDB;
 const VK_OEM_5: u16 = 0xDC;
 const VK_OEM_6: u16 = 0xDD;
 const VK_OEM_7: u16 = 0xDE;
+/// The non-US `<>` key between the left Shift and Z (winuser.h).
+const VK_OEM_102: u16 = 0xE2;
+
+/// The `SendInput` keyboard flags for typing a key by its hardware scan code
+/// (winuser.h): with [`KEYEVENTF_SCANS`] the event carries the scan code in
+/// `wScan` and Windows types it verbatim; [`KEYEVENTF_SCANCEXTENDED`] marks
+/// a key sitting on the keyboard's extended (E0-prefixed) cluster.
+pub const KEYEVENTF_SCANS: u32 = 0x0008;
+pub const KEYEVENTF_SCANCEXTENDED: u32 = 0x0010;
+
+/// Whether a virtual key sits on the keyboard's extended cluster — the
+/// 101-key layout's E0-prefixed keys (winuser.h "Extended Keys"): the
+/// navigation block (the arrows, Home, End, PageUp, PageDown, Insert and
+/// Delete), the Windows and menu keys, NumLock, the numpad divide and enter,
+/// the right-hand Control and Alt, the second Print Screen, the non-US `<>`
+/// key, and F13..F24. Injecting one of these without the scan code and the
+/// extended flag makes the receiving side resolve it to its non-extended
+/// twin: the navigation arrows become Home/End, the right-hand modifiers
+/// become their left-hand ones.
+///
+/// Two honest caveats:
+/// - `VK_SNAPSHOT` is a single VK for both physical Print Screen keys; the
+///   one in the navigation cluster is extended and the one beside F12 is
+///   not, so injection matches the navigation-cluster key.
+/// - The numpad virtual keys double as navigation keys while NumLock is off,
+///   but their scan codes stay fixed (numpad divide `E0 35`, numpad enter
+///   `E0 1C`), so the flag never depends on the NumLock state — the
+///   receiver's own NumLock decides what the cluster means.
+pub fn is_extended_key(vk: u16) -> bool {
+    matches!(
+        vk,
+        VK_PRIOR
+            | VK_NEXT
+            | VK_END
+            | VK_HOME
+            | VK_LEFT
+            | VK_UP
+            | VK_RIGHT
+            | VK_DOWN
+            | VK_SNAPSHOT
+            | VK_INSERT
+            | VK_DELETE
+            | VK_LWIN
+            | VK_RWIN
+            | VK_APPS
+            | VK_NUMLOCK
+            | VK_DIVIDE
+            | VK_SEPARATOR
+            | VK_RCONTROL
+            | VK_RMENU
+            | VK_OEM_102
+            | 0x7C..=0x87
+    )
+}
+
+/// The scan code and `SendInput` flags that type one virtual key as a real
+/// hardware key: `KEYEVENTF_SCANS` so the key is typed by its scan code, plus
+/// `KEYEVENTF_SCANCEXTENDED` when [`is_extended_key`] says the key sits on
+/// the extended cluster. `scan_code` is the result of
+/// `MapVirtualKeyW(vk, MAPVK_VK_TO_VSC)` in the current layout; a 0 (the
+/// layout has no key for this VK) falls back to the plain VK path with no
+/// scan code, which is what the pre-scan-code injection did.
+pub fn vk_scan_flags(vk: u16, scan_code: u32) -> (u16, u32) {
+    if scan_code == 0 {
+        return (0, 0);
+    }
+    let mut flags = KEYEVENTF_SCANS;
+    if is_extended_key(vk) {
+        flags |= KEYEVENTF_SCANCEXTENDED;
+    }
+    (scan_code as u16, flags)
+}
 
 /// The X11 keysym values of the crate's key set (keysym.rs), mapped to their
 /// virtual-key equivalents. Function keys run F1..F12 from 0x70; the numpad
@@ -442,6 +520,97 @@ mod tests {
         assert_eq!(keysym_to_input(0x09), Some(KeyInput::Vk(VK_TAB)));
         assert_eq!(keysym_to_input(0x0d), Some(KeyInput::Vk(VK_RETURN)));
         assert_eq!(keysym_to_input(0x1b), Some(KeyInput::Vk(VK_ESCAPE)));
+    }
+
+    #[test]
+    fn the_extended_cluster_keys_are_flagged_and_the_main_block_stays_plain() {
+        // The navigation block, the Windows/menu keys, NumLock, the numpad
+        // divide and enter, the right-hand modifiers, the second Print
+        // Screen, the non-US <> key and F13..F24 sit on the extended cluster.
+        for vk in [
+            VK_PRIOR,
+            VK_NEXT,
+            VK_END,
+            VK_HOME,
+            VK_LEFT,
+            VK_UP,
+            VK_RIGHT,
+            VK_DOWN,
+            VK_SNAPSHOT,
+            VK_INSERT,
+            VK_DELETE,
+            VK_LWIN,
+            VK_RWIN,
+            VK_APPS,
+            VK_NUMLOCK,
+            VK_DIVIDE,
+            VK_SEPARATOR,
+            VK_RCONTROL,
+            VK_RMENU,
+            VK_OEM_102,
+            0x7C, // F13
+            0x87, // F24
+        ] {
+            assert!(is_extended_key(vk), "{vk:#x} sits on the extended cluster");
+        }
+        // The main block — letters, digits, punctuation, F1..F12, the plain
+        // numpad cluster and the left-hand modifiers — stays plain.
+        for vk in [
+            VK_BACK,
+            VK_TAB,
+            VK_RETURN,
+            VK_CAPITAL,
+            VK_ESCAPE,
+            VK_SPACE,
+            VK_LCONTROL,
+            VK_LMENU,
+            VK_LSHIFT,
+            VK_F1,
+            VK_F1 + 11, // F12
+            VK_NUMPAD0,
+            VK_MULTIPLY,
+            VK_ADD,
+            VK_SUBTRACT,
+            VK_DECIMAL,
+            VK_OEM_1,
+            VK_OEM_PLUS,
+            VK_OEM_COMMA,
+            VK_OEM_MINUS,
+            VK_OEM_PERIOD,
+            VK_OEM_2,
+            VK_OEM_3,
+            VK_OEM_4,
+            VK_OEM_5,
+            VK_OEM_6,
+            VK_OEM_7,
+            0x41, // 'A'
+            0x37, // '7'
+        ] {
+            assert!(!is_extended_key(vk), "{vk:#x} stays on the main block");
+        }
+    }
+
+    #[test]
+    fn a_key_with_a_scan_code_is_typed_by_it_and_an_extended_one_flagged() {
+        // The left arrow's scan code is 0x4B and it sits on the extended
+        // cluster; a plain OEM key types by its scan code without the flag.
+        assert_eq!(
+            vk_scan_flags(VK_LEFT, 0x4B),
+            (0x4B, KEYEVENTF_SCANS | KEYEVENTF_SCANCEXTENDED)
+        );
+        assert_eq!(
+            vk_scan_flags(VK_DIVIDE, 0x35),
+            (0x35, KEYEVENTF_SCANS | KEYEVENTF_SCANCEXTENDED)
+        );
+        assert_eq!(vk_scan_flags(VK_OEM_MINUS, 0x0C), (0x0C, KEYEVENTF_SCANS));
+        assert_eq!(vk_scan_flags(0x41, 0x1E), (0x1E, KEYEVENTF_SCANS)); // 'A'
+    }
+
+    #[test]
+    fn a_virtual_key_without_a_scan_code_stays_on_the_plain_vk_path() {
+        // The current layout has no key for this VK (MapVirtualKeyW returns
+        // 0): the injection falls back to the plain VK path, no scan code.
+        assert_eq!(vk_scan_flags(VK_OEM_1, 0), (0, 0));
     }
 
     #[test]

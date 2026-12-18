@@ -5,7 +5,9 @@
 //! ([`super::winmap::normalize_pointer`] with `MOUSEEVENTF_ABSOLUTE |
 //! MOUSEEVENTF_VIRTUALDESK`), buttons become mouse-event flags (the scroll
 //! buttons become wheel notches on the press only, Back/Forward become
-//! XBUTTON events), and keys become VK codes — with Shift synthesised around
+//! XBUTTON events), and keys become VK codes typed by their hardware scan
+//! code — extended-cluster keys carry `KEYEVENTF_SCANCEXTENDED`
+//! ([`super::winmap::is_extended_key`]) — with Shift synthesised around
 //! shifted punctuation, and `KEYEVENTF_UNICODE` for characters the VK table
 //! does not cover (above-BMP characters as UTF-16 surrogate pairs, pressed
 //! high-then-low and released low-then-high).
@@ -21,7 +23,7 @@ use std::os::raw;
 
 use super::ffi;
 use super::winmap::{
-    button_to_input, keysym_to_input, normalize_pointer, ButtonInput, KeyInput,
+    button_to_input, keysym_to_input, normalize_pointer, vk_scan_flags, ButtonInput, KeyInput,
     MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_MOVE, MOUSEEVENTF_VIRTUALDESK,
     MOUSEEVENTF_WHEEL, MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, VK_LSHIFT,
 };
@@ -93,6 +95,19 @@ impl WinInputBackend {
                 },
             },
         }])
+    }
+
+    /// The scan code and `SendInput` flags that type `vk` as a real hardware
+    /// key: the layout's scan code plus the extended-cluster flag when
+    /// [`super::winmap::is_extended_key`] says so; the plain VK path when the
+    /// layout has no key for it.
+    fn vk_scan_and_flags(&self, vk: u16) -> (u16, u32) {
+        let scan = unsafe {
+            // SAFETY: `vk` is a plain integer; MapVirtualKeyW only reads it
+            // and the map mode, keeps no state, and returns 0 on failure.
+            ffi::MapVirtualKeyW(vk as u32, ffi::MAPVK_VK_TO_VSC)
+        };
+        vk_scan_flags(vk, scan)
     }
 
     /// One keyboard event: `vk` for the VK path, `scan` for a
@@ -178,16 +193,27 @@ impl Backend for WinInputBackend {
         };
         let keyup = if down { 0 } else { ffi::KEYEVENTF_KEYUP };
         match input {
-            KeyInput::Vk(vk) => self.send(&[self.keyboard(vk, 0, keyup)]),
+            // The key is typed by its hardware scan code (with the extended
+            // flag when it sits on the E0-prefixed cluster); a VK the current
+            // layout has no key for falls back to the plain VK path.
+            KeyInput::Vk(vk) => {
+                let (scan, flags) = self.vk_scan_and_flags(vk);
+                self.send(&[self.keyboard(vk, scan, flags | keyup)])
+            }
             // Shift is pressed before the key and released after it — the
             // same order the controller uses for the uppercase wrap.
             KeyInput::VkWithShift(vk) => {
+                let (scan, flags) = self.vk_scan_and_flags(vk);
+                let (shift_scan, shift_flags) = self.vk_scan_and_flags(VK_LSHIFT);
                 if down {
-                    self.send(&[self.keyboard(vk, 0, 0), self.keyboard(VK_LSHIFT, 0, 0)])
+                    self.send(&[
+                        self.keyboard(VK_LSHIFT, shift_scan, shift_flags),
+                        self.keyboard(vk, scan, flags),
+                    ])
                 } else {
                     self.send(&[
-                        self.keyboard(vk, 0, ffi::KEYEVENTF_KEYUP),
-                        self.keyboard(VK_LSHIFT, 0, ffi::KEYEVENTF_KEYUP),
+                        self.keyboard(vk, scan, flags | ffi::KEYEVENTF_KEYUP),
+                        self.keyboard(VK_LSHIFT, shift_scan, shift_flags | ffi::KEYEVENTF_KEYUP),
                     ])
                 }
             }
