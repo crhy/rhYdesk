@@ -98,11 +98,12 @@ fn program_name(name: &str) -> String {
 /// daemon ship in a `bin` directory beside the app (the installer puts the
 /// app in `<root>` and the zip in `<root>/app`, so both shapes are covered)
 /// - then `<name>` on `PATH` (task rd46d, issue #4: the installed app found
-/// nothing when `RHYDESK_BIN_DIR` never reached its shell). A candidate that
-/// is the running executable itself is skipped: the Flutter app and the CLI
-/// share the name `rhydesk.exe`, and the lookup must never resolve to the
-/// app. The running executable's path is a parameter, so the rule is
-/// testable without touching what `current_exe()` reports.
+///   nothing when `RHYDESK_BIN_DIR` never reached its shell).
+///
+/// A candidate that is the running executable itself is skipped: the Flutter
+/// app and the CLI share the name `rhydesk.exe`, and the lookup must never
+/// resolve to the app. The running executable's path is a parameter, so the
+/// rule is testable without touching what `current_exe()` reports.
 #[cfg(not(target_os = "android"))]
 fn resolve_binary_from(name: &str, current_exe: &Path) -> Result<PathBuf, FfiError> {
     let program = program_name(name);
@@ -279,16 +280,14 @@ mod resolution_tests {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))
-                .unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
     }
 
     #[test]
     fn resolve_finds_the_cli_beside_the_app_without_the_env_var() {
         let _lock = ENV_LOCK.lock().unwrap();
-        let root =
-            std::env::temp_dir().join(format!("rhydesk-ffi-resolve-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("rhydesk-ffi-resolve-{}", std::process::id()));
         let saved_path = std::env::var("PATH").ok();
         std::env::remove_var(BIN_DIR_VAR);
         std::env::set_var("PATH", "");
@@ -327,8 +326,7 @@ mod resolution_tests {
     #[test]
     fn resolve_never_returns_the_running_app() {
         let _lock = ENV_LOCK.lock().unwrap();
-        let root = std::env::temp_dir()
-            .join(format!("rhydesk-ffi-selfexe-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("rhydesk-ffi-selfexe-{}", std::process::id()));
         let saved_path = std::env::var("PATH").ok();
         std::env::remove_var(BIN_DIR_VAR);
         // The app exe itself, named rhydesk, is the only program and its

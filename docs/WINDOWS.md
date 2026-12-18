@@ -136,7 +136,11 @@ produces a ZIP payload plus, when Inno Setup 6.3+ (`iscc.exe`) is installed, the
 - `%ProgramFiles%\rhydesk\bin\rhydesk.exe` — the CLI
 - `%ProgramFiles%\rhydesk\bin\rhydeskd.exe` — the host daemon
 - The CLI lives in `bin\` because it and the app are both named `rhydesk.exe` and cannot share a directory;
-  the app finds both programs through `RHYDESK_BIN_DIR` (which the installer sets) or `PATH`
+  the app finds both programs without depending on the environment variable: `RHYDESK_BIN_DIR`
+  first (which the installer sets and broadcasts), then the `bin` directory beside the app
+  itself - `<app>\bin` and `<app>\..\bin`, which cover the installed layout and the zip
+  layout - then `PATH`, and a candidate that is the running app itself is never the answer
+  (task rd46d, issue #4)
 - `%LOCALAPPDATA%\rhydesk\` — the identity vault and the machine record (never roaming, so the identity
   does not follow the account to another machine)
 
@@ -160,9 +164,12 @@ to capture and inject. The app owns that entry — the sign-in startup setting (
 Run value `rhYdesk` at first run, and the Details toggle rewrites it; the installer no longer writes a Run
 entry. Stopping it is the app's Stop sharing / quit, which ends the daemon process; the uninstaller stops the
 daemon, removes the program files, the Run entry the app wrote and `RHYDESK_BIN_DIR`, and **keeps**
-`%LOCALAPPDATA%\rhydesk` unless the user deletes it, so a reinstall keeps its identity and its grants. One
-caveat: an environment variable only reaches processes after the shell refreshes, so sign out and back in
-once after installing before the app is asked to spawn the programs.
+`%LOCALAPPDATA%\rhydesk` unless the user deletes it, so a reinstall keeps its identity and its grants. The
+installer sets `RHYDESK_BIN_DIR` with `ChangesEnvironment=yes`, so Explorer broadcasts the change and
+programs started after installing inherit it without a sign-out; the app does not rely on the variable
+anyway - it finds the CLI and the daemon in the `bin` directory beside itself (task rd46d, issue #4:
+before this, an app started from the installer's checkbox or from Explorer had no `RHYDESK_BIN_DIR` and
+"Share this computer" spun forever on "rhydesk not found").
 
 ## Host runtime: supervision and consent
 

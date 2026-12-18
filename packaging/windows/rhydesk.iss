@@ -16,10 +16,11 @@
 ;     app writes its own Run entry (the startup setting, issue #7), in the
 ;     logged-in user's session; a service would run in session 0 with no
 ;     interactive desktop to capture or inject into (docs/WINDOWS.md)
-;   - sets the user environment variable RHYDESK_BIN_DIR to the bin directory,
-;     which is how the app finds the CLI and the daemon (crates/rhydesk-ffi/src/
-;     spawn.rs). Environment changes reach processes only after the shell
-;     refreshes, so sign out and back in once after installing
+;   - sets the user environment variable RHYDESK_BIN_DIR to the bin
+;     directory and broadcasts it (ChangesEnvironment=yes), so programs
+;     started from Explorer inherit it without a sign-out; the app does not
+;     rely on the variable anyway: it finds the CLI and the daemon in the
+;     bin directory beside itself (crates/rhydesk-ffi/src/spawn.rs)
 ;   - on uninstall: stops the daemon, removes the program files, the Run entry
 ;     the app wrote, RHYDESK_BIN_DIR, and keeps %LOCALAPPDATA%\rhydesk (the
 ;     identity vault and machine record) so a reinstall keeps its identity and
@@ -49,6 +50,12 @@ WizardStyle=modern
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 PrivilegesRequired=admin
+; The HKCU\Environment write below is broadcast to Explorer, so a program
+; started after installing inherits RHYDESK_BIN_DIR without a sign-out and
+; sign-in (issue #4: without this the variable never reached the app's
+; shell). The app finds the programs beside itself regardless
+; (crates/rhydesk-ffi/src/spawn.rs), so this is belt and braces.
+ChangesEnvironment=yes
 ; The payload is produced by scripts/package-windows.ps1 into build\release\stage.
 
 [Files]
@@ -58,15 +65,17 @@ Source: "..\..\build\release\stage\app\*"; DestDir: "{app}"; Flags: recursesubdi
 Source: "..\..\build\release\stage\bin\*"; DestDir: "{app}\bin"; Flags: ignoreversion
 
 [Registry]
-; How the app finds the CLI and the daemon (RHYDESK_BIN_DIR, then PATH).
-; The sign-in Run entry is not written here: the app owns that setting
-; (issue #7) and registers the interactive user's entry at first run.
+; How the app finds the CLI and the daemon: RHYDESK_BIN_DIR first, then the
+; bin directory beside the app itself, then PATH (crates/rhydesk-ffi/src/
+; spawn.rs). The sign-in Run entry is not written here: the app owns that
+; setting (issue #7) and registers the interactive user's entry at first run.
 Root: HKCU; Subkey: "Environment"; ValueType: string; ValueName: "RHYDESK_BIN_DIR"; ValueData: "{app}\bin"
 
 [Run]
 ; First run creates the identity vault without needing the programs; sharing
-; and connecting spawn the CLI, which needs RHYDESK_BIN_DIR to have reached the
-; shell (sign out and back in once after installing).
+; and connecting spawn the CLI, which the app finds in the bin directory
+; beside itself and through RHYDESK_BIN_DIR (broadcast by ChangesEnvironment),
+; so no sign-out is needed after installing.
 Filename: "{app}\{#AppExeName}"; Description: "Start {#AppName}"; Flags: nowait postinstall skipifsilent
 
 [UninstallRun]
