@@ -24,6 +24,17 @@ pub struct POINT {
     pub y: raw::c_long,
 }
 
+/// A screen rectangle in physical pixels (windef.h). DXGI's output
+/// descriptor carries one per monitor, in virtual-screen coordinates.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct RECT {
+    pub left: raw::c_long,
+    pub top: raw::c_long,
+    pub right: raw::c_long,
+    pub bottom: raw::c_long,
+}
+
 /// One injected mouse event (winbase.h).
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -166,6 +177,35 @@ extern "system" {
         module: *mut raw::c_void,
         name: *const raw::c_char,
     ) -> Option<unsafe extern "system" fn()>;
+}
+
+/// D3D_DRIVER_TYPE_UNKNOWN (d3d11.h): with a NULL adapter this lets
+/// `D3D11CreateDevice` pick the default hardware adapter — the combination
+/// the DXGI duplication path needs, because it then walks
+/// `ID3D11Device -> IDXGIDevice -> IDXGIAdapter -> IDXGIOutput` itself.
+pub const D3D_DRIVER_TYPE_UNKNOWN: u32 = 0;
+/// D3D11_SDK_VERSION (d3d11.h): the only SDK version D3D11 ever had.
+pub const D3D11_SDK_VERSION: u32 = 7;
+
+#[link(name = "d3d11")]
+extern "system" {
+    /// Creates a Direct3D 11 device and its immediate context (d3d11.h).
+    /// Passing `adapter` NULL with `driver_type` D3D_DRIVER_TYPE_UNKNOWN and
+    /// no feature levels asks for the highest level the default hardware
+    /// adapter offers; `obtained_feature_level` may be NULL. The HRESULT
+    /// return is 0 (`S_OK`) on success.
+    pub fn D3D11CreateDevice(
+        adapter: *mut raw::c_void,
+        driver_type: u32,
+        software_module: *mut raw::c_void,
+        flags: u32,
+        feature_levels: *const u32,
+        feature_levels_count: u32,
+        sdk_version: u32,
+        device: *mut *mut raw::c_void,
+        obtained_feature_level: *mut u32,
+        immediate_context: *mut *mut raw::c_void,
+    ) -> i32;
 }
 
 /// Make this process per-monitor DPI aware so capture, the cursor and

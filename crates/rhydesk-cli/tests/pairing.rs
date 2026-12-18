@@ -126,12 +126,23 @@ impl Proc {
     }
 }
 
-fn spawn(dir: &Path, args: &[&str]) -> Proc {
-    let mut command = Command::new(BIN);
+/// Every environment variable `data_dir()` consults, so a test's identity and
+/// directory stay inside its own temporary directory on every platform. Windows
+/// reads `LOCALAPPDATA` alone (rhydesk_cli::data_dir, task rd29); leaving it at
+/// the runner's value made the tests share one data directory and one install
+/// identity, so a device revoked by one test was refused by all of them.
+fn data_env(command: &mut Command, dir: &Path) {
     command
-        .args(args)
         .env("XDG_DATA_HOME", dir)
         .env("HOME", dir)
+        .env("LOCALAPPDATA", dir);
+}
+
+fn spawn(dir: &Path, args: &[&str]) -> Proc {
+    let mut command = Command::new(BIN);
+    data_env(&mut command, dir);
+    command
+        .args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -140,12 +151,9 @@ fn spawn(dir: &Path, args: &[&str]) -> Proc {
 
 /// Run a short-lived command to completion and report its outputs.
 fn run(dir: &Path, args: &[&str]) -> (String, String, bool) {
-    let output = Command::new(BIN)
-        .args(args)
-        .env("XDG_DATA_HOME", dir)
-        .env("HOME", dir)
-        .output()
-        .expect("run rhydesk");
+    let mut command = Command::new(BIN);
+    data_env(&mut command, dir);
+    let output = command.args(args).output().expect("run rhydesk");
     (
         String::from_utf8_lossy(&output.stdout).into_owned(),
         String::from_utf8_lossy(&output.stderr).into_owned(),

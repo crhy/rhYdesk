@@ -90,5 +90,5 @@ begin
       '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
 end;
 
-; %LOCALAPPDATA%\rhydesk is never touched: the vault and the machine record
-; survive uninstall, so a reinstall keeps its identity and its grants.
+// %LOCALAPPDATA%\rhydesk is never touched: the vault and the machine record
+// survive uninstall, so a reinstall keeps its identity and its grants.

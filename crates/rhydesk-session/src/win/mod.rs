@@ -4,10 +4,11 @@
 //! `#[cfg(target_os = "windows")]` gate so its tests run on every platform's
 //! gate; the unsafe Win32 calls live behind the gate.
 //!
-//! Capture grabs the whole virtual screen with GDI `BitBlt` into a 32-bit
-//! BI_BITFIELDS DIB, which lands as packed BGRA — the same byte order the X11
-//! capturer produces, so the encoder and the app's decoder are unchanged.
-//! DXGI desktop duplication is the documented upgrade path (docs/WINDOWS.md).
+//! Capture grabs the whole virtual screen with DXGI Desktop Duplication, and
+//! falls back to GDI `BitBlt` into a 32-bit BI_BITFIELDS DIB when the desktop
+//! refuses duplication. Both land as packed BGRA — the same byte order the X11
+//! capturer produces, so the encoder and the app's decoder are unchanged
+//! (docs/WINDOWS.md).
 //!
 //! Input injects through `SendInput`: absolute pointer moves normalised over
 //! the virtual screen, buttons as mouse-event flags, and keys as virtual-key
@@ -19,10 +20,13 @@
 //! inject into elevated windows or the secure desktop (UIPI), and the docs say
 //! so plainly (docs/WINDOWS.md).
 
+pub mod cursor;
 pub mod winmap;
 
 #[cfg(target_os = "windows")]
 pub mod capture;
+#[cfg(target_os = "windows")]
+pub mod dxgi;
 #[cfg(target_os = "windows")]
 pub mod ffi;
 #[cfg(target_os = "windows")]

@@ -1,22 +1,29 @@
-//! Windows screen capture (task rd29): one GDI `BitBlt` of the whole virtual
-//! screen into a memory DC, then `GetDIBits` into a top-down 32-bit
-//! BI_BITFIELDS DIB. The three colour masks (red `0x00FF0000`, green
-//! `0x0000FF00`, blue `0x000000FF`) land every pixel as `0x00RRGGBB` — packed
-//! BGRA with alpha 0, the byte order the X11 MIT-SHM capturer produces, so
-//! the daemon's encoder and the app's decoder are unchanged on this platform.
+//! Windows screen capture (task rd29, DXGI duplication added by rd46): the
+//! desktop is grabbed through DXGI Desktop Duplication when the host accepts
+//! it ([`super::dxgi`]), and through one GDI `BitBlt` of the whole virtual
+//! screen into a memory DC plus `GetDIBits` into a top-down 32-bit
+//! BI_BITFIELDS DIB when it does not. Both land every pixel as `0x00RRGGBB`
+//! — the GDI colour masks (red `0x00FF0000`, green `0x0000FF00`, blue
+//! `0x000000FF`) and the duplication surface's `DXGI_FORMAT_B8G8R8A8_UNORM`
+//! are the same packed BGRA with alpha 0 — which is the byte order the X11
+//! MIT-SHM capturer produces, so the daemon's encoder and the app's decoder
+//! are unchanged on this platform.
 //!
 //! The virtual-screen rectangle is read once at construction (the daemon
 //! sizes its encoder from `width()`/`height()` before the first frame), so a
 //! monitor change mid-session is not tracked here; the session reconnects
-//! (docs/WINDOWS.md). DXGI desktop duplication is the documented upgrade path.
+//! (docs/WINDOWS.md).
 //!
-//! All GDI objects are created lazily inside [`WindowsCapturer::frame`], so
+//! The GDI objects are created lazily inside [`WindowsCapturer::frame`], so
 //! they belong to the thread that captures: the daemon moves the worker (and
 //! with it the capturer) into its capture thread before the first frame.
 //! [`WindowsCapturer::drop`] restores the old bitmap and deletes every object.
+//! The DXGI path holds its COM objects for the same reason and releases them
+//! on drop.
 
 use std::os::raw;
 
+use super::dxgi;
 use super::ffi;
 use super::winmap::ScreenRect;
 use crate::frame::{Frame, SystemTimestamp, TimestampSource};
@@ -39,12 +46,17 @@ pub(crate) fn virtual_screen() -> ScreenRect {
     }
 }
 
-/// Captures the whole virtual screen through GDI.
+/// Captures the whole virtual screen: DXGI Desktop Duplication when the
+/// desktop accepts it, one GDI `BitBlt` otherwise.
 pub struct WindowsCapturer {
     screen: ScreenRect,
     timestamps: Box<dyn TimestampSource>,
-    // The GDI objects are created on the first frame() and torn down on drop;
-    // they belong to the thread that captures (see the module docs).
+    // DXGI Desktop Duplication is the primary path; `None` means the desktop
+    // refused it and the capturer falls back to GDI. The COM objects belong to
+    // the thread that captures (see the module docs).
+    dxgi: Option<dxgi::DuplicationCapture>,
+    // The GDI objects are created lazily on the fallback path and torn down on
+    // drop; they belong to the thread that captures (see the module docs).
     dc: Option<ffi::HDC>,
     mem_dc: Option<ffi::HDC>,
     bitmap: Option<ffi::HBITMAP>,
@@ -74,9 +86,14 @@ impl WindowsCapturer {
                 "the virtual screen reports no size".into(),
             ));
         }
+        // DXGI Desktop Duplication is the primary path; when the desktop
+        // refuses it (no hardware adapter, a rotated or non-BGRA monitor, or a
+        // covered desktop) the capturer falls back to GDI BitBlt.
+        let dxgi = dxgi::DuplicationCapture::try_new(screen).ok();
         Ok(WindowsCapturer {
             screen,
             timestamps,
+            dxgi,
             dc: None,
             mem_dc: None,
             bitmap: None,
@@ -96,7 +113,35 @@ impl WindowsCapturer {
     /// Grab one full virtual-screen frame. The pixels are BGRA (byte order
     /// B, G, R, A; alpha 0), top-left first, and the timestamp comes from the
     /// injected clock.
+    ///
+    /// The two capture paths are separate methods: the frame the DXGI path
+    /// returns borrows `self.dxgi` for as long as the caller holds it, which
+    /// would overlap the GDI path's `&mut self` in one body (E0499). The
+    /// dispatch is on `is_some` so neither path re-borrows what the other
+    /// holds.
     pub fn frame(&mut self) -> Result<Frame<'_>> {
+        if self.dxgi.is_some() {
+            return self.frame_dxgi();
+        }
+        self.frame_gdi()
+    }
+
+    /// One frame through DXGI Desktop Duplication ([`super::dxgi`]).
+    fn frame_dxgi(&mut self) -> Result<Frame<'_>> {
+        let Some(dxgi) = self.dxgi.as_mut() else {
+            // frame() routes here only while the DXGI capture exists.
+            return Err(SessionError::Backend("the DXGI capture is gone".into()));
+        };
+        dxgi.frame()?;
+        let pts_ms = self.timestamps.timestamp_ms();
+        Ok(Frame {
+            data: dxgi.pixels(),
+            pts_ms,
+        })
+    }
+
+    /// One frame through the GDI `BitBlt` fallback.
+    fn frame_gdi(&mut self) -> Result<Frame<'_>> {
         self.ensure_objects()?;
         let width = self.screen.width;
         let height = self.screen.height;
