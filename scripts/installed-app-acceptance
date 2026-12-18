@@ -65,7 +65,7 @@ VM_CPUS=2
 DISK_SIZE=8G
 SSIM_MIN=0.9
 MOUSE_TOLERANCE=4
-PHONE_PKG=dev.rhydesk.rhydesk
+PHONE_PKG=dev.rhydesk.wallet
 REQUIRED_PLATFORMS="linux-package linux-two-vm android-spaced android-windows"
 
 QEMU_PIDS=()

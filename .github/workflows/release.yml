@@ -142,7 +142,7 @@ jobs:
         run: |
           mkdir -p dist
           cp app/build/app/outputs/flutter-apk/app-release.apk \
-             "dist/rhydesk-${RHYDESK_VERSION}-android.apk"
+             "dist/rhydesk-wallet-${RHYDESK_VERSION}.apk"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: rhYdesk-android

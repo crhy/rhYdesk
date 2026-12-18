@@ -37,7 +37,11 @@ dependencies:
   # Use with the CupertinoIcons class for iOS style icons.
   cupertino_icons: ^1.0.8
   qr_flutter: ^4.1.0
-  mobile_scanner: ^7.5.1
+  # FOSS QR stack for F-Droid (task rd43): the official camera plugin
+  # (CameraX, Apache-2.0) feeds frames, and the pure-Dart zxing2 decoder
+  # (BSD) reads the QR off the Y plane. No Google Play services, no MLKit.
+  camera: ^0.12.2
+  zxing2: ^0.2.4
 
 dev_dependencies:
   flutter_test:

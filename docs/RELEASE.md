@@ -71,9 +71,11 @@ Spaced Linux VMs on an isolated LAN with no internet that pair and control each 
 
 ## What does not yet work
 
-- **Android on real hardware.** The 0.1.0 APK is release-signed (the release keystore was generated
-  locally into `app/android/release-keys/` and is never committed) and carries the Rust bridge
-  (`librhydesk_ffi.so`) for arm64-v8a and x86_64, so the companion app is no longer a bare build preview:
+- **Android on real hardware.** The Android app is called **rhYdesk Wallet** (applicationId
+  `dev.rhydesk.wallet`; the desktop app stays rhYdesk). The 0.1.0 APK is release-signed (the release
+  keystore was generated locally into `app/android/release-keys/` and is never committed) and carries
+  the Rust bridge (`librhydesk_ffi.so`) for arm64-v8a and x86_64, so the companion app is no longer a
+  bare build preview:
   the installed release-signed APK was driven on the Android emulator against a Spaced Linux host - first
   run, protected pairing, a full session, pointer and typing, and the denial, malformed, expired and
   revoked paths ([docs/INSTALLED-ACCEPTANCE.md](INSTALLED-ACCEPTANCE.md)). What is still unproven is a real
@@ -237,7 +239,7 @@ artefact attached to the GitHub release:
   attended desktop use goes through the autostart entry, and the sysvinit script is for a headless boot
   (`update-rc.d rhydeskd defaults` to enable it). It runs on Spaced Linux, Linux Mint and Ubuntu -
   nothing here needs systemd.
-- `rhydesk-0.1.0-android.apk` - **release-signed** (the local release keystore, gitignored; the same
+- `rhydesk-wallet-0.1.0.apk` - **release-signed** (the local release keystore, gitignored; the same
   `app/android/key.properties` the build reads), carrying the Rust bridge for arm64-v8a and x86_64. The
   companion app is proven on the emulator (see above) but not on real hardware yet. One honest limit: the
   CI workflow builds this APK without the key (no CI secret exists), so a tag-triggered build produces a

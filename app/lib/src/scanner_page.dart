@@ -1,11 +1,22 @@
+import 'package:camera/camera.dart';
+import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
-import 'package:mobile_scanner/mobile_scanner.dart';
 
-/// The camera scanner (task rd27, issue #3): point the camera at the
-/// computer's QR code. The decoded text is handed to [onScan] and never logged
-/// or stored here; the bounded, versioned parse and the secret proof happen in
-/// the Rust bridge (`resolve_invitation`). A camera error is answered in place
-/// by the denial recovery, which offers the way around it.
+import 'qr_plane_decoder.dart';
+
+/// The camera scanner (task rd27, issue #3; FOSS rework rd43): point the
+/// camera at the computer's QR code. The frames are decoded in pure Dart
+/// (zxing2, on the camera's Y plane — see qr_plane_decoder.dart); no Google
+/// Play services, nothing proprietary in the chain. The decoded text is
+/// handed to [onScan] and never logged or stored here; the bounded,
+/// versioned parse and the secret proof happen in the Rust bridge
+/// (`resolve_invitation`). A camera error is answered in place by the denial
+/// recovery, which offers the way around it.
+///
+/// The camera permission is requested at scan time (the camera plugin asks
+/// when the controller initializes); while the system prompt is up, and
+/// whenever the camera is not live, the screen carries the plain explanation
+/// of what the camera is for.
 class QrScanner extends StatefulWidget {
   const QrScanner({
     super.key,
@@ -31,99 +42,228 @@ class QrScanner extends StatefulWidget {
   State<QrScanner> createState() => _QrScannerState();
 }
 
+enum _ScannerPhase {
+  /// The camera is being set up; the system permission prompt may be up.
+  starting,
+
+  /// The preview is live and frames are being decoded.
+  live,
+
+  /// The permission was refused.
+  denied,
+
+  /// No camera could be started for any other reason.
+  noCamera,
+}
+
 class _QrScannerState extends State<QrScanner> {
-  late final MobileScannerController _controller;
+  static const MethodChannel _settings = MethodChannel('rhydesk/permissions');
+
+  CameraController? _camera;
+  _ScannerPhase _phase = _ScannerPhase.starting;
+
+  // Decode throttling and duplicate suppression (the old scanner's
+  // DetectionSpeed.noDuplicates, in pure Dart): at most one decode every
+  // 200 ms (~5/s), and the same code that stays in view fires once.
+  final Stopwatch _throttle = Stopwatch()..start();
+  String? _lastScan;
+  int _sameInARow = 0;
 
   @override
   void initState() {
     super.initState();
-    // QR only, back camera, one detection at a time. The plugin asks for the
-    // camera permission on start; a refusal reaches `errorBuilder`, which
-    // answers with the recovery card instead of a preview.
-    _controller = MobileScannerController(
-      autoStart: true,
-      facing: CameraFacing.back,
-      formats: const <BarcodeFormat>[BarcodeFormat.qrCode],
-      detectionSpeed: DetectionSpeed.noDuplicates,
-    );
+    _start();
   }
 
   @override
   void dispose() {
-    _controller.dispose();
+    _throttle.stop();
+    final camera = _camera;
+    _camera = null;
+    if (camera != null) {
+      camera.dispose();
+    }
     super.dispose();
   }
 
-  void _detect(BarcodeCapture capture) {
-    if (capture.barcodes.isEmpty) return;
-    final raw = capture.barcodes.first.rawValue;
-    if (raw == null || raw.isEmpty) return;
-    widget.onScan(raw);
+  // Try the camera: list the cameras, initialize the back one (the plugin
+  // asks for the camera permission here, at scan time) and stream its Y
+  // plane through the pure-Dart decoder. Any failure lands on the recovery
+  // card, which names the way around it.
+  Future<void> _start() async {
+    if (mounted) setState(() => _phase = _ScannerPhase.starting);
+    try {
+      final cameras = await availableCameras();
+      if (!mounted) return;
+      if (cameras.isEmpty) {
+        setState(() => _phase = _ScannerPhase.noCamera);
+        return;
+      }
+      final back = cameras.firstWhere(
+        (camera) => camera.lensDirection == CameraLensDirection.back,
+        orElse: () => cameras.first,
+      );
+      final controller = CameraController(
+        back,
+        ResolutionPreset.medium,
+        enableAudio: false,
+      );
+      await controller.initialize();
+      if (!mounted) {
+        await controller.dispose();
+        return;
+      }
+      await controller.startImageStream(_onCameraImage);
+      if (!mounted) {
+        await controller.dispose();
+        return;
+      }
+      _camera = controller;
+      _throttle
+        ..reset()
+        ..start();
+      setState(() => _phase = _ScannerPhase.live);
+    } on CameraException catch (error) {
+      if (!mounted) return;
+      setState(() => _phase = error.code == 'CameraAccessDenied'
+          ? _ScannerPhase.denied
+          : _ScannerPhase.noCamera);
+    } catch (_) {
+      // No platform (a widget test has none), or any other setup failure:
+      // the recovery card answers with the way around it.
+      if (mounted) setState(() => _phase = _ScannerPhase.denied);
+    }
   }
 
-  // Try the camera again: stop whatever is left, then start. A refusal simply
-  // answers with the recovery card again; the system prompt appears whenever
-  // the permission can still be asked.
-  Future<void> _retry() async {
-    try {
-      await _controller.stop();
-    } on MobileScannerException {
-      // Already stopped or never attached: starting again is what matters.
+  // One camera frame: throttled, decoded on the Y plane only. Nothing is
+  // logged, stored or sent except the decoded text itself, once.
+  void _onCameraImage(CameraImage image) {
+    if (_phase != _ScannerPhase.live) return;
+    if (_throttle.elapsedMilliseconds < 200) return;
+    _throttle
+      ..reset()
+      ..start();
+    final plane = image.planes.first;
+    final text = decodeQrFromPlane(
+      plane.bytes,
+      image.width,
+      image.height,
+      plane.bytesPerRow,
+    );
+    if (text == null) {
+      // Nothing decodable in this frame; the code may have left the view.
+      _sameInARow = 0;
+      return;
     }
-    try {
-      await _controller.start();
-    } on MobileScannerException {
-      // The error reaches `errorBuilder` with its reason.
+    if (text == _lastScan) {
+      // The same code is still in view: it already fired, stay quiet.
+      _sameInARow++;
+      if (_sameInARow >= 8) return;
+    } else {
+      _sameInARow = 0;
     }
+    _lastScan = text;
+    widget.onScan(text);
   }
+
+  // Try the camera again: tear down whatever is left, then start. A refusal
+  // simply answers with the recovery card again; the system prompt appears
+  // whenever the permission can still be asked.
+  Future<void> _retry() async {
+    final camera = _camera;
+    _camera = null;
+    if (camera != null) {
+      await camera.dispose();
+    }
+    await _start();
+  }
+
+  void _openSettings() =>
+      _settings.invokeMethod<void>('openSettings').catchError((Object error) {});
 
   @override
   Widget build(BuildContext context) {
-    return ColoredBox(
-      color: Colors.black,
-      child: MobileScanner(
-        controller: _controller,
-        fit: BoxFit.cover,
-        onDetect: _detect,
-        errorBuilder: (context, error) => ScannerDeniedCard(
-          denied: error.errorCode == MobileScannerErrorCode.permissionDenied,
-          onRetry: _retry,
-          onManual: widget.onManual,
-          onOpenSettings: widget.onOpenSettings,
-          onClose: widget.onClose,
-        ),
-        // The guidance and the one way out, above the live preview only; on an
-        // error the recovery card replaces the preview and this is not shown.
-        overlayBuilder: (context, constraints) => SafeArea(
-          child: Column(
+    switch (_phase) {
+      case _ScannerPhase.live:
+        return ColoredBox(
+          color: Colors.black,
+          child: Stack(
             children: [
-              Padding(
-                padding: const EdgeInsets.all(16),
-                child: Row(
-                  children: [
-                    const Expanded(
-                      child: Text(
-                        'Point the camera at the computer’s QR code',
-                        style: TextStyle(
-                          color: Colors.white,
-                          fontSize: 16,
-                          fontWeight: FontWeight.w600,
+              // The preview keeps its own aspect (the plugin's CameraPreview
+              // does that); the black around it is the scanner's backdrop.
+              Center(child: CameraPreview(_camera!)),
+              // The guidance and the one way out, above the live preview.
+              SafeArea(
+                child: Padding(
+                  padding: const EdgeInsets.all(16),
+                  child: Row(
+                    children: [
+                      const Expanded(
+                        child: Text(
+                          'Point the camera at the computer’s QR code',
+                          style: TextStyle(
+                            color: Colors.white,
+                            fontSize: 16,
+                            fontWeight: FontWeight.w600,
+                          ),
                         ),
                       ),
-                    ),
-                    IconButton(
-                      onPressed: widget.onClose,
-                      icon: const Icon(Icons.close, color: Colors.white),
-                      tooltip: 'Close',
-                    ),
-                  ],
+                      IconButton(
+                        onPressed: widget.onClose,
+                        icon: const Icon(Icons.close, color: Colors.white),
+                        tooltip: 'Close',
+                      ),
+                    ],
+                  ),
                 ),
               ),
             ],
           ),
-        ),
-      ),
-    );
+        );
+      case _ScannerPhase.denied:
+      case _ScannerPhase.noCamera:
+        return ScannerDeniedCard(
+          denied: _phase == _ScannerPhase.denied,
+          onRetry: _retry,
+          onManual: widget.onManual,
+          onOpenSettings: _openSettings,
+          onClose: widget.onClose,
+        );
+      case _ScannerPhase.starting:
+        // While the camera comes up — and behind the system permission
+        // prompt — the plain explanation is what the user reads.
+        return const ColoredBox(
+          color: Colors.black,
+          child: SafeArea(
+            child: Center(
+              child: Padding(
+                padding: EdgeInsets.all(32),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Text(
+                      'Point the camera at the computer’s QR code',
+                      style: TextStyle(
+                        color: Colors.white,
+                        fontSize: 16,
+                        fontWeight: FontWeight.w600,
+                      ),
+                      textAlign: TextAlign.center,
+                    ),
+                    SizedBox(height: 8),
+                    Text(
+                      'rhYdesk uses the camera only to scan the computer’s '
+                      'QR code. Nothing is recorded, stored or sent.',
+                      style: TextStyle(color: Colors.white70, fontSize: 14),
+                      textAlign: TextAlign.center,
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        );
+    }
   }
 }
 

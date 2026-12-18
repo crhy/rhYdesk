@@ -166,7 +166,7 @@ class _MobileFirstRunState extends State<MobileFirstRun> {
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
                     const Text(
-                      'rhYdesk',
+                      'rhYdesk Wallet',
                       style: TextStyle(fontSize: 24, fontWeight: FontWeight.w600),
                     ),
                     const SizedBox(height: 8),
@@ -236,7 +236,7 @@ class MobileHome extends StatelessWidget {
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
             const Text(
-              'rhYdesk',
+              'rhYdesk Wallet',
               style: TextStyle(fontSize: 24, fontWeight: FontWeight.w600),
             ),
             const SizedBox(height: 4),

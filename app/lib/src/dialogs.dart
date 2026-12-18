@@ -475,6 +475,7 @@ class _ShareDialogState extends State<_ShareDialog> {
         data: data,
         size: 200,
         padding: const EdgeInsets.all(10),
+        errorCorrectionLevel: QrErrorCorrectLevel.M,
         backgroundColor: background,
         eyeStyle: QrEyeStyle(eyeShape: QrEyeShape.square, color: modules),
         dataModuleStyle: QrDataModuleStyle(
@@ -765,6 +766,7 @@ class _WalletSendDialogState extends State<_WalletSendDialog> {
                     data: result.qrText!,
                     size: 180,
                     padding: const EdgeInsets.all(8),
+                    errorCorrectionLevel: QrErrorCorrectLevel.M,
                     semanticsLabel: 'Wallet bundle QR code',
                   ),
                 ),

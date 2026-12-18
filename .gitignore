@@ -3,6 +3,7 @@ target
 build/
 dist/
 app/build
+app/.fdroid-venv
 app/test/failures/
 *.swp
 __pycache__/
