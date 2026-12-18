@@ -21,6 +21,7 @@ class FakeBackend implements Backend {
     List<WalletRow> wallet = const [],
     this.daemonRunning = false,
     this.share = const ShareState(phase: ''),
+    this.shareStartFailure,
     this.pair = const PairState(phase: '', scope: []),
     this.daemonUi = const UiState(connected: false),
     this.link = const LinkState(phase: 'idle'),
@@ -50,6 +51,11 @@ class FakeBackend implements Backend {
   ShareState share;
   PairState pair;
   UiState daemonUi;
+
+  /// When set, [startSharing] throws this error (issue #4: the CLI was not
+  /// found), so a test can drive the failed-start UI. Nothing is spawned
+  /// when it is set.
+  FfiError? shareStartFailure;
 
   /// The wallet's desktops and the link's state; tests set the link's phase
   /// directly to drive the phrase and linked screens.
@@ -323,6 +329,8 @@ class FakeBackend implements Backend {
 
   @override
   ShareState startSharing({required bool protected}) {
+    final failure = shareStartFailure;
+    if (failure != null) throw failure;
     spawned.add(['share', protected ? '--words' : 'quick']);
     share = const ShareState(phase: 'starting');
     return share;

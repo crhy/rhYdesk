@@ -229,6 +229,102 @@ mod tests {
     }
 }
 
+/// The resolution rule shared by every platform (task rd46d, issue #4): the
+/// installed app must find the CLI and the daemon beside itself - the zip
+/// layout and the installer layout - with no `RHYDESK_BIN_DIR` and an empty
+/// `PATH`, and a candidate that is the running app itself is never the
+/// answer (the app and the CLI share the name `rhydesk.exe`). The resolution
+/// takes the running executable's path as an argument, so these tests never
+/// mutate what `current_exe()` reports; only `RHYDESK_BIN_DIR`/`PATH` are
+/// touched, under [`ENV_LOCK`] like every other env test here.
+#[cfg(all(test, not(target_os = "android")))]
+mod resolution_tests {
+    use super::*;
+
+    /// A fake program file: executable on every platform (a mode bit on
+    /// Unix, the file itself on Windows, where executability is the
+    /// extension).
+    fn write_program(path: &Path) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, b"#!/bin/sh\nexit 0\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn resolve_finds_the_cli_beside_the_app_without_the_env_var() {
+        let _lock = ENV_LOCK.lock().unwrap();
+        let root =
+            std::env::temp_dir().join(format!("rhydesk-ffi-resolve-{}", std::process::id()));
+        let saved_path = std::env::var("PATH").ok();
+        std::env::remove_var(BIN_DIR_VAR);
+        std::env::set_var("PATH", "");
+
+        // The zip layout: the app exe lives in <root>/app, the CLI in
+        // <root>/bin. With no environment variable and an empty PATH, the
+        // app still finds the CLI beside itself.
+        let zip_app = root.join("app").join(program_name("rhydesk"));
+        write_program(&zip_app);
+        let zip_cli = root.join("bin").join(program_name("rhydesk"));
+        write_program(&zip_cli);
+        assert_eq!(
+            resolve_binary_from("rhydesk", &zip_app).unwrap(),
+            zip_cli,
+            "the zip layout must resolve the CLI in <root>/bin"
+        );
+
+        // The installer layout: the app exe lives in <root>, the CLI in
+        // <root>/bin.
+        let inst_app = root.join(program_name("rhydesk"));
+        write_program(&inst_app);
+        let inst_cli = root.join("bin").join(program_name("rhydesk"));
+        write_program(&inst_cli);
+        assert_eq!(
+            resolve_binary_from("rhydesk", &inst_app).unwrap(),
+            inst_cli,
+            "the installer layout must resolve the CLI in <root>/bin"
+        );
+
+        if let Some(path) = saved_path {
+            std::env::set_var("PATH", path);
+        }
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn resolve_never_returns_the_running_app() {
+        let _lock = ENV_LOCK.lock().unwrap();
+        let root = std::env::temp_dir()
+            .join(format!("rhydesk-ffi-selfexe-{}", std::process::id()));
+        let saved_path = std::env::var("PATH").ok();
+        std::env::remove_var(BIN_DIR_VAR);
+        // The app exe itself, named rhydesk, is the only program and its
+        // directory is on PATH: the answer must never be the running app.
+        let app = root.join(program_name("rhydesk"));
+        write_program(&app);
+        std::env::set_var("PATH", &root);
+        assert!(
+            resolve_binary_from("rhydesk", &app).is_err(),
+            "the running app itself is never the answer"
+        );
+
+        // With the real CLI beside it (the installer layout, same name),
+        // the answer is the CLI in bin/, still never the app.
+        let cli = root.join("bin").join(program_name("rhydesk"));
+        write_program(&cli);
+        assert_eq!(resolve_binary_from("rhydesk", &app).unwrap(), cli);
+
+        if let Some(path) = saved_path {
+            std::env::set_var("PATH", path);
+        }
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+}
+
 /// The Windows shape of the resolution rule (task rd29): the program name
 /// carries `.exe`, the bin dir still wins over `PATH`, and `PATH` splits on
 /// `;`. The fake program is a plain file here - Windows executability is

@@ -261,6 +261,33 @@ void main() {
     expect(find.text('Done'), findsNothing);
   });
 
+  testWidgets('a_share_start_failure_shows_the_error_not_a_spinner',
+      (tester) async {
+    // Issue #4: on the installed Windows app the CLI was not found, and the
+    // failure flashed by while the dialog spun forever. The failed start
+    // must stay on screen as the error, with a way to try again.
+    const failure =
+        'rhydesk not found: set RHYDESK_BIN_DIR to the directory with '
+        'the rhYdesk binaries';
+    final backend = FakeBackend(
+      machine: machine('light'),
+      shareStartFailure: FfiError(message: failure),
+    );
+    final controller = Controller(backend: backend)..refresh();
+    addTearDown(controller.dispose);
+    await tester.pumpWidget(RhYdeskApp(controller: controller));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Show QR code'));
+    // One pump: with the fix the dialog shows the failed state at once,
+    // with no spinner left to animate forever.
+    await tester.pump();
+
+    expect(find.text('The share window failed.'), findsOneWidget);
+    expect(find.text(failure), findsOneWidget);
+    expect(find.text('Try again'), findsOneWidget);
+    expect(find.byType(CircularProgressIndicator), findsNothing);
+  });
+
   testWidgets('opening the window from scratch spawns rhydesk share',
       (tester) async {
     final backend = FakeBackend(machine: machine('light'));
