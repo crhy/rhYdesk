@@ -1,7 +1,8 @@
 //! Launching the existing `rhydesk` and `rhydeskd` binaries. The app never
 //! reimplements pairing, connecting or hosting: it spawns the same programs
 //! the gate and the CLI use. Resolution order: `$RHYDESK_BIN_DIR/<name>`,
-//! then `<name>` on `PATH`.
+//! then the `bin` directory beside the running executable (`<exe_dir>/bin`,
+//! `<exe_dir>/../bin`), then `<name>` on `PATH` (task rd46d).
 
 #[cfg(not(target_os = "android"))]
 use std::path::Path;
@@ -57,11 +58,12 @@ pub fn set_piped_override(override_fn: Option<Box<PipedSpawner>>) {
     *PIPED_OVERRIDE.lock().unwrap() = override_fn;
 }
 
-/// Resolve one binary: `$RHYDESK_BIN_DIR/<name>` first, then `PATH`. Windows
-/// executables carry `.exe` and `PATH` separates on `;`, so the name is spelled
-/// for the platform and the list is split on its separator (task rd29).
-/// On Android there are no rhYdesk programs to resolve: the phone does
-/// everything in-process, and a spawn-based call names that plainly.
+/// Resolve one binary: `$RHYDESK_BIN_DIR/<name>` first, then the `bin`
+/// directory beside the running executable, then `PATH`. Windows
+/// executables carry `.exe` and `PATH` separates on `;`, so the name is
+/// spelled for the platform and the list is split on its separator (task
+/// rd29). On Android there are no rhYdesk programs to resolve: the phone
+/// does everything in-process, and a spawn-based call names that plainly.
 pub(crate) fn resolve_binary(name: &str) -> Result<PathBuf, FfiError> {
     #[cfg(target_os = "android")]
     {
@@ -72,7 +74,10 @@ pub(crate) fn resolve_binary(name: &str) -> Result<PathBuf, FfiError> {
     }
     #[cfg(not(target_os = "android"))]
     {
-        resolve_binary_desktop(name)
+        // A failed current_exe() leaves no exe-adjacent candidates; the
+        // environment variable and PATH still work.
+        let current_exe = std::env::current_exe().unwrap_or_default();
+        resolve_binary_from(name, &current_exe)
     }
 }
 
@@ -87,15 +92,31 @@ fn program_name(name: &str) -> String {
     program
 }
 
+/// Resolve one binary relative to the running executable:
+/// `$RHYDESK_BIN_DIR/<name>` first, then `<exe_dir>/bin/<name>` and
+/// `<exe_dir>/../bin/<name>` - the bundle's layout, where the CLI and the
+/// daemon ship in a `bin` directory beside the app (the installer puts the
+/// app in `<root>` and the zip in `<root>/app`, so both shapes are covered)
+/// - then `<name>` on `PATH` (task rd46d, issue #4: the installed app found
+/// nothing when `RHYDESK_BIN_DIR` never reached its shell). A candidate that
+/// is the running executable itself is skipped: the Flutter app and the CLI
+/// share the name `rhydesk.exe`, and the lookup must never resolve to the
+/// app. The running executable's path is a parameter, so the rule is
+/// testable without touching what `current_exe()` reports.
 #[cfg(not(target_os = "android"))]
-fn resolve_binary_desktop(name: &str) -> Result<PathBuf, FfiError> {
+fn resolve_binary_from(name: &str, current_exe: &Path) -> Result<PathBuf, FfiError> {
     let program = program_name(name);
+    let running = std::fs::canonicalize(current_exe).ok();
+    let mut candidates: Vec<PathBuf> = Vec::new();
     if let Ok(dir) = std::env::var(BIN_DIR_VAR) {
         if !dir.is_empty() {
-            let candidate = Path::new(&dir).join(&program);
-            if is_executable(&candidate) {
-                return Ok(candidate);
-            }
+            candidates.push(Path::new(&dir).join(&program));
+        }
+    }
+    if let Some(exe_dir) = current_exe.parent() {
+        candidates.push(exe_dir.join("bin").join(&program));
+        if let Some(grandparent) = exe_dir.parent() {
+            candidates.push(grandparent.join("bin").join(&program));
         }
     }
     if let Ok(path) = std::env::var("PATH") {
@@ -107,11 +128,19 @@ fn resolve_binary_desktop(name: &str) -> Result<PathBuf, FfiError> {
             if dir.is_empty() {
                 continue;
             }
-            let candidate = Path::new(dir).join(&program);
-            if is_executable(&candidate) {
-                return Ok(candidate);
+            candidates.push(Path::new(dir).join(&program));
+        }
+    }
+    for candidate in candidates {
+        if !is_executable(&candidate) {
+            continue;
+        }
+        if let Some(running) = &running {
+            if std::fs::canonicalize(&candidate).ok().as_ref() == Some(running) {
+                continue;
             }
         }
+        return Ok(candidate);
     }
     Err(FfiError::new(format!(
         "{name} not found: set {BIN_DIR_VAR} to the directory with the rhYdesk binaries"
