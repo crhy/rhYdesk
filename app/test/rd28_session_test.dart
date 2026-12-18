@@ -31,6 +31,7 @@ FakeBackend seededBackend() => FakeBackend(
     displayName: 'Road laptop',
     incomingEnabled: false,
     theme: 'system',
+    notifyConnected: true,
   ),
   computers: [
     testRow(
@@ -522,6 +523,7 @@ void main() {
           displayName: 'Pixel',
           incomingEnabled: false,
           theme: 'system',
+          notifyConnected: true,
         ),
         computers: [
           testRow(

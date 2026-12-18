@@ -77,6 +77,7 @@ class FakeBackend implements Backend {
       displayName: displayName,
       incomingEnabled: false,
       theme: 'system',
+      notifyConnected: true,
     );
     return machine!;
   }
@@ -89,6 +90,7 @@ class FakeBackend implements Backend {
         displayName: current.displayName,
         incomingEnabled: current.incomingEnabled,
         theme: theme,
+        notifyConnected: current.notifyConnected,
       ));
 
   @override
@@ -99,6 +101,18 @@ class FakeBackend implements Backend {
         displayName: current.displayName,
         incomingEnabled: enabled,
         theme: current.theme,
+        notifyConnected: current.notifyConnected,
+      ));
+
+  @override
+  void setNotifyConnected(bool enabled) => _updateMachine((current) =>
+      MachineInfo(
+        deviceId: current.deviceId,
+        fingerprint: current.fingerprint,
+        displayName: current.displayName,
+        incomingEnabled: current.incomingEnabled,
+        theme: current.theme,
+        notifyConnected: enabled,
       ));
 
   @override

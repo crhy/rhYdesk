@@ -27,6 +27,7 @@ FakeBackend seededBackend() => FakeBackend(
     displayName: 'Road laptop',
     incomingEnabled: false,
     theme: 'system',
+    notifyConnected: true,
   ),
   computers: [
     testRow(

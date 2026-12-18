@@ -1,7 +1,8 @@
 //! The local machine record: where this install keeps its identity and the
 //! choices first run and the bottom strip make (display name, incoming
-//! settings, theme, sign-in startup). Stored beside the vault in the data
-//! directory as `machine.json`; nothing secret is ever written here.
+//! settings, theme, sign-in startup, connected notifications). Stored beside
+//! the vault in the data directory as `machine.json`; nothing secret is ever
+//! written here.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -63,12 +64,22 @@ pub struct MachineConfig {
     /// On, matching the packaging's autostart entry.
     #[serde(default)]
     pub startup_enabled: Option<bool>,
+    /// Whether the host announces connected sessions on the desktop (task
+    /// rd44): default On; a record written before the setting existed has no
+    /// field and loads as On. The daemon reads this record itself.
+    #[serde(default = "default_notify_connected")]
+    pub notify_connected: bool,
+}
+
+fn default_notify_connected() -> bool {
+    true
 }
 
 impl MachineConfig {
     /// The first-run record: a display name, incoming disabled, system theme,
-    /// and startup On - the packaging ships the daemon with autostart, so the
-    /// setting preserves that behavior (issue #7).
+    /// startup On - the packaging ships the daemon with autostart, so the
+    /// setting preserves that behavior (issue #7) - and notifications On
+    /// (task rd44).
     pub fn first_run(display_name: &str) -> Self {
         Self {
             version: FORMAT_VERSION,
@@ -76,6 +87,7 @@ impl MachineConfig {
             incoming_enabled: false,
             theme: ThemeChoice::System,
             startup_enabled: Some(true),
+            notify_connected: true,
         }
     }
 }
@@ -209,6 +221,23 @@ mod tests {
         .unwrap();
         let loaded = load_config(&dir).unwrap().unwrap();
         assert_eq!(loaded.startup_enabled, None);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_record_without_the_notify_setting_loads_with_notifications_on() {
+        // task rd44: the setting defaults On. A machine.json written before
+        // the setting existed has no field and must still load, as On.
+        let dir =
+            std::env::temp_dir().join(format!("rhydesk-ffi-machine-notify-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join(MACHINE_FILE),
+            br#"{"version":1,"display_name":"x","incoming_enabled":false,"theme":"system"}"#,
+        )
+        .unwrap();
+        let loaded = load_config(&dir).unwrap().unwrap();
+        assert!(loaded.notify_connected);
         fs::remove_dir_all(&dir).unwrap();
     }
 

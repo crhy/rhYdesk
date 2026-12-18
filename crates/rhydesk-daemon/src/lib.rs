@@ -29,6 +29,9 @@ pub mod control;
 #[cfg(not(target_os = "android"))]
 pub mod desktop;
 pub mod hub;
+// The host's "someone is connected" announcements (task rd44): the session
+// D-Bus backend is Unix desktop only; the seams themselves are pure std.
+pub mod notify;
 pub mod session;
 pub mod source;
 // The supervisor (task rd37): the restart loop runs on every platform since

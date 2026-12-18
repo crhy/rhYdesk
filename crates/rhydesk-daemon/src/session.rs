@@ -29,6 +29,7 @@ use rhydesk_transport::{accept, read_record, Session, SessionConfig, TransportEr
 
 use crate::consent::{parse_scope_names, scope_names, ConsentDecision, ConsentRequest};
 use crate::hub::DaemonHub;
+use crate::notify::SessionMode;
 use crate::protocol::{
     endpoint_hints, hex_decode, message_kind, read_bounded, write_bounded, ConsentResult,
     EndpointList, Frame, Hello, HelloAck, InputEvent, SessionRequest, ENDPOINTS_MAX_BYTES,
@@ -153,6 +154,20 @@ pub fn handle_connection(
     // Show the strip, then pump until the stop signal, the peer, or a fault.
     let granted_names = scope_names(granted);
     ui.show_strip(&name, &granted_names);
+    // Task rd44: announce the connected session. The announcement is best
+    // effort: with no notifier wired (Android, Windows) it simply says
+    // nothing, and the notifier itself decides whether the announcement is
+    // silenced by the host's setting.
+    if let Some(notifier) = hub.notifier() {
+        notifier.session_started(
+            &name,
+            if granted.has(ScopeFlag::Control) {
+                SessionMode::Controlling
+            } else {
+                SessionMode::Viewing
+            },
+        );
+    }
     println!(
         "approved {name} ({device}) from {peer_addr} scope: {}",
         granted_names.join(", ")
@@ -194,6 +209,12 @@ pub fn handle_connection(
     // Teardown always releases input and hides the strip, whatever ended it.
     sink.release_all();
     ui.hide_strip();
+    // Task rd44: announce the disconnect whatever ended the session. The
+    // notifier replaces the connected notification in place when it is set
+    // to show, and closes what the indicator showed when it is off.
+    if let Some(notifier) = hub.notifier() {
+        notifier.session_ended(&name);
+    }
     // Detach the wake sender and end the socket watcher: its read returns at
     // once and the thread joins cleanly (task rd33).
     source.set_wake(None);

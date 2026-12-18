@@ -28,6 +28,7 @@ FakeBackend seeded({required String displayName}) => FakeBackend(
     displayName: displayName,
     incomingEnabled: false,
     theme: 'system',
+    notifyConnected: true,
   ),
   computers: [
     testRow(

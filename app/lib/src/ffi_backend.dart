@@ -60,6 +60,10 @@ class FfiBackend implements Backend {
       api.setIncomingEnabled(enabled: enabled);
 
   @override
+  void setNotifyConnected(bool enabled) =>
+      api.setNotifyConnected(enabled: enabled);
+
+  @override
   StartupStatus startupStatus() => startup.startupStatus();
 
   @override

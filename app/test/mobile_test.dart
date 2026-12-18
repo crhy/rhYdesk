@@ -20,6 +20,7 @@ MachineInfo phoneMachine() => MachineInfo(
       displayName: 'Pixel',
       incomingEnabled: false,
       theme: 'system',
+      notifyConnected: true,
     );
 
 Controller phone({FakeBackend? backend}) {

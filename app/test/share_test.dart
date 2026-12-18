@@ -21,6 +21,7 @@ MachineInfo machine(String theme) => MachineInfo(
       displayName: 'Road laptop',
       incomingEnabled: false,
       theme: theme,
+      notifyConnected: true,
     );
 
 ShareState waiting({

@@ -18,6 +18,7 @@ MachineInfo machine() => MachineInfo(
   displayName: 'Road laptop',
   incomingEnabled: false,
   theme: 'system',
+  notifyConnected: true,
 );
 
 List<ComputerRow> rows() => [

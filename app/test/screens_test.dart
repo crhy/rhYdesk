@@ -24,6 +24,7 @@ Controller screenshot(String theme) {
       displayName: 'Road laptop',
       incomingEnabled: false,
       theme: theme,
+      notifyConnected: true,
     ),
     computers: [
       testRow(

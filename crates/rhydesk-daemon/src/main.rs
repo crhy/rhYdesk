@@ -105,12 +105,32 @@ fn run(args: &[String]) -> Result<(), DaemonError> {
 
     let dir = data_dir_arg.unwrap_or(data_dir()?);
     std::fs::create_dir_all(&dir)?;
+    // The desktop notifier reads the host's setting from the data directory
+    // itself, so it keeps its own copy of the path (task rd44).
+    #[cfg(all(unix, not(target_os = "android")))]
+    let notify_dir = dir.clone();
     let (identity, static_secret) = load_identity(&dir)?;
     // The vault's static key is the one invitations and directory records
     // pin; the daemon presents it on every session (task rd20).
     let keys = StaticKeys::from_secret_bytes(static_secret);
     let hub = DaemonHub::new(identity, keys, dir);
     let listener = DaemonHub::bind(port)?;
+
+    // Task rd44: the host announces every connected session on the desktop's
+    // notification daemon, and the notification's "Stop sharing" action ends
+    // the live session. Desktop Unix only: on Android and Windows nothing is
+    // wired and a session simply says nothing.
+    #[cfg(all(unix, not(target_os = "android")))]
+    {
+        let stop = {
+            let hub = hub.clone();
+            Arc::new(move || hub.stop_active())
+        };
+        hub.set_notifier(rhydesk_daemon::notify::DesktopNotifier::new(
+            &notify_dir,
+            stop,
+        ));
+    }
 
     // The control channel (task rd15): the desktop app connects here to answer
     // consent prompts and press Stop sharing. When the port cannot be bound the

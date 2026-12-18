@@ -61,6 +61,9 @@ pub struct MachineInfo {
     pub incoming_enabled: bool,
     /// The theme word: "system", "light" or "dark".
     pub theme: String,
+    /// Whether the host announces connected sessions on the desktop (task
+    /// rd44): the host user's setting, default On.
+    pub notify_connected: bool,
 }
 
 /// One row of the Computers list (design 01).
@@ -558,6 +561,20 @@ pub(crate) fn set_incoming_enabled_in(dir: &Path, enabled: bool) -> Result<(), F
     machine::save_config(dir, &config)
 }
 
+/// Whether the host announces connected sessions on the desktop (task rd44):
+/// the host user's setting, default On.
+#[frb(sync)]
+pub fn set_notify_connected(enabled: bool) -> Result<(), FfiError> {
+    set_notify_connected_in(&machine::data_dir()?, enabled)
+}
+
+/// Set the notification setting against an explicit directory (tests).
+pub(crate) fn set_notify_connected_in(dir: &Path, enabled: bool) -> Result<(), FfiError> {
+    let mut config = require_config(dir)?;
+    config.notify_connected = enabled;
+    machine::save_config(dir, &config)
+}
+
 fn machine_info_for(dir: &Path) -> Result<Option<MachineInfo>, FfiError> {
     match Vault::new(dir).load() {
         Ok(_) => {
@@ -578,6 +595,7 @@ fn machine_info_in(dir: &Path, config: &MachineConfig) -> Result<MachineInfo, Ff
         display_name: config.display_name.clone(),
         incoming_enabled: config.incoming_enabled,
         theme: config.theme.as_str().to_string(),
+        notify_connected: config.notify_connected,
     })
 }
 
@@ -758,6 +776,21 @@ mod tests {
     fn a_blank_display_name_is_refused() {
         let dir = temp_dir("blank-name");
         assert!(complete_first_run_in(&dir, "   ").is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_notify_setting_starts_on_and_round_trips_through_the_record() {
+        // task rd44 step 4: the host user turns the connected notifications
+        // off and on in settings; the setting persists in machine.json and
+        // starts On.
+        let dir = temp_dir("notify-setting");
+        let info = complete_first_run_in(&dir, "Road").unwrap();
+        assert!(info.notify_connected, "the setting starts On");
+        set_notify_connected_in(&dir, false).unwrap();
+        assert!(!machine_info_for(&dir).unwrap().unwrap().notify_connected);
+        set_notify_connected_in(&dir, true).unwrap();
+        assert!(machine_info_for(&dir).unwrap().unwrap().notify_connected);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
