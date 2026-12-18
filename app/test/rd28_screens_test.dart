@@ -13,6 +13,14 @@ import 'package:rhydesk/src/controller.dart';
 import 'package:rhydesk/src/fake_backend.dart';
 import 'package:rhydesk/src/native/api.dart';
 import 'package:rhydesk/src/native/session.dart';
+import 'package:rhydesk/src/session_overlay.dart';
+
+/// The session bar's peer name, scoped to the overlay: the page behind it
+/// carries the same name in its own computer card.
+Finder barName(String name) => find.descendant(
+  of: find.byType(SessionOverlay),
+  matching: find.text(name),
+);
 
 /// Screenshots of the rd28 session screen on both platforms (task rd28):
 /// the viewing screen with its toolbar on the desktop and the phone, and the
@@ -98,7 +106,7 @@ void main() {
     backend.frames.add(solidFrame(1280, 800, 70, 130, 180));
     controller.refresh();
     await tester.pump();
-    expect(find.text('Viewing Studio PC'), findsOneWidget);
+    expect(barName('Studio PC'), findsOneWidget);
 
     // The BMP decode runs on the engine's codec thread, outside the fake
     // clock: give the real event loop a turn so the frame paints.
@@ -111,7 +119,7 @@ void main() {
       matchesGoldenFile('../../docs/screens/rd28/rd28-linux-viewing.png'),
     );
 
-    await tester.tap(find.text('Disconnect'));
+    await tester.tap(find.byTooltip('Disconnect'));
     await tester.pump();
     await tester.pumpAndSettle();
   });
@@ -125,6 +133,8 @@ void main() {
     final backend = seeded(displayName: 'Pixel');
     final controller = Controller(backend: backend, clock: () => now)..refresh();
     await tester.pumpWidget(RhYdeskApp(controller: controller, mobile: true));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Computers'));
     await tester.pumpAndSettle();
     await tester.tap(find.text('Connect').first);
     await tester.pump(const Duration(milliseconds: 300));
@@ -141,7 +151,7 @@ void main() {
     backend.frames.add(solidFrame(1280, 800, 70, 130, 180));
     controller.refresh();
     await tester.pump();
-    expect(find.text('Viewing Studio PC'), findsOneWidget);
+    expect(barName('Studio PC'), findsOneWidget);
 
     // The BMP decode runs on the engine's codec thread, outside the fake
     // clock: give the real event loop a turn so the frame paints.
@@ -154,7 +164,7 @@ void main() {
       matchesGoldenFile('../../docs/screens/rd28/rd28-android-viewing.png'),
     );
 
-    await tester.tap(find.text('Disconnect'));
+    await tester.tap(find.byTooltip('Disconnect'));
     await tester.pump();
     await tester.pumpAndSettle();
   });
@@ -168,6 +178,8 @@ void main() {
     final backend = seeded(displayName: 'Pixel');
     final controller = Controller(backend: backend, clock: () => now)..refresh();
     await tester.pumpWidget(RhYdeskApp(controller: controller, mobile: true));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Computers'));
     await tester.pumpAndSettle();
     await tester.tap(find.text('Connect').first);
     await tester.pump(const Duration(milliseconds: 300));

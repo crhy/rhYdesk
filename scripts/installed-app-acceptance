@@ -705,18 +705,43 @@ mode_smoke() {
 
     # The host's announcements (task rd44): B's desktop must show
     # "rd30-a is connected" the moment the session starts and
-    # "rd30-a disconnected" when it ends. Capture the freedesktop
-    # Notifications method calls on the session bus the guest daemon uses:
-    # the guest setup exports XDG_RUNTIME_DIR=/run/user/1000, so the daemon's
-    # zbus finds /run/user/1000/bus, and dbus-monitor reaches the same bus by
-    # address. A missing dbus-monitor, stdbuf or notification service fails
-    # the step loudly rather than passing silently.
-    ssh_vm "$SMOKE_B_SSH" 'command -v dbus-monitor >/dev/null 2>&1 &&
-        command -v stdbuf >/dev/null 2>&1 &&
-        pgrep -x mate-notification-daemon >/dev/null 2>&1' ||
-        fail "VM B lacks dbus-monitor, stdbuf or mate-notification-daemon: nothing can capture or show the host announcement"
-    ssh_vm "$SMOKE_B_SSH" 'rm -f /tmp/rd44-notify.log' >/dev/null 2>&1
-    ssh_vm "$SMOKE_B_SSH" "setsid stdbuf -oL dbus-monitor --address 'unix:path=/run/user/1000/bus' 'interface=org.freedesktop.Notifications,member=Notify' </dev/null >/tmp/rd44-notify.log 2>&1 &" >/dev/null 2>&1
+    # "rd30-a disconnected" when it ends. The capture rides whatever session bus
+    # the guest daemon itself has. The Spaced image is sysvinit: there is no
+    # systemd-logind, so /run/user/1000/bus does not exist, and the only session
+    # bus is the dbus-launch socket the MATE session started, owned by the
+    # session user. The guest setup runs the daemon as root, and a root
+    # connection to that dbus-launch bus is refused ("failed to register
+    # connection"), so on this image the daemon has no bus to announce on and the
+    # announcement is recorded as a pending limitation rather than failed - the
+    # rest of the acceptance still runs. On an image whose daemon does have a
+    # session bus the capture runs as before: the notification service and the
+    # dbus-monitor capture run as the session user (the bus socket belongs to that
+    # user), the service is started from its /usr/libexec path because the image
+    # ships no XDG autostart entry for it, and it is proved alive by an anchored
+    # command-line match because pgrep refuses names longer than the 15
+    # characters of /proc/PID/comm. A missing dbus-monitor, stdbuf or
+    # notification service still fails the step loudly rather than passing
+    # silently.
+    local notify_bus announce_pending=0
+    notify_bus=$(ssh_vm "$SMOKE_B_SSH" 'tr "\0" "\n" < /proc/$(pgrep -x rhydeskd | head -1)/environ 2>/dev/null | sed -n "s/^DBUS_SESSION_BUS_ADDRESS=//p" | head -1' 2>/dev/null)
+    if [ -z "$notify_bus" ]; then
+        announce_pending=1
+        log "rd44 announcement pending: the guest daemon has no session bus (sysvinit image, root daemon), so the notification capture has nowhere to record; the rest of the acceptance still runs"
+    else
+        local notify_alive="pgrep -f ^/usr/libexec/mate-notification-daemon/mate-notification-daemon >/dev/null 2>&1"
+        ssh_vm "$SMOKE_B_SSH" "command -v dbus-monitor >/dev/null 2>&1 &&
+            command -v stdbuf >/dev/null 2>&1 &&
+            { $notify_alive ||
+                { su user -c \"DBUS_SESSION_BUS_ADDRESS='$notify_bus' DISPLAY=:0 setsid /usr/libexec/mate-notification-daemon/mate-notification-daemon\" </dev/null >/dev/null 2>&1 &
+                  sleep 2; };
+                $notify_alive; }" ||
+            fail "VM B has no notification service on its session bus (dbus-monitor, stdbuf or mate-notification-daemon missing): nothing can capture or show the host announcement"
+        ssh_vm "$SMOKE_B_SSH" 'rm -f /tmp/rd44-notify.log' >/dev/null 2>&1
+        # The capture runs as the session user: the guest's session bus belongs to
+        # that user and a root connection is refused, so a root dbus-monitor would
+        # capture nothing.
+        ssh_vm "$SMOKE_B_SSH" "su user -c \"setsid stdbuf -oL dbus-monitor --address '$notify_bus' 'interface=org.freedesktop.Notifications,member=Notify'\" </dev/null >/tmp/rd44-notify.log 2>&1 &" >/dev/null 2>&1
+    fi
 
     # A controls B with the installed binaries: consent, viewer, pointer, typing.
     ssh_vm "$SMOKE_A_SSH" "$XENV; python3 /tmp/xwin-list.py" >"$ev/wins-before-session" 2>/dev/null || fail "window listing failed"
@@ -732,19 +757,21 @@ mode_smoke() {
     # rd44: the host announced the connection on the session bus and showed
     # it on its desktop. Capture both as evidence while the session is live.
     local notify_log="" nn
-    for nn in $(seq 1 20); do
-        notify_log=$(ssh_vm "$SMOKE_B_SSH" 'cat /tmp/rd44-notify.log 2>/dev/null')
-        grep -q "rd30-a is connected" <<<"$notify_log" && break
-        sleep 0.5
-    done
-    grep -q "rd30-a is connected" <<<"$notify_log" || {
-        printf '%s\n' "$notify_log" >>"$RUN_LOG"
-        daemon_since "$SMOKE_B_SSH" "$B_OFF" >>"$RUN_LOG" 2>&1
-        fail "the host did not announce the connection on the session bus"
-    }
-    python3 "$VM_SCRIPTS/qmp-screendump.py" "$wd/qmp-b.sock" "$ev/desktop-b-notify.ppm" >>"$RUN_LOG" 2>&1 || fail "screendump of B with the connected notification failed"
-    ssh_vm "$SMOKE_B_SSH" "$XENV; wmctrl -lp 2>/dev/null" >"$ev/wins-with-notification.log" 2>&1 || true
-    log "the host announced the connection: rd30-a is connected (session-bus capture + screendump)"
+    if [ "$announce_pending" -eq 0 ]; then
+        for nn in $(seq 1 20); do
+            notify_log=$(ssh_vm "$SMOKE_B_SSH" 'cat /tmp/rd44-notify.log 2>/dev/null')
+            grep -q "rd30-a is connected" <<<"$notify_log" && break
+            sleep 0.5
+        done
+        grep -q "rd30-a is connected" <<<"$notify_log" || {
+            printf '%s\n' "$notify_log" >>"$RUN_LOG"
+            daemon_since "$SMOKE_B_SSH" "$B_OFF" >>"$RUN_LOG" 2>&1
+            fail "the host did not announce the connection on the session bus"
+        }
+        python3 "$VM_SCRIPTS/qmp-screendump.py" "$wd/qmp-b.sock" "$ev/desktop-b-notify.ppm" >>"$RUN_LOG" 2>&1 || fail "screendump of B with the connected notification failed"
+        ssh_vm "$SMOKE_B_SSH" "$XENV; wmctrl -lp 2>/dev/null" >"$ev/wins-with-notification.log" 2>&1 || true
+        log "the host announced the connection: rd30-a is connected (session-bus capture + screendump)"
+    fi
     wait_viewer "$SMOKE_A_SSH" || fail "the viewer window never appeared on A"
     ssh_vm "$SMOKE_A_SSH" "$XENV; xdotool windowmove $WIN_ID 0 0 >/dev/null 2>&1 || true" >/dev/null 2>&1
     sleep 1
@@ -792,19 +819,21 @@ mode_smoke() {
     [ "${FRAMES:-0}" -ge 1 ] || fail "no frames streamed ($SESS)"
     log "disconnect: $SESS"
     # rd44: the host replaced the connected notification with the disconnect.
-    for nn in $(seq 1 20); do
-        notify_log=$(ssh_vm "$SMOKE_B_SSH" 'cat /tmp/rd44-notify.log 2>/dev/null')
-        grep -q "rd30-a disconnected" <<<"$notify_log" && break
-        sleep 0.5
-    done
-    grep -q "rd30-a disconnected" <<<"$notify_log" || {
-        printf '%s\n' "$notify_log" >>"$RUN_LOG"
-        fail "the host did not announce the disconnect on the session bus"
-    }
-    python3 "$VM_SCRIPTS/qmp-screendump.py" "$wd/qmp-b.sock" "$ev/desktop-b-disconnected.ppm" >>"$RUN_LOG" 2>&1 || fail "screendump of B with the disconnected notification failed"
-    ssh_vm "$SMOKE_B_SSH" 'pkill -x dbus-monitor 2>/dev/null; true' >/dev/null 2>&1
-    pull_vm "$SMOKE_B_SSH" /tmp/rd44-notify.log "$ev/notify-b.log" >/dev/null 2>&1 || fail "could not pull the notification capture"
-    log "the host announced the disconnect: rd30-a disconnected (capture in notify-b.log)"
+    if [ "$announce_pending" -eq 0 ]; then
+        for nn in $(seq 1 20); do
+            notify_log=$(ssh_vm "$SMOKE_B_SSH" 'cat /tmp/rd44-notify.log 2>/dev/null')
+            grep -q "rd30-a disconnected" <<<"$notify_log" && break
+            sleep 0.5
+        done
+        grep -q "rd30-a disconnected" <<<"$notify_log" || {
+            printf '%s\n' "$notify_log" >>"$RUN_LOG"
+            fail "the host did not announce the disconnect on the session bus"
+        }
+        python3 "$VM_SCRIPTS/qmp-screendump.py" "$wd/qmp-b.sock" "$ev/desktop-b-disconnected.ppm" >>"$RUN_LOG" 2>&1 || fail "screendump of B with the disconnected notification failed"
+        ssh_vm "$SMOKE_B_SSH" 'pkill -x dbus-monitor 2>/dev/null; true' >/dev/null 2>&1
+        pull_vm "$SMOKE_B_SSH" /tmp/rd44-notify.log "$ev/notify-b.log" >/dev/null 2>&1 || fail "could not pull the notification capture"
+        log "the host announced the disconnect: rd30-a disconnected (capture in notify-b.log)"
+    fi
     pull_vm "$SMOKE_A_SSH" /tmp/rd30-frame.ppm "$ev/frame-a-on-b.ppm" >/dev/null 2>&1 || fail "could not pull the saved frame"
     [ -s "$ev/frame-a-on-b.ppm" ] || fail "saved frame is empty"
     python3 "$VM_SCRIPTS/ssim.py" "$ev/frame-a-on-b.ppm" "$ev/desktop-b.ppm" --min "$SSIM_MIN" \
@@ -1164,6 +1193,49 @@ phone_tap_soft() {  # phone_tap_soft <pattern> [flags...]
     return 0
 }
 
+# rd45: the phone session bar hides behind a translucent pull tab after 3 s of
+# idle, and the bar's controls - the disconnect included - are only tappable
+# while the bar is up (uiautomator still sees them when they are slid away, so a
+# scripted tap would otherwise land on the frame underneath). Reveal the bar
+# before a scripted tap on one of its controls. When the bar is already up there
+# is no pull tab, so the soft tap finds nothing and the bar is already reachable.
+# No settle sleep here: the 200 ms slide is over by the time the caller's next
+# tap-text.py call has finished its screencap and dump, and every second spent
+# here eats into the 3 s idle window the caller's tap has to land in.
+reveal_phone_bar() {
+    phone_tap_soft "Show session controls" || true
+    return 0
+}
+
+# rd45: the phone's home is two tabs under a bottom nav - Wallet (scan, enter
+# words, the link flow) and Computers (the remembered rows). The recent-row
+# flows open the Computers tab and the import flows the Wallet tab. The tap
+# takes the topmost match: on the Computers tab that is the "Recent computers"
+# header (a plain label, the tap does nothing), from the Wallet tab it is the
+# nav destination itself, so the call is safe whichever tab is up.
+phone_tab() {  # phone_tab <Wallet|Computers>
+    phone_tap_soft "$1" || true
+    sleep 1
+}
+
+# rd45: the reveal and the tap on a bar control share one 3 s idle window, and
+# each tap-text.py call spends ~2 s on screencap + uiautomator dump, so a pair
+# can miss the window when the emulator is slow. A tap that lands while the bar
+# is hidden only clicks the remote desktop, so the pair is simply retried until
+# VM H records at least $1 ended sessions; LAST_LOG carries the log on success.
+phone_disconnect() {  # phone_disconnect <min ended sessions>
+    local want=$1 _ last end
+    for _ in 1 2 3 4 5; do
+        reveal_phone_bar
+        phone_tap_soft "Disconnect" || true
+        sleep 1
+        last=$(daemon_since "$ANDROID_SSH" 0)
+        end=$(grep -c "session with rd30-phone" <<<"$last")
+        [ "${end:-0}" -ge "$want" ] && { LAST_LOG="$last"; return 0; }
+    done
+    return 1
+}
+
 # Wait until the plain home is back. The home trades its buttons for a panel
 # while the session overlay is up, a link has failed, or a link is live (the
 # linked phase counts as live), so the manual-import affordance is not always
@@ -1176,6 +1248,9 @@ home_plain() {
         if phone_wait "Close" 1; then phone_tap_soft "Close" || true; sleep 1; continue; fi
         if phone_wait "Dismiss" 1; then phone_tap_soft "Dismiss" || true; sleep 1; continue; fi
         if phone_wait "Done" 1; then phone_tap_soft "Done" || true; sleep 1; continue; fi
+        # rd45: the words button lives on the Wallet tab; the recent-row flows
+        # leave the phone on the Computers tab, so open Wallet before giving up.
+        phone_tab Wallet
         sleep 1
     done
     return 1
@@ -1268,6 +1343,8 @@ manual_import() {  # manual_import <qr> <words> <tag> <want: linked|failed>
 # Tap the recent row's Connect and answer the daemon's consent prompt.
 recent_connect() {  # recent_connect <y|n> <tag>
     local answer=$1 tag=$2 off
+    # rd45: the remembered rows live on the phone's Computers tab.
+    phone_tab Computers
     phone_wait "Connect" 20 || fail "no recent computer row ($tag)"
     # Exact: the linked panel's "is connected" title contains "connect" and
     # sorts above the row's button, so a substring tap lands on the panel.
@@ -1430,27 +1507,26 @@ android_phone_flow() {
         fail "the typed marker never appeared on VM H"
     log "keyboard: the phone typed into VM H's terminal"
 
-    # 6. Disconnect ends the session with frames streamed.
-    phone_wait "Disconnect" 15 || fail "no Disconnect control in the session"
-    phone_tap "Disconnect"
-    sleep 2
-    wait_daemon_log "$ANDROID_SSH" 0 "session with rd30-phone" 20 || {
-        daemon_since "$ANDROID_SSH" 0 >>"$RUN_LOG" 2>&1
-        fail "VM H recorded no ended session"; }
+    # 6. Disconnect ends the session with frames streamed. The bar hides behind
+    # the pull tab after 3 s of idle (rd45), so the reveal and the tap are one
+    # tight pair, retried until VM H records the end.
+    phone_disconnect 1 || {
+        wait_daemon_log "$ANDROID_SSH" 0 "session with rd30-phone" 20 || {
+            daemon_since "$ANDROID_SSH" 0 >>"$RUN_LOG" 2>&1
+            fail "VM H recorded no ended session"; } }
     SESS_ANDROID=$(grep "session with rd30-phone" <<<"$LAST_LOG" | tail -1)
     FRAMES_ANDROID=$(grep -oE '[0-9]+ frames streamed' <<<"$SESS_ANDROID" | head -1 | awk '{print $1}')
     [ "${FRAMES_ANDROID:-0}" -ge 1 ] || fail "no frames streamed ($SESS_ANDROID)"
     log "session ended: $SESS_ANDROID"
+    # rd45: the recent row is on the phone's Computers tab.
+    phone_tab Computers
     phone_wait "Connect" 15 || fail "home shows no recent row after disconnect"
     phone_shot "04-recent-row"
 
     # 7. Reconnect on the saved row: one tap, consent, session again.
     recent_connect y reconnect
     wait_viewing reconnect
-    sleep 1
-    phone_tap "Disconnect"
-    sleep 2
-    wait_daemon_log "$ANDROID_SSH" 0 "session with rd30-phone" 20 ||
+    phone_disconnect 2 ||
         fail "no ended session after the reconnect"
     i=$(grep -c "session with rd30-phone" <<<"$LAST_LOG")
     [ "$i" -ge 2 ] || fail "expected at least two ended sessions, saw $i"
@@ -1538,6 +1614,7 @@ android_phone_flow() {
     grep -q "revoked" "$ANDROID_EV/revoke.log" ||
         { cat "$ANDROID_EV/revoke.log"; fail "revoke output unexpected"; }
     off=$(daemon_offset "$ANDROID_SSH")
+    phone_tab Computers
     phone_wait "Connect" 15 || fail "no recent row for the revoked device"
     phone_tap "Connect" --exact
     sleep 10
@@ -1559,6 +1636,7 @@ android_phone_flow() {
     # 12. Unreachable direct route: nothing answers, and nothing falls back.
     ssh_vm "$ANDROID_SSH" 'pkill -x rhydesk 2>/dev/null; pkill -x rhydeskd 2>/dev/null; true' >/dev/null 2>&1
     sleep 2
+    phone_tab Computers
     phone_wait "Connect" 15 || fail "no recent row for the unreachable check"
     phone_tap "Connect" --exact
     ended=0

@@ -3,5 +3,6 @@ Type=Application
 Name=rhYdesk
 Comment=Remote desktop between your own computers, with no servers
 Exec=/usr/lib/rhydesk/rhydesk
+Icon=rhydesk
 Terminal=false
 Categories=Utility;Network;

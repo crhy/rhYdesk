@@ -20,6 +20,20 @@ final DateTime now = DateTime.fromMillisecondsSinceEpoch(
   isUtc: true,
 );
 
+/// The remote frame's image, and only that one (rd45): the session bar carries
+/// a brand-mark image beside it, so the frame is found by the gapless playback
+/// the viewer sets and the brand art does not.
+final frameImage = find.byWidgetPredicate(
+  (widget) => widget is Image && widget.gaplessPlayback,
+);
+
+/// The session bar's peer name, scoped to the overlay: the page behind it
+/// carries the same name in its own computer card.
+Finder barName(String name) => find.descendant(
+  of: find.byType(SessionOverlay),
+  matching: find.text(name),
+);
+
 FakeBackend seededBackend() => FakeBackend(
   machine: MachineInfo(
     deviceId: 'fake-machine-device-id',
@@ -96,12 +110,12 @@ void main() {
     );
     backend.frames.add(tinyFrame());
     await tester.pump(const Duration(seconds: 1));
-    expect(find.text('Viewing Studio PC'), findsOneWidget);
-    expect(find.text('view, control'), findsOneWidget);
-    expect(find.byType(Image), findsOneWidget);
+    expect(barName('Studio PC'), findsOneWidget);
+    expect(find.text('Viewing'), findsOneWidget);
+    expect(frameImage, findsOneWidget);
     // The previous frame stays painted while the next decodes: without
     // gapless playback every frame blanked the view (the flicker rhY saw).
-    expect(tester.widget<Image>(find.byType(Image)).gaplessPlayback, isTrue);
+    expect(tester.widget<Image>(frameImage).gaplessPlayback, isTrue);
 
     // Backspace travels as its key only: never also as its character (0x08),
     // which the host cannot type ("no keycode for keysym 0x8").
@@ -113,13 +127,13 @@ void main() {
       ['key', '${0xff08}', 'false'],
     ]);
 
-    // One clear Disconnect ends the run: the screen closes and nothing
+    // The one red disconnect ends the run: the screen closes and nothing
     // polls, so the test settles without a pending timer.
-    await tester.tap(find.text('Disconnect'));
+    await tester.tap(find.byTooltip('Disconnect'));
     await tester.pump();
     expect(backend.spawned.last, ['disconnect']);
     expect(controller.session!.phase, 'idle');
-    expect(find.text('Viewing Studio PC'), findsNothing);
+    expect(barName('Studio PC'), findsNothing);
     await tester.pumpAndSettle();
   });
 
@@ -139,8 +153,10 @@ void main() {
     );
     backend.frames.add(tinyFrame());
     await tester.pump(const Duration(seconds: 1));
-    expect(find.text('Viewing Studio PC (view only)'), findsOneWidget);
-    expect(find.byType(Image), findsOneWidget);
+    expect(barName('Studio PC'), findsOneWidget);
+    // The mode chip replaces the old view-only banner.
+    expect(find.text('View only'), findsOneWidget);
+    expect(frameImage, findsOneWidget);
 
     // Design 06: without control the screen forwards nothing, so the wire
     // never sees a refusal. The gesture presses the frame surface itself.
@@ -156,7 +172,7 @@ void main() {
     expect(backend.spawned.where((call) => call[0] == 'button'), isEmpty);
     expect(backend.spawned.where((call) => call[0] == 'key'), isEmpty);
 
-    await tester.tap(find.text('Disconnect'));
+    await tester.tap(find.byTooltip('Disconnect'));
     await tester.pump();
     await tester.pumpAndSettle();
   });
@@ -205,7 +221,7 @@ void main() {
       ]),
     );
 
-    await tester.tap(find.text('Disconnect'));
+    await tester.tap(find.byTooltip('Disconnect'));
     await tester.pump();
     await tester.pumpAndSettle();
   });

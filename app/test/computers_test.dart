@@ -6,6 +6,21 @@ import 'package:rhydesk/src/controller.dart';
 import 'package:rhydesk/src/fake_backend.dart';
 import 'package:rhydesk/src/native/api.dart';
 import 'package:rhydesk/src/native/session.dart';
+import 'package:rhydesk/src/session_overlay.dart';
+
+/// The remote frame's image, and only that one (rd45): the session bar carries
+/// a brand-mark image beside it, so the frame is found by the gapless playback
+/// the viewer sets and the brand art does not.
+final frameImage = find.byWidgetPredicate(
+  (widget) => widget is Image && widget.gaplessPlayback,
+);
+
+/// The session bar's peer name, scoped to the overlay: the page behind it
+/// carries the same name in its own computer card.
+Finder barName(String name) => find.descendant(
+  of: find.byType(SessionOverlay),
+  matching: find.text(name),
+);
 
 /// Design 01: the Computers list — pinned first, status in words, path or
 /// last contact, rename by F2, connect, forget, search, Ctrl+N.
@@ -162,11 +177,12 @@ void main() {
     );
     backend.frames.add(tinyFrame());
     await tester.pump(const Duration(seconds: 1));
-    expect(find.text('Viewing Studio PC'), findsOneWidget);
-    expect(find.byType(Image), findsOneWidget);
+    // The bar names the peer and the frame fills the screen (rd45).
+    expect(barName('Studio PC'), findsOneWidget);
+    expect(frameImage, findsOneWidget);
 
-    // One clear Disconnect ends it: the screen closes and nothing polls.
-    await tester.tap(find.text('Disconnect'));
+    // The one red disconnect ends it: the screen closes and nothing polls.
+    await tester.tap(find.byTooltip('Disconnect'));
     await tester.pump();
     expect(backend.spawned.last, ['disconnect']);
     expect(controller.session!.phase, 'idle');
@@ -182,6 +198,7 @@ void main() {
       ['disconnect'],
       ['connect', 'Studio PC'],
     ]);
+    // Back on the Connecting card, whose own Disconnect ends it too.
     await tester.tap(find.text('Disconnect'));
     await tester.pump();
     await tester.pumpAndSettle();

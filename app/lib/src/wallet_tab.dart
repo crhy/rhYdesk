@@ -3,7 +3,6 @@ import 'package:material_ui/material_ui.dart';
 import 'controller.dart';
 import 'dialogs.dart';
 import 'native/wallet.dart';
-import 'theme.dart';
 import 'widgets.dart';
 
 /// The Wallet tab (design 08): the desktops this device can reach, their
@@ -53,8 +52,10 @@ class _WalletTabState extends State<WalletTab> {
           FilledButton(
             onPressed: () {
               Navigator.of(dialogContext).pop();
-              widget.controller
-                  .walletRenameDevice(deviceId: row.deviceId, name: name.text.trim());
+              widget.controller.walletRenameDevice(
+                deviceId: row.deviceId,
+                name: name.text.trim(),
+              );
             },
             child: const Text('Save'),
           ),
@@ -102,7 +103,8 @@ class _WalletTabState extends State<WalletTab> {
               Expanded(
                 child: SectionHeading(
                   text: 'Wallet',
-                  subtitle: 'Desktops this device can reach — public cards only.',
+                  subtitle:
+                      'Desktops this device can reach — public cards only.',
                 ),
               ),
               const SizedBox(width: 8),
@@ -124,8 +126,10 @@ class _WalletTabState extends State<WalletTab> {
         Expanded(
           child: wallet.isEmpty
               ? const Center(
-                  child: Text('No desktops yet. Add one from its QR or an '
-                      'invitation file.'),
+                  child: Text(
+                    'No desktops yet. Add one from its QR or an '
+                    'invitation file.',
+                  ),
                 )
               : ListView.separated(
                   itemCount: wallet.length,
@@ -158,7 +162,9 @@ class _WalletTabState extends State<WalletTab> {
                   row.displayName,
                   overflow: TextOverflow.ellipsis,
                   style: const TextStyle(
-                      fontSize: 16, fontWeight: FontWeight.w600),
+                    fontSize: 16,
+                    fontWeight: FontWeight.w600,
+                  ),
                 ),
                 Text(
                   '${row.platform} · ${row.fingerprint}'
@@ -194,7 +200,12 @@ class _WalletTabState extends State<WalletTab> {
     return Container(
       decoration: BoxDecoration(
         color: Theme.of(context).cardColor,
-        border: Border(top: BorderSide(color: kPrimary.withValues(alpha: 0.35))),
+        border: Border(
+          top: BorderSide(
+            color: Theme.of(context).colorScheme.primary
+                .withValues(alpha: 0.35),
+          ),
+        ),
       ),
       padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
       child: switch (phase) {
@@ -224,7 +235,10 @@ class _WalletTabState extends State<WalletTab> {
           child: const Text('Join a computer'),
         ),
         const SizedBox(width: 8),
-        FilledButton(onPressed: controller.startLink, child: const Text('Link this computer')),
+        FilledButton(
+          onPressed: controller.startLink,
+          child: const Text('Link this computer'),
+        ),
       ],
     );
   }
@@ -257,7 +271,10 @@ class _WalletTabState extends State<WalletTab> {
           ),
         ),
         const SizedBox(width: 8),
-        OutlinedButton(onPressed: controller.cancelLink, child: const Text('Cancel')),
+        OutlinedButton(
+          onPressed: controller.cancelLink,
+          child: const Text('Cancel'),
+        ),
       ],
     );
   }
@@ -296,7 +313,10 @@ class _WalletTabState extends State<WalletTab> {
           child: const Text('Allow'),
         ),
         const SizedBox(width: 8),
-        OutlinedButton(onPressed: controller.cancelLink, child: const Text('Cancel')),
+        OutlinedButton(
+          onPressed: controller.cancelLink,
+          child: const Text('Cancel'),
+        ),
       ],
     );
   }
@@ -306,7 +326,11 @@ class _WalletTabState extends State<WalletTab> {
     final delivery = link.lastDelivery;
     return Row(
       children: [
-        const Icon(Icons.link, size: 16, color: kPrimary),
+        Icon(
+          Icons.link,
+          size: 16,
+          color: Theme.of(context).colorScheme.primary,
+        ),
         const SizedBox(width: 8),
         Expanded(
           child: Text(
@@ -316,7 +340,10 @@ class _WalletTabState extends State<WalletTab> {
           ),
         ),
         const SizedBox(width: 8),
-        OutlinedButton(onPressed: controller.cancelLink, child: const Text('Unlink')),
+        OutlinedButton(
+          onPressed: controller.cancelLink,
+          child: const Text('Unlink'),
+        ),
       ],
     );
   }
@@ -337,7 +364,10 @@ class _WalletTabState extends State<WalletTab> {
           child: const Text('Join a computer'),
         ),
         const SizedBox(width: 8),
-        FilledButton(onPressed: controller.startLink, child: const Text('Try again')),
+        FilledButton(
+          onPressed: controller.startLink,
+          child: const Text('Try again'),
+        ),
       ],
     );
   }

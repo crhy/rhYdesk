@@ -4,6 +4,14 @@ Transcribed from rhY's design document (11 December 2026, priority 1): [docs/des
 issue [#1](https://github.com/crhy/rhYdesk/issues/1). Mockups: [computer list](design/computers-list.png),
 [sharing and Android](design/share-and-android.png). rhY: "the QR code should be inverted in dark mode."
 
+Task rd45 (18 December 2026) rebuilt the branding, the palette and the session top bar to match the live site:
+[before / after](design/0.1.x/rd45-before-after.png) opens with close-ups of the new session bar — one continuous
+full-width frosted-navy surface carrying the peer and its mode chip, the segmented control pill and a single red
+disconnect at 75% of the width — and then every screen of the capture set. The same redesign on the
+[desktop session](design/0.1.x/rd45-session-1920-light.png), the [phone session](design/0.1.x/rd45-phone-session-light.png)
+and the [computer list](design/0.1.x/rd45-computers-1920-light.png); the bar's own goldens are committed under
+[screens/rd45](screens/rd45).
+
 rhY 2026-12-11: **build rhYdesk from scratch, borrowing as much code as needed from RustDesk and Headscale.** Where the
 text below says "fork", read "new codebase that reuses RustDesk's capture/encode/input code and runs Headscale".
 
