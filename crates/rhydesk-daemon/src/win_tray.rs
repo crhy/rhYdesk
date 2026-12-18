@@ -312,7 +312,7 @@ fn notify_icon_data(hwnd: ffi::HWND) -> ffi::NOTIFYICONDATAW {
         data.hwnd = hwnd;
         data.u_id = TRAY_ID;
         data.u_callback_message = TRAY_CALLBACK;
-        data.h_icon = ffi::LoadIcon(std::ptr::null_mut(), IDI_APPLICATION as *const u16);
+        data.h_icon = ffi::LoadIconW(std::ptr::null_mut(), IDI_APPLICATION as *const u16);
     }
     data
 }
@@ -431,6 +431,9 @@ fn create_tray_window() -> Option<ffi::HWND> {
 /// Same hand-written `extern "system"` style as the daemon's consent dialog
 /// and the session crate's Windows adapters (docs/WINDOWS.md). The module is
 /// gated to Windows in [`crate`], so this needs no gate of its own.
+// The type names are the Windows SDK's own (winuser.h, windef.h, shellapi.h),
+// so the camelCase-acronym lint does not apply to them.
+#[allow(clippy::upper_case_acronyms)]
 mod ffi {
     use std::os::raw;
 
@@ -562,7 +565,7 @@ mod ffi {
             w_param: usize,
             l_param: isize,
         ) -> raw::c_int;
-        pub fn LoadIcon(instance: *mut raw::c_void, name: *const u16) -> HICON;
+        pub fn LoadIconW(instance: *mut raw::c_void, name: *const u16) -> HICON;
         pub fn GetCursorPos(point: *mut POINT) -> raw::c_int;
         pub fn SetForegroundWindow(hwnd: HWND) -> raw::c_int;
         pub fn CreatePopupMenu() -> HMENU;
