@@ -1,3 +1,5 @@
+![rhYdesk: Your computers. Your connection.](branding/rhydesk-banner.png)
+
 # rhYdesk
 
 Remote desktop between your own computers, with no servers. Open rhYdesk, pick the computer you want, click Connect.
