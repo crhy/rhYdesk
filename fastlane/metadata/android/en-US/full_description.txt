@@ -1,0 +1,18 @@
+rhYdesk Wallet is the Android companion for rhYdesk, remote desktop between your own computers with no servers.
+
+Point the camera at a computer's rhYdesk QR code and the two machines pair. The invitation is single-use and expires in five minutes, and the computer always asks for your approval before it lets you in. After that first pairing the two machines connect directly - over your LAN, or across networks when there is a usable route - with no sign-up, no relay and no cloud in the middle.
+
+What it does:
+- Pair by scanning the computer's QR code (or by its 12 words, or by pasting the code by hand).
+- See the computers you have linked and start a session on one.
+- Control a remote desktop: video, pointer and keyboard.
+- End-to-end Noise encryption for the session.
+- No accounts, no relays, no telemetry, no third-party servers.
+
+Optional managed mesh: if you want to reach your machines from anywhere, you can run Headscale (an open-source Tailscale control server) on a computer you own. rhYdesk never phones home; the mesh is yours to run and yours to turn off.
+
+Honest limits in 0.1.0:
+- The computer side runs on Linux (Spaced Linux, Linux Mint, Ubuntu). A Windows host is built in CI but is not yet a supported host.
+- The app has been driven on the Android emulator against a Linux host; a real-phone camera test is still pending.
+
+Free and open source under AGPL-3.0. rhYdesk reuses code from RustDesk (AGPL-3.0).

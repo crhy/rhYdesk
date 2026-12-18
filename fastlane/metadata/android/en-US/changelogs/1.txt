@@ -1,0 +1,1 @@
+Initial release. Pair with a computer by scanning its QR code, then control its desktop. End-to-end encrypted, direct connection, no servers.

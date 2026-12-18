@@ -1,0 +1,54 @@
+Categories:
+  - Connectivity
+  - Internet
+  - System
+License: AGPL-3.0-or-later
+AuthorName: rhY Thornton
+SourceCode: https://github.com/crhy/rhYdesk
+IssueTracker: https://github.com/crhy/rhYdesk/issues
+Changelog: https://github.com/crhy/rhYdesk/releases
+
+AutoName: rhYdesk Wallet
+
+RepoType: git
+Repo: https://github.com/crhy/rhYdesk.git
+
+Builds:
+  - versionName: 0.1.0
+    versionCode: 1
+    commit: v0.1.0
+    subdir: app
+    sudo:
+      - echo "deb https://deb.debian.org/debian trixie main" > /etc/apt/sources.list.d/trixie.list
+      - apt-get update
+      - apt-get install -y -t trixie openjdk-21-jdk-headless
+      - update-alternatives --auto java
+    output: build/app/outputs/flutter-apk/app-release.apk
+    srclibs:
+      - flutter@3.50.1
+      - rustup@1.27.1
+    scandelete:
+      - .rustup
+      - .cargo
+      - .cargo-target
+      - .scratch
+      - .pub-cache
+      - .gradle-home
+    build:
+      - cd ..
+      - export RUSTUP_HOME=$PWD/.rustup CARGO_HOME=$PWD/.cargo CARGO_TARGET_DIR=$PWD/.cargo-target
+      - export RHYDESK_ANDROID_SCRATCH=$PWD/.scratch PUB_CACHE=$PWD/.pub-cache GRADLE_USER_HOME=$PWD/.gradle-home
+      - $$rustup$$/rustup-init.sh -y --default-toolchain 1.99.1 --target aarch64-linux-android
+        armv7-linux-androideabi x86_64-linux-android
+      - export PATH=$CARGO_HOME/bin:$PATH
+      - export ANDROID_HOME=$$SDK$$ NDK_HOME=$$NDK$$
+      - export JAVA_HOME=$(dirname $(dirname $(readlink -f $(command -v java))))
+      - export FLUTTER=$$flutter$$
+      - $FLUTTER/bin/flutter config --no-analytics
+      - bash packaging/fdroid/build-commands.sh
+    ndk: r28c
+
+AutoUpdateMode: Version
+UpdateCheckMode: Tags
+CurrentVersion: 0.1.0
+CurrentVersionCode: 1
