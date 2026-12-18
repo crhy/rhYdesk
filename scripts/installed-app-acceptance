@@ -877,6 +877,17 @@ mode_android() {
         "$ADB" devices | grep -q "^$PHONE[[:space:]]*device" || fail "the emulator never came up (see build/installed-acceptance/emulator.log)"
     fi
     "$ADB" -s "$PHONE" wait-for-device
+    # The adb `device` state arrives before the system has finished booting;
+    # a cold boot was seen fail `adb install` that early (the install then
+    # succeeds once boot_completed is 1). Wait for the boot before using the
+    # phone, whether the emulator was started here or was already running.
+    local booted="" _
+    for _ in $(seq 1 90); do
+        [ "$("$ADB" -s "$PHONE" shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" = "1" ] &&
+            { booted=1; break; }
+        sleep 2
+    done
+    [ -n "$booted" ] || fail "the emulator never finished booting (see build/installed-acceptance/emulator.log)"
     local rel sdk wm
     rel=$("$ADB" -s "$PHONE" shell getprop ro.build.version.release 2>/dev/null | tr -d '\r')
     sdk=$("$ADB" -s "$PHONE" shell getprop ro.build.version.sdk 2>/dev/null | tr -d '\r')
