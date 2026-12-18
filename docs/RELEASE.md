@@ -23,7 +23,7 @@ Spaced Linux VMs on an isolated LAN with no internet that pair and control each 
 - **Sessions.** The controller sees the host's desktop (frames match the real screen, SSIM >= 0.9), moves the
   pointer (within 4 px of where asked) and types into windows. View-only sessions stream frames but drop
   every input event. One controller at a time; a second request cannot displace the first.
-- **Host authority.** Consent offers Deny / View only / Allow control and denies after 30 seconds. Revoking a
+- **Host authority.** Consent offers Deny / View only / Allow control and denies after 60 seconds. Revoking a
   grant ends the live session at once and the revoked device is refused on the next connect; a revoke landing
   during the consent prompt is re-checked and refused; a viewer killed mid-keypress leaves no stuck modifier
   on the host.
@@ -154,7 +154,7 @@ work" for its key-storage exception).
   the handshake transcript and is compared on both ends - a self-signature alone cannot verify the human's
   intended peer. Secrets are compared in constant time and are never logged, stored in the clear, or shown by
   Debug output.
-- **Host authority.** The host approves each device once (Deny / View only / Allow control, 30 s timeout
+- **Host authority.** The host approves each device once (Deny / View only / Allow control, 60 s timeout
   denies); the current grant is re-checked on every session and every permission change; input originating
   from a remote session is never accepted as an approval. Revoke closes sessions immediately.
 - **No servers, no phoning home.** No rendezvous, relay, public STUN, hosted address book, telemetry, update

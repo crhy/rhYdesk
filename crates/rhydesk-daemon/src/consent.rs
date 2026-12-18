@@ -125,7 +125,7 @@ mod tests {
 
     #[test]
     fn no_answer_denies_the_session() {
-        // The 30 s timeout rule: no answer is a denial, checked without
+        // The 60 s timeout rule: no answer is a denial, checked without
         // sleeping (AGENTS.md: injected clock, never sleep in tests).
         let decision = resolve_consent(None);
         assert!(decision.is_denied());
@@ -133,7 +133,7 @@ mod tests {
         assert_eq!(decision.granted, Vec::<String>::new());
         assert_eq!(
             decision.reason.as_deref(),
-            Some("no answer within 30 s"),
+            Some("no answer within 60 s"),
             "the reason names the {CONSENT_TIMEOUT_SECS} s window"
         );
     }

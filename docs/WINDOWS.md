@@ -161,11 +161,12 @@ First contact always asks. On a Windows host with no desktop app connected, the 
 `MessageBoxW` consent dialog (`rhydesk_daemon::win_ui`): it names the device and its fingerprint and spells out the
 button mapping in its own text - **Yes** allows viewing and control, **No** denies, **Cancel** allows viewing only.
 The dialog runs on a worker thread, so a wedged dialog never blocks the hub, and **no answer within the consent
-window denies** (task rd12's rule). The window is the shared `CONSENT_TIMEOUT_SECS` (30 s) that every host UI uses;
-the task brief asked for 60 s here, and rather than fork the constant for one platform the shared 30 s is kept and
-this discrepancy is documented - a controller waiting longer simply re-asks. The tray icon and the "is connected"
-toast (task rd44) are not wired on Windows yet; until they are, the host strip goes to the log so a session is
-never silent.
+window denies** (task rd12's rule). The window is the shared `CONSENT_TIMEOUT_SECS` (60 s) that every host UI
+uses: rhY asked for 60 s here, so the shared constant itself is 60 rather than one platform forking off the
+value the others use. The connected indicator and its stop control are the Shell_NotifyIcon tray (task rd44's
+behaviour, wired for Windows by rd46b's `rhydesk_daemon::win_tray`) - a tray icon with a "who is connected" and
+"Stop sharing" menu plus the balloon announcement of each connection - so a session is never silent and the host
+can end it from the tray.
 
 ## Not verified yet
 

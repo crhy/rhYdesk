@@ -249,7 +249,7 @@ mod tests {
     fn no_answer_within_the_window_denies() {
         // The dialog parks, so only the window can end the wait: the result
         // must be a denial, which is the timeout rule of task rd12 - and the
-        // wait must be bounded, not the real 30 s.
+        // wait must be bounded, not the real 60 s.
         let calls = Arc::new(AtomicUsize::new(0));
         let started = Instant::now();
         let ui = WindowsHostUi::with_dialog(

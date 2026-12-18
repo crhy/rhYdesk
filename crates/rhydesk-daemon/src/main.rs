@@ -274,7 +274,7 @@ usage:
   rhydeskd [--port N] [--ui-port N] [--data-dir DIR]
 
 {supervise}Listens for one controller at a time; every new session asks for consent
-(Deny / View only / Allow control, no answer within 30 s denies). The desktop
+(Deny / View only / Allow control, no answer within 60 s denies). The desktop
 app answers the prompts on the control port (default 21002); without an app
 the local UI takes over."#
     );

@@ -149,7 +149,7 @@ impl AppHostUi {
         }
     }
 
-    /// A UI with a bounded consent wait (tests never sleep on the 30 s window).
+    /// A UI with a bounded consent wait (tests never sleep on the 60 s window).
     pub fn with_timeout(channel: UiChannel, fallback: Arc<dyn HostUi>, timeout: Duration) -> Self {
         Self {
             channel,

@@ -37,7 +37,7 @@ const KILL_GRACE: Duration = Duration::from_secs(2);
 
 /// The zenity host UI: a visible consent prompt and host strip. The binary
 /// and the wait window are injectable, so tests drive a fake zenity and never
-/// sleep on the 30 s window (AGENTS.md).
+/// sleep on the 60 s window (AGENTS.md).
 pub struct ZenityHostUi {
     binary: PathBuf,
     stop: Arc<dyn Fn() + Send + Sync>,
@@ -68,7 +68,7 @@ impl ZenityHostUi {
     }
 
     /// The consent dialog: the three answers as labelled zenity buttons and
-    /// the bounded window, so the request and the 30 s rule travel with it.
+    /// the bounded window, so the request and the 60 s rule travel with it.
     fn consent_args(&self, request: &ConsentRequest) -> Vec<String> {
         vec![
             "--question".to_string(),
@@ -117,7 +117,7 @@ impl ZenityHostUi {
 
     /// Map one zenity answer to the consent answer (the contract in the module
     /// docs). Anything that is not one of the three buttons is not an
-    /// approval; the 30 s rule itself lives in [`resolve_consent`].
+    /// approval; the 60 s rule itself lives in [`resolve_consent`].
     fn answer_for(status: Option<&ExitStatus>, stdout: &str) -> Option<ConsentAnswer> {
         match status.and_then(|status| status.code()) {
             Some(0) => Some(ConsentAnswer::AllowControl),
@@ -279,7 +279,7 @@ mod tests {
     #[test]
     fn the_consent_dialog_carries_the_request_and_the_bounded_window() {
         // The chain's promise: the prompt is a zenity --question dialog with
-        // the Deny / View only / Allow control buttons and the 30 s rule (the
+        // the Deny / View only / Allow control buttons and the 60 s rule (the
         // test injects a 5 s window; production uses CONSENT_TIMEOUT_SECS).
         let dir = testutil::temp_dir("zenity-args");
         let args_file = dir.join("args.txt");
@@ -343,7 +343,7 @@ mod tests {
     #[test]
     fn the_zenity_timeout_denies_with_the_timeout_reason() {
         // The dialog's own --timeout expiry (exit 5) must carry the same
-        // "no answer within 30 s" denial as every other UI: identical decision
+        // "no answer within 60 s" denial as every other UI: identical decision
         // semantics across the chain (task rd12, issue #13).
         let dir = testutil::temp_dir("zenity-timeout");
         let fake = fake_zenity(&dir, "exit 5");
@@ -352,7 +352,7 @@ mod tests {
         assert!(decision.is_denied());
         assert_eq!(
             decision.reason.as_deref(),
-            Some("no answer within 30 s"),
+            Some("no answer within 60 s"),
             "the reason names the {CONSENT_TIMEOUT_SECS} s window"
         );
         testutil::cleanup(&dir);
@@ -367,7 +367,7 @@ mod tests {
         let ui = ui_with(&fake, Duration::from_secs(0));
         let decision = ui.ask_consent(&consent_request());
         assert!(decision.is_denied());
-        assert_eq!(decision.reason.as_deref(), Some("no answer within 30 s"));
+        assert_eq!(decision.reason.as_deref(), Some("no answer within 60 s"));
         testutil::cleanup(&dir);
     }
 
