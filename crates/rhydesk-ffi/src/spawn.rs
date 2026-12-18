@@ -184,6 +184,10 @@ pub(crate) fn spawn_piped(program: PathBuf, args: Vec<String>) -> Result<PipedCh
 mod tests {
     use super::*;
 
+    // The harness below writes its fake binary through /bin/sh and checks
+    // the plain name, both Unix shapes; the Windows spelling of the same
+    // rule has its own test in `windows_tests`.
+    #[cfg(unix)]
     #[test]
     fn resolution_prefers_the_bin_dir_then_path() {
         let _lock = super::ENV_LOCK.lock().unwrap();
@@ -221,6 +225,34 @@ mod tests {
         std::env::set_var(BIN_DIR_VAR, &dir);
         assert_eq!(resolve_binary("rhydesk-fake").unwrap(), program);
         std::env::remove_var(BIN_DIR_VAR);
+        assert!(resolve_binary("rhydesk-fake").is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+/// The Windows shape of the resolution rule (task rd29): the program name
+/// carries `.exe`, the bin dir still wins over `PATH`, and `PATH` splits on
+/// `;`. The fake program is a plain file here - Windows executability is
+/// the extension, not a mode bit, and there is no ETXTBSY to write around.
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+
+    #[test]
+    fn resolution_prefers_the_bin_dir_exe_then_path() {
+        let _lock = super::ENV_LOCK.lock().unwrap();
+        assert_eq!(program_name("rhydesk-fake"), "rhydesk-fake.exe");
+        let dir = std::env::temp_dir().join(format!("rhydesk-ffi-bin-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let program = dir.join("rhydesk-fake.exe");
+        std::fs::write(&program, b"").unwrap();
+        std::env::set_var(BIN_DIR_VAR, &dir);
+        assert_eq!(resolve_binary("rhydesk-fake").unwrap(), program);
+        std::env::remove_var(BIN_DIR_VAR);
+        let saved_path = std::env::var("PATH").unwrap_or_default();
+        std::env::set_var("PATH", format!("{};{saved_path}", dir.display()));
+        assert_eq!(resolve_binary("rhydesk-fake").unwrap(), program);
+        std::env::set_var("PATH", saved_path);
         assert!(resolve_binary("rhydesk-fake").is_err());
         std::fs::remove_dir_all(&dir).unwrap();
     }

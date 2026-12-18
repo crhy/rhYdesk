@@ -582,11 +582,20 @@ fn read_frame<R: Read>(stream: &mut R, buf: &mut Vec<u8>) -> Result<usize, Trans
 /// The peer closed its end cleanly: an end-of-stream read is [`Closed`], not
 /// an IO failure. A shut-down session therefore ends the peer's `recv` with
 /// [`TransportError::Closed`] even when no close message could be written.
+/// A read-budget expiry is the quiet wake a timed stream's callers wait for,
+/// and the two platforms spell it differently: Linux surfaces it as
+/// `WouldBlock` (EAGAIN), Windows as `TimedOut` (WSAETIMEDOUT). The
+/// transport hands every caller the one kind, so a wake loop matches once
+/// and works on both (the daemon's pump, the app's session pump and every
+/// fake-host test harness rely on this).
 fn peer_end(error: std::io::Error) -> TransportError {
-    if error.kind() == std::io::ErrorKind::UnexpectedEof {
-        TransportError::Closed
-    } else {
-        TransportError::Io(error)
+    match error.kind() {
+        std::io::ErrorKind::UnexpectedEof => TransportError::Closed,
+        std::io::ErrorKind::TimedOut => TransportError::Io(std::io::Error::new(
+            std::io::ErrorKind::WouldBlock,
+            error.to_string(),
+        )),
+        _ => TransportError::Io(error),
     }
 }
 
