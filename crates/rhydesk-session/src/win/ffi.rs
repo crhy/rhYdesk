@@ -127,6 +127,12 @@ pub const KEYEVENTF_UNICODE: u32 = 0x0004;
 /// its hardware scan code in the current keyboard layout (winuser.h).
 pub const MAPVK_VK_TO_VSC: u32 = 0;
 
+/// CF_UNICODETEXT: clipboard text as NUL-terminated UTF-16, the format the
+/// Windows clipboard sync moves (winuser.h).
+pub const CF_UNICODETEXT: u32 = 13;
+/// GMEM_MOVEABLE: the block kind `SetClipboardData` accepts (winbase.h).
+pub const GMEM_MOVEABLE: u32 = 0x0002;
+
 #[link(name = "gdi32")]
 extern "system" {
     pub fn GetDC(hwnd: HWND) -> HDC;
@@ -168,10 +174,30 @@ extern "system" {
     /// The hardware scan code of a virtual-key code in the current layout, or
     /// 0 when the layout has no key for it (winuser.h).
     pub fn MapVirtualKeyW(code: u32, map_type: u32) -> u32;
+    /// The clipboard the session clipboard moves (winuser.h). A NULL owner is
+    /// the windowless session host's claim on the clipboard for its own task;
+    /// `CloseClipboard` releases exactly that claim.
+    pub fn OpenClipboard(owner: HWND) -> BOOL;
+    pub fn CloseClipboard() -> BOOL;
+    pub fn EmptyClipboard() -> BOOL;
+    /// Whether the clipboard holds `format` right now (winuser.h).
+    pub fn IsClipboardFormatAvailable(format: u32) -> BOOL;
+    pub fn GetClipboardData(format: u32) -> *mut raw::c_void;
+    pub fn SetClipboardData(format: u32, handle: *mut raw::c_void) -> *mut raw::c_void;
 }
 
 #[link(name = "kernel32")]
 extern "system" {
+    /// The global-heap blocks a clipboard payload lives in (winbase.h).
+    /// `SetClipboardData` takes ownership of the block it is given, so a
+    /// failed set must be freed by the caller.
+    pub fn GlobalAlloc(flags: u32, size: usize) -> *mut raw::c_void;
+    pub fn GlobalFree(handle: *mut raw::c_void) -> *mut raw::c_void;
+    pub fn GlobalLock(handle: *mut raw::c_void) -> *mut raw::c_void;
+    pub fn GlobalUnlock(handle: *mut raw::c_void) -> BOOL;
+    /// The size in bytes of a global-heap block (winbase.h): how much of the
+    /// clipboard's payload is safe to read back.
+    pub fn GlobalSize(handle: *mut raw::c_void) -> usize;
     fn GetModuleHandleA(name: *const raw::c_char) -> *mut raw::c_void;
     fn GetProcAddress(
         module: *mut raw::c_void,

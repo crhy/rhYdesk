@@ -8,11 +8,12 @@
 //!   transport loss. Injection goes through XTEST on desktop Unix and
 //!   SendInput on Windows; the controller is generic over a [`Backend`] so
 //!   tests drive it without a display.
-//! - [`clipboard`]: the text clipboard for one session. It is off unless the
-//!   host granted clipboard for the session and session-scoped: ownership of
-//!   the CLIPBOARD selection is released when the session ends. Desktop Unix
-//!   only for now (the X11 selection owner); Windows clipboard sync is not
-//!   part of the first Windows host.
+//! - [`clipboard`]: the text clipboard for one session, on both host
+//!   platforms. It is off unless the host granted clipboard for the session
+//!   and session-scoped: the platform backend gives the text up when the
+//!   session ends, so it does not linger on the desktop. The X11 selection
+//!   owner is [`clipboard_x11`] and the Win32 clipboard is [`win::clipboard`];
+//!   the grant, the size bound and the release live in the seam.
 //! - [`capture`]: screen capture over X11 MIT-SHM, BGRA frames with injected
 //!   timestamps (the RustDesk scrap side); [`win::capture`] is the Windows GDI
 //!   capturer. Both hand [`Frame`]s (see [`frame`]) to the daemon's encoder.
@@ -31,21 +32,24 @@
 //! clipboard on the RustDesk side; all four share this module (design
 //! ARCHITECTURE).
 //!
-//! Android is a controller only: the X11-backed modules (capture, clipboard,
-//! the XTEST backend, the Xvfb harness) are not built for it and the bridge
-//! carries no X11 link dependency; the phone decodes frames and sends input
-//! events over the transport.
+//! Android is a controller only: the X11-backed modules (capture, the XTEST
+//! backend, the Xvfb harness) are not built for it and the bridge carries no
+//! X11 link dependency; the phone decodes frames and sends input events over
+//! the transport.
 
 pub mod bmp;
-// Android is a controller only: screen capture, the clipboard and the X11
-// input backend live on the computer. The phone decodes frames and sends
-// input events over the transport, so the X11-backed modules are not built
-// for it and the bridge carries no X11 link dependency. Windows has its own
-// capturer and injector under `win`, so these X11 modules stay Unix-only.
+// Android is a controller only: screen capture, the X11 input backend and the
+// Xvfb harness live on the computer. The phone decodes frames and sends input
+// events over the transport, so those modules are not built for it and the
+// bridge carries no X11 link dependency. The clipboard seam is built on both
+// host platforms - Windows has its own backend under `win` - so only the X11
+// modules stay Unix-only.
 #[cfg(all(unix, not(target_os = "android")))]
 pub mod capture;
+#[cfg(any(target_os = "windows", all(unix, not(target_os = "android"))))]
+mod clipboard;
 #[cfg(all(unix, not(target_os = "android")))]
-pub mod clipboard;
+mod clipboard_x11;
 pub mod encode;
 pub mod frame;
 pub mod input;
@@ -63,7 +67,7 @@ mod vpx;
 
 #[cfg(all(unix, not(target_os = "android")))]
 pub use capture::Capturer;
-#[cfg(all(unix, not(target_os = "android")))]
+#[cfg(any(target_os = "windows", all(unix, not(target_os = "android"))))]
 pub use clipboard::{ClipboardGrant, SessionClipboard};
 pub use encode::{psnr_bgra, DecodedFrame, Decoder, Encoder, Packet, VideoCodec};
 pub use frame::{Frame, SystemTimestamp, TimestampSource};

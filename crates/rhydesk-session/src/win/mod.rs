@@ -16,15 +16,22 @@
 //! for characters the VK table does not cover. Scroll buttons become single
 //! wheel events; Back/Forward become XBUTTON events.
 //!
+//! The clipboard is [`clipboardmap`]'s CF_UNICODETEXT mapping plus the Win32
+//! [`clipboard`] backend: text moves both ways through the same portable seam
+//! ([`crate::clipboard`]) the X11 selection owner uses.
+//!
 //! Elevation limits are documented, never bypassed: a normal-user host cannot
 //! inject into elevated windows or the secure desktop (UIPI), and the docs say
 //! so plainly (docs/WINDOWS.md).
 
+pub mod clipboardmap;
 pub mod cursor;
 pub mod winmap;
 
 #[cfg(target_os = "windows")]
 pub mod capture;
+#[cfg(target_os = "windows")]
+pub mod clipboard;
 #[cfg(target_os = "windows")]
 pub mod dxgi;
 #[cfg(target_os = "windows")]

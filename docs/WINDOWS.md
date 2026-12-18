@@ -24,7 +24,7 @@ that was measured on a real machine - task rd47 does that on a Windows VM.
 | Data directory | `$XDG_DATA_HOME/rhydesk` | `%LOCALAPPDATA%\rhydesk` |
 | Consent | the app over the daemon control port, stdio fallback | the app over the daemon control port; a native `MessageBoxW` dialog (`rhydesk_daemon::win_ui`) is the visible fallback |
 | Single instance | a flock file | a named mutex in the logon session's namespace (`supervisor::MutexLock`) |
-| Clipboard | X11 selection owner | not shipped (design section 06 keeps it session-scoped and off by default) |
+| Clipboard | X11 selection owner (`clipboard_x11`) | the Win32 clipboard, CF_UNICODETEXT (`win::clipboard`), through the same portable seam |
 
 Both capturers hand the encoder the same packed BGRA bytes, so the encode path, the queue and the
 session loop are one piece of code on both hosts (`rhydesk-daemon::desktop`).
@@ -54,6 +54,22 @@ Input details:
 - Wheel sends notches on press only; releases are ignored, so a scroll is not doubled.
 - A failed injection surfaces as an honest `SessionError::Backend` naming `SendInput`; it is never
   retried silently and never swallowed.
+
+Clipboard details:
+
+- Text moves both ways through one portable seam (`rhydesk_session::clipboard`) on both hosts. The grant and the
+  size bound belong to the seam, so a session's text is refused unless the host granted clipboard for that
+  session and is bounded by the same `CLIPBOARD_MAX_BYTES` on Windows as on Linux; the platform backend is
+  only the platform's calls.
+- Session-scoped on Windows means the release empties the clipboard **while it still holds this session's
+  own text**. Text someone else put there while the session ran is left alone: it is not the session's to
+  clear. A clipboard that will not open is reported honestly and retried by the next release.
+- The payload is **CF_UNICODETEXT** (`win::clipboardmap`): a GMEM_MOVEABLE block of NUL-terminated UTF-16,
+  the format Windows clipboard applications agree on. A peer holding only the legacy CF_TEXT/CF_OEMTEXT
+  shapes is reported as no text rather than guessed at.
+- The clipboard is **pulled when the peer asks, never pushed**, on either host. A Windows format listener
+  (`AddClipboardFormatListener`, `WM_CLIPBOARDUPDATE`) needs a message pump and the session crate has no
+  window; the X11 side pulls with `ConvertSelection` the same way.
 
 ## OS limits that are honoured, not bypassed
 
@@ -156,15 +172,18 @@ never silent.
 Everything below needs a real Windows machine; none of it has been run — the CI runners compile, unit-test
 and package, but have never run rhYdesk as a desktop app. The packaging script and the installer produced
 the zip + installer + SHA256SUMS on the ci branch's green run (49702941006). The task rd46 additions - DXGI
-capture, the native consent dialog and the portable supervisor - are covered by unit tests that run on every
-platform's gate and by the Windows CI, but their behaviour on a real interactive desktop (duplication actually
-streaming, the dialog actually appearing, the mutex actually guarding a live host) is what task rd47 proves on a
-Windows VM. The live acceptance list is:
+capture, the native consent dialog and the portable supervisor - and the task rd46b additions - the Win32
+clipboard and the connected toast + tray - are covered by unit tests that run on every platform's gate and
+by the Windows CI, but their behaviour on a real interactive desktop (duplication actually streaming, the
+dialog actually appearing, the clipboard actually moving text both ways, the mutex actually guarding a live
+host) is what task rd47 proves on a Windows VM. The live acceptance list is:
 
 1. Clean install, then first run: display name, incoming disabled, identity vault sealed, and the sign-in startup entry is registered (default on).
 2. `rhydesk share` offers the QR; the Android companion pairs and the grant appears in `rhydesk access`.
 3. A session streams the desktop; the pointer lands where asked and typing reaches the focused window.
 4. Multi-monitor: the whole virtual screen is captured and the pointer maps across both.
 5. Revocation closes a live session; restarting the daemon reloads the same identity.
-6. An elevated target window is refused honestly (UIPI) and the session stays alive.
-7. The uninstaller removes the program files, the Run entry the app wrote and `RHYDESK_BIN_DIR`, and keeps the vault.
+6. Clipboard text moves both ways between the host and the controller while the grant is on, and stops
+   moving when the session ends.
+7. An elevated target window is refused honestly (UIPI) and the session stays alive.
+8. The uninstaller removes the program files, the Run entry the app wrote and `RHYDESK_BIN_DIR`, and keeps the vault.
