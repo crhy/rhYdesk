@@ -63,6 +63,14 @@ android {
                 ?: signingConfigs.getByName("debug")
         }
     }
+
+    // F-Droid bans the dependency-metadata block AGP hides in the APK signing
+    // block: it is compressed and encrypted with a Google Play key, so F-Droid
+    // has no way to inspect it. Dropping it keeps the scanner clean.
+    dependenciesInfo {
+        includeInApk = false
+        includeInBundle = false
+    }
 }
 
 kotlin {
