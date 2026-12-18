@@ -42,9 +42,11 @@ pub(crate) fn backend_error(what: &str) -> crate::SessionError {
 /// Run a desktop-dependent operation for a test: `Some(value)` when it
 /// worked, `None` (skip) when the desktop is unavailable — unless
 /// `RHYDESK_REQUIRE_WINDOWS_DESKTOP=1` is set, where the absence fails the
-/// test. The same skip-or-fail rule as `RHYDESK_REQUIRE_XVFB` on Unix; the
-/// Windows workflow sets it so a run that silently skips every desktop test
-/// is not a green run.
+/// test. The same skip-or-fail rule as `RHYDESK_REQUIRE_XVFB` on Unix. The
+/// Windows workflow leaves it unset: GitHub's hosted runners have no
+/// interactive desktop, so those tests skip there, and the variable is set on
+/// a real Windows desktop, where a silently skipped desktop test fails the run
+/// (docs/WINDOWS.md).
 #[cfg(all(target_os = "windows", test))]
 pub(crate) fn desktop_or_skip<T>(what: &str, result: crate::Result<T>) -> Option<T> {
     match result {

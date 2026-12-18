@@ -289,8 +289,8 @@ mod tests {
     }
 
     /// A capturer that can read one frame, or `None` (skip) when the desktop
-    /// is unavailable — unless `RHYDESK_REQUIRE_WINDOWS_DESKTOP=1` (the
-    /// Windows workflow sets it), where the absence fails the test.
+    /// is unavailable — unless `RHYDESK_REQUIRE_WINDOWS_DESKTOP=1` (set on a
+    /// real Windows desktop, docs/WINDOWS.md), where the absence fails the test.
     fn capturer_or_skip() -> Option<WindowsCapturer> {
         crate::win::desktop_or_skip("no desktop capture", probe_capture())
     }

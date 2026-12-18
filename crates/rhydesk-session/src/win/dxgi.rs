@@ -989,8 +989,8 @@ mod tests {
 
     /// Duplicate the desktop this process runs in and prove a frame comes
     /// back at the size the virtual screen reports. Skips when the desktop is
-    /// unavailable, unless `RHYDESK_REQUIRE_WINDOWS_DESKTOP=1` (the Windows
-    /// workflow sets it), where the absence fails the test.
+    /// unavailable, unless `RHYDESK_REQUIRE_WINDOWS_DESKTOP=1` (set on a real
+    /// Windows desktop, docs/WINDOWS.md), where the absence fails the test.
     #[test]
     fn the_duplication_capturer_hands_back_a_frame_of_the_virtual_screen() {
         let screen = super::super::capture::virtual_screen();
