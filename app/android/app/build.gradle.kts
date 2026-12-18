@@ -58,9 +58,11 @@ android {
     buildTypes {
         release {
             // Sign with the real keystore when key.properties is present,
-            // otherwise the debug key so the release build still runs.
-            signingConfig = signingConfigs.findByName("release")
-                ?: signingConfigs.getByName("debug")
+            // otherwise the debug key so the release build still runs. This
+            // stays on one line: fdroid's keysigning cleaner removes the
+            // signingConfigs block above and keeps this line, and a "?: "
+            // continuation line would be left dangling and fail to compile.
+            signingConfig = signingConfigs.findByName("release") ?: signingConfigs.getByName("debug")
         }
     }
 
