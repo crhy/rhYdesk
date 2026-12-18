@@ -1,7 +1,7 @@
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart'
-    show Icons, Image, Offset, TextField;
+    show Icons, Offset, RawImage, TextField;
 import 'package:rhydesk/src/app.dart';
 import 'package:rhydesk/src/controller.dart';
 import 'package:rhydesk/src/fake_backend.dart';
@@ -267,7 +267,7 @@ void main() {
       expect(find.textContaining('press F11'), findsNothing);
 
       // F11 leaves full screen and is never sent to the host.
-      await tester.tap(find.byType(Image));
+      await tester.tap(find.byType(RawImage));
       final before = backend.spawned.length;
       await tester.sendKeyEvent(LogicalKeyboardKey.f11);
       await tester.pump();

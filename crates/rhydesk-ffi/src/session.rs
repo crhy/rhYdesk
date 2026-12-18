@@ -29,7 +29,7 @@ use rhydesk_core::protocol::{
 use rhydesk_core::CoreError;
 use rhydesk_directory::Computers;
 use rhydesk_identity::{Identity, Vault, VaultError};
-use rhydesk_session::{bmp::bgra_to_bmp, DecodedFrame, StreamCodec, VideoDecoder};
+use rhydesk_session::{DecodedFrame, StreamCodec, VideoDecoder};
 use rhydesk_transport::{StaticKeys, TransportError};
 use zeroize::Zeroize;
 
@@ -94,8 +94,12 @@ impl Default for SessionState {
     }
 }
 
-/// One decoded frame as BMP bytes (task rd26): `dart:ui` decodes it with
-/// `Image.memory`, so the app shows frames without spawning a viewer.
+/// One decoded frame, lent to the app in place (task rd26): `address` and
+/// `len` name packed top-down BGRA (`width * 4` bytes a row, alpha 0xFF)
+/// that stays valid until the next `session_frame` call or the end of the
+/// session. The app wraps it as a byte view and hands it to
+/// `decodeImageFromPixels`, whose first step copies it into the engine, so
+/// an 8 MB frame crosses the bridge without being serialised.
 #[derive(Clone, Debug)]
 pub struct FrameImage {
     /// The frame's sequence number from the host.
@@ -104,8 +108,10 @@ pub struct FrameImage {
     pub width: u32,
     /// The frame height in pixels.
     pub height: u32,
-    /// The 24-bit bottom-up BMP encoding of the frame.
-    pub bmp: Vec<u8>,
+    /// Where the pixels start.
+    pub address: u64,
+    /// How many bytes they span: `width * height * 4`.
+    pub len: u64,
 }
 
 /// One frame waiting to be delivered to the app.
@@ -113,7 +119,7 @@ pub(crate) struct FrameDelivery {
     pub(crate) seq: u64,
     pub(crate) width: u32,
     pub(crate) height: u32,
-    pub(crate) bmp: Vec<u8>,
+    pub(crate) bgra: Vec<u8>,
 }
 
 /// The newest frame for the app: each stored frame is delivered once, and a
@@ -121,6 +127,23 @@ pub(crate) struct FrameDelivery {
 #[derive(Default)]
 pub(crate) struct FrameSlot {
     pub(crate) latest: Option<FrameDelivery>,
+    /// The pixels last lent to the app; kept alive until the next lend.
+    pub(crate) lent: Vec<u8>,
+}
+
+impl FrameSlot {
+    /// Take the newest frame and lend its pixels: the previous loan ends here.
+    pub(crate) fn lend(&mut self) -> Option<FrameImage> {
+        let frame = self.latest.take()?;
+        self.lent = frame.bgra;
+        Some(FrameImage {
+            seq: frame.seq,
+            width: frame.width,
+            height: frame.height,
+            address: self.lent.as_ptr() as u64,
+            len: self.lent.len() as u64,
+        })
+    }
 }
 
 /// The bounded input queue (task rd28): queued input events wait for the
@@ -172,7 +195,10 @@ pub(crate) static RUN_LOCK: Mutex<()> = Mutex::new(());
 
 /// The idle wake budget for the frame loop (task rd26): the session stream
 /// wakes this often so queued input is delivered while the host is quiet.
-const IDLE_POLL: Duration = Duration::from_millis(50);
+/// Input waits for this wake, so it is short: a click leaves within 4 ms
+/// instead of riding the next frame's arrival (up to 33 ms, or 50 before).
+/// A timeout part-way through a record keeps what arrived.
+const IDLE_POLL: Duration = Duration::from_millis(4);
 
 /// Load this device's identity and its Noise static secret from the vault.
 fn load_identity(dir: &Path) -> Result<(Identity, [u8; 32]), FfiError> {
@@ -483,6 +509,7 @@ fn pump(
     let mut decoder: Option<VideoDecoder> = None;
     let mut codec = 0u8;
     let mut buffer = Vec::new();
+    let mut shown = ShownFrame::default();
     loop {
         if cancel.load(Ordering::Relaxed) {
             return PumpOutcome::Cancelled;
@@ -519,6 +546,7 @@ fn pump(
                 };
                 if decoder.is_none() || codec != frame.codec {
                     codec = frame.codec;
+                    shown = ShownFrame::default();
                     decoder = match frame.codec {
                         CODEC_VP8 => VideoDecoder::new(StreamCodec::Vp8).ok(),
                         CODEC_VP9 => VideoDecoder::new(StreamCodec::Vp9).ok(),
@@ -534,7 +562,9 @@ fn pump(
                 // viewer does.
                 if let Ok(screen) = decoded.decode(&frame.bytes) {
                     if let Some(screen) = screen.last() {
-                        store_frame(screen, frame.seq, frames);
+                        if shown.replace_if_changed(screen) {
+                            store_frame(screen, frame.seq, frames);
+                        }
                     }
                 }
             }
@@ -544,17 +574,37 @@ fn pump(
     }
 }
 
-/// Encode one decoded frame as BMP and store it as the newest frame.
+/// The last picture handed to the app. A static screen decodes to the same
+/// picture 30 times a second; only a change is converted and delivered, so an
+/// idle session costs the viewer no colour conversion and no texture upload.
+#[frb(ignore)]
+#[derive(Default)]
+struct ShownFrame {
+    size: (u32, u32),
+    yuv: Vec<u8>,
+}
+
+impl ShownFrame {
+    /// Remember `screen` and say whether it differs from the last one.
+    fn replace_if_changed(&mut self, screen: &DecodedFrame) -> bool {
+        let size = (screen.width, screen.height);
+        if size == self.size && screen.yuv == self.yuv {
+            return false;
+        }
+        self.size = size;
+        self.yuv.clone_from(&screen.yuv);
+        true
+    }
+}
+
+/// Convert one decoded frame to BGRA and store it as the newest frame.
 fn store_frame(screen: &DecodedFrame, seq: u32, frames: &Arc<Mutex<FrameSlot>>) {
     let bgra = screen.to_bgra();
-    let Ok(bmp) = bgra_to_bmp(&bgra, screen.width, screen.height) else {
-        return;
-    };
     frames.lock().unwrap().latest = Some(FrameDelivery {
         seq: u64::from(seq),
         width: screen.width,
         height: screen.height,
-        bmp,
+        bgra,
     });
 }
 
@@ -579,20 +629,16 @@ pub fn session_status() -> Result<SessionState, FfiError> {
 }
 
 /// The newest decoded frame, once per frame (task rd26): `None` when no new
-/// frame has arrived since the last call. The BMP feeds `Image.memory`.
+/// frame has arrived since the last call. The pixels are lent, not copied:
+/// see [`FrameImage`].
 #[frb(sync)]
 pub fn session_frame() -> Result<Option<FrameImage>, FfiError> {
     let run = SESSION_RUN.lock().unwrap();
     let Some(run) = run.as_ref() else {
         return Ok(None);
     };
-    let latest = run.frames.lock().unwrap().latest.take();
-    Ok(latest.map(|frame| FrameImage {
-        seq: frame.seq,
-        width: frame.width,
-        height: frame.height,
-        bmp: frame.bmp,
-    }))
+    let lent = run.frames.lock().unwrap().lend();
+    Ok(lent)
 }
 
 /// Queue one input event for the session thread (task rd26, gated by
@@ -752,6 +798,56 @@ mod tests {
             assert!(Instant::now() < deadline, "timed out waiting for {label}");
             std::thread::yield_now();
         }
+    }
+
+    #[test]
+    fn a_lent_frame_stays_valid_until_the_next_take() {
+        let delivery = |seq: u64, level: u8| FrameDelivery {
+            seq,
+            width: 2,
+            height: 1,
+            bgra: vec![level; 8],
+        };
+        let mut slot = FrameSlot::default();
+        assert!(slot.lend().is_none(), "nothing to lend yet");
+        slot.latest = Some(delivery(1, 10));
+        let first = slot.lend().expect("the first frame");
+        assert_eq!(
+            (first.seq, first.width, first.height, first.len),
+            (1, 2, 1, 8)
+        );
+        // The pump stores a newer frame: the loaned pixels are untouched.
+        slot.latest = Some(delivery(2, 20));
+        assert_eq!(slot.lent.as_ptr() as u64, first.address);
+        assert_eq!(slot.lent, vec![10; 8]);
+        // No new frame: nothing is lent and the old loan stays put.
+        let second = slot.lend().expect("the second frame");
+        assert_eq!(second.seq, 2);
+        assert_eq!(slot.lent, vec![20; 8]);
+        assert!(slot.lend().is_none());
+        assert_eq!(slot.lent.as_ptr() as u64, second.address);
+    }
+
+    #[test]
+    fn a_static_screen_is_delivered_once() {
+        let frame = |level: u8| DecodedFrame {
+            width: 4,
+            height: 2,
+            yuv: vec![level; 4 * 2 + 2 + 2],
+        };
+        let mut shown = ShownFrame::default();
+        assert!(
+            shown.replace_if_changed(&frame(16)),
+            "the first frame shows"
+        );
+        assert!(!shown.replace_if_changed(&frame(16)), "a repeat is skipped");
+        assert!(shown.replace_if_changed(&frame(200)), "a change shows");
+        let resized = DecodedFrame {
+            width: 2,
+            height: 4,
+            yuv: vec![200; 4 * 2 + 2 + 2],
+        };
+        assert!(shown.replace_if_changed(&resized), "a new size shows");
     }
 
     /// One encoded VP8 keyframe as a single-chunk wire message.
@@ -1045,7 +1141,7 @@ mod tests {
     fn the_session_connects_views_a_frame_delivers_input_and_disconnects() {
         // task rd26: the whole in-app flow on a fake host — Connecting ->
         // Waiting for host approval -> Viewing, one decoded frame delivered
-        // once as BMP, one pointer move delivered while the host is quiet,
+        // once as BGRA, one pointer move delivered while the host is quiet,
         // and one clear Disconnect.
         let _lock = run_lock();
         let dir = temp_dir("lifecycle");
@@ -1084,7 +1180,7 @@ mod tests {
         let image = spin_until_value("a frame", || session_frame().unwrap());
         assert_eq!(image.seq, 7);
         assert_eq!((image.width, image.height), (64, 48));
-        assert_eq!(&image.bmp[..2], b"BM");
+        assert_eq!(image.len, 64 * 48 * 4, "packed BGRA, no header");
         // Each stored frame is delivered once.
         assert!(session_frame().unwrap().is_none());
 

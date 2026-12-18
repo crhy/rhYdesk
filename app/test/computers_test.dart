@@ -162,7 +162,7 @@ void main() {
     backend.frames.add(tinyFrame());
     await tester.pump(const Duration(seconds: 1));
     expect(find.text('Viewing Studio PC'), findsOneWidget);
-    expect(find.byType(Image), findsOneWidget);
+    expect(find.byType(RawImage), findsOneWidget);
 
     // One clear Disconnect ends it: the screen closes and nothing polls.
     await tester.tap(find.text('Disconnect'));

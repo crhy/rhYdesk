@@ -2011,7 +2011,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       seq: dco_decode_u_64(arr[0]),
       width: dco_decode_u_32(arr[1]),
       height: dco_decode_u_32(arr[2]),
-      bmp: dco_decode_list_prim_u_8_strict(arr[3]),
+      bgra: dco_decode_list_prim_u_8_strict(arr[3]),
     );
   }
 
@@ -2019,13 +2019,14 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   FrameImage dco_decode_frame_image(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     final arr = raw as List<dynamic>;
-    if (arr.length != 4)
-      throw Exception('unexpected arr length: expect 4 but see ${arr.length}');
+    if (arr.length != 5)
+      throw Exception('unexpected arr length: expect 5 but see ${arr.length}');
     return FrameImage(
       seq: dco_decode_u_64(arr[0]),
       width: dco_decode_u_32(arr[1]),
       height: dco_decode_u_32(arr[2]),
-      bmp: dco_decode_list_prim_u_8_strict(arr[3]),
+      address: dco_decode_u_64(arr[3]),
+      len: dco_decode_u_64(arr[4]),
     );
   }
 
@@ -2033,9 +2034,12 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   FrameSlot dco_decode_frame_slot(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     final arr = raw as List<dynamic>;
-    if (arr.length != 1)
-      throw Exception('unexpected arr length: expect 1 but see ${arr.length}');
-    return FrameSlot(latest: dco_decode_opt_box_autoadd_frame_delivery(arr[0]));
+    if (arr.length != 2)
+      throw Exception('unexpected arr length: expect 2 but see ${arr.length}');
+    return FrameSlot(
+      latest: dco_decode_opt_box_autoadd_frame_delivery(arr[0]),
+      lent: dco_decode_list_prim_u_8_strict(arr[1]),
+    );
   }
 
   @protected
@@ -2588,12 +2592,12 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     var var_seq = sse_decode_u_64(deserializer);
     var var_width = sse_decode_u_32(deserializer);
     var var_height = sse_decode_u_32(deserializer);
-    var var_bmp = sse_decode_list_prim_u_8_strict(deserializer);
+    var var_bgra = sse_decode_list_prim_u_8_strict(deserializer);
     return FrameDelivery(
       seq: var_seq,
       width: var_width,
       height: var_height,
-      bmp: var_bmp,
+      bgra: var_bgra,
     );
   }
 
@@ -2603,12 +2607,14 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     var var_seq = sse_decode_u_64(deserializer);
     var var_width = sse_decode_u_32(deserializer);
     var var_height = sse_decode_u_32(deserializer);
-    var var_bmp = sse_decode_list_prim_u_8_strict(deserializer);
+    var var_address = sse_decode_u_64(deserializer);
+    var var_len = sse_decode_u_64(deserializer);
     return FrameImage(
       seq: var_seq,
       width: var_width,
       height: var_height,
-      bmp: var_bmp,
+      address: var_address,
+      len: var_len,
     );
   }
 
@@ -2616,7 +2622,8 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   FrameSlot sse_decode_frame_slot(SseDeserializer deserializer) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     var var_latest = sse_decode_opt_box_autoadd_frame_delivery(deserializer);
-    return FrameSlot(latest: var_latest);
+    var var_lent = sse_decode_list_prim_u_8_strict(deserializer);
+    return FrameSlot(latest: var_latest, lent: var_lent);
   }
 
   @protected
@@ -3278,7 +3285,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     sse_encode_u_64(self.seq, serializer);
     sse_encode_u_32(self.width, serializer);
     sse_encode_u_32(self.height, serializer);
-    sse_encode_list_prim_u_8_strict(self.bmp, serializer);
+    sse_encode_list_prim_u_8_strict(self.bgra, serializer);
   }
 
   @protected
@@ -3287,13 +3294,15 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     sse_encode_u_64(self.seq, serializer);
     sse_encode_u_32(self.width, serializer);
     sse_encode_u_32(self.height, serializer);
-    sse_encode_list_prim_u_8_strict(self.bmp, serializer);
+    sse_encode_u_64(self.address, serializer);
+    sse_encode_u_64(self.len, serializer);
   }
 
   @protected
   void sse_encode_frame_slot(FrameSlot self, SseSerializer serializer) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     sse_encode_opt_box_autoadd_frame_delivery(self.latest, serializer);
+    sse_encode_list_prim_u_8_strict(self.lent, serializer);
   }
 
   @protected

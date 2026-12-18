@@ -2166,12 +2166,12 @@ impl SseDecode for crate::session::FrameDelivery {
         let mut var_seq = <u64>::sse_decode(deserializer);
         let mut var_width = <u32>::sse_decode(deserializer);
         let mut var_height = <u32>::sse_decode(deserializer);
-        let mut var_bmp = <Vec<u8>>::sse_decode(deserializer);
+        let mut var_bgra = <Vec<u8>>::sse_decode(deserializer);
         return crate::session::FrameDelivery {
             seq: var_seq,
             width: var_width,
             height: var_height,
-            bmp: var_bmp,
+            bgra: var_bgra,
         };
     }
 }
@@ -2182,12 +2182,14 @@ impl SseDecode for crate::session::FrameImage {
         let mut var_seq = <u64>::sse_decode(deserializer);
         let mut var_width = <u32>::sse_decode(deserializer);
         let mut var_height = <u32>::sse_decode(deserializer);
-        let mut var_bmp = <Vec<u8>>::sse_decode(deserializer);
+        let mut var_address = <u64>::sse_decode(deserializer);
+        let mut var_len = <u64>::sse_decode(deserializer);
         return crate::session::FrameImage {
             seq: var_seq,
             width: var_width,
             height: var_height,
-            bmp: var_bmp,
+            address: var_address,
+            len: var_len,
         };
     }
 }
@@ -2196,7 +2198,11 @@ impl SseDecode for crate::session::FrameSlot {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
         let mut var_latest = <Option<crate::session::FrameDelivery>>::sse_decode(deserializer);
-        return crate::session::FrameSlot { latest: var_latest };
+        let mut var_lent = <Vec<u8>>::sse_decode(deserializer);
+        return crate::session::FrameSlot {
+            latest: var_latest,
+            lent: var_lent,
+        };
     }
 }
 
@@ -2921,7 +2927,7 @@ impl flutter_rust_bridge::IntoDart for crate::session::FrameDelivery {
             self.seq.into_into_dart().into_dart(),
             self.width.into_into_dart().into_dart(),
             self.height.into_into_dart().into_dart(),
-            self.bmp.into_into_dart().into_dart(),
+            self.bgra.into_into_dart().into_dart(),
         ]
         .into_dart()
     }
@@ -2941,7 +2947,8 @@ impl flutter_rust_bridge::IntoDart for crate::session::FrameImage {
             self.seq.into_into_dart().into_dart(),
             self.width.into_into_dart().into_dart(),
             self.height.into_into_dart().into_dart(),
-            self.bmp.into_into_dart().into_dart(),
+            self.address.into_into_dart().into_dart(),
+            self.len.into_into_dart().into_dart(),
         ]
         .into_dart()
     }
@@ -2955,7 +2962,11 @@ impl flutter_rust_bridge::IntoIntoDart<crate::session::FrameImage> for crate::se
 // Codec=Dco (DartCObject based), see doc to use other codecs
 impl flutter_rust_bridge::IntoDart for crate::session::FrameSlot {
     fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
-        [self.latest.into_into_dart().into_dart()].into_dart()
+        [
+            self.latest.into_into_dart().into_dart(),
+            self.lent.into_into_dart().into_dart(),
+        ]
+        .into_dart()
     }
 }
 impl flutter_rust_bridge::for_generated::IntoDartExceptPrimitive for crate::session::FrameSlot {}
@@ -3361,7 +3372,7 @@ impl SseEncode for crate::session::FrameDelivery {
         <u64>::sse_encode(self.seq, serializer);
         <u32>::sse_encode(self.width, serializer);
         <u32>::sse_encode(self.height, serializer);
-        <Vec<u8>>::sse_encode(self.bmp, serializer);
+        <Vec<u8>>::sse_encode(self.bgra, serializer);
     }
 }
 
@@ -3371,7 +3382,8 @@ impl SseEncode for crate::session::FrameImage {
         <u64>::sse_encode(self.seq, serializer);
         <u32>::sse_encode(self.width, serializer);
         <u32>::sse_encode(self.height, serializer);
-        <Vec<u8>>::sse_encode(self.bmp, serializer);
+        <u64>::sse_encode(self.address, serializer);
+        <u64>::sse_encode(self.len, serializer);
     }
 }
 
@@ -3379,6 +3391,7 @@ impl SseEncode for crate::session::FrameSlot {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
         <Option<crate::session::FrameDelivery>>::sse_encode(self.latest, serializer);
+        <Vec<u8>>::sse_encode(self.lent, serializer);
     }
 }
 

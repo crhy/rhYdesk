@@ -588,8 +588,39 @@ fn bgra_to_i420(bgra: &[u8], width: usize, height: usize, layout: &I420Layout, o
 }
 
 /// The inverse of [`bgra_to_i420`], for packed I420 (strides equal the
-/// width). Alpha comes out 0xFF.
+/// width). Alpha comes out 0xFF. Large frames are split into bands of whole
+/// chroma rows converted on scoped threads: on the viewer this runs on every
+/// changed frame, between the decoder and the screen.
 fn i420_to_bgra(yuv: &[u8], width: usize, height: usize, out: &mut [u8]) {
+    let out = &mut out[..width * height * 4];
+    let threads = if width * height >= PARALLEL_CONVERT_PIXELS {
+        std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .min(MAX_CONVERT_THREADS)
+    } else {
+        1
+    };
+    // Bands start on even rows so each owns whole chroma rows.
+    let band_rows = height.div_ceil(threads).next_multiple_of(2).max(2);
+    if threads == 1 || band_rows >= height {
+        i420_rows_to_bgra(yuv, width, height, 0, out);
+        return;
+    }
+    std::thread::scope(|scope| {
+        for (band, band_out) in out.chunks_mut(band_rows * width * 4).enumerate() {
+            scope.spawn(move || i420_rows_to_bgra(yuv, width, height, band * band_rows, band_out));
+        }
+    });
+}
+
+/// Frames at least this many pixels convert on several threads.
+const PARALLEL_CONVERT_PIXELS: usize = 640 * 480;
+/// At most this many conversion threads.
+const MAX_CONVERT_THREADS: usize = 4;
+
+/// Convert the rows starting at `first_row` that fit in `out`.
+fn i420_rows_to_bgra(yuv: &[u8], width: usize, height: usize, first_row: usize, out: &mut [u8]) {
     let cw = width.div_ceil(2);
     let ch = height.div_ceil(2);
     let u_start = width * height;
@@ -601,7 +632,8 @@ fn i420_to_bgra(yuv: &[u8], width: usize, height: usize, out: &mut [u8]) {
     fn clamp8(v: i32) -> u8 {
         v.clamp(0, 255) as u8
     }
-    for (y, out_row) in out.chunks_exact_mut(width * 4).take(height).enumerate() {
+    for (row, out_row) in out.chunks_exact_mut(width * 4).enumerate() {
+        let y = first_row + row;
         let y_row = &yuv[y * width..y * width + width];
         let u_row = &yuv[u_start + (y / 2) * cw..u_start + (y / 2) * cw + cw];
         let v_row = &yuv[v_start + (y / 2) * cw..v_start + (y / 2) * cw + cw];
@@ -751,6 +783,29 @@ mod tests {
                     assert_eq!(px[3], 0xFF);
                 }
             }
+        }
+    }
+
+    #[test]
+    fn the_threaded_colour_conversion_matches_one_pass_over_odd_sizes() {
+        // Odd sizes leave a short last band and a half chroma row.
+        for (w, h) in [(1281usize, 723usize), (1920, 1080), (641, 481)] {
+            assert!(w * h >= PARALLEL_CONVERT_PIXELS);
+            let len = w * h + 2 * w.div_ceil(2) * h.div_ceil(2);
+            let mut seed = 0x9E37_79B9u32;
+            let yuv: Vec<u8> = (0..len)
+                .map(|_| {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 17;
+                    seed ^= seed << 5;
+                    seed as u8
+                })
+                .collect();
+            let mut threaded = vec![0u8; w * h * 4];
+            i420_to_bgra(&yuv, w, h, &mut threaded);
+            let mut one_pass = vec![0u8; w * h * 4];
+            i420_rows_to_bgra(&yuv, w, h, 0, &mut one_pass);
+            assert!(threaded == one_pass, "{w}x{h} differs");
         }
     }
 

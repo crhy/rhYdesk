@@ -1,3 +1,4 @@
+import 'dart:ffi' as ffi;
 import 'dart:io';
 
 import 'package:flutter/services.dart';
@@ -11,7 +12,7 @@ import 'native/flows.dart'
     show PairState, ShareState, UiState;
 import 'native/frb_generated.dart';
 import 'native/session.dart' as session;
-import 'native/session.dart' show FrameImage, SessionState;
+import 'native/session.dart' show SessionState;
 import 'native/startup.dart' as startup;
 import 'native/startup.dart' show StartupStatus;
 import 'native/wallet.dart' as wallet;
@@ -113,7 +114,20 @@ class FfiBackend implements Backend {
   SessionState sessionStatus() => session.sessionStatus();
 
   @override
-  FrameImage? sessionFrame() => session.sessionFrame();
+  SessionFrame? sessionFrame() {
+    final lent = session.sessionFrame();
+    if (lent == null) return null;
+    // The session lends its buffer until the next call; the controller
+    // uploads it before then, so this view is never read after that.
+    final bytes = ffi.Pointer<ffi.Uint8>.fromAddress(lent.address.toInt())
+        .asTypedList(lent.len.toInt());
+    return SessionFrame(
+      seq: lent.seq.toInt(),
+      width: lent.width,
+      height: lent.height,
+      bgra: bytes,
+    );
+  }
 
   @override
   void sessionPointerMove({required int x, required int y}) =>

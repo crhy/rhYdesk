@@ -1,3 +1,5 @@
+import 'dart:typed_data';
+
 import 'native/api.dart';
 import 'native/flows.dart';
 import 'native/session.dart';
@@ -76,8 +78,9 @@ abstract class Backend {
   SessionState sessionStatus();
 
   /// The newest decoded frame, once per frame; null when no new frame has
-  /// arrived since the last call (task rd26). The BMP feeds `Image.memory`.
-  FrameImage? sessionFrame();
+  /// arrived since the last call (task rd26). Its pixels may be lent by the
+  /// session and are valid only until the next call: upload them at once.
+  SessionFrame? sessionFrame();
 
   /// Move the pointer in host pixels while viewing (task rd26).
   void sessionPointerMove({required int x, required int y});
@@ -187,4 +190,27 @@ abstract class Backend {
 
   /// Cancel the link; the state goes back to idle.
   void walletLinkCancel();
+}
+
+/// One decoded frame from the in-app session (task rd26): packed top-down
+/// BGRA, `width * 4` bytes a row, alpha 0xFF. [bgra] may be a view of memory
+/// the session owns, valid only until the next [Backend.sessionFrame] call,
+/// so the taker uploads it straight away and never keeps it.
+class SessionFrame {
+  const SessionFrame({
+    required this.seq,
+    required this.width,
+    required this.height,
+    required this.bgra,
+  });
+
+  /// The frame's sequence number from the host.
+  final int seq;
+
+  /// The frame size in pixels.
+  final int width;
+  final int height;
+
+  /// The pixels (see the class note on how long they stay valid).
+  final Uint8List bgra;
 }

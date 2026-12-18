@@ -59,7 +59,7 @@ class FakeBackend implements Backend {
   /// The in-app session's state and queued frames (task rd26); tests drive
   /// the phase directly and queue frames to drive the Viewing screen.
   SessionState session;
-  final List<FrameImage> frames = [];
+  final List<SessionFrame> frames = [];
   final DateTime Function() _clock;
   DateTime? _consentShownAt;
 
@@ -242,7 +242,7 @@ class FakeBackend implements Backend {
   SessionState sessionStatus() => session;
 
   @override
-  FrameImage? sessionFrame() => frames.isEmpty ? null : frames.removeAt(0);
+  SessionFrame? sessionFrame() => frames.isEmpty ? null : frames.removeAt(0);
 
   @override
   void sessionPointerMove({required int x, required int y}) =>
@@ -552,31 +552,13 @@ WalletRow testWalletRow({
       hints: hints,
     );
 
-/// A session frame for tests (task rd26): a valid 1x1 24-bit bottom-up BMP,
-/// so `Image.memory` decodes it in widget tests without a real capture.
-FrameImage tinyFrame({int seq = 1}) => FrameImage(
-      seq: BigInt.from(seq),
+/// A session frame for tests (task rd26): one opaque black BGRA pixel, the
+/// packed form the session delivers, so widget tests need no real capture.
+SessionFrame tinyFrame({int seq = 1}) => SessionFrame(
+      seq: seq,
       width: 1,
       height: 1,
-      bmp: Uint8List.fromList(<int>[
-        0x42, 0x4D, // 'BM'
-        58, 0, 0, 0, // file size: 14 header + 40 DIB + 4 pixel row
-        0, 0, // reserved
-        0, 0, // reserved
-        54, 0, 0, 0, // pixel data offset: straight after the 54-byte header
-        40, 0, 0, 0, // DIB header size
-        1, 0, 0, 0, // width
-        1, 0, 0, 0, // height
-        1, 0, // planes
-        24, 0, // bits per pixel
-        0, 0, 0, 0, // compression: BI_RGB
-        4, 0, 0, 0, // image size
-        0, 0, 0, 0, // x pixels per metre
-        0, 0, 0, 0, // y pixels per metre
-        0, 0, 0, 0, // colours used
-        0, 0, 0, 0, // important colours
-        0, 0, 0, 0, // one black pixel plus row padding
-      ]),
+      bgra: Uint8List.fromList(<int>[0, 0, 0, 0xFF]),
     );
 
 /// An Access row for tests.
