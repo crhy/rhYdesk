@@ -137,6 +137,16 @@ jobs:
         shell: bash
         working-directory: build/release
         run: sha256sum -c SHA256SUMS
+      # The MSVC-built binaries import the VC++ runtime (VCRUNTIME140.dll,
+      # VCRUNTIME140_1.dll, MSVCP140.dll); the hosted runner has it
+      # system-wide, a clean PC does not - rhY's test-2026-12-18 build died
+      # with "VCRUNTIME140.dll was not found" (issue #4). The packaging ships
+      # those DLLs app-local, and this check is the regression proof: on the
+      # extracted zip and on a silent install of the setup.exe, every import
+      # of every exe/dll in the bundle must ship with it or be an OS DLL on
+      # the script's explicit allowlist (task rd46c).
+      - name: DLL closure check (VCRUNTIME140 app-local; zip + installer)
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File scripts/windows/check-dll-closure.ps1
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: rhYdesk-windows
