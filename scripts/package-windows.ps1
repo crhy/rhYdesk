@@ -151,7 +151,14 @@ $lines = foreach ($a in $artefacts) {
     $hash = (Get-FileHash -Algorithm SHA256 -Path $a).Hash.ToLower()
     "{0}  {1}" -f $hash, (Split-Path -Leaf $a)
 }
-Set-Content -Path (Join-Path $out "SHA256SUMS") -Value $lines -Encoding UTF8
+# BOM-less UTF-8 with LF newlines: Windows PowerShell's Set-Content/Out-File
+# -Encoding UTF8 writes a UTF-8 BOM and CRLF, and `sha256sum -c` on Linux
+# rejects the BOM-prefixed first line. Encoding.UTF8.GetBytes emits the bytes
+# without the BOM preamble, so WriteAllBytes writes exactly what Linux
+# coreutils expects; the bundle job then verifies the file with `sha256sum -c`
+# under bash (task rd46b).
+$sums = ($lines -join "`n") + "`n"
+[System.IO.File]::WriteAllBytes((Join-Path $out "SHA256SUMS"), [System.Text.Encoding]::UTF8.GetBytes($sums))
 
 Remove-Item -Recurse -Force $stage
 Write-Host "done: $out"
