@@ -180,14 +180,13 @@ pub(crate) fn spawn_piped(program: PathBuf, args: Vec<String>) -> Result<PipedCh
     })
 }
 
-#[cfg(test)]
+// Unix-only like the spawn recorders above: the harness writes its fake
+// binary through /bin/sh and checks the plain name. The Windows spelling
+// of the same rule has its own test in `windows_tests`.
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 
-    // The harness below writes its fake binary through /bin/sh and checks
-    // the plain name, both Unix shapes; the Windows spelling of the same
-    // rule has its own test in `windows_tests`.
-    #[cfg(unix)]
     #[test]
     fn resolution_prefers_the_bin_dir_then_path() {
         let _lock = super::ENV_LOCK.lock().unwrap();
