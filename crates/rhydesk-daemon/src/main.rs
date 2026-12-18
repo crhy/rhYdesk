@@ -30,6 +30,7 @@ use rhydesk_daemon::{
         desktop_session, select_fallback_ui, visible_consent_prompt, zenity_on_path, FallbackUi,
         HostUi, StdioHostUi, UiAvailability,
     },
+    win_ui::WindowsHostUi,
     zenity_ui::ZenityHostUi,
     DaemonError,
 };
@@ -56,7 +57,6 @@ fn run(args: &[String]) -> Result<(), DaemonError> {
     let mut port = DEFAULT_PORT;
     let mut ui_port = DEFAULT_UI_PORT;
     let mut data_dir_arg: Option<PathBuf> = None;
-    #[cfg(unix)]
     let mut supervise = false;
     let mut index = 0;
     while index < args.len() {
@@ -76,7 +76,6 @@ fn run(args: &[String]) -> Result<(), DaemonError> {
             "--data-dir" => {
                 data_dir_arg = Some(PathBuf::from(flag_value(args, &mut index, "--data-dir")?));
             }
-            #[cfg(unix)]
             "--supervise" => {
                 supervise = true;
             }
@@ -92,8 +91,8 @@ fn run(args: &[String]) -> Result<(), DaemonError> {
     // The supervisor (task rd37, issue #14): hold the single-instance lock and
     // restart the daemon after every exit. The child runs with the same
     // arguments minus the flag; the supervisor itself never touches the
-    // identity, the ports or the desktop.
-    #[cfg(unix)]
+    // identity, the ports or the desktop. The lock is the flock file on
+    // desktop Unix and a named mutex on Windows (task rd46).
     if supervise {
         return rhydesk_daemon::supervisor::supervise(args);
     }
@@ -183,6 +182,9 @@ fn run(args: &[String]) -> Result<(), DaemonError> {
         gtk4: gtk4_ui.is_some(),
         display: desktop_session(),
         zenity: zenity_on_path(),
+        // The native dialog is the visible prompt on a Windows host (task
+        // rd46); it needs no display environment, only an interactive session.
+        windows_dialog: cfg!(windows),
     };
     if availability.display && !visible_consent_prompt(availability) {
         eprintln!(
@@ -203,6 +205,7 @@ fn run(args: &[String]) -> Result<(), DaemonError> {
             };
             Arc::new(ZenityHostUi::new(stop))
         }
+        FallbackUi::WindowsDialog => Arc::new(WindowsHostUi::new()),
         FallbackUi::Stdio => Arc::new(StdioHostUi::new()),
     };
     // The connected app drives the prompts and the strip (task rd15); the
@@ -241,11 +244,7 @@ fn flag_value(args: &[String], index: &mut usize, flag: &str) -> Result<String, 
 }
 
 fn print_usage() {
-    // The supervisor flag exists on Unix only (flock and signals).
-    #[cfg(unix)]
     let supervise = "  rhydeskd --supervise [options]  restart the daemon after every exit\n                        (single instance; back-off capped)\n\n";
-    #[cfg(not(unix))]
-    let supervise = "";
     println!(
         r#"rhydeskd - the rhYdesk host daemon
 

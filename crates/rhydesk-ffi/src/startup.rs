@@ -427,8 +427,12 @@ fn sysvinit_note_with(etc: &Path) -> Option<String> {
     None
 }
 
-/// The command the Windows Run entry registers: the daemon's verified
-/// absolute path, quoted, within the length the Run key accepts (issue #7).
+/// The command the Windows Run entry registers: the supervised daemon's
+/// verified absolute path, quoted, within the length the Run key accepts
+/// (issue #7). The `--supervise` flag matches the XDG autostart entry's Exec
+/// (task rd46): from logon the daemon runs behind the supervisor's restart
+/// loop, exactly as it does on desktop Unix, and the named-mutex lock keeps
+/// it a single instance per session.
 #[cfg(target_os = "windows")]
 fn windows_run_value(daemon: &Path) -> Result<String, FfiError> {
     if !daemon.is_absolute() {
@@ -436,7 +440,7 @@ fn windows_run_value(daemon: &Path) -> Result<String, FfiError> {
             "the daemon path must be absolute to register startup",
         ));
     }
-    let command = format!("\"{}\"", daemon.to_string_lossy());
+    let command = format!("\"{}\" --supervise", daemon.to_string_lossy());
     if command.chars().count() > 260 {
         return Err(FfiError::new(
             "the daemon path is too long for the startup entry",
@@ -816,19 +820,20 @@ mod windows_tests {
     use super::*;
 
     #[test]
-    fn the_windows_run_command_is_the_quoted_absolute_daemon_path() {
+    fn the_windows_run_command_is_the_quoted_supervised_daemon_path() {
         assert_eq!(
             windows_run_value(Path::new("C:\\rhydesk\\bin\\rhydeskd.exe")).unwrap(),
-            "\"C:\\rhydesk\\bin\\rhydeskd.exe\""
+            "\"C:\\rhydesk\\bin\\rhydeskd.exe\" --supervise"
         );
         // A relative path is refused: the Run entry must not depend on the
         // shell's working directory.
         assert!(windows_run_value(Path::new("rhydeskd.exe")).is_err());
         assert!(windows_run_value(Path::new("")).is_err());
-        // The command-length bound the Run key accepts.
+        // The command-length bound the Run key accepts, the `--supervise`
+        // flag included.
         let long = PathBuf::from(format!("C:\\{}", "a".repeat(300)));
         assert!(windows_run_value(&long).is_err());
-        let fits = PathBuf::from(format!("C:\\{}", "a".repeat(250)));
+        let fits = PathBuf::from(format!("C:\\{}", "a".repeat(240)));
         assert!(windows_run_value(&fits).is_ok());
     }
 }

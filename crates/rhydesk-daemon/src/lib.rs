@@ -31,14 +31,18 @@ pub mod desktop;
 pub mod hub;
 pub mod session;
 pub mod source;
-// The supervisor (task rd37): flock, signals and process control are Unix
-// seams; the packaging that runs `--supervise` is Unix-only too.
-#[cfg(unix)]
+// The supervisor (task rd37): the restart loop runs on every platform since
+// task rd46; the single-instance lock is the flock file on desktop Unix and a
+// named mutex in the logon session's namespace on Windows.
 pub mod supervisor;
 pub mod ui;
 // The visible consent fallback for a desktop session without GTK4 (issue #13);
 // pure std, so it compiles on every target and simply finds no zenity there.
 pub mod zenity_ui;
+// The native Windows consent dialog (task rd46): platform-neutral so the gate
+// runs it everywhere; off Windows the production dialog finds no MessageBoxW
+// and denies, and the chain only selects it on a Windows host.
+pub mod win_ui;
 
 pub use rhydesk_core::iface;
 pub use rhydesk_core::protocol;

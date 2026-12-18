@@ -29,6 +29,9 @@ pub struct UiAvailability {
     pub display: bool,
     /// A zenity binary is on PATH.
     pub zenity: bool,
+    /// The Windows host is running: the native consent dialog is available
+    /// (task rd46).
+    pub windows_dialog: bool,
 }
 
 /// The local consent UI the daemon falls back to when no desktop app is
@@ -40,6 +43,9 @@ pub enum FallbackUi {
     /// A zenity dialog ([`crate::zenity_ui`]): the visible consent prompt on a
     /// desktop session without GTK4 (issue #13).
     Zenity,
+    /// The native Windows consent dialog ([`crate::win_ui`]): the visible
+    /// prompt on a Windows host (task rd46).
+    WindowsDialog,
     /// stdin/stdout ([`StdioHostUi`]): the headless UI, or a desktop session
     /// where no visual prompt is possible - the daemon then warns loudly at
     /// startup naming the missing package, so the deny is never silent.
@@ -47,14 +53,17 @@ pub enum FallbackUi {
 }
 
 /// The fallback chain of issue #13: the GTK4 prompt when it runs, else a
-/// visible zenity dialog on a desktop session, else stdio. stdio is the end
-/// of the chain only when there is no display, or when no visual prompt is
-/// possible and the caller has warned loudly at startup.
+/// visible zenity dialog on a desktop session, else the native Windows dialog
+/// on a Windows host (task rd46), else stdio. stdio is the end of the chain
+/// only when there is no display, or when no visual prompt is possible and the
+/// caller has warned loudly at startup.
 pub fn select_fallback_ui(availability: UiAvailability) -> FallbackUi {
     if availability.gtk4 {
         FallbackUi::Gtk4
     } else if availability.display && availability.zenity {
         FallbackUi::Zenity
+    } else if availability.windows_dialog {
+        FallbackUi::WindowsDialog
     } else {
         FallbackUi::Stdio
     }
@@ -64,7 +73,9 @@ pub fn select_fallback_ui(availability: UiAvailability) -> FallbackUi {
 /// a display set means the daemon must warn loudly at startup naming the
 /// missing package (issue #13: never a silent stdio deny inside a session).
 pub fn visible_consent_prompt(availability: UiAvailability) -> bool {
-    availability.gtk4 || (availability.display && availability.zenity)
+    availability.gtk4
+        || (availability.display && availability.zenity)
+        || availability.windows_dialog
 }
 
 /// Whether a desktop session is running: a display environment is set
@@ -254,6 +265,7 @@ mod tests {
             gtk4: false,
             display: true,
             zenity: false,
+            windows_dialog: false,
         };
         assert_eq!(select_fallback_ui(availability), FallbackUi::Stdio);
         assert!(!visible_consent_prompt(availability));
@@ -267,6 +279,7 @@ mod tests {
             gtk4: false,
             display: true,
             zenity: true,
+            windows_dialog: false,
         };
         assert_eq!(select_fallback_ui(availability), FallbackUi::Zenity);
         assert!(visible_consent_prompt(availability));
@@ -278,8 +291,24 @@ mod tests {
             gtk4: true,
             display: true,
             zenity: true,
+            windows_dialog: false,
         };
         assert_eq!(select_fallback_ui(availability), FallbackUi::Gtk4);
+        assert!(visible_consent_prompt(availability));
+    }
+
+    #[test]
+    fn a_windows_host_gets_the_native_dialog() {
+        // Task rd46: a Windows host has no DISPLAY environment and no zenity,
+        // so the chain must fall through to the native dialog - never to the
+        // silent stdio prompt - and the startup check must call it visible.
+        let availability = UiAvailability {
+            gtk4: false,
+            display: false,
+            zenity: false,
+            windows_dialog: true,
+        };
+        assert_eq!(select_fallback_ui(availability), FallbackUi::WindowsDialog);
         assert!(visible_consent_prompt(availability));
     }
 
@@ -291,6 +320,7 @@ mod tests {
             gtk4: false,
             display: false,
             zenity: false,
+            windows_dialog: false,
         };
         assert_eq!(select_fallback_ui(availability), FallbackUi::Stdio);
     }

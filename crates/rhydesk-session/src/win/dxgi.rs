@@ -208,7 +208,7 @@ type CopyResourceFn = unsafe extern "system" fn(*mut raw::c_void, *mut raw::c_vo
 /// the slot belongs to, so the layout is the one the SDK declares.
 unsafe fn vtable_slot(object: *mut raw::c_void, index: usize) -> *const *const raw::c_void {
     let vtable = *(object as *const *const *const raw::c_void);
-    (vtable as *const *const raw::c_void).add(index)
+    vtable.add(index)
 }
 
 /// The COM method at slot `index`, typed as the SDK declares it.
@@ -544,9 +544,7 @@ impl DuplicationCapture {
             };
             // duplicate_monitor owns both references and releases them on
             // every path that does not keep the monitor.
-            if let Err(error) = self.duplicate_monitor(output, output1) {
-                return Err(error);
-            }
+            self.duplicate_monitor(output, output1)?;
             index += 1;
         }
     }
