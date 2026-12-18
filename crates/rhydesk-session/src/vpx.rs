@@ -72,7 +72,7 @@ pub struct vpx_codec_enc_cfg_t {
     pub g_timebase: vpx_rational_t,
     pub g_error_resilient: raw::c_uint,
     g_pass: raw::c_uint,
-    g_lag_in_frames: raw::c_uint,
+    pub g_lag_in_frames: raw::c_uint,
     pub rc_dropframe_thresh: raw::c_uint,
     rc_resize_allowed: raw::c_uint,
     rc_scaled_width: raw::c_uint,

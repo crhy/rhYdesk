@@ -158,6 +158,10 @@ impl Encoder {
         cfg.g_timebase = vpx::vpx_rational_t { num: 1, den: 1000 };
         cfg.rc_undershoot_pct = 95;
         cfg.rc_dropframe_thresh = 25;
+        // No lookahead: libvpx's VP9 default buffers 25 frames before it emits
+        // the first packet (~830 ms at 30 fps), which a remote desktop cannot
+        // afford. RustDesk's settings left this at the default.
+        cfg.g_lag_in_frames = 0;
         cfg.g_threads = codec_threads(64);
         cfg.g_error_resilient = vpx::VPX_ERROR_RESILIENT_DEFAULT;
         cfg.rc_end_usage = vpx::VPX_CBR;
@@ -635,6 +639,35 @@ pub fn psnr_bgra(reference: &[u8], decoded: &[u8]) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every frame handed to the encoder comes straight back out as a packet:
+    /// a remote desktop must never hold frames back for lookahead.
+    fn assert_no_encoder_lag(codec: VideoCodec) {
+        let (w, h) = (320u32, 240u32);
+        let mut encoder = match codec {
+            VideoCodec::Vp8 => Encoder::vp8(w, h, 1000),
+            VideoCodec::Vp9 => Encoder::vp9(w, h, 1000),
+        }
+        .expect("encoder");
+        for i in 0..10u8 {
+            let frame = vec![i.wrapping_mul(25); (w * h * 4) as usize];
+            let packets = encoder.encode(i64::from(i) * 33, &frame).unwrap();
+            assert!(
+                !packets.is_empty(),
+                "{codec:?} frame {i} produced no packet: the encoder is holding frames back"
+            );
+        }
+    }
+
+    #[test]
+    fn the_vp9_encoder_emits_every_frame_without_lookahead_lag() {
+        assert_no_encoder_lag(VideoCodec::Vp9);
+    }
+
+    #[test]
+    fn the_vp8_encoder_emits_every_frame_without_lookahead_lag() {
+        assert_no_encoder_lag(VideoCodec::Vp8);
+    }
 
     #[test]
     fn colour_conversion_matches_bt601_within_one_level() {
