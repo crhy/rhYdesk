@@ -325,6 +325,14 @@ class _ShareDialogState extends State<_ShareDialog> {
     );
   }
 
+  // A failed start (issue #4: the CLI was not found) offers the way back
+  // in: the share window is restarted from the dialog's own protection
+  // state, so the error and the retry live in one place until the user
+  // acts; the error stays on screen, it is not a snackbar that vanishes.
+  void _tryAgain() {
+    widget.controller.openShareWindow(protected: _protected);
+  }
+
   void _copy(String text) {
     Clipboard.setData(ClipboardData(text: text));
     ScaffoldMessenger.of(context)
@@ -351,6 +359,11 @@ class _ShareDialogState extends State<_ShareDialog> {
           ),
         if (live)
           TextButton(onPressed: _revokeAndNew, child: const Text('Revoke and new QR')),
+        if (phase == SharePhase.failed)
+          TextButton(
+            onPressed: _tryAgain,
+            child: const Text('Try again'),
+          ),
         FilledButton(
           onPressed: () => Navigator.of(context).pop(),
           child: const Text('Done'),

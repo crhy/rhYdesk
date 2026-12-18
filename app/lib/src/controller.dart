@@ -356,26 +356,44 @@ class Controller extends ChangeNotifier {
   /// "Share this computer" / "Show QR code" (design 03): open the share
   /// window, restarting it only when none is open or the last one is spent
   /// (closed, failed or approved). Closing the dialog does not stop the
-  /// window; it expires on its own.
-  void openShareWindow({required bool protected}) => _apply(() {
+  /// window; it expires on its own. A failed start stays as a failed share
+  /// state with its message (issue #4), so the dialog shows the error and a
+  /// "Try again" button; it is never a spinner that runs forever.
+  void openShareWindow({required bool protected}) {
     final phase = _share?.phase ?? '';
     final spent = phase.isEmpty ||
         phase == SharePhase.closed ||
         phase == SharePhase.failed ||
         phase == SharePhase.approved;
     if (spent) {
-      _share = backend.startSharing(protected: protected);
+      _share = _startShare(protected: protected);
       _shareDeadline = null;
     }
-  });
+    _syncPolling();
+    notifyListeners();
+  }
 
   /// "Revoke and new QR" (design 08): start_sharing kills the old process,
   /// which cancels every outstanding invitation at once, and opens a fresh
-  /// window. Used by the dialog's protected toggle too.
-  void reissueShare({required bool protected}) => _apply(() {
-    _share = backend.startSharing(protected: protected);
+  /// window. Used by the dialog's protected toggle too. A failed start
+  /// stays as a failed share state with its message, like [openShareWindow].
+  void reissueShare({required bool protected}) {
+    _share = _startShare(protected: protected);
     _shareDeadline = null;
-  });
+    _syncPolling();
+    notifyListeners();
+  }
+
+  /// Start the share program, or keep its failure as a failed share state:
+  /// the dialog reads the failed state (the message and "Try again"), so a
+  /// failed start is never a spinner that runs forever (issue #4).
+  ShareState _startShare({required bool protected}) {
+    try {
+      return backend.startSharing(protected: protected);
+    } on FfiError catch (error) {
+      return ShareState(phase: SharePhase.failed, error: error.message);
+    }
+  }
 
   /// Answer the share window's pairing prompt (design 03): "y" allows
   /// control, "view" is view only, anything else denies and the window keeps
@@ -385,9 +403,18 @@ class Controller extends ChangeNotifier {
   });
 
   /// "Add computer" (design 02): start the pairing flow with `rhydesk add`.
-  void startPairing({required String invitation, String? words}) => _apply(() {
-    _pair = backend.startPairing(invitation: invitation, words: words);
-  });
+  /// A failed start stays as a failed pair state with its message (issue
+  /// #4), so the dialog shows the error until it is dismissed; it never
+  /// flashes by as a snackbar while the form sits behind a spinner.
+  void startPairing({required String invitation, String? words}) {
+    try {
+      _pair = backend.startPairing(invitation: invitation, words: words);
+    } on FfiError catch (error) {
+      _pair = PairState(phase: PairPhase.failed, scope: const [], error: error.message);
+    }
+    _syncPolling();
+    notifyListeners();
+  }
 
   /// Cancel the pairing flow and forget its result (the dialog's Cancel and
   /// the paired "Done").
