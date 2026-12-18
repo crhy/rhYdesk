@@ -707,6 +707,8 @@ mod tests {
     use super::*;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    // The recorder channel belongs to the Unix-only spawn test below.
+    #[cfg(unix)]
     use std::sync::mpsc;
 
     static COUNTER: AtomicUsize = AtomicUsize::new(0);

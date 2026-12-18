@@ -71,8 +71,9 @@ Filename: "{app}\{#AppExeName}"; Description: "Start {#AppName}"; Flags: nowait 
 
 [UninstallRun]
 ; Stop the daemon before its files are removed; the exit code is ignored when
-; the process is not running.
-Filename: "{cmd}"; Parameters: "/C taskkill /im rhydeskd.exe >nul 2>&1 || exit /b 0"; Flags: runhidden skipifsilent
+; the process is not running. (skipifsilent belongs to [Run] only; an uninstall
+; always runs its uninstall entries, silent or not.)
+Filename: "{cmd}"; Parameters: "/C taskkill /im rhydeskd.exe >nul 2>&1 || exit /b 0"; Flags: runhidden
 
 [Code]
 // The Run entry is written by the app itself at first run (the sign-in

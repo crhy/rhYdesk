@@ -608,12 +608,20 @@ fn send_ui_command(command: &rhydesk_daemon::control::UiCommand) -> Result<(), F
 #[cfg(test)]
 mod tests {
     use super::*;
+    // The helpers below exist for the Unix-only tests further down (they drive
+    // fake binaries through /bin/sh); on other platforms they would be dead
+    // code, so they are compiled only where they are used.
+    #[cfg(unix)]
     use std::path::Path;
+    #[cfg(unix)]
     use std::path::PathBuf;
+    #[cfg(unix)]
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    #[cfg(unix)]
     static COUNTER: AtomicUsize = AtomicUsize::new(0);
 
+    #[cfg(unix)]
     fn temp_dir(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
             "rhydesk-ffi-flows-{}-{}-{}",

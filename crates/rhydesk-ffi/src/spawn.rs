@@ -42,14 +42,17 @@ pub static ENV_LOCK: Mutex<()> = Mutex::new(());
 static SPAWN_OVERRIDE: Mutex<Option<Box<Spawner>>> = Mutex::new(None);
 static PIPED_OVERRIDE: Mutex<Option<Box<PipedSpawner>>> = Mutex::new(None);
 
-/// Tests only: replace the real process spawn with a recorder.
-#[cfg(test)]
+/// Tests only: replace the real process spawn with a recorder. The recorders
+/// live in the Unix-only tests (they drive fake /bin/sh binaries), so on other
+/// platforms the setter would be dead code.
+#[cfg(all(test, unix))]
 pub fn set_spawn_override(override_fn: Option<Box<Spawner>>) {
     *SPAWN_OVERRIDE.lock().unwrap() = override_fn;
 }
 
-/// Tests only: replace the real piped spawn with a recorder.
-#[cfg(test)]
+/// Tests only: replace the real piped spawn with a recorder. Unix-only for the
+/// same reason as [`set_spawn_override`].
+#[cfg(all(test, unix))]
 pub fn set_piped_override(override_fn: Option<Box<PipedSpawner>>) {
     *PIPED_OVERRIDE.lock().unwrap() = override_fn;
 }

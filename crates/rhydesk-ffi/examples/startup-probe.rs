@@ -12,10 +12,16 @@
 //! override and enabling must delete it again. The daemon process is never
 //! spawned or stopped here; the toggle must not touch it.
 
+// The probe is a Spaced Linux VM check; on other platforms main() below skips.
+// The autostart paths belong to the Unix-only probe body, so they are compiled
+// only there (otherwise they are dead code on Windows).
+#[cfg(unix)]
 use std::path::PathBuf;
 use std::process::exit;
 
+#[cfg(unix)]
 const AUTOSTART_FILE: &str = "rhydeskd.desktop";
+#[cfg(unix)]
 const GLOBAL_AUTOSTART: &str = "/etc/xdg/autostart/rhydeskd.desktop";
 
 #[cfg(unix)]
