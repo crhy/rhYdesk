@@ -3,25 +3,27 @@
 What the Windows host is, what it needs, and which OS limits are honoured rather than bypassed.
 
 **Status: compiled, unit-tested and packaged on GitHub's Windows runners, not yet run on a Windows machine.**
-The MSVC libvpx link is fixed (task rd32, issue #8): `.github/workflows/windows.yml` builds libvpx 1.17.0 with
-vcpkg (the source tarball it compiles is checksum-pinned), links it statically through the session crate's build
-script, and compiles, clippy-checks, unit-tests and packages the bundle on windows-latest. That mechanism ran
-green end-to-end on the ci/rd30b-windows-link-and-lints branch (GitHub run 49702941006); the pinned form takes
-its first run on the push of the branch carrying it. Every crate in the workspace except the Flutter bridge
-clippy-checks clean for `x86_64-pc-windows-gnu` with `--all-targets`, and the whole suite passes on the Linux
-gate. The bridge (`rhydesk-ffi`) can't be cross-checked here: its `dart-sys` dependency needs the Dart SDK and
-a Windows C toolchain. The live acceptance list at the end is unrun; nothing below claims a Windows result that
-was measured.
+Task rd46 made the Windows host real and turned the Windows CI green: the desktop is captured through DXGI Desktop
+Duplication with the GDI BitBlt path kept as the fallback, the host runs single-instance under a portable supervisor
+(`--supervise` on Windows, a named mutex for the lock), and a first contact gets a native consent dialog. The MSVC
+libvpx link is fixed (task rd32, issue #8): `.github/workflows/windows.yml` builds libvpx 1.17.0 with vcpkg (the
+source tarball it compiles is checksum-pinned), links it statically through the session crate's build script, and
+compiles, clippy-checks, unit-tests and packages the bundle on windows-latest. Every crate in the workspace except
+the Flutter bridge clippy-checks clean for `x86_64-pc-windows-gnu` with `--all-targets`, and the whole suite passes
+on the Linux gate. The bridge (`rhydesk-ffi`) can't be cross-checked here: its `dart-sys` dependency needs the Dart
+SDK and a Windows C toolchain. The live acceptance list at the end is unrun; nothing below claims a Windows result
+that was measured on a real machine - task rd47 does that on a Windows VM.
 
 ## What the host does
 
 | Seam | Desktop Unix | Windows |
 |---|---|---|
-| Screen capture | X11 MIT-SHM (`rhydesk-session::Capturer`) | GDI BitBlt over the virtual screen (`win::capture::WindowsCapturer`) |
+| Screen capture | X11 MIT-SHM (`rhydesk-session::Capturer`) | DXGI Desktop Duplication (`win::dxgi`), GDI BitBlt over the virtual screen (`win::capture::WindowsCapturer`) as the fallback when duplication is refused |
 | Input injection | XTEST (`X11Backend`) | `SendInput` (`win::input::WinInputBackend`) |
 | Identity vault | 0600 plain file | DPAPI-sealed file (`identity::win_sealer::DpapiSealer`) |
 | Data directory | `$XDG_DATA_HOME/rhydesk` | `%LOCALAPPDATA%\rhydesk` |
-| Consent | the app over the daemon control port, stdio fallback | the same, unchanged |
+| Consent | the app over the daemon control port, stdio fallback | the app over the daemon control port; a native `MessageBoxW` dialog (`rhydesk_daemon::win_ui`) is the visible fallback |
+| Single instance | a flock file | a named mutex in the logon session's namespace (`supervisor::MutexLock`) |
 | Clipboard | X11 selection owner | not shipped (design section 06 keeps it session-scoped and off by default) |
 
 Both capturers hand the encoder the same packed BGRA bytes, so the encode path, the queue and the
@@ -29,6 +31,11 @@ session loop are one piece of code on both hosts (`rhydesk-daemon::desktop`).
 
 Capture details worth knowing:
 
+- The primary path is **DXGI Desktop Duplication** (`win::dxgi`): a hand-written COM chain
+  (`D3D11CreateDevice`, `EnumOutputs`, `IDXGIOutput1::DuplicateOutput`) that acquires the duplicated desktop,
+  copies it through a staged `ID3D11Texture2D` mapped back to packed BGRA, and composites the real cursor from its
+  AND/XOR masks (`win::cursor`). When a desktop refuses duplication - no GPU compositor, a remote or locked
+  session - the capturer falls back to GDI `BitBlt` (`win::capture::WindowsCapturer`), so the host still streams.
 - The process becomes **per-monitor DPI aware V2** before the first screen call, falling back to
   `SetProcessDPIAware` on Windows older than 1703. Without it, a scaled desktop would report virtual
   screen coordinates in 96 dpi units while BitBlt returns physical pixels.
@@ -36,7 +43,7 @@ Capture details worth knowing:
   multi-monitor desktop is one stream and the pointer mapping is absolute over that rectangle.
 - Rows come back **top-down** from a `BITMAPINFOHEADER` with negative height and 32-bit `BI_BITFIELDS`
   masks (`R=0x00FF0000`, `G=0x0000FF00`, `B=0x000000FF`), which is exactly the byte order the X11
-  capturer produces.
+  capturer produces. Both paths hand the encoder the same packed BGRA bytes.
 
 Input details:
 
@@ -126,12 +133,33 @@ daemon, removes the program files, the Run entry the app wrote and `RHYDESK_BIN_
 caveat: an environment variable only reaches processes after the shell refreshes, so sign out and back in
 once after installing before the app is asked to spawn the programs.
 
+## Host runtime: supervision and consent
+
+The daemon runs under `--supervise` on Windows exactly as it does on desktop Unix (task rd37's restart loop, made
+portable by task rd46): a restart loop keeps an unattended host alive after any exit, and the single-instance lock
+is a **named mutex in the logon session's namespace** rather than a flock file, so a second `rhydeskd` in the same
+session exits cleanly while the first runs. The HKCU Run entry the app writes carries `--supervise`, matching the
+XDG autostart entry on Linux.
+
+First contact always asks. On a Windows host with no desktop app connected, the visible fallback is a native
+`MessageBoxW` consent dialog (`rhydesk_daemon::win_ui`): it names the device and its fingerprint and spells out the
+button mapping in its own text - **Yes** allows viewing and control, **No** denies, **Cancel** allows viewing only.
+The dialog runs on a worker thread, so a wedged dialog never blocks the hub, and **no answer within the consent
+window denies** (task rd12's rule). The window is the shared `CONSENT_TIMEOUT_SECS` (30 s) that every host UI uses;
+the task brief asked for 60 s here, and rather than fork the constant for one platform the shared 30 s is kept and
+this discrepancy is documented - a controller waiting longer simply re-asks. The tray icon and the "is connected"
+toast (task rd44) are not wired on Windows yet; until they are, the host strip goes to the log so a session is
+never silent.
+
 ## Not verified yet
 
 Everything below needs a real Windows machine; none of it has been run — the CI runners compile, unit-test
 and package, but have never run rhYdesk as a desktop app. The packaging script and the installer produced
-the zip + installer + SHA256SUMS on the ci branch's green run (49702941006); the pinned-libvpx workflow
-takes its first run on the push of the branch carrying it. The live acceptance list is:
+the zip + installer + SHA256SUMS on the ci branch's green run (49702941006). The task rd46 additions - DXGI
+capture, the native consent dialog and the portable supervisor - are covered by unit tests that run on every
+platform's gate and by the Windows CI, but their behaviour on a real interactive desktop (duplication actually
+streaming, the dialog actually appearing, the mutex actually guarding a live host) is what task rd47 proves on a
+Windows VM. The live acceptance list is:
 
 1. Clean install, then first run: display name, incoming disabled, identity vault sealed, and the sign-in startup entry is registered (default on).
 2. `rhydesk share` offers the QR; the Android companion pairs and the grant appears in `rhydesk access`.

@@ -106,17 +106,18 @@ Spaced Linux VMs on an isolated LAN with no internet that pair and control each 
   (the .deb recommends `zenity`), and warns loudly at startup naming the missing package when no visual
   prompt is possible. The Flutter app over the daemon control channel remains the attended path.
 - **Windows is built and packaged in CI, but unrun on a real machine and out of the 0.1.0 artefacts.** The
-  host is implemented - GDI screen capture, SendInput input and a DPAPI-sealed identity vault - and the MSVC
-  libvpx link is fixed (task rd32, issue #8): `.github/workflows/windows.yml` builds libvpx 1.17.0 with vcpkg
-  (the source tarball it compiles is checksum-pinned), links it statically through the session crate's build
-  script, and compiles, unit-tests and packages the bundle on windows-latest. That mechanism ran green
-  end-to-end on the ci/rd30b-windows-link-and-lints branch (run 49702941006: zip + installer + SHA256SUMS);
-  the pinned form takes its first run on the push of the branch carrying it. What is still missing: no
-  Windows machine is in the fleet, the live acceptance list is unrun (clean install, QR pairing, capture,
-  pointer/typing, revocation, restart, uninstaller), so the 0.1.0 tag release carries no Windows artefact and
-  issue #4 stays open. See [docs/WINDOWS.md](WINDOWS.md) for what is and is not verified. macOS, iOS and
-  Wayland remain unshipped; the mockups' Mint screens illustrate the intended experience, not shipped code -
-  the .deb itself does install on Mint 22 / Ubuntu 24.04 (see Install above).
+  host is implemented - DXGI Desktop Duplication screen capture with a GDI BitBlt fallback, SendInput input,
+  a DPAPI-sealed identity vault, a portable single-instance supervisor and a native consent dialog (task rd46) -
+  and the MSVC libvpx link is fixed (task rd32, issue #8): `.github/workflows/windows.yml` builds libvpx 1.17.0
+  with vcpkg (the source tarball it compiles is checksum-pinned), links it statically through the session crate's
+  build script, and compiles, unit-tests and packages the bundle on windows-latest. That mechanism ran green
+  end-to-end on the ci/rd30b-windows-link-and-lints branch (run 49702941006: zip + installer + SHA256SUMS). What
+  is still missing: no Windows machine is in the fleet, the live acceptance list is unrun (clean install, QR
+  pairing, capture, pointer/typing, revocation, restart, uninstaller) - task rd47 proves it on a Windows VM - so
+  the 0.1.0 tag release carries no Windows artefact and issue #4 stays open. See [docs/WINDOWS.md](WINDOWS.md)
+  for what is and is not verified. macOS, iOS and Wayland remain unshipped; the mockups' Mint screens illustrate
+  the intended experience, not shipped code - the .deb itself does install on Mint 22 / Ubuntu 24.04 (see Install
+  above).
 - **The invitation and transport formats are not frozen.** An independent security review is required before
   freezing them (design section 03); expect possible breaking changes after 0.1.0.
 - **Measured limits.** The 1080p encode test reaches the 20 fps target in CI, but first-frame latency, CPU,
@@ -256,12 +257,12 @@ against the packaged artefacts for every release; its result and evidence live i
 Reproduce the artefacts locally with `scripts/package-linux.sh` (the same script CI runs): it builds the Rust
 release binaries and the Flutter bundle, assembles the tar.gz and the .deb, and writes SHA256SUMS.
 
-The Windows equivalents have run once: `scripts/package-windows.ps1` plus `packaging/windows/rhydesk.iss`
+The Windows equivalents have run: `scripts/package-windows.ps1` plus `packaging/windows/rhydesk.iss`
 produced the ZIP and the installer on the ci/rd30b branch's green run (49702941006), and
-`.github/workflows/windows.yml` - now with a checksum-pinned libvpx 1.17.0 (task rd32) - takes its first run
-on the push of the branch carrying it. The tag release still carries no Windows artefacts and no Windows
-machine has run the acceptance list, so treat anything Windows as unproven on real hardware
-([docs/WINDOWS.md](WINDOWS.md)).
+`.github/workflows/windows.yml` - now with a checksum-pinned libvpx 1.17.0 (task rd32) - compiled, unit-tested
+and packaged the task rd46 Windows host on the ci/rd46-windows-host branch. The tag release still carries no
+Windows artefacts and no Windows machine has run the acceptance list, so treat anything Windows as unproven on
+real hardware ([docs/WINDOWS.md](WINDOWS.md)).
 
 ## Licences
 

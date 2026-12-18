@@ -211,7 +211,13 @@ fn close_strip(strip: &Mutex<Option<Child>>) {
     }
 }
 
-#[cfg(test)]
+// The zenity tests drive a fake zenity, which is a `/bin/sh` script, and
+// zenity itself is a GNOME tool the fallback chain only picks on a desktop
+// Unix session - on Windows the chain selects the native dialog or stdio and
+// never constructs this UI. The tests are Unix-only for that reason (the task
+// rd46 rule: cfg-gating a Unix-only test is fine when the behaviour is
+// Unix-only); the production ZenityHostUi still compiles on every target.
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use crate::testutil;
