@@ -9,6 +9,7 @@ import 'dart:typed_data';
 import 'package:material_ui/material_ui.dart' show Size;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:rhydesk/src/app.dart';
+import 'package:rhydesk/src/backend.dart';
 import 'package:rhydesk/src/controller.dart';
 import 'package:rhydesk/src/fake_backend.dart';
 import 'package:rhydesk/src/native/api.dart';
@@ -42,33 +43,17 @@ FakeBackend seeded({required String displayName}) => FakeBackend(
   ],
 );
 
-/// A solid-colour 24-bit bottom-up BMP frame, large enough to read in a
-/// screenshot: the wire carries BMP, and `Image.memory` decodes it.
-FrameImage solidFrame(int width, int height, int r, int g, int b) {
-  final rowBytes = ((width * 3 + 3) ~/ 4) * 4;
-  final size = 54 + rowBytes * height;
-  final bytes = Uint8List(size);
-  bytes[0] = 0x42; // 'B'
-  bytes[1] = 0x4D; // 'M'
-  void putU32(int offset, int value) {
-    bytes[offset] = value & 0xff;
-    bytes[offset + 1] = (value >> 8) & 0xff;
-    bytes[offset + 2] = (value >> 16) & 0xff;
-    bytes[offset + 3] = (value >> 24) & 0xff;
+/// A solid-colour frame, large enough to read in a screenshot, packed as
+/// the session delivers it: top-down BGRA, opaque.
+SessionFrame solidFrame(int width, int height, int r, int g, int b) {
+  final bytes = Uint8List(width * height * 4);
+  for (var i = 0; i < bytes.length; i += 4) {
+    bytes[i] = b;
+    bytes[i + 1] = g;
+    bytes[i + 2] = r;
+    bytes[i + 3] = 0xFF;
   }
-  putU32(2, size); // file size
-  putU32(10, 54); // pixel data offset
-  putU32(14, 40); // DIB header size
-  putU32(18, width);
-  putU32(22, height);
-  bytes[26] = 1; // planes
-  bytes[28] = 24; // bits per pixel
-  for (var i = 0; i < rowBytes * height; i += 3) {
-    bytes[54 + i] = b; // bottom-up, BGR order
-    bytes[54 + i + 1] = g;
-    bytes[54 + i + 2] = r;
-  }
-  return FrameImage(seq: BigInt.one, width: width, height: height, bmp: bytes);
+  return SessionFrame(seq: 1, width: width, height: height, bgra: bytes);
 }
 
 void main() {
@@ -100,7 +85,7 @@ void main() {
     await tester.pump();
     expect(find.text('Viewing Studio PC'), findsOneWidget);
 
-    // The BMP decode runs on the engine's codec thread, outside the fake
+    // The pixel upload runs on the engine's IO thread, outside the fake
     // clock: give the real event loop a turn so the frame paints.
     await tester.runAsync(
         () => Future<void>.delayed(const Duration(milliseconds: 50)));
@@ -143,7 +128,7 @@ void main() {
     await tester.pump();
     expect(find.text('Viewing Studio PC'), findsOneWidget);
 
-    // The BMP decode runs on the engine's codec thread, outside the fake
+    // The pixel upload runs on the engine's IO thread, outside the fake
     // clock: give the real event loop a turn so the frame paints.
     await tester.runAsync(
         () => Future<void>.delayed(const Duration(milliseconds: 50)));

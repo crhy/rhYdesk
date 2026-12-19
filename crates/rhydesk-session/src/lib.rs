@@ -38,6 +38,7 @@
 //! the transport.
 
 pub mod bmp;
+pub mod codec;
 // Android is a controller only: screen capture, the X11 input backend and the
 // Xvfb harness live on the computer. The phone decodes frames and sends input
 // events over the transport, so those modules are not built for it and the
@@ -52,7 +53,18 @@ mod clipboard;
 mod clipboard_x11;
 pub mod encode;
 pub mod frame;
+// H.264 decoding (openh264, built from bundled source) is for the desktop
+// viewers; the Android controller is not built with it yet and keeps
+// advertising VP8/VP9 only.
+#[cfg(not(target_os = "android"))]
+pub mod h264;
 pub mod input;
+// NVENC is loaded at run time from the NVIDIA driver on Linux hosts.
+#[cfg(target_os = "linux")]
+pub mod nvenc;
+#[cfg(target_os = "linux")]
+#[rustfmt::skip]
+mod nvenc_sys;
 pub mod win;
 
 // The Xvfb harness and its raw-fd plumbing exist only to drive the crate's X11
@@ -69,11 +81,16 @@ mod vpx;
 pub use capture::Capturer;
 #[cfg(any(target_os = "windows", all(unix, not(target_os = "android"))))]
 pub use clipboard::{ClipboardGrant, SessionClipboard};
+pub use codec::{StreamCodec, VideoDecoder, VideoEncoder};
 pub use encode::{psnr_bgra, DecodedFrame, Decoder, Encoder, Packet, VideoCodec};
 pub use frame::{Frame, SystemTimestamp, TimestampSource};
+#[cfg(not(target_os = "android"))]
+pub use h264::H264Decoder;
 #[cfg(all(unix, not(target_os = "android")))]
 pub use input::X11Backend;
 pub use input::{Backend, InputController, Key, MouseButton};
+#[cfg(target_os = "linux")]
+pub use nvenc::NvencEncoder;
 #[cfg(target_os = "windows")]
 pub use win::capture::WindowsCapturer;
 #[cfg(target_os = "windows")]

@@ -117,6 +117,8 @@ pub struct Encoder {
     yuv: Vec<u8>,
     layout: I420Layout,
     image: vpx::vpx_image_t,
+    /// Encode the next frame as a keyframe (a viewer joined or lost one).
+    force_keyframe: bool,
 }
 
 impl Encoder {
@@ -158,6 +160,10 @@ impl Encoder {
         cfg.g_timebase = vpx::vpx_rational_t { num: 1, den: 1000 };
         cfg.rc_undershoot_pct = 95;
         cfg.rc_dropframe_thresh = 25;
+        // No lookahead: libvpx's VP9 default buffers 25 frames before it emits
+        // the first packet (~830 ms at 30 fps), which a remote desktop cannot
+        // afford. RustDesk's settings left this at the default.
+        cfg.g_lag_in_frames = 0;
         cfg.g_threads = codec_threads(64);
         cfg.g_error_resilient = vpx::VPX_ERROR_RESILIENT_DEFAULT;
         cfg.rc_end_usage = vpx::VPX_CBR;
@@ -258,6 +264,7 @@ impl Encoder {
                 uv_stride,
             },
             image: vpx::vpx_image_t::default(),
+            force_keyframe: false,
         })
     }
 
@@ -292,6 +299,11 @@ impl Encoder {
                 self.yuv.as_ptr() as *mut raw::c_uchar,
             );
         }
+        let flags = if std::mem::take(&mut self.force_keyframe) {
+            vpx::VPX_EFLAG_FORCE_KF
+        } else {
+            0
+        };
         check(
             unsafe {
                 // SAFETY: ctx is a live encoder (initialized in new) and
@@ -303,13 +315,19 @@ impl Encoder {
                     &self.image,
                     pts_ms,
                     1,
-                    0,
+                    flags,
                     vpx::VPX_DL_REALTIME,
                 )
             },
             "vpx_codec_encode",
         )?;
         collect_packets(&mut self.ctx)
+    }
+
+    /// Make the next frame a keyframe, so a viewer that joins or lost a frame
+    /// resyncs at once instead of waiting for the periodic keyframe.
+    pub fn request_keyframe(&mut self) {
+        self.force_keyframe = true;
     }
 
     /// Drain the encoder's pending packets (call after the last frame).
@@ -570,25 +588,69 @@ fn bgra_to_i420(bgra: &[u8], width: usize, height: usize, layout: &I420Layout, o
 }
 
 /// The inverse of [`bgra_to_i420`], for packed I420 (strides equal the
-/// width). Alpha comes out 0xFF.
+/// width). Alpha comes out 0xFF. Large frames are split into bands of whole
+/// chroma rows converted on scoped threads: on the viewer this runs on every
+/// changed frame, between the decoder and the screen.
 fn i420_to_bgra(yuv: &[u8], width: usize, height: usize, out: &mut [u8]) {
+    let out = &mut out[..width * height * 4];
+    let threads = if width * height >= PARALLEL_CONVERT_PIXELS {
+        std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .min(MAX_CONVERT_THREADS)
+    } else {
+        1
+    };
+    // Bands start on even rows so each owns whole chroma rows.
+    let band_rows = height.div_ceil(threads).next_multiple_of(2).max(2);
+    if threads == 1 || band_rows >= height {
+        i420_rows_to_bgra(yuv, width, height, 0, out);
+        return;
+    }
+    std::thread::scope(|scope| {
+        for (band, band_out) in out.chunks_mut(band_rows * width * 4).enumerate() {
+            scope.spawn(move || i420_rows_to_bgra(yuv, width, height, band * band_rows, band_out));
+        }
+    });
+}
+
+/// Frames at least this many pixels convert on several threads.
+const PARALLEL_CONVERT_PIXELS: usize = 640 * 480;
+/// At most this many conversion threads.
+const MAX_CONVERT_THREADS: usize = 4;
+
+/// Convert the rows starting at `first_row` that fit in `out`.
+fn i420_rows_to_bgra(yuv: &[u8], width: usize, height: usize, first_row: usize, out: &mut [u8]) {
     let cw = width.div_ceil(2);
     let ch = height.div_ceil(2);
     let u_start = width * height;
     let v_start = u_start + cw * ch;
-    for y in 0..height {
-        for x in 0..width {
-            let luma = yuv[y * width + x] as f32 - 16.0;
-            let cb = yuv[u_start + (y / 2) * cw + x / 2] as f32 - 128.0;
-            let cr = yuv[v_start + (y / 2) * cw + x / 2] as f32 - 128.0;
-            let r = (1.164_383 * luma + 1.596_027 * cr).clamp(0.0, 255.0);
-            let g = (1.164_383 * luma - 0.812_968 * cr - 0.391_762 * cb).clamp(0.0, 255.0);
-            let b = (1.164_383 * luma + 2.017_232 * cb).clamp(0.0, 255.0);
-            let i = (y * width + x) * 4;
-            out[i] = b as u8;
-            out[i + 1] = g as u8;
-            out[i + 2] = r as u8;
-            out[i + 3] = 0xFF;
+    // BT.601 limited range in 8-bit fixed point (coefficients x256): the
+    // viewer runs this on every frame, so it avoids floats and per-pixel
+    // bounds checks by walking whole rows.
+    #[inline(always)]
+    fn clamp8(v: i32) -> u8 {
+        v.clamp(0, 255) as u8
+    }
+    for (row, out_row) in out.chunks_exact_mut(width * 4).enumerate() {
+        let y = first_row + row;
+        let y_row = &yuv[y * width..y * width + width];
+        let u_row = &yuv[u_start + (y / 2) * cw..u_start + (y / 2) * cw + cw];
+        let v_row = &yuv[v_start + (y / 2) * cw..v_start + (y / 2) * cw + cw];
+        for (x, (px, &luma)) in out_row
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(y_row)
+            .enumerate()
+        {
+            let c = 298 * (i32::from(luma) - 16) + 128;
+            let d = i32::from(u_row[x / 2]) - 128;
+            let e = i32::from(v_row[x / 2]) - 128;
+            px[0] = clamp8((c + 516 * d) >> 8);
+            px[1] = clamp8((c - 100 * d - 208 * e) >> 8);
+            px[2] = clamp8((c + 409 * e) >> 8);
+            px[3] = 0xFF;
         }
     }
 }
@@ -623,6 +685,129 @@ pub fn psnr_bgra(reference: &[u8], decoded: &[u8]) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every frame handed to the encoder comes straight back out as a packet:
+    /// a remote desktop must never hold frames back for lookahead.
+    fn assert_no_encoder_lag(codec: VideoCodec) {
+        let (w, h) = (320u32, 240u32);
+        let mut encoder = match codec {
+            VideoCodec::Vp8 => Encoder::vp8(w, h, 1000),
+            VideoCodec::Vp9 => Encoder::vp9(w, h, 1000),
+        }
+        .expect("encoder");
+        for i in 0..10u8 {
+            let frame = vec![i.wrapping_mul(25); (w * h * 4) as usize];
+            let packets = encoder.encode(i64::from(i) * 33, &frame).unwrap();
+            assert!(
+                !packets.is_empty(),
+                "{codec:?} frame {i} produced no packet: the encoder is holding frames back"
+            );
+        }
+    }
+
+    #[test]
+    fn a_requested_keyframe_is_the_next_frame() {
+        for codec in [VideoCodec::Vp8, VideoCodec::Vp9] {
+            let (w, h) = (320u32, 240u32);
+            let mut encoder = match codec {
+                VideoCodec::Vp8 => Encoder::vp8(w, h, 1000),
+                VideoCodec::Vp9 => Encoder::vp9(w, h, 1000),
+            }
+            .expect("encoder");
+            let frame = |i: u8| vec![i.wrapping_mul(25); (w * h * 4) as usize];
+            assert!(
+                encoder.encode(0, &frame(0)).unwrap()[0].key,
+                "{codec:?}: first"
+            );
+            assert!(
+                !encoder.encode(33, &frame(1)).unwrap()[0].key,
+                "{codec:?}: then a delta"
+            );
+            encoder.request_keyframe();
+            assert!(
+                encoder.encode(66, &frame(2)).unwrap()[0].key,
+                "{codec:?}: requested"
+            );
+            assert!(
+                !encoder.encode(99, &frame(3)).unwrap()[0].key,
+                "{codec:?}: once only"
+            );
+        }
+    }
+
+    #[test]
+    fn the_vp9_encoder_emits_every_frame_without_lookahead_lag() {
+        assert_no_encoder_lag(VideoCodec::Vp9);
+    }
+
+    #[test]
+    fn the_vp8_encoder_emits_every_frame_without_lookahead_lag() {
+        assert_no_encoder_lag(VideoCodec::Vp8);
+    }
+
+    #[test]
+    fn colour_conversion_matches_bt601_within_one_level() {
+        // Every Y/Cb/Cr combination on a coarse grid, as 2x2 blocks sharing one
+        // chroma sample, against the floating-point BT.601 reference.
+        let levels: Vec<u8> = (0..=255).step_by(5).collect();
+        for &cb in &levels {
+            for &cr in &levels {
+                let (w, h) = (levels.len() * 2, 2);
+                let mut yuv = Vec::new();
+                for _ in 0..h {
+                    for &l in &levels {
+                        yuv.extend_from_slice(&[l, l]);
+                    }
+                }
+                yuv.extend(std::iter::repeat_n(cb, levels.len()));
+                yuv.extend(std::iter::repeat_n(cr, levels.len()));
+                let mut out = vec![0u8; w * h * 4];
+                i420_to_bgra(&yuv, w, h, &mut out);
+                for (x, &l) in levels.iter().enumerate() {
+                    let (luma, b, r) = (l as f32 - 16.0, cb as f32 - 128.0, cr as f32 - 128.0);
+                    let want = [
+                        1.164_383 * luma + 2.017_232 * b,
+                        1.164_383 * luma - 0.812_968 * r - 0.391_762 * b,
+                        1.164_383 * luma + 1.596_027 * r,
+                    ]
+                    .map(|v| v.clamp(0.0, 255.0));
+                    let px = &out[x * 8..x * 8 + 4];
+                    for c in 0..3 {
+                        assert!(
+                            (px[c] as f32 - want[c]).abs() <= 1.0,
+                            "Y{l} Cb{cb} Cr{cr} channel {c}: {} vs {}",
+                            px[c],
+                            want[c]
+                        );
+                    }
+                    assert_eq!(px[3], 0xFF);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_threaded_colour_conversion_matches_one_pass_over_odd_sizes() {
+        // Odd sizes leave a short last band and a half chroma row.
+        for (w, h) in [(1281usize, 723usize), (1920, 1080), (641, 481)] {
+            assert!(w * h >= PARALLEL_CONVERT_PIXELS);
+            let len = w * h + 2 * w.div_ceil(2) * h.div_ceil(2);
+            let mut seed = 0x9E37_79B9u32;
+            let yuv: Vec<u8> = (0..len)
+                .map(|_| {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 17;
+                    seed ^= seed << 5;
+                    seed as u8
+                })
+                .collect();
+            let mut threaded = vec![0u8; w * h * 4];
+            i420_to_bgra(&yuv, w, h, &mut threaded);
+            let mut one_pass = vec![0u8; w * h * 4];
+            i420_rows_to_bgra(&yuv, w, h, 0, &mut one_pass);
+            assert!(threaded == one_pass, "{w}x{h} differs");
+        }
+    }
 
     /// A synthetic screen: gradients plus a white block that moves with
     /// `phase`, so consecutive frames differ like real content.

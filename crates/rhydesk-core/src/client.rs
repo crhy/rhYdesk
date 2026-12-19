@@ -160,7 +160,9 @@ pub fn establish(
     // Request view and control inside the session.
     let scope = vec!["view".to_string(), "control".to_string()];
     let mut request = vec![KIND_REQUEST];
-    request.extend_from_slice(&serde_json::to_vec(&SessionRequest::new(&scope))?);
+    request.extend_from_slice(&serde_json::to_vec(&SessionRequest::with_viewer_codecs(
+        &scope,
+    ))?);
     session.send(&request)?;
     progress(ConnectPhase::WaitingForApproval);
 

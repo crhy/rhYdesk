@@ -377,6 +377,7 @@ pub fn dial(
     config: &SessionConfig,
 ) -> Result<Session<TcpStream>, TransportError> {
     let stream = TcpStream::connect(addr)?;
+    stream.set_nodelay(true)?;
     connect(identity, keys, config, stream)
 }
 
@@ -605,16 +606,46 @@ fn write_frame<W: Write>(stream: &mut W, bytes: &[u8]) -> Result<(), TransportEr
     }
     let len_u32 = u32::try_from(bytes.len())
         .map_err(|_| TransportError::FrameTooLong(bytes.len(), MAX_FRAME_BYTES))?;
-    let mut len_buf = [0u8; LENGTH_PREFIX];
-    len_buf.copy_from_slice(&len_u32.to_be_bytes());
-    stream.write_all(&len_buf)?;
-    stream.write_all(bytes)?;
+    // One write per record: a separate 4-byte prefix write lets Nagle hold the
+    // body back until the prefix is acknowledged, a full round trip per record.
+    let mut record = Vec::with_capacity(LENGTH_PREFIX + bytes.len());
+    record.extend_from_slice(&len_u32.to_be_bytes());
+    record.extend_from_slice(bytes);
+    stream.write_all(&record)?;
     stream.flush()?;
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
+    /// Counts the write calls a record costs.
+    struct CountingWriter {
+        writes: usize,
+        bytes: Vec<u8>,
+    }
+
+    impl std::io::Write for CountingWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.writes += 1;
+            self.bytes.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_record_is_written_in_one_write() {
+        let mut out = CountingWriter {
+            writes: 0,
+            bytes: Vec::new(),
+        };
+        super::write_frame(&mut out, b"hello").unwrap();
+        assert_eq!(out.writes, 1, "prefix and body must leave in one write");
+        assert_eq!(out.bytes, [0, 0, 0, 5, b'h', b'e', b'l', b'l', b'o']);
+    }
+
     use super::{
         accept, connect, read_frame, Session, SessionConfig, StaticKeys, TransportError,
         MAX_FRAME_BYTES, REKEY_AFTER,

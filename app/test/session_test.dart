@@ -1,6 +1,6 @@
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:material_ui/material_ui.dart' show Image, Offset;
+import 'package:material_ui/material_ui.dart' show Offset, RawImage;
 import 'package:rhydesk/src/app.dart';
 import 'package:rhydesk/src/controller.dart';
 import 'package:rhydesk/src/fake_backend.dart';
@@ -98,10 +98,17 @@ void main() {
     await tester.pump(const Duration(seconds: 1));
     expect(find.text('Viewing Studio PC'), findsOneWidget);
     expect(find.text('view, control'), findsOneWidget);
-    expect(find.byType(Image), findsOneWidget);
-    // The previous frame stays painted while the next decodes: without
-    // gapless playback every frame blanked the view (the flicker rhY saw).
-    expect(tester.widget<Image>(find.byType(Image)).gaplessPlayback, isTrue);
+    expect(find.byType(RawImage), findsOneWidget);
+    // The previous frame stays painted while the next uploads: blanking
+    // between frames made the view flicker (what rhY saw).
+    await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 50)));
+    await tester.pump();
+    expect(tester.widget<RawImage>(find.byType(RawImage)).image, isNotNull);
+    backend.frames.add(tinyFrame(seq: 2));
+    await tester.pump(const Duration(seconds: 1));
+    expect(tester.widget<RawImage>(find.byType(RawImage)).image, isNotNull,
+        reason: 'the old picture stays up while the new one uploads');
 
     // Backspace travels as its key only: never also as its character (0x08),
     // which the host cannot type ("no keycode for keysym 0x8").
@@ -119,6 +126,9 @@ void main() {
     await tester.pump();
     expect(backend.spawned.last, ['disconnect']);
     expect(controller.session!.phase, 'idle');
+    // Leaving Viewing releases the uploaded picture and the frame size.
+    expect(controller.sessionPicture, isNull);
+    expect(controller.sessionFrame, isNull);
     expect(find.text('Viewing Studio PC'), findsNothing);
     await tester.pumpAndSettle();
   });
@@ -140,7 +150,7 @@ void main() {
     backend.frames.add(tinyFrame());
     await tester.pump(const Duration(seconds: 1));
     expect(find.text('Viewing Studio PC (view only)'), findsOneWidget);
-    expect(find.byType(Image), findsOneWidget);
+    expect(find.byType(RawImage), findsOneWidget);
 
     // Design 06: without control the screen forwards nothing, so the wire
     // never sees a refusal. The gesture presses the frame surface itself.

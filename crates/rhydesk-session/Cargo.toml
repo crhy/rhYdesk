@@ -7,3 +7,8 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+
+# H.264 decoding for desktop viewers; built from the crate's bundled Cisco
+# source (BSD-2-Clause), nothing downloaded at build or run time.
+[target.'cfg(not(target_os = "android"))'.dependencies]
+openh264 = { version = "0.9.10", default-features = false, features = ["source"] }

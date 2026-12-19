@@ -89,6 +89,11 @@ pub trait FrameSource: Send + Sync {
     /// token, so the next queued frame wakes the pump again (task rd33). The
     /// default does nothing, for sources that never queue.
     fn serve_wake(&self) {}
+
+    /// Tell the source which codecs the attached viewer decodes (its session
+    /// request), before the pump attaches. A source that can encode more than
+    /// one codec picks the best the viewer takes; the default ignores it.
+    fn set_viewer_codecs(&self, _request: &crate::protocol::SessionRequest) {}
 }
 
 /// Where granted input events are applied on the host.

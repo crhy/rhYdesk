@@ -99,7 +99,9 @@ pub fn connect_bounded(addr: SocketAddr, timeout: Duration) -> io::Result<TcpStr
         let _ = tx.send(TcpStream::connect(addr));
     });
     match rx.recv_timeout(timeout) {
-        Ok(result) => result,
+        // Session records are latency-bound (input, the tail of each frame):
+        // never let Nagle hold them back for an acknowledgement.
+        Ok(result) => result.and_then(|stream| stream.set_nodelay(true).map(|()| stream)),
         Err(_) => Err(io::Error::new(
             io::ErrorKind::TimedOut,
             format!("connect to {addr} timed out"),
@@ -377,6 +379,14 @@ mod tests {
         let peer = listener.local_addr().unwrap();
         let stream = connect_bounded(peer, Duration::from_secs(5)).unwrap();
         assert!(stream.local_addr().is_ok());
+    }
+
+    #[test]
+    fn session_sockets_disable_nagle() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let peer = listener.local_addr().unwrap();
+        let stream = connect_bounded(peer, Duration::from_secs(5)).unwrap();
+        assert!(stream.nodelay().unwrap(), "TCP_NODELAY must be set");
     }
 
     #[test]

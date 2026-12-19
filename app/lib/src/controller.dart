@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:ui' as ui;
 
 import 'package:flutter/foundation.dart';
 
@@ -135,7 +136,13 @@ class Controller extends ChangeNotifier {
   // frame, the name being connected to, and the poll period (a live session
   // polls frames quickly while viewing, everything else stays at one second).
   SessionState? _session;
-  FrameImage? _frame;
+  FrameInfo? _frame;
+  ui.Image? _picture;
+  // Bumped by every upload and by leaving Viewing: an upload that finishes
+  // after a newer one (or after the session left Viewing) is dropped.
+  int _uploadTicket = 0;
+  int _shownTicket = 0;
+  bool _disposed = false;
   String? _sessionTarget;
   Duration? _pollPeriod;
   Timer? _pollTimer;
@@ -205,9 +212,14 @@ class Controller extends ChangeNotifier {
   /// The in-app session's state, null before it has been started (task rd26).
   SessionState? get session => _session;
 
-  /// The newest decoded frame, once per frame; null when none has arrived
-  /// (task rd26). The screen feeds it to `Image.memory`.
-  FrameImage? get sessionFrame => _frame;
+  /// The size and sequence of the newest frame taken; null before the first
+  /// (task rd26). The screen lays out and maps input with it.
+  FrameInfo? get sessionFrame => _frame;
+
+  /// The newest frame uploaded to the engine, painted by the session screen;
+  /// it is replaced only once the next one is ready, so the view never
+  /// blanks between frames. Null until the first upload lands.
+  ui.Image? get sessionPicture => _picture;
 
   /// The name being connected to, kept while the session is live so the
   /// screen can label Connecting and Waiting before the peer's alias lands.
@@ -684,20 +696,22 @@ class Controller extends ChangeNotifier {
     // The viewer holds the newest frame until the next one arrives: a poll
     // that finds no new frame keeps showing the last one, so the screen never
     // blanks between frames (task rd28).
-    final fresh =
-        session.phase == SessionPhase.viewing ? backend.sessionFrame() : null;
-    _frame = session.phase == SessionPhase.viewing ? (fresh ?? _frame) : null;
+    _frame = _takeFrame(session);
     _trackShareDeadline();
     _trackConsent();
   }
 
   // Poll once a second while a flow is live: the share window, the pairing
   // flow, an open consent prompt, a running daemon (which may push one), or
-  // a live session. While the session is Viewing the period drops to a tenth
-  // of a second so frames arrive smoothly; it stops the moment nothing is
-  // live, so tests leave no pending timer behind.
+  // a live session. While the session is Viewing the period drops to one
+  // display frame (16 ms), so every frame the host sends (30 fps) is shown
+  // and none waits up to a tenth of a second to be picked up; it stops the
+  // moment nothing is live, so tests leave no pending timer behind.
   static const Duration _slowPoll = Duration(seconds: 1);
-  static const Duration _fastPoll = Duration(milliseconds: 100);
+  static const Duration _fastPoll = Duration(milliseconds: 16);
+  static final int _fastTicksPerFullPoll =
+      _slowPoll.inMicroseconds ~/ _fastPoll.inMicroseconds;
+  int _fastTicks = 0;
 
   void _syncPolling() {
     if (!_flowActive()) {
@@ -743,6 +757,19 @@ class Controller extends ChangeNotifier {
   }
 
   void _poll() {
+    // While Viewing the timer ticks every display frame for the session and
+    // its frames; the share, pairing, daemon and link states keep their
+    // one-second cadence, so a still screen costs a few bridge calls a tick.
+    if (_pollPeriod == _fastPoll && ++_fastTicks % _fastTicksPerFullPoll != 0) {
+      final session = backend.sessionStatus();
+      final frame = _takeFrame(session);
+      final changed = _session != session || _frame != frame;
+      _session = session;
+      _frame = frame;
+      if (changed) notifyListeners();
+      _syncPolling();
+      return;
+    }
     final share = backend.shareStatus();
     final pair = backend.pairStatus();
     final ui = backend.daemonUiState();
@@ -750,10 +777,7 @@ class Controller extends ChangeNotifier {
     final session = backend.sessionStatus();
     // Hold the newest frame until the next arrives (task rd28): a poll with
     // no new frame keeps the last one on screen instead of blanking it.
-    final fresh =
-        session.phase == SessionPhase.viewing ? backend.sessionFrame() : null;
-    final frame =
-        session.phase == SessionPhase.viewing ? (fresh ?? _frame) : null;
+    final frame = _takeFrame(session);
     final changed = _share != share ||
         _pair != pair ||
         _daemonUi != ui ||
@@ -827,9 +851,53 @@ class Controller extends ChangeNotifier {
     return secs < 0 ? 0 : secs;
   }
 
+  /// Take the newest frame while Viewing and start its upload at once: the
+  /// session lends its pixels only until the next take, and `ui` copies them
+  /// into the engine synchronously, before any await. Leaving Viewing drops
+  /// the picture and any upload still in flight.
+  FrameInfo? _takeFrame(SessionState session) {
+    if (session.phase != SessionPhase.viewing) {
+      _uploadTicket++;
+      _shownTicket = _uploadTicket;
+      _picture?.dispose();
+      _picture = null;
+      return null;
+    }
+    final fresh = backend.sessionFrame();
+    if (fresh == null) return _frame;
+    final ticket = ++_uploadTicket;
+    ui.decodeImageFromPixels(
+      fresh.bgra,
+      fresh.width,
+      fresh.height,
+      ui.PixelFormat.bgra8888,
+      (image) {
+        if (_disposed || ticket <= _shownTicket) {
+          image.dispose();
+          return;
+        }
+        _shownTicket = ticket;
+        final previous = _picture;
+        _picture = image;
+        previous?.dispose();
+        notifyListeners();
+      },
+    );
+    final current = _frame;
+    if (current != null &&
+        current.width == fresh.width &&
+        current.height == fresh.height) {
+      return current;
+    }
+    return FrameInfo(width: fresh.width, height: fresh.height);
+  }
+
   @override
   void dispose() {
+    _disposed = true;
     _pollTimer?.cancel();
+    _picture?.dispose();
+    _picture = null;
     super.dispose();
   }
 }
@@ -887,4 +955,21 @@ bool sessionRouteLost(String? error) {
       text.contains('Connection refused') ||
       text.contains('timed out') ||
       text.contains('unreachable');
+}
+
+/// The size of the remote screen being shown (task rd26). It changes only
+/// when the host's resolution does, so the session screen rebuilds for a
+/// new picture, not for every frame's metadata.
+class FrameInfo {
+  const FrameInfo({required this.width, required this.height});
+
+  final int width;
+  final int height;
+
+  @override
+  bool operator ==(Object other) =>
+      other is FrameInfo && other.width == width && other.height == height;
+
+  @override
+  int get hashCode => Object.hash(width, height);
 }
