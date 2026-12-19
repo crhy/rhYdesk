@@ -83,6 +83,11 @@ Clipboard details:
 - **Session 0 / services.** A daemon installed as a Windows service runs in session 0 with no interactive
   desktop, so it would capture nothing and inject nowhere. The host is meant to run **in the logged-in
   user's session**, started at logon, exactly like the XDG autostart entry on Linux.
+
+No console windows (issue #18): `rhydeskd.exe` is a windows-subsystem program, so neither the sign-in Run
+entry nor the app opens a terminal for it, and the app starts `rhydesk.exe` (Share, Add) and `reg.exe` with
+`CREATE_NO_WINDOW`. `rhydesk.exe` stays a console program for use in a terminal. Run from a terminal,
+`rhydeskd.exe` prints nothing on Windows: its stderr has no console to go to.
 - **DPAPI scope.** The vault is sealed to *this user account on this machine*. Another account, another
   machine, or a copy of `identity.bin` elsewhere cannot open it. Any process running as the same user
   *can* open it: DPAPI guards the file, not the account. That is the honest limit of user-level DPAPI,

@@ -463,7 +463,7 @@ mod windows {
 
     /// True once the Run entry has been read back.
     pub(super) fn run_registered() -> bool {
-        Command::new("reg.exe")
+        crate::spawn::no_console(&mut Command::new("reg.exe"))
             .args(["query", RUN_KEY, "/v", WINDOWS_RUN_VALUE])
             .output()
             .map(|out| out.status.success())
@@ -474,7 +474,7 @@ mod windows {
     /// approval record (the limitation the status exposes), `Some(false)` when
     /// the item is disabled, `Some(true)` otherwise.
     pub(super) fn approved_state() -> Option<bool> {
-        let out = Command::new("reg.exe")
+        let out = crate::spawn::no_console(&mut Command::new("reg.exe"))
             .args(["query", APPROVED_KEY, "/v", WINDOWS_RUN_VALUE])
             .output()
             .ok()?;
@@ -497,7 +497,7 @@ mod windows {
     }
 
     pub(super) fn set_run_value(command: &str) -> Result<(), FfiError> {
-        let status = Command::new("reg.exe")
+        let status = crate::spawn::no_console(&mut Command::new("reg.exe"))
             .args([
                 "add",
                 RUN_KEY,
@@ -521,7 +521,7 @@ mod windows {
     }
 
     pub(super) fn delete_run_value() -> Result<(), FfiError> {
-        let status = Command::new("reg.exe")
+        let status = crate::spawn::no_console(&mut Command::new("reg.exe"))
             .args(["delete", RUN_KEY, "/v", WINDOWS_RUN_VALUE, "/f"])
             .status()
             .map_err(FfiError::new)?;

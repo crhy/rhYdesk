@@ -23,6 +23,14 @@ String? decodeQrFromPlane(
   final bytes = Int8List.view(
       yPlane.buffer, yPlane.offsetInBytes, yPlane.length);
   final source = _PlaneLuminanceSource(bytes, width, height, rowStride);
+  // The host shows its QR inverted in dark mode (light modules on the dark
+  // surface, rhY's choice), so a frame that does not decode as-is is tried
+  // once more with the luminance inverted (issue #19: a dark-mode QR was
+  // never read).
+  return _decode(source) ?? _decode(source.invert());
+}
+
+String? _decode(LuminanceSource source) {
   final bitmap = BinaryBitmap(HybridBinarizer(source));
   try {
     final result = QRCodeReader().decode(
@@ -30,7 +38,10 @@ String? decodeQrFromPlane(
       hints: DecodeHints()
         ..put(DecodeHintType.possibleFormats, <BarcodeFormat>[
           BarcodeFormat.qrCode,
-        ]),
+        ])
+        // A phone frame is blurred, noisy and low in contrast; the share QR
+        // is a dense version-11 grid (issue #19).
+        ..put(DecodeHintType.tryHarder),
     );
     final text = result.text;
     return text.isEmpty ? null : text;

@@ -4,6 +4,12 @@ import 'package:material_ui/material_ui.dart';
 
 import 'qr_plane_decoder.dart';
 
+/// The scanner's camera resolution. The host's share QR is a dense
+/// version-11 grid shown about 200 px tall: at `medium` (720x480 on most
+/// phones) it only decoded when it filled 70 % of the frame, i.e. never from
+/// a normal distance (issue #19). `high` (1280x720) reads it from 30 %.
+const kScannerResolution = ResolutionPreset.high;
+
 /// The camera scanner (task rd27, issue #3; FOSS rework rd43): point the
 /// camera at the computer's QR code. The frames are decoded in pure Dart
 /// (zxing2, on the camera's Y plane — see qr_plane_decoder.dart); no Google
@@ -105,7 +111,7 @@ class _QrScannerState extends State<QrScanner> {
       );
       final controller = CameraController(
         back,
-        ResolutionPreset.medium,
+        kScannerResolution,
         enableAudio: false,
       );
       await controller.initialize();

@@ -12,6 +12,21 @@ use std::sync::Mutex;
 
 use crate::FfiError;
 
+/// Windows gives every console program it starts a terminal window of its
+/// own. The app starts `rhydesk` (Share, Add) and `rhydeskd` in the background,
+/// so it asks for no window (issue #18: a blank terminal opened beside the QR).
+/// Everywhere else this does nothing.
+pub(crate) fn no_console(command: &mut Command) -> &mut Command {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        /// CREATE_NO_WINDOW from the Win32 process-creation flags.
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    command
+}
+
 /// The environment variable naming a directory that holds the binaries.
 #[cfg(not(target_os = "android"))]
 pub const BIN_DIR_VAR: &str = "RHYDESK_BIN_DIR";
@@ -170,8 +185,7 @@ pub(crate) fn spawn(program: PathBuf, args: Vec<String>) -> Result<Child, FfiErr
     if let Some(custom) = SPAWN_OVERRIDE.lock().unwrap().as_ref() {
         return custom(program, args).map_err(FfiError::new);
     }
-    Command::new(program)
-        .args(args)
+    no_console(Command::new(program).args(args))
         .spawn()
         .map_err(FfiError::new)
 }
@@ -183,8 +197,7 @@ pub(crate) fn spawn_piped(program: PathBuf, args: Vec<String>) -> Result<PipedCh
     if let Some(custom) = PIPED_OVERRIDE.lock().unwrap().as_ref() {
         return custom(program, args).map_err(FfiError::new);
     }
-    let mut child = Command::new(program)
-        .args(args)
+    let mut child = no_console(Command::new(program).args(args))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

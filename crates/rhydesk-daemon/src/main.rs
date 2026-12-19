@@ -10,6 +10,12 @@
 //! `--supervise` (task rd37) the binary runs as its own supervisor: a
 //! flock-guarded restart loop that keeps an unattended host alive after any
 //! exit ([`supervisor`]).
+// Windows: rhydeskd is started at sign-in (the Run entry) and by the app, never
+// from a terminal, so it is a windows-subsystem program and Windows opens no
+// console window for it (issue #18). The price: on Windows its stderr lines
+// are discarded (a GUI program has no console; Rust treats the missing handle
+// as a sink, not an error), so diagnostics there come from the app and tray.
+#![cfg_attr(windows, windows_subsystem = "windows")]
 
 use std::path::PathBuf;
 use std::process::ExitCode;

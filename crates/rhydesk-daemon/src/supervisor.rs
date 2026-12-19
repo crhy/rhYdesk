@@ -79,7 +79,18 @@ pub fn supervise(args: &[String]) -> Result<(), DaemonError> {
         .cloned()
         .collect();
     supervise_loop(
-        &mut || Command::new(&program).args(&child_args).spawn(),
+        &mut || {
+            let mut command = Command::new(&program);
+            command.args(&child_args);
+            // Windows: the supervised daemon runs without a console window
+            // (issue #18), the same way the supervisor itself does.
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+            }
+            command.spawn()
+        },
         &SystemClock,
         &|delay| sleep_or_stop(delay, &STOP),
         &mut |line| eprintln!("{line}"),
