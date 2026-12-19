@@ -119,12 +119,12 @@ Spaced Linux VMs on an isolated LAN with no internet that pair and control each 
   and the MSVC libvpx link is fixed (task rd32, issue #8): `.github/workflows/windows.yml` builds libvpx 1.17.0
   with vcpkg (the source tarball it compiles is checksum-pinned), links it statically through the session crate's
   build script, and compiles, unit-tests and packages the bundle on windows-latest. That mechanism ran green
-  end-to-end on the ci/rd30b-windows-link-and-lints branch (run 49702941006: zip + installer + SHA256SUMS). What
-  is still missing: no Windows machine is in the fleet, the live acceptance list is unrun (clean install, QR
-  pairing, capture, pointer/typing, revocation, restart, uninstaller) - task rd47 proves it on a Windows VM - so
-  the 0.1.0 tag release carries no Windows artefact and issue #4 stays open. The host's connected/disconnected
-  announcements ride the session D-Bus on Linux (task rd44); the Windows toast and tray land with task rd46b.
-  See [docs/WINDOWS.md](WINDOWS.md) for what is and is not verified. macOS, iOS and Wayland remain unshipped;
+  end-to-end on the ci/rd30b-windows-link-and-lints branch (run 49702941006: zip + installer + SHA256SUMS). 0.1.0 ships the Windows installer
+  and zip. Both carry the Visual C++ runtime DLLs next to the programs, and the bundle job fails when any program
+  imports a DLL that is neither shipped nor part of Windows (task rd46c). The toast and tray (task rd46b) and the
+  60 s consent window are in. Hand tests of the 0.1.0 test builds on Windows PCs found two bugs, both fixed
+  (missing runtime DLLs; Share waiting forever for its helper, task rd46d); the full live acceptance list on a clean
+  Windows VM is task rd47b. See [docs/WINDOWS.md](WINDOWS.md) for what is and is not verified. macOS, iOS and Wayland remain unshipped;
   the mockups' Mint screens illustrate the intended experience, not shipped code - the .deb itself does install
   on Mint 22 / Ubuntu 24.04 (see Install above).
 - **The invitation and transport formats are not frozen.** An independent security review is required before

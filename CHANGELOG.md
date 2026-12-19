@@ -1,10 +1,10 @@
 # Changelog
 
 All notable changes to rhYdesk. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
-versions follow semantic versioning. The first release targets Spaced Linux on both ends and ships an
+versions follow semantic versioning. The first release runs on Spaced Linux and Windows and ships an
 Android controller ([docs/RELEASE.md](docs/RELEASE.md) lists what works and what does not yet).
 
-## 0.1.0 - 2026-12-16
+## 0.1.0 - 2026-12-18
 
 First public release: remote desktop between your own computers, with no servers. Open rhYdesk, pick the
 computer, click Connect. A phone can carry an invitation from one computer to another; after that the two
@@ -34,7 +34,7 @@ route. No sign-up, no relay, no cloud, no telemetry.
   input injection and a session-scoped text clipboard (off unless granted). Code adapted from RustDesk
   (AGPL-3.0); adapted files keep their copyright notices.
 - **Daemon** (`rhydesk-daemon`, `rhydeskd`): host service with consent (Deny / View only / Allow control,
-  30 s timeout denies), per-session grant checks, one controller at a time, frames streamed and input applied
+  60 s timeout denies), per-session grant checks, one controller at a time, frames streamed and input applied
   only with Control; revoke and New QR close live sessions at once through an `access.json` watch. Ships with
   the Spaced sysvinit script (`packaging/sysvinit`) and the XDG autostart entry (`packaging/xdg-autostart`);
   no systemd anywhere.
@@ -72,8 +72,21 @@ route. No sign-up, no relay, no cloud, no telemetry.
   `rhydesk-meshd invite-member` prints the single-use `tailscale up` command for a new member - sysvinit
   scripts for `headscale` and `tailscaled` ship in `packaging/sysvinit`, and
   [docs/REMOTE.md](docs/REMOTE.md) walks through it in five steps.
+- **Windows host and app** (issue #4, rd46-rd46d): DXGI Desktop Duplication capture with a GDI fallback,
+  SendInput keyboard and mouse by hardware scan code, the Windows clipboard under the same grant, a native
+  consent dialog, a tray icon with Stop sharing and connected/disconnected balloons, a single-instance
+  supervisor and sign-in autostart. Installer (Inno Setup) and portable zip; both carry the Visual C++
+  runtime next to the programs, and CI fails if any program in the bundle needs a DLL that is neither shipped
+  nor part of Windows. The app finds its own `rhydesk`/`rhydeskd` right after install, no sign-out needed.
+- **Connected notification** (rd44): the host always shows who is connected - a desktop notification with
+  Stop sharing when a session starts, another when it ends, repeated every five minutes while it lasts.
+- **rhYdesk Wallet for Android** (rd42, rd43): release-signed APK for arm64-v8a, armeabi-v7a and x86_64,
+  application ID `dev.rhydesk.wallet`, a fully free QR scanner (no Google libraries) and an F-Droid-ready
+  build recipe (`packaging/fdroid`).
+- **New look** (rd45): the rhYdesk logo, wordmarks and colours from rhydesk.com across the desktop and
+  Android apps, the session top bar redesign and small-size icons.
 - **Packaging and release** (rd19): the Linux desktop bundle as tar.gz plus a .deb carrying the sysvinit
-  script and the XDG autostart entry, the Android APK (release-signed for 0.1.0), sha256 for every artefact,
+  script and the XDG autostart entry, the Android APK (release-signed for 0.1.0), the Windows installer and zip, sha256 for every artefact,
   and `.github/workflows/release.yml` on `v*` tags (Rust fmt/clippy/test, `flutter test`, both bundles,
   checksums attached to the GitHub release). The .deb's libvpx dependency is the package that provides the
   soname the daemon links - libvpx12 on Spaced, libvpx9 on Linux Mint 22 / Ubuntu 24.04 - so one script
@@ -97,15 +110,17 @@ route. No sign-up, no relay, no cloud, no telemetry.
 
 - The invitation and transport formats are not frozen: an independent security review is required before
   freezing them (design section 03).
-- The Android APK is release-signed (the local release keystore, never committed) and carries the Rust
-  bridge (`librhydesk_ffi.so`) for arm64-v8a and x86_64, so the phone is a real controller and not only a
+- The Android APK is release-signed (the local release keystore, never committed) and carries the Flutter
+  engine and the Rust bridge (`librhydesk_ffi.so`) for arm64-v8a, armeabi-v7a and x86_64, so the phone is a real controller and not only a
   pairing companion; the full controller flow was driven on the emulator against a Spaced Linux host
   ([docs/INSTALLED-ACCEPTANCE.md](docs/INSTALLED-ACCEPTANCE.md)), but no real-phone run has happened
   yet - live camera QR scan is device-only (design milestone 04). The tag-triggered CI build is
   debug-signed until the keystore becomes a CI secret. See [docs/RELEASE.md](docs/RELEASE.md).
-- Windows is built and packaged in CI, but no Windows machine is in the fleet: the live acceptance list
-  is unrun and issue #4 stays open, so 0.1.0 carries no Windows artefact and anything Windows is unproven
-  on real hardware ([docs/WINDOWS.md](docs/WINDOWS.md)).
+- Windows: the installer and zip are tested by CI on every change and were run by hand on Windows PCs during
+  the 0.1.0 test builds, where they found two bugs that are fixed in 0.1.0 (missing Visual C++ runtime;
+  Share waiting forever for its command-line helper). The administrator prompt (UAC) and the lock screen
+  cannot be seen or controlled, and programs running as administrator ignore remote input
+  ([docs/WINDOWS.md](docs/WINDOWS.md)).
 - The .deb is built installable on Linux Mint 22 / Ubuntu 24.04 as well (its libvpx dependency follows
   the soname the daemon links), but no Mint/Ubuntu machine has run the installed acceptance list yet -
   only clean Spaced Linux 12.26.1 guests are proven.
