@@ -1,7 +1,8 @@
 //! The host's interface addresses: the share QR hints the CLI renders and the
 //! endpoint hints the daemon offers a controller after a verified handshake
-//! (design 04, "Find a route"). Only Linux is a target; elsewhere there are no
-//! hints and the caller falls back to explicit addresses.
+//! (design 04, "Find a route"). Linux lists every interface (getifaddrs);
+//! other systems (Windows) report the addresses the OS routes from (see
+//! [`route_addresses`]), so their QR still carries a LAN address.
 
 use std::net::IpAddr;
 #[cfg(target_os = "linux")]
@@ -73,12 +74,45 @@ fn raw_interface_addresses() -> Vec<InterfaceAddress> {
     out
 }
 
-/// The interface addresses as the system reports them. Only Linux is a target;
-/// elsewhere there are no hints and the caller falls back to explicit
-/// addresses.
+/// The interface addresses on systems without getifaddrs (Windows): the
+/// addresses the OS would send from. Issue #19 follow-up: a Windows host's
+/// share QR carried no address at all, so the phone had nowhere to connect.
 #[cfg(not(target_os = "linux"))]
 fn raw_interface_addresses() -> Vec<InterfaceAddress> {
-    Vec::new()
+    route_addresses()
+        .into_iter()
+        .map(|addr| InterfaceAddress {
+            name: String::from("route"),
+            addr,
+            up: true,
+            loopback: addr.is_loopback(),
+        })
+        .collect()
+}
+
+/// The local address the OS picks for an outbound route, per IP family. A UDP
+/// `connect` only selects a route and a source address: no packet is sent.
+/// The targets are documentation addresses (RFC 5737 / RFC 3849) that nothing
+/// answers. A host without a route for a family simply yields no address.
+pub fn route_addresses() -> Vec<IpAddr> {
+    use std::net::UdpSocket;
+    let probes = [("0.0.0.0:0", "192.0.2.1:9"), ("[::]:0", "[2001:db8::1]:9")];
+    let mut out = Vec::new();
+    for (bind, target) in probes {
+        let Ok(socket) = UdpSocket::bind(bind) else {
+            continue;
+        };
+        if socket.connect(target).is_err() {
+            continue;
+        }
+        if let Ok(local) = socket.local_addr() {
+            let addr = local.ip();
+            if !addr.is_unspecified() && !addr.is_loopback() && !out.contains(&addr) {
+                out.push(addr);
+            }
+        }
+    }
+    out
 }
 
 #[cfg(target_os = "linux")]
@@ -118,6 +152,23 @@ fn interface_name(name: *mut libc::c_char) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn route_addresses_are_concrete_addresses_another_pc_can_dial() {
+        // Every system with a default route (CI, a desk PC) has at least one;
+        // whatever comes back is never a wildcard or the loopback.
+        for addr in route_addresses() {
+            assert!(!addr.is_unspecified() && !addr.is_loopback(), "{addr}");
+        }
+    }
+
+    /// Issue #19 follow-up: the Windows host's share QR carried no address.
+    /// The Windows CI runner has a default route, so its hints are not empty.
+    #[cfg(windows)]
+    #[test]
+    fn a_windows_host_has_at_least_one_hint_address() {
+        assert!(!interface_addresses().is_empty());
+    }
     use std::net::{Ipv4Addr, Ipv6Addr};
 
     #[test]

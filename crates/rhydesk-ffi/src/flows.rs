@@ -465,8 +465,21 @@ struct UiConnection {
 static UI_CONNECTION: Mutex<Option<UiConnection>> = Mutex::new(None);
 
 /// Connect to the daemon's control channel and read its events until it ends.
+/// How long one attempt to reach the daemon's control port may take. It runs
+/// on the app's UI thread (the poll is synchronous): a plain connect to a
+/// closed loopback port fails at once on Linux but takes about two seconds on
+/// Windows, which froze the window between polls (the Done button "did not
+/// work"). A loopback connect that is not answered in this time is not there.
+const UI_CONNECT_TIMEOUT: Duration = Duration::from_millis(100);
+
+/// The daemon is not retried more often than this while it is not running.
+const UI_RECONNECT_INTERVAL: Duration = Duration::from_secs(1);
+
+/// When the last attempt to reach the daemon failed.
+static UI_LAST_FAILED: Mutex<Option<Instant>> = Mutex::new(None);
+
 fn connect_ui(addr: SocketAddr) -> Result<UiConnection, FfiError> {
-    let stream = TcpStream::connect(addr).map_err(FfiError::new)?;
+    let stream = TcpStream::connect_timeout(&addr, UI_CONNECT_TIMEOUT).map_err(FfiError::new)?;
     let state = Arc::new(Mutex::new(UiState {
         connected: true,
         ..Default::default()
@@ -540,11 +553,21 @@ pub fn daemon_ui_state() -> Result<UiState, FfiError> {
     };
     if stale {
         *guard = None;
+        let mut last_failed = UI_LAST_FAILED.lock().unwrap();
+        if last_failed.is_some_and(|at| at.elapsed() < UI_RECONNECT_INTERVAL) {
+            return Ok(UiState::default());
+        }
         let addr = SocketAddr::from(([127, 0, 0, 1], rhydesk_daemon::control::DEFAULT_UI_PORT));
         match connect_ui(addr) {
-            Ok(connection) => *guard = Some(connection),
+            Ok(connection) => {
+                *last_failed = None;
+                *guard = Some(connection);
+            }
             // The daemon is not running yet: not connected, not an error.
-            Err(_) => return Ok(UiState::default()),
+            Err(_) => {
+                *last_failed = Some(Instant::now());
+                return Ok(UiState::default());
+            }
         }
     }
     // The daemon denies a prompt that is not answered within its window;
@@ -617,6 +640,25 @@ mod tests {
     use std::path::PathBuf;
     #[cfg(unix)]
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// The Windows freeze behind "Done does not close the QR window": the UI
+    /// poll connects to the daemon's control port on the UI thread, and a
+    /// plain connect to a closed loopback port takes ~2 s on Windows. The
+    /// bounded connect gives up in well under a second on every platform.
+    #[test]
+    fn reaching_an_absent_daemon_never_stalls_the_ui_poll() {
+        let closed = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.local_addr().unwrap()
+        };
+        let started = Instant::now();
+        assert!(connect_ui(closed).is_err());
+        assert!(
+            started.elapsed() < Duration::from_millis(900),
+            "connect to a closed port took {:?}",
+            started.elapsed()
+        );
+    }
 
     #[cfg(unix)]
     static COUNTER: AtomicUsize = AtomicUsize::new(0);

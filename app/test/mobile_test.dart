@@ -195,6 +195,9 @@ void main() {
     expect(find.text('Scan again'), findsOneWidget);
     expect(find.text('Enter 12 words'), findsOneWidget);
     expect(find.text('Dismiss'), findsOneWidget);
+    // A failure never wears the green success check.
+    expect(find.byIcon(Icons.check_circle), findsNothing);
+    expect(find.byIcon(Icons.error), findsOneWidget);
   });
 
   testWidgets('the camera denial explains how to enable it and offers manual',

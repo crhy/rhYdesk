@@ -408,6 +408,7 @@ class LinkFailedPanel extends StatelessWidget {
       title: 'The connection did not go through',
       body: link.error ?? 'The computer did not accept the request.',
       busy: false,
+      failed: true,
       actions: [
         FilledButton(
           onPressed: onScan,
@@ -438,11 +439,15 @@ class _Panel extends StatelessWidget {
     required this.busy,
     required this.actions,
     this.code,
+    this.failed = false,
   });
 
   final String title;
   final String body;
   final bool busy;
+
+  /// A failure shows an error mark, never the green check.
+  final bool failed;
   final List<Widget> actions;
   final String? code;
 
@@ -463,6 +468,9 @@ class _Panel extends StatelessWidget {
                     height: 20,
                     child: CircularProgressIndicator(strokeWidth: 2),
                   )
+                else if (failed)
+                  Icon(Icons.error,
+                      size: 20, color: Theme.of(context).colorScheme.error)
                 else
                   const Icon(Icons.check_circle, size: 20, color: Colors.green),
                 const SizedBox(width: 12),
