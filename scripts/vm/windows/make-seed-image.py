@@ -49,6 +49,13 @@ def lfn_entries(long_name: str, checksum: int) -> list[bytes]:
     ("The parameter is incorrect.") and fall back to the 8.3 name. fastfat only
     accepts a name when every segment but the last is full, so the chunk size
     must be 13.
+
+    The last segment's unused character slots are NOT left zero: fastfat reads
+    the final entry's characters and a zero-filled tail makes it reject the
+    entry outright (again "The parameter is incorrect.", the file then shows up
+    under its 8.3 name only and Setup never matches autounattend.xml). The
+    layout mformat/mcopy -- and a Windows guest -- agree on is: the name, one
+    0x0000 terminator in the next slot, then 0xFFFF in every slot after that.
     """
     chars = [long_name[i:i + 13] for i in range(0, len(long_name), 13)]
     entries = []
@@ -56,7 +63,8 @@ def lfn_entries(long_name: str, checksum: int) -> list[bytes]:
         chunk = chars[index]
         entry = bytearray(32)
         seq = index + 1
-        if index == len(chars) - 1:
+        last = index == len(chars) - 1
+        if last:
             seq |= 0x40
         entry[0] = seq
         for position, char in enumerate(chunk[:5]):
@@ -67,6 +75,13 @@ def lfn_entries(long_name: str, checksum: int) -> list[bytes]:
             entry[14 + position * 2:16 + position * 2] = char.encode("utf-16-le")
         for position, char in enumerate(chunk[11:13]):
             entry[28 + position * 2:30 + position * 2] = char.encode("utf-16-le")
+        if last:
+            # Byte offset of each of the 13 character slots (UTF-16LE pairs).
+            slot_offsets = [1, 3, 5, 7, 9, 14, 16, 18, 20, 22, 24, 28, 30]
+            filled = len(chunk)
+            for slot in range(filled, 13):
+                at = slot_offsets[slot]
+                entry[at:at + 2] = b"\x00\x00" if slot == filled else b"\xff\xff"
         entries.append(bytes(entry))
     return entries
 
