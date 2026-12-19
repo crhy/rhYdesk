@@ -24,7 +24,8 @@ rhYdesk Wallet is the Android half of rhYdesk, a peer-to-peer remote desktop:
 you scan the QR code shown by a Linux (Spaced) computer running the rhYdesk
 host, the host approves the pairing with a consent dialog, and from then on
 the phone shows and controls that computer — pointer, keyboard, and video —
-over an end-to-end Noise-encrypted WireGuard-style session. There are no
+over an end-to-end encrypted session: Noise XX via the snow library, with
+ed25519/x25519/chacha20poly1305. There are no
 accounts, no relays, no rendezvous servers and no telemetry: discovery is
 LAN-only when the user enables it, and every session is a direct connection
 between two devices the user paired. Screenshots and the store listing live
@@ -38,8 +39,10 @@ The existing F-Droid remote-desktop clients either need an account + vendor
 relay (RustDesk's public infrastructure), or pair through a server the user
 must run. rhYdesk Wallet pairs by scanning the host's QR code directly — no
 server involved at all — and the host approves every new client explicitly
-and can revoke a client instantly. The crypto (Noise XX pattern with
-ed25519/x25519/chacha20poly1305) is library-based and audited by review, the
+and can revoke a client instantly. The session protocol is the snow Noise
+library (Noise XX with ed25519/x25519/chacha20poly1305), not hand-rolled
+crypto; no independent audit has happened yet, and docs/RELEASE.md plans one
+before the invitation and transport formats are frozen. The
 QR stack is fully FOSS (camera plugin + pure-Dart zxing2 decoder), and the
 app builds from source with no proprietary blobs: verified with `fdroid
 scanner` and by class-listing the release APK (no com.google.*, no
@@ -105,7 +108,7 @@ com.huawei.*).
 * [x] Issue tracker and author contact: `IssueTracker:
   https://github.com/crhy/rhYdesk/issues`; the author is reachable through
   the GitHub account named in `AuthorName`/`SourceCode`.
-* [x] `AuthorName: rhY Thornton` added.
+* [x] `AuthorName: rhY` added.
 * [x] External repos: none needed. Flutter and rustup come in as pinned
   srclibs (`flutter@3.50.1`, `rustup@1.27.1`) following the official flutter
   template ("choose one method between flutter submodule and srclib") and the

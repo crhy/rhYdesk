@@ -74,6 +74,11 @@ flutter:
   # connection mark and the connection art for the first-run/empty state.
   assets:
     - assets/brand/
+    # The monospace font the golden harness registers under the generic
+    # 'monospace' family (task rd45b): the goldens then show the same glyphs
+    # the desktop app draws there on a system whose monospace default is
+    # DejaVu Sans Mono. Loaded by app/test/golden_fonts.dart only.
+    - assets/fonts/DejaVuSansMono.ttf
 
   # An image asset can refer to one or more resolution-specific "variants", see
   # https://flutter.dev/to/resolution-aware-images
@@ -100,3 +105,16 @@ flutter:
   #
   # For details regarding fonts from package dependencies,
   # see https://flutter.dev/to/font-from-package
+
+  # The app's own typeface (task rd45b): Roboto, bundled so every platform
+  # draws the same glyphs the goldens and the real screenshots show. The
+  # files and their OFL licence come from the Flutter SDK's material_fonts
+  # artefacts; theme.dart routes the app's text through this family.
+  fonts:
+    - family: Roboto
+      fonts:
+        - asset: assets/fonts/Roboto-Regular.ttf
+        - asset: assets/fonts/Roboto-Medium.ttf
+          weight: 500
+        - asset: assets/fonts/Roboto-Bold.ttf
+          weight: 700

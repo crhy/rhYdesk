@@ -625,7 +625,7 @@ class _ViewingScreenState extends State<_ViewingScreen> {
         ? const Center(
             child: Text(
               'Waiting for the first frame…',
-              style: TextStyle(color: Colors.white70),
+              style: TextStyle(color: Colors.white70, fontSize: 14),
             ),
           )
         : _FrameArea(
@@ -655,7 +655,7 @@ class _FullscreenToast extends StatelessWidget {
         padding: EdgeInsets.symmetric(horizontal: 16, vertical: 10),
         child: Text(
           'Move to the top edge for controls - F11 leaves full screen',
-          style: TextStyle(color: Colors.white),
+          style: TextStyle(color: Colors.white, fontSize: 14),
         ),
       ),
     );
