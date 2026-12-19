@@ -39,7 +39,7 @@ def key_names(text):
         elif ch in SHIFTED:
             names.append(SHIFTED[ch])
         elif ch.isalnum() and ch.isascii():
-            names.append(ch.lower())
+            names.append(("shift-" if ch.isupper() else "") + ch.lower())
         else:
             raise ValueError(f"no HMP key name for {ch!r}")
     return names
