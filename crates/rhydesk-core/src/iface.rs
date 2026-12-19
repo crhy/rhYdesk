@@ -96,7 +96,16 @@ fn raw_interface_addresses() -> Vec<InterfaceAddress> {
 /// answers. A host without a route for a family simply yields no address.
 pub fn route_addresses() -> Vec<IpAddr> {
     use std::net::UdpSocket;
-    let probes = [("0.0.0.0:0", "192.0.2.1:9"), ("[::]:0", "[2001:db8::1]:9")];
+    // The default route (the LAN), and the mesh: 100.100.100.100 is Tailscale's
+    // own service address, routed only through the tailnet interface, so on a
+    // host joined to the rhYdesk mesh (Headscale) it yields the 100.64.x.x
+    // address other members dial from anywhere. Without a tailnet it follows
+    // the default route and is deduplicated.
+    let probes = [
+        ("0.0.0.0:0", "192.0.2.1:9"),
+        ("0.0.0.0:0", "100.100.100.100:9"),
+        ("[::]:0", "[2001:db8::1]:9"),
+    ];
     let mut out = Vec::new();
     for (bind, target) in probes {
         let Ok(socket) = UdpSocket::bind(bind) else {
