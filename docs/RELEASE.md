@@ -91,8 +91,9 @@ Spaced Linux VMs on an isolated LAN with no internet that pair and control each 
   not present the share QR in a decodable form, so the strict decode path is proven by a unit test on the
   exact QR the host share prints), pairing on the emulator was proven by manual paste, and no
   physical-device run has happened yet.
-- **Clipboard.** The session-scoped clipboard exists and is refused by default, but the host UI does not yet
-  offer a clipboard grant, so 0.1.0 sessions move no clipboard text.
+- **No copy and paste between computers yet.** The clipboard library (X11 and Win32) exists, but 0.1.0
+  sessions do not use it: no clipboard text moves in either direction. 0.1.1 connects it on Linux and
+  Windows, shared whenever the host chooses Allow control.
 - **Unattended access is not independently reviewed.** `rhydesk unattended <device-id> --days N` (run on
   the host, the owner types `yes`) lets one paired controller connect without the consent prompt for a
   bounded window of 1-366 days; `--off`, `rhydesk revoke` or re-pairing end it, and an approval written while

@@ -55,7 +55,7 @@ Input details:
 - A failed injection surfaces as an honest `SessionError::Backend` naming `SendInput`; it is never
   retried silently and never swallowed.
 
-Clipboard details:
+Clipboard details (the backend; sessions do not use it until 0.1.1 - no text moves in 0.1.0):
 
 - Text moves both ways through one portable seam (`rhydesk_session::clipboard`) on both hosts. The grant and the
   size bound belong to the seam, so a session's text is refused unless the host granted clipboard for that

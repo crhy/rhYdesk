@@ -31,7 +31,8 @@ route. No sign-up, no relay, no cloud, no telemetry.
 - **Discovery** (`rhydesk-discovery`): LAN discovery with rotating opaque tokens over mDNS and an explicit
   address fallback; never plaintext identity.
 - **Session** (`rhydesk-session`): X11 MIT-SHM screen capture, VP8/VP9 encode/decode through libvpx, XTest
-  input injection and a session-scoped text clipboard (off unless granted). Code adapted from RustDesk
+  input injection, and the clipboard library (not yet connected to sessions: copy and paste between
+  computers arrives in 0.1.1). Code adapted from RustDesk
   (AGPL-3.0); adapted files keep their copyright notices.
 - **Daemon** (`rhydesk-daemon`, `rhydeskd`): host service with consent (Deny / View only / Allow control,
   60 s timeout denies), per-session grant checks, one controller at a time, frames streamed and input applied
@@ -73,7 +74,7 @@ route. No sign-up, no relay, no cloud, no telemetry.
   scripts for `headscale` and `tailscaled` ship in `packaging/sysvinit`, and
   [docs/REMOTE.md](docs/REMOTE.md) walks through it in five steps.
 - **Windows host and app** (issue #4, rd46-rd46d): DXGI Desktop Duplication capture with a GDI fallback,
-  SendInput keyboard and mouse by hardware scan code, the Windows clipboard under the same grant, a native
+  SendInput keyboard and mouse by hardware scan code, a native
   consent dialog, a tray icon with Stop sharing and connected/disconnected balloons, a single-instance
   supervisor and sign-in autostart. Installer (Inno Setup) and portable zip; both carry the Visual C++
   runtime next to the programs, and CI fails if any program in the bundle needs a DLL that is neither shipped
