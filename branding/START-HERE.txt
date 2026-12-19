@@ -1,0 +1,27 @@
+rhYdesk — Website and Artwork
+
+WEBSITE
+Open website/index.html in a browser. No build step or dependencies needed.
+To host it, upload the contents of website/ to your static web host.
+The device list is an interactive design preview, not a remote desktop client.
+
+GITHUB BANNER
+Upload github/rhydesk-banner.png to the root of crhy/rhYdesk.
+Add this as the first line of the repository README.md:
+
+![rhYdesk — Your computers. Your connection.](rhydesk-banner.png)
+
+github/README.md includes the existing README with that banner added.
+Use the image line alone if the repository README has changed since this package.
+No changes were made to the GitHub repository.
+
+ARTWORK
+artwork/ contains the original connection artwork and SVG logo.
+The README banner is in github/. All website assets are bundled locally.
+Original raster art and banner were created with the built-in image generation tool.
+
+VECTOR LOGOS
+artwork/rhYdesk-Logo.svg is the app icon.
+artwork/rhYdesk-Wordmark-Dark.svg is for dark backgrounds.
+artwork/rhYdesk-Wordmark-Light.svg is for light backgrounds.
+All lettering is outlined for reliable scaling without font dependencies.

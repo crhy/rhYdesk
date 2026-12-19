@@ -1,0 +1,1 @@
+SVG vector artwork. Icon plus full wordmarks for dark and light backgrounds. Wordmark lettering is converted to paths; no installed fonts required. All SVGs are self-contained.
