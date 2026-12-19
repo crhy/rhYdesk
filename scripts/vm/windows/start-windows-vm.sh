@@ -10,8 +10,11 @@
 # NICs whose drivers ship with Windows: one on slirp for SSH and the Android
 # emulator's desk port (hostfwd), one on the private socket-netdev LAN shared
 # with the Spaced VM. The answer file's first-logon script installs OpenSSH
-# Server over the slirp WAN and signals the serial line, so this script waits
-# for RD47_WINDOWS_READY, then for RD47_SSHD_UP, then for sshd itself.
+# Server over the slirp WAN and signals the serial line, so on a fresh disk
+# this script waits for RD47_WINDOWS_READY, then for RD47_SSHD_UP, then for
+# sshd itself; a disk that already holds an installed Windows skips the
+# markers and waits for sshd directly. The VM boots order=cd, so the
+# post-install reboots continue from the disk and never re-enter winpe.
 #
 # Idempotent: a live VM is reused; the disk survives a re-run. Env:
 # RHYDESK_WIN_WORKDIR (default /media/rhy/data/rhYdesk-vms/rd47-gate),
@@ -71,14 +74,25 @@ log "swtpm TPM 2.0 listening on $WORKDIR/swtpm-ctrl.sock"
 
 [ -f "$WORKDIR/disk-win.qcow2" ] || qemu-img create -f qcow2 "$WORKDIR/disk-win.qcow2" "$DISK_SIZE" >/dev/null \
     || die "qcow2 creation failed"
+# A disk that already holds an installed Windows boots straight toward sshd;
+# the first-logon markers below only fire on a fresh install's first logon,
+# so a re-run against an installed disk skips that wait.
+DISK_INSTALLED=0
+if [ "$(stat -c%s "$WORKDIR/disk-win.qcow2" 2>/dev/null || echo 0)" -gt 4194304 ]; then
+    DISK_INSTALLED=1
+    log "disk already holds an installed Windows; skipping the first-logon marker wait"
+fi
 rm -f "$WORKDIR/serial-win.log"
 
 # SeaBIOS (the default) boots the evaluation media; the ahci controller and
 # the e1000e NICs are covered by Windows' own drivers, so no virtio-win ISO
 # is needed. QMP drives the screendumps, HMP is kept for sendkey debugging.
+# order=cd tries the installed disk first and only falls back to the CD, so
+# the post-install reboots continue from the disk and never re-enter winpe
+# (which would wipe the disk again via the answer file's WillWipeDisk).
 qemu-system-x86_64 -enable-kvm -cpu host -m "$VM_RAM_MB" -smp 4 \
     -vga std -display none \
-    -cdrom "$WIN_ISO" -boot order=d \
+    -cdrom "$WIN_ISO" -boot order=cd \
     -drive file="$WORKDIR/disk-win.qcow2",format=qcow2,if=none,id=winroot \
     -device ich9-ahci,id=sata \
     -device ide-hd,bus=sata.0,drive=winroot \
@@ -98,7 +112,8 @@ qemu-system-x86_64 -enable-kvm -cpu host -m "$VM_RAM_MB" -smp 4 \
 log "Windows VM booting (pid $(cat "$WORKDIR/qemu-win.pid"), $VM_RAM_MB MB)"
 
 # The answer file's first logon signals the serial line; wait for the two
-# markers, then for sshd behind the hostfwd.
+# markers, then for sshd behind the hostfwd. An already-installed disk never
+# re-runs the first-logon commands, so there the wait goes straight to sshd.
 marker_wait() {  # marker seconds
     local _
     for _ in $(seq 1 "$2"); do
@@ -107,21 +122,23 @@ marker_wait() {  # marker seconds
     done
     return 1
 }
-if ! marker_wait RD47_WINDOWS_READY 1800; then
-    log "no RD47_WINDOWS_READY on the serial line within 30 min; last screen:"
-    python3 "$REPO_ROOT/scripts/vm/qmp-screendump.py" "$WORKDIR/qmp-win.sock" "$WORKDIR/screen-fail.ppm" 2>&1 || true
-    tail -5 "$WORKDIR/serial-win.log" 2>/dev/null || true
-    die "the Windows VM never reached its first logon"
+if [ "$DISK_INSTALLED" -eq 0 ]; then
+    if ! marker_wait RD47_WINDOWS_READY 1800; then
+        log "no RD47_WINDOWS_READY on the serial line within 30 min; last screen:"
+        python3 "$REPO_ROOT/scripts/vm/qmp-screendump.py" "$WORKDIR/qmp-win.sock" "$WORKDIR/screen-fail.ppm" 2>&1 || true
+        tail -5 "$WORKDIR/serial-win.log" 2>/dev/null || true
+        die "the Windows VM never reached its first logon"
+    fi
+    log "Windows desktop logged in (RD47_WINDOWS_READY)"
+    if ! marker_wait RD47_SSHD_UP 900; then
+        log "no RD47_SSHD_UP within 15 min; OpenSSH install log:"
+        sshpass -p "Rd47-gate-Passw0rd" ssh -p "$SSH_PORT" -o StrictHostKeyChecking=no \
+            -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -o ConnectTimeout=10 \
+            rd47@127.0.0.1 'cat C:/rd47/firstlogon.log 2>/dev/null' 2>&1 | tail -20 || true
+        die "OpenSSH Server never came up"
+    fi
+    log "OpenSSH Server installed (RD47_SSHD_UP)"
 fi
-log "Windows desktop logged in (RD47_WINDOWS_READY)"
-if ! marker_wait RD47_SSHD_UP 900; then
-    log "no RD47_SSHD_UP within 15 min; OpenSSH install log:"
-    sshpass -p "Rd47-gate-Passw0rd" ssh -p "$SSH_PORT" -o StrictHostKeyChecking=no \
-        -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -o ConnectTimeout=10 \
-        rd47@127.0.0.1 'cat C:/rd47/firstlogon.log 2>/dev/null' 2>&1 | tail -20 || true
-    die "OpenSSH Server never came up"
-fi
-log "OpenSSH Server installed (RD47_SSHD_UP)"
 
 SSH_OPTS="-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -o ConnectTimeout=10"
 for _ in $(seq 1 120); do
@@ -129,5 +146,5 @@ for _ in $(seq 1 120); do
     sleep 2
 done
 sshpass -p "Rd47-gate-Passw0rd" ssh -p "$SSH_PORT" $SSH_OPTS rd47@127.0.0.1 'exit 0' >/dev/null 2>&1 \
-    || die "ssh on 127.0.0.1:$SSH_PORT never answered"
+    || die "ssh on 127.0.0.1:$SSH_PORT never answered (if the disk holds a partial install, delete $WORKDIR/disk-win.qcow2 and re-run for a clean one)"
 log "SSH is up: sshpass -p <password> ssh -p $SSH_PORT rd47@127.0.0.1"
