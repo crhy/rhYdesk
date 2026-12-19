@@ -24,8 +24,11 @@ impl H264Decoder {
     }
 
     /// Decode one access unit. A P-frame whose reference is missing (the
-    /// viewer joined mid-GOP or lost a frame) is an error the caller skips
-    /// until the next IDR, as with VP8/VP9.
+    /// viewer joined mid-stream or lost a frame) is an error the caller skips
+    /// until the next keyframe, as with VP8/VP9. The H.264 stream has no
+    /// periodic keyframe (the encoder intra-refreshes cyclically), so the
+    /// daemon forces one through `request_keyframe` when a viewer attaches or
+    /// the queue overflows; that forced IDR is what this decoder recovers from.
     pub fn decode(&mut self, packet: &[u8]) -> Result<Vec<DecodedFrame>> {
         let picture = self
             .inner

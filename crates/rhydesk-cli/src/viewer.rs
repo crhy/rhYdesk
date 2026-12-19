@@ -622,10 +622,11 @@ impl Window {
                                 };
                                 decoder = Some((frame.codec, VideoDecoder::new(codec)?));
                             }
-                            // A frame whose reference keyframe was dropped from
-                            // the daemon's queue cannot be decoded. Skip it and
-                            // wait for the next keyframe instead of ending the
-                            // session; the encoder emits one periodically.
+                            // A frame whose reference frame was dropped from
+                            // the daemon's queue is undecodable. Skip it and
+                            // don't end the session, wait for the next keyframe
+                            // (VP8/VP9 outputs one periodically; H.264 streams recover
+                            // within one intra-refresh period).
                             if let Ok(decoded) = decoder
                                 .as_mut()
                                 .expect("decoder set above")

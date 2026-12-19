@@ -20,6 +20,10 @@ One apt line (all five are already installed on the dev machine):
 `RHYDESK_REQUIRE_XVFB=1` turns the skip into a failure: with it set, every X11
 test fails when Xvfb is missing or never announces a display, so CI can never
 go green by silently skipping them. The gate runs the suite with it set.
+`RHYDESK_REQUIRE_NVENC=1` does the same for the NVENC H.264 encoder tests:
+with it set they fail when NVENC is unavailable (no NVIDIA GPU or driver), so
+a gate run can never hide a broken encoder behind skips. The gate runs the
+suite with it set.
 
 Runtime note (issue #13): the host daemon's visible consent prompt uses the
 GTK4 window when built with the feature, else a `zenity` dialog inside a

@@ -9,10 +9,16 @@
 //! Settings are the low-latency streaming ones: preset P1 with the
 //! ultra-low-latency tuning, 60 frames per second, constant bitrate with a
 //! VBV of one 30 fps frame, no B-frames, no lookahead, Constrained Baseline
-//! profile with CAVLC (so the viewer's openh264 decoder handles every stream),
-//! SPS/PPS repeated on each IDR, and an IDR every [`GOP_FRAMES`] frames (the
-//! same two seconds as the VP8/VP9 encoder's [`KEYFRAME_INTERVAL`] at 30 fps)
-//! so a dropped frame or a late joiner resyncs.
+//! profile with CAVLC (so the viewer's openh264 decoder handles every stream)
+//! and SPS/PPS repeated on each IDR.
+//!
+//! There is no periodic IDR: the GOP is infinite and the encoder
+//! cyclically intra-refreshes the screen ([`INTRA_REFRESH_PERIOD`] frames
+//! apart, spread over [`INTRA_REFRESH_CNT`] frames), so a confused decoder
+//! recovers within one intra-refresh period and no full-screen keyframe
+//! burst ever stutters or pops the picture (issue #17). A viewer that
+//! joins, a codec switch or a queue overflow still gets a forced IDR
+//! through [`NvencEncoder::request_keyframe`].
 //!
 //! The captured BGRA frame is copied straight into NVENC's ARGB input buffer
 //! (NVENC's word-ordered A8R8G8B8 is B, G, R, A in memory on little-endian),
@@ -24,7 +30,7 @@
 //! popped, and every NVENC call pushes it current and pops it again, as
 //! FFmpeg's nvenc wrapper does.
 
-use crate::encode::{Packet, KEYFRAME_INTERVAL};
+use crate::encode::Packet;
 use crate::nvenc_sys as nv;
 use crate::{Result, SessionError};
 use std::ffi::{c_char, c_int, c_uint, c_void, CStr};
@@ -82,8 +88,20 @@ const H264_PROFILE_BASELINE_GUID: nv::GUID = nv::GUID {
 /// sessions every 16 ms, so the wait for the next capture halves.
 const FRAME_RATE: u32 = 60;
 
-/// Frames between periodic IDRs: two seconds at [`FRAME_RATE`].
-const GOP_FRAMES: u32 = KEYFRAME_INTERVAL * FRAME_RATE / 30;
+/// `NVENC_INFINITE_GOPLENGTH` from `nvEncodeAPI.h`: the encoder never
+/// inserts an IDR on its own (issue #17: the periodic IDR was the ~2 s
+/// stutter and whole-screen quality pop in the viewer).
+const INFINITE_GOPLENGTH: u32 = 0xFFFF_FFFF;
+
+/// Frames between successive intra-refresh passes: one second at
+/// [`FRAME_RATE`]. A confused decoder recovers within one period.
+const INTRA_REFRESH_PERIOD: u32 = FRAME_RATE;
+
+/// Frames over which each intra-refresh pass spreads the whole screen: a
+/// slice of [`INTRA_REFRESH_PERIOD`] (nvEncodeAPI.h requires
+/// `intraRefreshCnt < intraRefreshPeriod`), so no single frame pays for a
+/// full re-encode.
+const INTRA_REFRESH_CNT: u32 = 20;
 
 // ---- dlopen ---------------------------------------------------------------
 
@@ -389,7 +407,9 @@ impl NvencEncoder {
         let mut config = preset.presetCfg;
         config.version = CONFIG_VER;
         config.profileGUID = H264_PROFILE_BASELINE_GUID;
-        config.gopLength = GOP_FRAMES;
+        // Intra refresh (below) requires an infinite GOP: the encoder never
+        // inserts a periodic IDR, it cyclically refreshes the screen.
+        config.gopLength = INFINITE_GOPLENGTH;
         config.frameIntervalP = 1; // I and P only: no B-frames
         let bits_per_second = bitrate_kbps.saturating_mul(1000);
         config.rcParams.version = RC_PARAMS_VER;
@@ -412,7 +432,14 @@ impl NvencEncoder {
         // SAFETY: h264Config is the active member of the codec-config union
         // for an H.264 session (the preset filled it for CODEC_H264_GUID).
         let h264 = unsafe { &mut config.encodeCodecConfig.h264Config };
-        h264.idrPeriod = GOP_FRAMES;
+        // No periodic IDR (issue #17): the encoder cyclically intra-refreshes
+        // the screen - a pass every INTRA_REFRESH_PERIOD frames, spread over
+        // INTRA_REFRESH_CNT frames - so a confused decoder recovers within one
+        // period and no full-screen keyframe ever bursts through the relay.
+        h264.idrPeriod = INFINITE_GOPLENGTH;
+        h264.set_enableIntraRefresh(1);
+        h264.intraRefreshPeriod = INTRA_REFRESH_PERIOD;
+        h264.intraRefreshCnt = INTRA_REFRESH_CNT;
         h264.set_repeatSPSPPS(1);
         h264.maxNumRefFrames = 1;
         h264.entropyCodingMode =
@@ -602,11 +629,20 @@ mod tests {
     }
 
     /// NVENC tests need an NVIDIA GPU and driver; elsewhere they say so and
-    /// pass, the way the capture tests skip without a desktop.
+    /// pass, the way the capture tests skip without a desktop. The gate sets
+    /// `RHYDESK_REQUIRE_NVENC=1` (docs/BUILDING.md) so a missing GPU fails
+    /// them rather than letting a run that skips every NVENC test pass.
     fn encoder_or_skip(width: u32, height: u32) -> Option<NvencEncoder> {
         match NvencEncoder::new(width, height, 4000) {
             Ok(encoder) => Some(encoder),
             Err(error) => {
+                if std::env::var("RHYDESK_REQUIRE_NVENC")
+                    .ok()
+                    .as_deref()
+                    .is_some_and(|value| value == "1")
+                {
+                    panic!("RHYDESK_REQUIRE_NVENC=1 needs NVENC, but {error}");
+                }
                 eprintln!("skipping: {error}");
                 None
             }
@@ -660,11 +696,13 @@ mod tests {
             let line = y / 20; // 20 px text lines
             let in_line = y % 20;
             // Leading and descender gaps between the lines of "text".
-            let blank = in_line < 2 || in_line >= 16;
+            let blank = !(2..16).contains(&in_line);
             let col = x / 4;
-            let h = (col.wrapping_mul(2654435761) ^ line.wrapping_mul(0x9E37_79B9))
-                .rotate_left(11);
-            let ink = !blank && h % 7 != 0 && h % 7 != 3;
+            let h = (col.wrapping_mul(2654435761) ^ line.wrapping_mul(0x9E37_79B9)).rotate_left(11);
+            // ~5/8 of each text line's pixels are ink: dense enough that a
+            // full-screen re-encode carries real bits, sparse enough that the
+            // cyclic intra-refresh slice stays under the no-burst cap.
+            let ink = !blank && h % 8 < 5;
             let v = if ink { 25 } else { 240 };
             px[0] = v;
             px[1] = v;
@@ -707,14 +745,14 @@ mod tests {
         );
         for (i, size, key) in &sizes {
             if *key || *size > first / 4 {
-                eprintln!("  frame {i}: {size} B{}", if *key { " (keyframe)" } else { "" });
+                eprintln!(
+                    "  frame {i}: {size} B{}",
+                    if *key { " (keyframe)" } else { "" }
+                );
             }
         }
         assert!(first > 0, "the stream opens on an IDR");
-        assert!(
-            sizes[0].2,
-            "frame 0 is the stream's opening IDR"
-        );
+        assert!(sizes[0].2, "frame 0 is the stream's opening IDR");
         for (i, size, key) in &sizes[1..] {
             assert!(
                 !key,
@@ -725,6 +763,101 @@ mod tests {
                 "frame {i}: {size} B exceeds 25% of the opening IDR's {first} B"
             );
         }
+    }
+
+    /// A viewer joining mid-stream: the stream has no periodic IDR any more
+    /// (issue #17 replaced them with the cyclic intra refresh), so the only
+    /// random access point is the keyframe the daemon forces when a viewer
+    /// attaches or the queue overflows (the resync path in desktop.rs). A
+    /// fresh openh264 decoder started at frame 37 with no stream history:
+    /// frame 37 was encoded before that request, references frame 36 and is
+    /// undecodable - the viewer skips it (viewer.rs) - and frame 38 is the
+    /// forced IDR. From there every frame must decode at full quality: over
+    /// 30 dB PSNR against the source from frame 37 + 2 * refresh period on,
+    /// well inside one refresh period.
+    #[test]
+    fn a_viewer_joining_mid_stream_recovers_within_one_refresh_period() {
+        let (w, h) = (640u32, 480u32);
+        let Some(mut encoder) = encoder_or_skip(w, h) else {
+            return;
+        };
+        let join = 37u32;
+        let recovered = join + 2 * INTRA_REFRESH_PERIOD;
+        let mut decoder: Option<crate::VideoDecoder> = None;
+        for i in 0..200u32 {
+            let frame = pattern(w, h, i);
+            let packets = encoder.encode(i64::from(i) * 16, &frame).unwrap();
+            assert_eq!(packets.len(), 1, "frame {i}: one packet, no lag");
+            if i == join {
+                // The viewer attaches here: the daemon's next frame is a
+                // forced IDR and a fresh decoder starts with no history.
+                encoder.request_keyframe();
+                decoder =
+                    Some(crate::VideoDecoder::new(crate::StreamCodec::H264).expect("openh264"));
+            }
+            let Some(dec) = decoder.as_mut() else {
+                continue; // No viewer yet: these frames go nowhere.
+            };
+            match dec.decode(&packets[0].data) {
+                Ok(decoded) => {
+                    assert_eq!(decoded.len(), 1, "frame {i}: one decoded frame");
+                    if i >= recovered {
+                        let psnr = crate::psnr_bgra(&frame, &decoded[0].to_bgra());
+                        assert!(
+                            psnr > 30.0,
+                            "frame {i}: decoded PSNR {psnr:.1} dB against the source"
+                        );
+                    }
+                }
+                Err(error) => {
+                    // Frame 37 references frame 36, which this decoder never
+                    // saw. From the forced IDR on, nothing may fail.
+                    assert!(
+                        i < recovered,
+                        "frame {i}: the decoder never recovered: {error}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// A static screen must not flicker in quality while it decodes. The old
+    /// periodic IDR re-quantised the whole screen every 120 frames, so the
+    /// decoded picture visibly popped: its PSNR against the source fell ~24 dB
+    /// at each keyframe before the P-frames refined it back (issue #17). The
+    /// intra-refresh stream carries no such keyframe, so the decoded quality
+    /// only ever rises - after a two frame warm-up it may never drop by more
+    /// than 1 dB from one frame to the next.
+    #[test]
+    fn a_static_screen_decodes_without_a_quality_flicker() {
+        let (w, h) = (640u32, 480u32);
+        let Some(mut encoder) = encoder_or_skip(w, h) else {
+            return;
+        };
+        let mut decoder = crate::VideoDecoder::new(crate::StreamCodec::H264).expect("openh264");
+        let frame = static_text_pattern(w, h);
+        let mut previous_quality: Option<f64> = None;
+        for i in 0..240u32 {
+            let packets = encoder.encode(i64::from(i) * 16, &frame).unwrap();
+            assert_eq!(packets.len(), 1, "frame {i}: one packet, no lag");
+            let decoded = decoder.decode(&packets[0].data).unwrap();
+            assert_eq!(decoded.len(), 1, "frame {i}: one decoded frame");
+            let quality = crate::psnr_bgra(&frame, &decoded[0].to_bgra());
+            if let Some(prev) = previous_quality {
+                if i >= 2 {
+                    assert!(
+                        quality >= prev - 1.0,
+                        "frame {i}: decoded quality fell from {prev:.1} dB to {quality:.1} dB \
+                         - a quality pop (the old periodic IDR re-quantised the screen)"
+                    );
+                }
+            }
+            previous_quality = Some(quality);
+        }
+        eprintln!(
+            "static 640x480 screen, 240 frames: decoded quality ends at {:.1} dB",
+            previous_quality.expect("the loop ran 240 frames")
+        );
     }
 
     #[test]
