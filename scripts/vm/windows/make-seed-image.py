@@ -141,6 +141,11 @@ def verify(out_path: str, payload: bytes) -> None:
         "8.3 entry file size does not match the answer file"
     assert int.from_bytes(sfn[26:28], "little") == 2, "entry does not point at cluster 2"
     fat = image[RESERVED_SECTORS * SECTOR:RESERVED_SECTORS * SECTOR + 2 * FAT_SECTORS * SECTOR]
+    # The reserved first FAT entry's low byte is the media descriptor. A FAT
+    # reader validates this before it trusts the volume -- and before it will
+    # look at any long name -- so a wrong value here is rejected wholesale.
+    assert fat[0] == boot[21], \
+        "FAT[0] low byte is not the media descriptor; the volume reads as non-MSDOS"
     cluster, hops = 2, 0
     while cluster < 0xFF8 and hops < DATA_CLUSTERS:
         window = int.from_bytes(fat[cluster * 3 // 2:cluster * 3 // 2 + 2], "little")
@@ -194,10 +199,14 @@ def main() -> int:
     boot[510:512] = b"\x55\xAA"
     image[0:SECTOR] = boot
 
-    # FATs: clusters 0 and 1 are reserved (media descriptor), the file chain
-    # starts at cluster 2 and ends with the 0xFF8 end-of-chain marker.
+    # FATs: clusters 0 and 1 are reserved, the file chain starts at cluster 2
+    # and ends with the 0xFF8 end-of-chain marker. The reserved first entry's
+    # low byte carries the media descriptor (0xF0 for this 1.44 MiB floppy),
+    # exactly what DOS/mformat write and what a FAT reader validates: with
+    # 0xF8 there the volume is rejected as "non-MSDOS" before its long names
+    # are ever looked at.
     fat = bytearray(2 * FAT_SECTORS * SECTOR)
-    set_fat12(fat, 0, 0xFF8)
+    set_fat12(fat, 0, 0xFF0)
     set_fat12(fat, 1, 0xFFF)
     for cluster in range(2, 2 + clusters_needed - 1):
         set_fat12(fat, cluster, cluster + 1)
