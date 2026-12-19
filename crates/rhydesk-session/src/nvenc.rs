@@ -648,6 +648,85 @@ mod tests {
         assert!(packets[0].key, "a requested keyframe is an IDR");
     }
 
+    /// A static screen of glyph-like text: lines of pseudo-random 4 px ink
+    /// blocks on a light background, identical every frame. The sharp edges
+    /// make every full-screen re-encode (an IDR or an intra-refresh burst)
+    /// carry real bits, while the P-frames of the same screen stay tiny.
+    fn static_text_pattern(width: u32, height: u32) -> Vec<u8> {
+        let mut out = vec![0u8; (width * height * 4) as usize];
+        for (i, px) in out.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            let x = i as u32 % width;
+            let y = i as u32 / width;
+            let line = y / 20; // 20 px text lines
+            let in_line = y % 20;
+            // Leading and descender gaps between the lines of "text".
+            let blank = in_line < 2 || in_line >= 16;
+            let col = x / 4;
+            let h = (col.wrapping_mul(2654435761) ^ line.wrapping_mul(0x9E37_79B9))
+                .rotate_left(11);
+            let ink = !blank && h % 7 != 0 && h % 7 != 3;
+            let v = if ink { 25 } else { 240 };
+            px[0] = v;
+            px[1] = v;
+            px[2] = v;
+            px[3] = 0xFF;
+        }
+        out
+    }
+
+    /// A static screen must not burst into periodic IDRs: after the opening
+    /// IDR every packet is a small P-frame, so neither a keyframe nor a
+    /// packet larger than a quarter of the opening IDR may appear (issue #17:
+    /// the 120-frame IDR froze the viewer for 100-250 ms and popped the
+    /// quality of the whole screen every ~2 s).
+    #[test]
+    fn nvenc_static_screen_has_no_periodic_keyframe_burst() {
+        let (w, h) = (1920u32, 1080u32);
+        let Some(mut encoder) = encoder_or_skip(w, h) else {
+            return;
+        };
+        let frame = static_text_pattern(w, h);
+        let mut sizes: Vec<(u32, usize, bool)> = Vec::new();
+        for i in 0..241u32 {
+            let packets = encoder.encode(i64::from(i) * 16, &frame).unwrap();
+            assert_eq!(packets.len(), 1, "frame {i}: one packet, no lag");
+            sizes.push((i, packets[0].data.len(), packets[0].key));
+        }
+        let first = sizes[0].1;
+        let mut p_sizes: Vec<usize> = sizes[1..].iter().map(|(_, s, _)| *s).collect();
+        p_sizes.sort_unstable();
+        let median = p_sizes[p_sizes.len() / 2];
+        let (worst_i, worst_s, worst_key) = *sizes[1..]
+            .iter()
+            .max_by_key(|(_, s, _)| *s)
+            .expect("240 packets after the first");
+        eprintln!(
+            "static 1080p text screen, 241 frames: opening IDR {first} B, \
+             median P {median} B, largest later packet {worst_s} B at frame \
+             {worst_i} (keyframe: {worst_key})"
+        );
+        for (i, size, key) in &sizes {
+            if *key || *size > first / 4 {
+                eprintln!("  frame {i}: {size} B{}", if *key { " (keyframe)" } else { "" });
+            }
+        }
+        assert!(first > 0, "the stream opens on an IDR");
+        assert!(
+            sizes[0].2,
+            "frame 0 is the stream's opening IDR"
+        );
+        for (i, size, key) in &sizes[1..] {
+            assert!(
+                !key,
+                "frame {i}: a keyframe burst on a static screen ({size} B)"
+            );
+            assert!(
+                *size * 4 <= first,
+                "frame {i}: {size} B exceeds 25% of the opening IDR's {first} B"
+            );
+        }
+    }
+
     #[test]
     fn nvenc_encodes_1080p_faster_than_the_60fps_capture_interval() {
         let Some(mut encoder) = encoder_or_skip(1920, 1080) else {
