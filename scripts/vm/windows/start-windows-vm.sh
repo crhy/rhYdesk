@@ -45,11 +45,14 @@ if [ -f "$WORKDIR/qemu-win.pid" ] && kill -0 "$(cat "$WORKDIR/qemu-win.pid")" 2>
     exit 0
 fi
 
-# The seed floppy: the answer file the installer finds on removable media.
+# The seed floppy: the answer file the installer finds on removable media,
+# plus the first-logon script the answer file calls (the SMI rejects the
+# OpenSSH chain as an answer-file value; see make-autounattend.sh).
 UNATTEND="$WORKDIR/autounattend.xml"
+FIRSTLOGON="$WORKDIR/rd47set.ps1"
 SEED="$WORKDIR/seed.img"
-bash "$VM_WINDOWS/make-autounattend.sh" "$UNATTEND" >/dev/null || die "autounattend generation failed"
-python3 "$VM_WINDOWS/make-seed-image.py" "$UNATTEND" "$SEED" >/dev/null || die "seed image generation failed"
+bash "$VM_WINDOWS/make-autounattend.sh" "$UNATTEND" "$FIRSTLOGON" >/dev/null || die "autounattend generation failed"
+python3 "$VM_WINDOWS/make-seed-image.py" "$UNATTEND" "$SEED" "$FIRSTLOGON" >/dev/null || die "seed image generation failed"
 log "seed floppy: $SEED"
 
 # The TPM: QEMU's "tpmdev emulator" backend speaks the swtpm control protocol

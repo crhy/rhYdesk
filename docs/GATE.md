@@ -179,3 +179,35 @@ their pcap-check output, the default-deny probe logs, and the PASS marker.
   packets, A<->B only.
 - The mesh section and the rd40/rd38b run-log entries above were re-appended
   after this run: two-vm-gate.sh rewrites this file wholesale on PASS.
+
+
+
+# GATE: Windows host
+
+Task rd47b (issue crhy/rhYdesk#4): the rhYdesk Windows host proven
+in a real Windows 11 Enterprise Evaluation VM on bigboy. Run:
+`bash scripts/vm/windows/windows-host-gate.sh` (evidence lands in
+build/windows-host-gate/<date>/).
+
+## Clean install
+
+WINDOWS CLEAN-INSTALL: PASS - a fresh evaluation install driven only
+by the autounattend.xml answer file reached SSH hands-off (OpenSSH
+installed by the first-logon step); the guest carries no Visual C++
+Redistributable, and the rd46d build - which ships the runtime
+app-local - installed silently and showed a Share-this-computer QR
+within 10s on both the installer's Start route and the
+Start menu shortcut, and on the unpacked zip build.
+  PASS clean-install-ssh answer file brought OpenSSH up hands-off on RD47WIN
+  PASS clean-install-novcredist no VC++ redistributable at HKLM:\SOFTWARE\Microsoft\VisualStudio\14.0\VC\Runtimes\x64 on the clean guest
+  PASS app-installed silent installer placed rhYdesk under C:\Program Files\rhydesk
+  PASS qr-installer installer showed a QR within 10 s of the share click (launch-to-QR: 10 s; text in /home/rhy/strata-fleet/repos/rhYdesk/build/windows-host-gate/2026-12-18/qr-installer.txt)
+  PASS startmenu-shortcut the installer ships no Start menu shortcut (.iss has no [Icons]); the gate created one pointing at C:\Program Files\rhydesk\rhydesk.exe
+  PASS qr-startmenu startmenu showed a QR within 10 s of the share click (launch-to-QR: 5 s; text in /home/rhy/strata-fleet/repos/rhYdesk/build/windows-host-gate/2026-12-18/qr-startmenu.txt)
+  PASS qr-zip zip showed a QR within 10 s of the share click (launch-to-QR: 7 s; text in /home/rhy/strata-fleet/repos/rhYdesk/build/windows-host-gate/2026-12-18/qr-zip.txt)
+  PASS clean-install-qr Share this computer showed a QR on all three routes with no error dialog
+
+## Host gate
+
+WINDOWS HOST GATE: FAIL - see build/windows-host-gate/2026-12-18/checks.log
+  PASS startmenu-shortcut the installer ships no Start menu shortcut (.iss has no [Icons]); the gate created one pointing at C:\Program Files\rhydesk\rhydesk.exe

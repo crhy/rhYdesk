@@ -27,10 +27,21 @@
 # The disk is wiped and repartitioned by the answer file itself (MBR, because
 # the VM boots through SeaBIOS).
 #
-# Usage: make-autounattend.sh OUT.xml
+# The SMI cap: the oobeSystem pass validates every answer-file value and
+# rejects over-long ones (CSI 80220005 "Value is invalid" -> the whole pass
+# fails and the guest parks on the "could not complete the installation"
+# dialog). The first attempt carried the OpenSSH chain as one 1336-character
+# CommandLine and died that way; the largest values that provably pass are
+# 116-character CommandLines, so every value below is kept far under that.
+# The chain therefore lives in a PowerShell script that rides on the seed
+# floppy (make-seed-image.py stores it as RD47SET.PS1) and the answer file
+# only carries the short call to it.
+#
+# Usage: make-autounattend.sh OUT.xml OUT.ps1
 set -eu
 
-OUT=${1:?usage: make-autounattend.sh OUT.xml}
+OUT=${1:?usage: make-autounattend.sh OUT.xml OUT.ps1}
+PS1_OUT=${2:?usage: make-autounattend.sh OUT.xml OUT.ps1}
 ACCOUNT=rd47
 PASSWORD=Rd47-gate-Passw0rd
 COMPUTER_NAME=rd47win
@@ -178,8 +189,8 @@ cat >"$OUT" <<XML
                 </SynchronousCommand>
                 <SynchronousCommand wcm:action="add">
                     <Order>2</Order>
-                    <CommandLine>powershell -NoProfile -ExecutionPolicy Bypass -Command "Start-Transcript -Path C:\rd47\firstlogon.log; curl.exe -L --fail -o C:\rd47\openssh.zip https://github.com/PowerShell/Win32-OpenSSH/releases/download/10.4.0.0p1-Preview/OpenSSH-Win64.zip; if (\$LASTEXITCODE -ne 0) { throw 'curl failed' }; Expand-Archive -Path C:\rd47\openssh.zip -DestinationPath C:\rd47\ossh -Force; Move-Item -Path C:\rd47\ossh\OpenSSH-Win64 -Destination 'C:\Program Files\OpenSSH'; &amp; 'C:\Program Files\OpenSSH\install-sshd.ps1'; New-Item -ItemType Directory -Force -Path 'C:\ProgramData\ssh' | Out-Null; &amp; 'C:\Program Files\OpenSSH\ssh-keygen.exe' -A; if (-not (Test-Path 'C:\ProgramData\ssh\sshd_config')) { Copy-Item 'C:\Program Files\OpenSSH\sshd_config_default' 'C:\ProgramData\ssh\sshd_config' }; Get-ChildItem 'C:\ProgramData\ssh\ssh_host_*_key' | ForEach-Object { icacls \$_.FullName /setowner 'NT AUTHORITY\SYSTEM' | Out-Null; icacls \$_.FullName /remove '${COMPUTER_NAME^^}\\${ACCOUNT}' | Out-Null }; Add-Content -Path C:\ProgramData\ssh\sshd_config -Value 'PasswordAuthentication yes'; netsh advfirewall firewall delete rule name=sshd | Out-Null; netsh advfirewall firewall add rule name=RD47sshd dir=in action=allow program='C:\Program Files\OpenSSH\sshd.exe' profile=any | Out-Null; Set-Service sshd -StartupType Automatic; Start-Service sshd; Stop-Transcript"</CommandLine>
-                    <Description>Install the pinned Win32-OpenSSH release over the slirp WAN (the Add-WindowsCapability route hangs on this eval build's Windows Update state), generate the host keys the installer never creates, seed sshd_config, re-own the keys to SYSTEM so the LocalSystem service can load them, replace the installer's Block firewall rules with one allow rule for sshd.exe, and start sshd; transcript to C:\rd47\firstlogon.log</Description>
+                    <CommandLine>powershell -NoProfile -ExecutionPolicy Bypass -File A:\RD47SET.PS1</CommandLine>
+                    <Description>Run the OpenSSH install script that rides on the seed floppy</Description>
                 </SynchronousCommand>
                 <SynchronousCommand wcm:action="add">
                     <Order>3</Order>
@@ -192,4 +203,49 @@ cat >"$OUT" <<XML
 </unattend>
 XML
 
-echo "wrote $OUT"
+# The first-logon script, carried on the seed floppy (make-seed-image.py
+# stores it under the 8.3 name RD47SET.PS1, so it must stay pure ASCII and
+# its host-side name must fit 8.3). The SMI rejects over-long answer-file
+# values, so the chain that used to be one 1336-character CommandLine lives
+# here and the answer file only calls it. Pure PowerShell 5.1, no modules.
+cat >"$PS1_OUT" <<PS1
+# rd47set.ps1 - the gate's first-logon script, run by the answer file's
+# FirstLogonCommands as 'powershell -File A:\rd47set.ps1' from the seed
+# floppy. The OpenSSH chain, proven in the live gate guest:
+#   - install-sshd.ps1 generates no host keys and writes no sshd_config, so
+#     ssh-keygen -A runs here and the config is seeded from sshd_config_default.
+#   - ssh-keygen runs as the logon user but sshd runs as LocalSystem and
+#     refuses user-owned keys ("UNPROTECTED PRIVATE KEY FILE"), so the host
+#     keys are re-owned to SYSTEM and the user's ACE is dropped.
+#   - two Block firewall rules named sshd outrank any later allow rule, so
+#     they are deleted and one RD47sshd allow rule for sshd.exe is added.
+\$ErrorActionPreference = 'Stop'
+Start-Transcript -Path C:\rd47\firstlogon.log
+try {
+    \$url = 'https://github.com/PowerShell/Win32-OpenSSH/releases/download/10.4.0.0p1-Preview/OpenSSH-Win64.zip'
+    curl.exe -L --fail -o C:\rd47\openssh.zip \$url
+    if (\$LASTEXITCODE -ne 0) { throw "curl exit \$LASTEXITCODE" }
+    Expand-Archive -Path C:\rd47\openssh.zip -DestinationPath C:\rd47\ossh -Force
+    Move-Item -Path C:\rd47\ossh\OpenSSH-Win64 -Destination 'C:\Program Files\OpenSSH'
+    & 'C:\Program Files\OpenSSH\install-sshd.ps1'
+    New-Item -ItemType Directory -Force -Path 'C:\ProgramData\ssh' | Out-Null
+    & 'C:\Program Files\OpenSSH\ssh-keygen.exe' -A
+    if (-not (Test-Path 'C:\ProgramData\ssh\sshd_config')) {
+        Copy-Item 'C:\Program Files\OpenSSH\sshd_config_default' 'C:\ProgramData\ssh\sshd_config'
+    }
+    Get-ChildItem 'C:\ProgramData\ssh\ssh_host_*_key' | ForEach-Object {
+        icacls \$_.FullName /setowner 'NT AUTHORITY\SYSTEM' | Out-Null
+        icacls \$_.FullName /remove '${COMPUTER_NAME^^}\\${ACCOUNT}' | Out-Null
+    }
+    Add-Content -Path C:\ProgramData\ssh\sshd_config -Value 'PasswordAuthentication yes'
+    netsh advfirewall firewall delete rule name=sshd | Out-Null
+    netsh advfirewall firewall add rule name=RD47sshd dir=in action=allow program='C:\Program Files\OpenSSH\sshd.exe' profile=any | Out-Null
+    Set-Service sshd -StartupType Automatic
+    Start-Service sshd
+} catch {
+    "FIRSTLOGON ERROR: \$_" | Out-File -FilePath C:\rd47\firstlogon-error.log -Append
+}
+Stop-Transcript
+PS1
+
+echo "wrote $OUT and $PS1_OUT"

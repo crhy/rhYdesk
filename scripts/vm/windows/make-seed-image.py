@@ -1,15 +1,20 @@
 #!/usr/bin/env python3
 """make-seed-image.py (task rd47): build the floppy the Windows installer
-reads its autounattend.xml from.
+reads its autounattend.xml from - and that carries the gate's first-logon
+script.
 
 Windows Setup looks for autounattend.xml on removable media, and a QEMU
 floppy is the simplest removable disk. bigboy has no mtools and no mkdosfs
 (no root, no packages), so the image is written here: a plain FAT12 1.44 MiB
-floppy holding exactly one file, autounattend.xml, stored with its long name
-(LFN 41h entries plus the 8.3 entry the checksum belongs to) so the installer
-matches the exact documented file name.
+floppy holding the answer file - stored with its long name (LFN 41h entries
+plus the 8.3 entry the checksum belongs to) so the installer matches the
+exact documented file name - and, since the SMI rejects over-long answer-file
+values (see make-autounattend.sh), the first-logon PowerShell script the
+answer file calls. The script rides under a plain 8.3 name (RD47SET.PS1, no
+LFN needed) and the two files share one contiguous FAT chain: the answer file
+starts at cluster 2, the script follows it.
 
-Usage: make-seed-image.py UNATTEND_XML OUT.img
+Usage: make-seed-image.py UNATTEND_XML OUT.img FIRSTLOGON_PS1
 """
 import sys
 
@@ -38,6 +43,18 @@ def short_name(name: str) -> str:
     if len(base) > 6:
         base = base[:6] + "~1"
     return (base + "AAAAAAA")[:8] + (ext + "   ")[:3]
+
+
+def plain83(name: str) -> str:
+    """The literal 8.3 entry a no-LFN file is stored under. The name must fit
+    8.3 as-is: no truncation, no ~1 alias, or the guest would see a different
+    name than the one the answer file calls. Directory entries are stored
+    upper-case, so the input is upper-cased here."""
+    base, dot, ext = name.partition(".")
+    base, ext = base.upper(), ext.upper()
+    if not dot or len(base) > 8 or len(ext) > 3:
+        raise ValueError(f"{name!r} does not fit a plain 8.3 name")
+    return base.ljust(8) + ext.ljust(3)
 
 
 def lfn_entries(long_name: str, checksum: int) -> list[bytes]:
@@ -110,8 +127,11 @@ def set_fat12(fat: bytearray, index: int, value: int) -> None:
         fat[offset + 1] = (value >> 4) & 0xFF
 
 
-def verify(out_path: str, payload: bytes) -> None:
-    """Read the written image back and check what fastfat depends on."""
+def verify(out_path: str, files: list) -> None:
+    """Read the written image back and check what fastfat depends on.
+
+    files: list of (long_name_or_None, short11, payload, start_cluster).
+    """
     with open(out_path, "rb") as handle:
         image = handle.read()
     assert len(image) == FLOPPY_SECTORS * SECTOR, "image is not exactly 1.44 MiB"
@@ -120,29 +140,28 @@ def verify(out_path: str, payload: bytes) -> None:
     assert boot[24:28] == (18).to_bytes(2, "little") + (2).to_bytes(2, "little"), "BPB geometry"
     assert boot[28:36] == b"\x00" * 8, "BPB hidden/total32 must stay zero"
     assert boot[510:512] == b"\x55\xAA", "boot sector signature"
-    assert image[DATA_START * SECTOR:DATA_START * SECTOR + len(payload)] == payload, "payload misplaced"
     root_start = (RESERVED_SECTORS + 2 * FAT_SECTORS) * SECTOR
     root = image[root_start:root_start + ROOT_SECTORS * SECTOR]
+    entries = [root[o:o + 32] for o in range(0, len(root), 32)]
+    entries = [e for e in entries if e[0] not in (0x00, 0xE5)]
+    lfn = [e for e in entries if e[11] == 0x0F]
+    sfn = [e for e in entries if e[11] != 0x0F]
+    assert len(sfn) == len(files), f"root directory holds {len(sfn)} files, expected {len(files)}"
+    # The LFN segments belong to the one file that carries a long name; the
+    # rest are plain 8.3 and need no LFN at all.
+    long_names = [f[0] for f in files if f[0] is not None]
+    assert len(long_names) == 1, "this builder carries exactly one long name"
+    long_name = long_names[0]
+    for entry in lfn:
+        assert entry[26:28] == b"\x00\x00", \
+            "LFN reserved bytes 26-27 are not zero; fastfat rejects the entry"
     segments = []
-    sfn = None
-    for offset in range(0, len(root), 32):
-        entry = root[offset:offset + 32]
-        if entry[0] in (0x00, 0xE5):
-            continue
-        if entry[11] == 0x0F:
-            assert entry[26:28] == b"\x00\x00", \
-                "LFN reserved bytes 26-27 are not zero; fastfat rejects the entry"
-            spans = (list(range(1, 11, 2)) + list(range(14, 26, 2))
-                     + list(range(28, 32, 2)))
-            chars = b"".join(entry[a:a + 2] for a in spans)
-            assert len(chars) == 26, "LFN segment does not carry 13 characters"
-            segments.append((entry[0] & 0x1F, bool(entry[0] & 0x40), entry[13], chars))
-        elif sfn is None:
-            sfn = entry
-    assert sfn is not None, "no 8.3 entry"
-    expected = lfn_checksum(sfn[0:11])
-    assert all(seq_checksum == expected for _, _, seq_checksum, _ in segments), \
-        "LFN checksum does not match the 8.3 entry"
+    for entry in lfn:
+        spans = (list(range(1, 11, 2)) + list(range(14, 26, 2))
+                 + list(range(28, 32, 2)))
+        chars = b"".join(entry[a:a + 2] for a in spans)
+        assert len(chars) == 26, "LFN segment does not carry 13 characters"
+        segments.append((entry[0] & 0x1F, bool(entry[0] & 0x40), entry[13], chars))
     # Rebuild the name the way fastfat does: segments in ordinal order, the
     # last one stopped at its first NUL. An embedded NUL in a non-final
     # segment is what broke the previous 11-character chunking.
@@ -151,41 +170,68 @@ def verify(out_path: str, payload: bytes) -> None:
         name += chars.decode("utf-16-le")
         if last:
             break
-    assert name.split("\x00")[0] == "autounattend.xml", f"LFN name mismatch: {name!r}"
-    assert int.from_bytes(sfn[28:32], "little") == len(payload), \
-        "8.3 entry file size does not match the answer file"
-    assert int.from_bytes(sfn[26:28], "little") == 2, "entry does not point at cluster 2"
+    assert name.split("\x00")[0] == long_name, f"LFN name mismatch: {name!r}"
     fat = image[RESERVED_SECTORS * SECTOR:RESERVED_SECTORS * SECTOR + 2 * FAT_SECTORS * SECTOR]
     # The reserved first FAT entry's low byte is the media descriptor. A FAT
     # reader validates this before it trusts the volume -- and before it will
     # look at any long name -- so a wrong value here is rejected wholesale.
     assert fat[0] == boot[21], \
         "FAT[0] low byte is not the media descriptor; the volume reads as non-MSDOS"
+    # Walk the one shared FAT chain and check each file's start cluster, size
+    # and payload land where the directory entry says they do.
     cluster, hops = 2, 0
+    by_start = {f[3]: f for f in files}
     while cluster < 0xFF8 and hops < DATA_CLUSTERS:
         window = int.from_bytes(fat[cluster * 3 // 2:cluster * 3 // 2 + 2], "little")
         nxt = (window >> (4 if cluster % 2 else 0)) & 0xFFF
+        if cluster in by_start:
+            _, _, payload, _ = by_start[cluster]
+            offset = DATA_START * SECTOR + (cluster - 2) * SECTOR
+            assert image[offset:offset + len(payload)] == payload, \
+                f"payload of the file starting at cluster {cluster} is misplaced"
         assert nxt != 0, f"broken FAT chain at cluster {cluster}"
         cluster, hops = nxt, hops + 1
     assert cluster >= 0xFF8, "FAT chain does not terminate"
+    assert hops == sum((len(f[2]) + SECTOR - 1) // SECTOR for f in files), \
+        "FAT chain does not span exactly the files on the floppy"
+    for long, name83, payload, start in files:
+        entry = next((e for e in sfn if e[0:11] == name83.encode("ascii").ljust(11)), None)
+        assert entry is not None, f"no 8.3 entry for {name83}"
+        assert int.from_bytes(entry[28:32], "little") == len(payload), \
+            f"8.3 entry size of {name83} does not match the payload"
+        assert int.from_bytes(entry[26:28], "little") == start, \
+            f"8.3 entry of {name83} does not point at its cluster"
+        if long is not None:
+            assert lfn_checksum(name83.encode("ascii")) == \
+                next(s[2] for s in segments), "LFN checksum does not match the 8.3 entry"
 
 
 def main() -> int:
-    if len(sys.argv) != 3:
+    if len(sys.argv) != 4:
         print(__doc__.strip().splitlines()[-1], file=sys.stderr)
         return 2
-    unattend_path, out_path = sys.argv[1], sys.argv[2]
-    with open(unattend_path, "rb") as handle:
-        payload = handle.read()
-    if not payload:
-        print("answer file is empty", file=sys.stderr)
-        return 1
+    unattend_path, out_path, script_path = sys.argv[1], sys.argv[2], sys.argv[3]
+    payloads = []
+    for path in (unattend_path, script_path):
+        with open(path, "rb") as handle:
+            payload = handle.read()
+        if not payload:
+            print(f"{path} is empty", file=sys.stderr)
+            return 1
+        payloads.append(payload)
+    unattend_payload, script_payload = payloads
 
     name83 = short_name("autounattend.xml")
+    # The guest calls A:\RD47SET.PS1, so the script's file name must be the
+    # one that fits 8.3 - derived from the real file, never hardcoded, or a
+    # rename would silently store the wrong name.
+    script_stem = script_path.rsplit("/", 1)[-1]
+    script83 = plain83(script_stem if "." in script_stem else script_stem + ".ps1")
     checksum = lfn_checksum(name83.encode("ascii"))
-    clusters_needed = (len(payload) + SECTOR - 1) // SECTOR
+    clusters_needed = ((len(unattend_payload) + SECTOR - 1) // SECTOR
+                       + (len(script_payload) + SECTOR - 1) // SECTOR)
     if clusters_needed > DATA_CLUSTERS:
-        print("answer file does not fit the floppy", file=sys.stderr)
+        print("the floppy's files do not fit", file=sys.stderr)
         return 1
 
     image = bytearray(FLOPPY_SECTORS * SECTOR)
@@ -214,40 +260,53 @@ def main() -> int:
     boot[510:512] = b"\x55\xAA"
     image[0:SECTOR] = boot
 
-    # FATs: clusters 0 and 1 are reserved, the file chain starts at cluster 2
-    # and ends with the 0xFF8 end-of-chain marker. The reserved first entry's
-    # low byte carries the media descriptor (0xF0 for this 1.44 MiB floppy),
+    # FATs: clusters 0 and 1 are reserved. The two files share one contiguous
+    # chain - the answer file starts at cluster 2, the script follows it - and
+    # the chain ends with the 0xFF8 marker. The reserved first entry's low
+    # byte carries the media descriptor (0xF0 for this 1.44 MiB floppy),
     # exactly what DOS/mformat write and what a FAT reader validates: with
     # 0xF8 there the volume is rejected as "non-MSDOS" before its long names
     # are ever looked at.
     fat = bytearray(2 * FAT_SECTORS * SECTOR)
     set_fat12(fat, 0, 0xFF0)
     set_fat12(fat, 1, 0xFFF)
-    for cluster in range(2, 2 + clusters_needed - 1):
+    unattend_clusters = (len(unattend_payload) + SECTOR - 1) // SECTOR
+    script_cluster = 2 + unattend_clusters
+    # One chain over both files' clusters: 2, 3, ... up to the last one.
+    for cluster in range(2, 1 + clusters_needed):
         set_fat12(fat, cluster, cluster + 1)
     set_fat12(fat, 1 + clusters_needed, 0xFF8)
     fat_start = RESERVED_SECTORS * SECTOR
     image[fat_start:fat_start + len(fat)] = fat
 
-    # Root directory: the LFN entries first (last chunk first), then the 8.3
-    # entry; the remaining 221 entries stay zero (unused, not 0xE5).
+    # Root directory: the answer file's LFN entries first (last chunk first),
+    # then its 8.3 entry, then the script's plain 8.3 entry; the remaining
+    # entries stay zero (unused, not 0xE5).
     root = bytearray(ROOT_SECTORS * SECTOR)
     directory = lfn_entries("autounattend.xml", checksum)
-    directory.append(short_entry(name83, 2, len(payload)))
+    directory.append(short_entry(name83, 2, len(unattend_payload)))
+    directory.append(short_entry(script83, script_cluster, len(script_payload)))
     for index, entry in enumerate(directory):
         root[index * 32:(index + 1) * 32] = entry
     root_start = (RESERVED_SECTORS + 2 * FAT_SECTORS) * SECTOR
     image[root_start:root_start + len(root)] = root
 
-    # The answer file itself, one sector per cluster.
+    # The files themselves, one sector per cluster, in chain order.
     data_start = DATA_START * SECTOR
-    image[data_start:data_start + len(payload)] = payload
+    image[data_start:data_start + len(unattend_payload)] = unattend_payload
+    script_offset = data_start + (len(unattend_payload) + SECTOR - 1) // SECTOR * SECTOR
+    image[script_offset:script_offset + len(script_payload)] = script_payload
 
+    files = [
+        ("autounattend.xml", name83, unattend_payload, 2),
+        (None, script83, script_payload, script_cluster),
+    ]
     with open(out_path, "wb") as handle:
         handle.write(image)
-    verify(out_path, payload)
-    print(f"wrote {out_path}: {len(payload)}-byte answer file in "
-          f"{clusters_needed} cluster(s), checksum {checksum:#04x}")
+    verify(out_path, files)
+    print(f"wrote {out_path}: {len(unattend_payload)}-byte answer file at cluster 2 "
+          f"and {len(script_payload)}-byte script at cluster "
+          f"{script_cluster}, checksum {checksum:#04x}")
     return 0
 
 

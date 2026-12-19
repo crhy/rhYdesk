@@ -18,7 +18,7 @@ PLAIN = {
     " ": "spc", "\n": "ret", "\r": "ret", "\t": "tab",
     ".": "dot", ",": "comma", ";": "semicolon", "/": "slash",
     "\\": "backslash", "-": "minus", "=": "equal", "'": "apostrophe",
-    "*": "asterisk",
+    "*": "asterisk", "[": "bracket_left", "]": "bracket_right",
 }
 SHIFTED = {
     ":": "shift-semicolon", '"': "shift-apostrophe", "(": "shift-9",
@@ -26,8 +26,8 @@ SHIFTED = {
     "<": "shift-comma", ">": "shift-dot", "?": "shift-slash",
     "|": "shift-backslash", "!": "shift-1", "@": "shift-2", "#": "shift-3",
     "$": "shift-4", "%": "shift-5", "^": "shift-6", "&": "shift-7",
-    "{": "shift-braceleft", "}": "shift-braceright", "[": "shift-bracketleft",
-    "]": "shift-bracketright", "~": "shift-grave",
+    "{": "shift-bracket_left", "}": "shift-bracket_right",
+    "~": "shift-grave_accent",
 }
 
 
