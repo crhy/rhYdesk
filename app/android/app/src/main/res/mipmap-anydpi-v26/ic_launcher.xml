@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- rd45: the adaptive launcher icon. The foreground is the connection mark
+     (rendered by app/scripts/render-brand-icons.py from
+     branding/artwork/rhYdesk-Logo.svg, loops inside the 66 dp safe zone);
+     the background is the mark's own navy tile colour, and the monochrome
+     layer gives Android 13+ themed icons a tintable silhouette. -->
+<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+    <background android:drawable="@drawable/ic_launcher_background" />
+    <foreground android:drawable="@mipmap/ic_launcher_foreground" />
+    <monochrome android:drawable="@mipmap/ic_launcher_monochrome" />
+</adaptive-icon>

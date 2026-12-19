@@ -2,6 +2,7 @@ import 'package:material_ui/material_ui.dart';
 
 import 'controller.dart';
 import 'dialogs.dart';
+import 'widgets.dart';
 
 /// First run (design 01): create the identity locally, ask the display name,
 /// incoming connections start disabled, the sign-in startup switch is on by
@@ -55,74 +56,88 @@ class _FirstRunPageState extends State<FirstRunPage> {
   @override
   Widget build(BuildContext context) {
     final error = widget.controller.error;
-    return Center(
-      child: ConstrainedBox(
-        constraints: const BoxConstraints(maxWidth: 520),
-        child: Card(
-          margin: const EdgeInsets.all(24),
-          child: Padding(
-            padding: const EdgeInsets.all(24),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                const Text(
-                  'rhYdesk',
-                  style: TextStyle(fontSize: 22, fontWeight: FontWeight.w600),
-                ),
-                const SizedBox(height: 8),
-                Text(
-                  'Your identity is created locally on this machine. Incoming '
-                  'connections start disabled. Add computer connects this '
-                  'machine to another; Share this computer lets another '
-                  'machine connect here.',
-                  style: Theme.of(context).textTheme.bodyMedium,
-                ),
-                const SizedBox(height: 16),
-                Row(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Switch(
-                      value: _startup,
-                      onChanged: (value) => setState(() => _startup = value),
-                    ),
-                    const SizedBox(width: 8),
-                    Expanded(
-                      child: Column(
+    // The card carries more than a short window can show (rd45), so it
+    // scrolls; centered whenever it does fit.
+    return LayoutBuilder(
+      builder: (context, constraints) => SingleChildScrollView(
+        child: ConstrainedBox(
+          constraints: BoxConstraints(minHeight: constraints.maxHeight),
+          child: Center(
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 520),
+              child: Card(
+                margin: const EdgeInsets.all(24),
+                child: Padding(
+                  padding: const EdgeInsets.all(24),
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      // The brand wordmark of the current theme (rd45): Dark
+                      // lettering on the dark theme, Light on the light theme.
+                      const BrandWordmark(height: 32),
+                      const SizedBox(height: 12),
+                      Text(
+                        'Your identity is created locally on this machine. Incoming '
+                        'connections start disabled. Add computer connects this '
+                        'machine to another; Share this computer lets another '
+                        'machine connect here.',
+                        style: Theme.of(context).textTheme.bodyMedium,
+                      ),
+                      const SizedBox(height: 16),
+                      Row(
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
-                          const Text('Start at sign-in'),
-                          Text(
-                            'Starts the daemon after you sign in; access '
-                            'before sign-in is not included.',
-                            style: Theme.of(context).textTheme.bodySmall,
+                          Switch(
+                            value: _startup,
+                            onChanged: (value) => setState(() => _startup = value),
+                          ),
+                          const SizedBox(width: 8),
+                          Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                const Text('Start at sign-in'),
+                                Text(
+                                  'Starts the daemon after you sign in; access '
+                                  'before sign-in is not included.',
+                                  style: Theme.of(context).textTheme.bodySmall,
+                                ),
+                              ],
+                            ),
                           ),
                         ],
                       ),
-                    ),
-                  ],
+                      TextField(
+                        controller: _name,
+                        autofocus: true,
+                        decoration: const InputDecoration(labelText: 'Display name'),
+                        onSubmitted: (_) => _create(),
+                      ),
+                      if (error != null) ...[
+                        const SizedBox(height: 8),
+                        Text(error, style: TextStyle(color: Theme.of(context).colorScheme.error)),
+                      ],
+                      const SizedBox(height: 16),
+                      Wrap(
+                        spacing: 8,
+                        runSpacing: 8,
+                        children: [
+                          FilledButton(onPressed: _create, child: const Text('Create identity')),
+                          OutlinedButton(onPressed: _add, child: const Text('Add computer')),
+                          OutlinedButton(onPressed: _share, child: const Text('Share this computer')),
+                        ],
+                      ),
+                      // The connection artwork, scaled down so it decorates rather
+                      // than dominates (rd45).
+                      const Padding(
+                        padding: EdgeInsets.only(top: 16),
+                        child: Center(child: BrandConnectionArt(height: 88)),
+                      ),
+                    ],
+                  ),
                 ),
-                TextField(
-                  controller: _name,
-                  autofocus: true,
-                  decoration: const InputDecoration(labelText: 'Display name'),
-                  onSubmitted: (_) => _create(),
-                ),
-                if (error != null) ...[
-                  const SizedBox(height: 8),
-                  Text(error, style: TextStyle(color: Theme.of(context).colorScheme.error)),
-                ],
-                const SizedBox(height: 16),
-                Wrap(
-                  spacing: 8,
-                  runSpacing: 8,
-                  children: [
-                    FilledButton(onPressed: _create, child: const Text('Create identity')),
-                    OutlinedButton(onPressed: _add, child: const Text('Add computer')),
-                    OutlinedButton(onPressed: _share, child: const Text('Share this computer')),
-                  ],
-                ),
-              ],
+              ),
             ),
           ),
         ),

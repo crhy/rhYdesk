@@ -7,20 +7,24 @@ import 'package:material_ui/material_ui.dart';
 
 import 'controller.dart';
 import 'native/session.dart';
+import 'widgets.dart';
 
-/// The in-app session screen (task rd26, extended by rd28): the single flow
-/// shared by Linux and Android — Connecting -> Waiting for host approval ->
-/// Viewing, plus Reconnecting and `Ended: <reason>` — with a toolbar (fit,
-/// actual size, fullscreen, keyboard, Disconnect), a view-only banner, touch
-/// gestures (drag moves the pointer, tap clicks, long-press right-clicks), an
-/// on-screen keyboard panel and actionable plain-language errors. It covers
-/// the window while a session is live; the CLI viewer stays for the two-VM
-/// gate only. Input flows only while the host granted control (design 06).
+/// The in-app session screen (task rd26, extended by rd28, redesigned in
+/// rd45): the single flow shared by Linux and Android — Connecting -> Waiting
+/// for host approval -> Viewing, plus Reconnecting and `Ended: <reason>` —
+/// with the one continuous session bar (brand mark, peer, mode chip, stream
+/// dot, segmented control pill, and the single red disconnect at 75% of the
+/// width), touch gestures (drag moves the pointer, tap clicks, long-press
+/// right-clicks), an on-screen keyboard panel and actionable plain-language
+/// errors. It covers the window while a session is live; the CLI viewer stays
+/// for the two-VM gate only. Input flows only while the host granted control
+/// (design 06).
 class SessionOverlay extends StatelessWidget {
   const SessionOverlay({
     super.key,
     required this.controller,
     this.onExchangeQr,
+    this.phone = false,
   });
 
   final Controller controller;
@@ -29,6 +33,10 @@ class SessionOverlay extends StatelessWidget {
   /// again — the phone opens its camera scanner, the desktop its add dialog.
   /// Null hides the action where it does not apply.
   final VoidCallback? onExchangeQr;
+
+  /// Whether the phone mounts this screen (rd45): the session bar then hides
+  /// behind a translucent pull tab and slides back after 3 s of idle.
+  final bool phone;
 
   @override
   Widget build(BuildContext context) {
@@ -44,7 +52,11 @@ class SessionOverlay extends StatelessWidget {
       );
     }
     if (session.phase == SessionPhase.viewing) {
-      return _ViewingScreen(controller: controller, session: session);
+      return _ViewingScreen(
+        controller: controller,
+        session: session,
+        phone: phone,
+      );
     }
     return _ProgressCard(controller: controller, session: session);
   }
@@ -276,15 +288,23 @@ class _UpdateAddressDialogState extends State<_UpdateAddressDialog> {
   }
 }
 
-/// The Viewing screen (task rd26, rd28): the frame fills the window, the top
-/// bar names the peer and carries the toolbar — fit, actual size, fullscreen,
-/// keyboard — and the one Disconnect; a view-only banner sits below the bar
-/// when the host granted no control.
+/// The viewing screen (rd26, rd28, redesigned in rd45): the frame with the one
+/// continuous session bar over it. Windowed, the bar is attached above the
+/// frame; in full screen and on the phone it slides over the frame as one
+/// piece — full screen reveals it on a top-edge dwell, the phone behind a pull
+/// tab — and the red disconnect at 75% of the width is the only way out.
 class _ViewingScreen extends StatefulWidget {
-  const _ViewingScreen({required this.controller, required this.session});
+  const _ViewingScreen({
+    required this.controller,
+    required this.session,
+    required this.phone,
+  });
 
   final Controller controller;
   final SessionState session;
+
+  /// The phone mounts the same screen; its bar hides behind a pull tab.
+  final bool phone;
 
   @override
   State<_ViewingScreen> createState() => _ViewingScreenState();
@@ -304,45 +324,192 @@ Future<void> setWindowFullscreen(bool on) async {
   }
 }
 
-/// How long the "how to leave full screen" hint stays up after entering it.
+/// How long the full-screen intro stays up (rd45): the bar and its toast slide
+/// away together after 3 s unless the bar is pinned.
 const Duration fullscreenHintDuration = Duration(seconds: 3);
+
+// The bar's timings (rd45): the top-edge dwell keeps a remote app's own top
+// menu usable on a quick pass, the bar slides down in 200 ms, hides 1 s after
+// the pointer leaves it, and the phone's bar hides after 3 s without a touch
+// on it.
+const Duration _topEdgeDwell = Duration(milliseconds: 300);
+const Duration _barSlide = Duration(milliseconds: 200);
+const Duration _barHideDelay = Duration(seconds: 1);
+const Duration _phoneIdle = Duration(seconds: 3);
 
 class _ViewingScreenState extends State<_ViewingScreen> {
   bool _actualSize = false;
   bool _fullscreen = false;
   bool _keyboardOpen = false;
-  bool _hint = false;
-  Timer? _hintTimer;
+  // The mode chip: "Viewing" until input is sent, then "Controlling".
+  bool _controlling = false;
+  // The overlay bar's visibility (full screen / phone), its pin, the intro
+  // toast, and whether the pointer rests on the bar.
+  bool _barShown = false;
+  bool _pinned = false;
+  bool _toast = false;
+  bool _pointerOverBar = false;
+  Timer? _introTimer;
+  Timer? _dwellTimer;
+  Timer? _hideTimer;
+  Timer? _phoneTimer;
+
+  @override
+  void initState() {
+    super.initState();
+    // The phone shows the bar for a moment on arrival, then hides it behind
+    // the pull tab (rd45).
+    if (widget.phone) {
+      _barShown = true;
+      _armPhoneIdle();
+    }
+  }
 
   void _setFullscreen(bool on) {
     if (on == _fullscreen) return;
+    _introTimer?.cancel();
+    _dwellTimer?.cancel();
+    _hideTimer?.cancel();
     setState(() {
       _fullscreen = on;
-      _hint = on;
+      // The bar slides down with the intro toast; it slides away after 3 s
+      // unless it is pinned. Leaving full screen gives the window back.
+      _barShown = on;
+      _toast = on;
+      if (!on) _pinned = false;
     });
-    _hintTimer?.cancel();
     if (on) {
-      _hintTimer = Timer(fullscreenHintDuration, () {
-        if (mounted) setState(() => _hint = false);
+      _introTimer = Timer(fullscreenHintDuration, () {
+        if (!mounted || _pinned) return;
+        setState(() {
+          _barShown = false;
+          _toast = false;
+        });
       });
     }
     setWindowFullscreen(on);
   }
 
+  // The pin (full screen only) keeps the overlay bar shown; unpinning it
+  // while the pointer is away starts the hide countdown again.
+  void _togglePin() {
+    setState(() => _pinned = !_pinned);
+    if (!_pinned && _barShown && !_pointerOverBar) _armHide();
+  }
+
+  // rd45: the top edge of a full-screen session reveals the bar, but only
+  // after a 300 ms dwell — a quick pass-through must not steal the remote
+  // app's own top menu — and the dwell drops the moment the pointer leaves
+  // the edge.
+  void _edgeHover(bool atTop) {
+    if (!_fullscreen) return;
+    if (!atTop) {
+      _dwellTimer?.cancel();
+      _dwellTimer = null;
+      return;
+    }
+    if (_barShown) {
+      _hideTimer?.cancel();
+      return;
+    }
+    _dwellTimer ??= Timer(_topEdgeDwell, () {
+      _dwellTimer = null;
+      if (mounted) setState(() => _barShown = true);
+    });
+  }
+
+  void _armHide() {
+    _hideTimer?.cancel();
+    _hideTimer = Timer(_barHideDelay, () {
+      if (mounted && !_pinned && !_pointerOverBar) {
+        setState(() => _barShown = false);
+      }
+    });
+  }
+
+  void _barPointerEnter() {
+    _hideTimer?.cancel();
+    setState(() => _pointerOverBar = true);
+  }
+
+  void _barPointerExit() {
+    setState(() => _pointerOverBar = false);
+    if (_fullscreen && _barShown && !_pinned) _armHide();
+  }
+
+  // The phone: the bar hides again 3 s after the last touch on it.
+  void _armPhoneIdle() {
+    _phoneTimer?.cancel();
+    _phoneTimer = Timer(_phoneIdle, () {
+      if (mounted && _barShown) setState(() => _barShown = false);
+    });
+  }
+
+  void _showPhoneBar() {
+    setState(() => _barShown = true);
+    _armPhoneIdle();
+  }
+
+  // Every control on the bar goes through here, so a touch on it resets the
+  // phone's idle timer.
+  void _barAction(VoidCallback action) {
+    if (widget.phone) _armPhoneIdle();
+    action();
+  }
+
+  void _markInput() {
+    if (!_controlling) setState(() => _controlling = true);
+  }
+
+  void _selectFit(bool actual) {
+    if (actual == _actualSize) return;
+    setState(() => _actualSize = actual);
+  }
+
+  // Ctrl+Alt+Del through the same authenticated key path as any other key:
+  // Ctrl and Alt held, Del tapped, all released in reverse order.
+  void _sendCtrlAltDel() {
+    const ctrl = 0xffe3;
+    const alt = 0xffe9;
+    const del = 0xffff;
+    final controller = widget.controller;
+    controller.sendKey(keysym: ctrl, down: true);
+    controller.sendKey(keysym: alt, down: true);
+    controller.sendKey(keysym: del, down: true);
+    controller.sendKey(keysym: del, down: false);
+    controller.sendKey(keysym: alt, down: false);
+    controller.sendKey(keysym: ctrl, down: false);
+  }
+
   @override
   void dispose() {
-    _hintTimer?.cancel();
+    _introTimer?.cancel();
+    _dwellTimer?.cancel();
+    _hideTimer?.cancel();
+    _phoneTimer?.cancel();
     // A session that ends in full screen gives the window back.
     if (_fullscreen) setWindowFullscreen(false);
     super.dispose();
   }
 
-  // F11 toggles full screen here and never reaches the host: the frame area
-  // lets it bubble up instead of forwarding it.
+  // F11 toggles full screen and Ctrl+Alt+Home reveals the bar without the
+  // mouse; neither is ever forwarded to the host: the frame area lets them
+  // bubble up here.
   KeyEventResult _shortcut(FocusNode node, KeyEvent event) {
-    if (event is KeyDownEvent && event.logicalKey == LogicalKeyboardKey.f11) {
-      _setFullscreen(!_fullscreen);
-      return KeyEventResult.handled;
+    if (event is KeyDownEvent) {
+      if (event.logicalKey == LogicalKeyboardKey.f11) {
+        _setFullscreen(!_fullscreen);
+        return KeyEventResult.handled;
+      }
+      final keyboard = HardwareKeyboard.instance;
+      if (event.logicalKey == LogicalKeyboardKey.home &&
+          keyboard.isControlPressed &&
+          keyboard.isAltPressed &&
+          _fullscreen) {
+        _hideTimer?.cancel();
+        setState(() => _barShown = true);
+        return KeyEventResult.handled;
+      }
     }
     return KeyEventResult.ignored;
   }
@@ -353,6 +520,32 @@ class _ViewingScreenState extends State<_ViewingScreen> {
     final session = widget.session;
     final frame = controller.sessionFrame;
     final name = session.alias ?? controller.sessionTarget ?? 'the computer';
+    // rd45: full screen and the phone draw the bar as an overlay that slides
+    // away; windowed mode keeps it attached above the frame.
+    final overlay = _fullscreen || widget.phone;
+
+    final bar = _SessionBar(
+      name: name,
+      session: session,
+      live: frame != null,
+      actualSize: _actualSize,
+      keyboardOpen: _keyboardOpen,
+      controlling: _controlling,
+      fullscreen: _fullscreen,
+      overlay: overlay,
+      phone: widget.phone,
+      pinned: _pinned,
+      onFit: () => _barAction(() => _selectFit(false)),
+      onActualSize: () => _barAction(() => _selectFit(true)),
+      onKeyboard: () => _barAction(() {
+        if (session.control) setState(() => _keyboardOpen = !_keyboardOpen);
+      }),
+      onCtrlAltDel: () => _barAction(_sendCtrlAltDel),
+      onToggleFullscreen: () => _barAction(() => _setFullscreen(!_fullscreen)),
+      onTogglePin: () => _barAction(_togglePin),
+      onDisconnect: () => _barAction(controller.disconnectSession),
+    );
+
     return Focus(
       onKeyEvent: _shortcut,
       child: ColoredBox(
@@ -363,71 +556,93 @@ class _ViewingScreenState extends State<_ViewingScreen> {
         child: SafeArea(
           child: Stack(
             children: [
-              Column(
-                children: [
-                  if (!_fullscreen)
-                    _TopBar(
-                      controller: controller,
-                      name: name,
-                      session: session,
-                      actualSize: _actualSize,
-                      onToggleFit: () =>
-                          setState(() => _actualSize = !_actualSize),
-                      onToggleFullscreen: () => _setFullscreen(true),
-                      onToggleKeyboard: () =>
-                          setState(() => _keyboardOpen = !_keyboardOpen),
-                    ),
-                  if (!session.control) const _ViewOnlyBanner(),
-                  Expanded(
-                    child: frame == null
-                        ? const Center(
-                            child: Text(
-                              'Waiting for the first frame…',
-                              style: TextStyle(color: Colors.white70),
-                            ),
-                          )
-                        : _FrameArea(
-                            controller: controller,
-                            frame: frame,
-                            control: session.control,
-                            actualSize: _actualSize,
-                          ),
-                  ),
-                  if (_keyboardOpen && session.control)
-                    _KeyboardPanel(controller: controller),
-                ],
-              ),
-              if (_fullscreen)
+              if (overlay) ...[
+                _frameOrWaiting(frame, session),
+                // The bar: one piece, sliding as one. The Stack clips it away
+                // when it is hidden; its shadow paints over the frame. While
+                // it is hidden its own zone must not take pointers either, or
+                // it would sit over the top 48 px of the desktop: the
+                // full-screen top-edge dwell could never start, and on the
+                // phone the pull tab under it would be unreachable.
                 Positioned(
-                  top: 8,
-                  right: 8,
-                  child: IconButton(
-                    onPressed: () => _setFullscreen(false),
-                    icon: const Icon(
-                      Icons.fullscreen_exit,
-                      color: Colors.white,
-                    ),
-                    tooltip: 'Exit full screen',
-                  ),
-                ),
-              if (_fullscreen && _hint)
-                const Positioned(
-                  top: 16,
+                  top: 0,
                   left: 0,
                   right: 0,
-                  child: IgnorePointer(child: Center(child: _FullscreenHint())),
+                  child: IgnorePointer(
+                    ignoring: !_barShown,
+                    child: MouseRegion(
+                      onEnter: (_) => _barPointerEnter(),
+                      onExit: (_) => _barPointerExit(),
+                      child: AnimatedSlide(
+                        duration: _barSlide,
+                        curve: Curves.easeOutCubic,
+                        offset: _barShown ? Offset.zero : const Offset(0, -1),
+                        child: Column(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            bar,
+                            if (_toast)
+                              const Padding(
+                                padding: EdgeInsets.only(top: 8),
+                                child: Center(child: _FullscreenToast()),
+                              ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ),
                 ),
+                // The phone's way back to the bar while it is hidden.
+                if (widget.phone && !_barShown)
+                  Positioned(
+                    top: 0,
+                    left: 0,
+                    right: 0,
+                    child: Center(child: _PullTab(onShow: _showPhoneBar)),
+                  ),
+              ] else ...[
+                Column(
+                  children: [
+                    bar,
+                    Expanded(child: _frameOrWaiting(frame, session)),
+                    if (_keyboardOpen && session.control)
+                      _KeyboardPanel(
+                        controller: controller,
+                        onInput: _markInput,
+                      ),
+                  ],
+                ),
+              ],
             ],
           ),
         ),
       ),
     );
   }
+
+  Widget _frameOrWaiting(FrameImage? frame, SessionState session) {
+    return frame == null
+        ? const Center(
+            child: Text(
+              'Waiting for the first frame…',
+              style: TextStyle(color: Colors.white70),
+            ),
+          )
+        : _FrameArea(
+            controller: widget.controller,
+            frame: frame,
+            control: session.control,
+            actualSize: _actualSize,
+            onTopEdge: _edgeHover,
+            onInput: _markInput,
+          );
+  }
 }
 
-/// The toast shown for a few seconds on entering full screen.
-class _FullscreenHint extends StatelessWidget {
-  const _FullscreenHint();
+/// The toast shown for a few seconds on entering full screen (rd45): where the
+/// controls went and how to leave.
+class _FullscreenToast extends StatelessWidget {
+  const _FullscreenToast();
 
   @override
   Widget build(BuildContext context) {
@@ -439,7 +654,7 @@ class _FullscreenHint extends StatelessWidget {
       child: const Padding(
         padding: EdgeInsets.symmetric(horizontal: 16, vertical: 10),
         child: Text(
-          'Full screen - press F11 or the button at the top right to exit',
+          'Move to the top edge for controls - F11 leaves full screen',
           style: TextStyle(color: Colors.white),
         ),
       ),
@@ -447,110 +662,590 @@ class _FullscreenHint extends StatelessWidget {
   }
 }
 
-class _TopBar extends StatelessWidget {
-  const _TopBar({
-    required this.controller,
+/// The one continuous session bar (rd45): the site's navy glass, full window
+/// width, 48 px (52 px in full screen). Everything lives on one surface — the
+/// brand mark, the peer and its mode chip on the left, the segmented control
+/// pill in the middle, and the single red disconnect at 75% of the width.
+/// Nothing floats on its own; the pill folds into a More menu on narrow
+/// widths and the bar never wraps to two rows.
+class _SessionBar extends StatelessWidget {
+  const _SessionBar({
     required this.name,
     required this.session,
+    required this.live,
     required this.actualSize,
-    required this.onToggleFit,
+    required this.keyboardOpen,
+    required this.controlling,
+    required this.fullscreen,
+    required this.overlay,
+    required this.phone,
+    required this.pinned,
+    required this.onFit,
+    required this.onActualSize,
+    required this.onKeyboard,
+    required this.onCtrlAltDel,
     required this.onToggleFullscreen,
-    required this.onToggleKeyboard,
+    required this.onTogglePin,
+    required this.onDisconnect,
   });
 
-  final Controller controller;
   final String name;
   final SessionState session;
+  final bool live;
   final bool actualSize;
-  final VoidCallback onToggleFit;
+  final bool keyboardOpen;
+  final bool controlling;
+  final bool fullscreen;
+  final bool overlay;
+  final bool phone;
+  final bool pinned;
+  final VoidCallback onFit;
+  final VoidCallback onActualSize;
+  final VoidCallback onKeyboard;
+  final VoidCallback onCtrlAltDel;
   final VoidCallback onToggleFullscreen;
-  final VoidCallback onToggleKeyboard;
+  final VoidCallback onTogglePin;
+  final VoidCallback onDisconnect;
+
+  // The bar's geometry (rd45): an 8 px grid, one 20 px icon family. The pill
+  // folds into a More menu below 700 px, the mode chip shortens below 480 px,
+  // and the brand mark and stream dot give way below 320 px, so the bar never
+  // wraps and the red disconnect never overlaps.
+  static const double _segmentWidth = 36;
+  static const double _segmentGap = 4;
+  static const double _pillPadding = 2;
+  static const double _disconnectDiameter = 44;
 
   @override
   Widget build(BuildContext context) {
-    final granted = session.granted.join(', ');
+    return LayoutBuilder(
+      builder: (context, box) {
+        final width = box.maxWidth;
+        final height = fullscreen ? 52.0 : 48.0;
+        final folded = width < 700;
+        final compactChip = width < 480;
+        final narrow = width < 320;
+        final segments = (folded ? 2 : 5) + (fullscreen ? 1 : 0);
+        // The pill's exact width: its padding, one 36 px segment per control
+        // and the 4 px gaps between them.
+        final pillWidth =
+            2 * _pillPadding +
+            segments * _segmentWidth +
+            (segments - 1) * _segmentGap;
+        final groupHalf = pillWidth / 2;
+        // The disconnect sits at 75% of the width. When the centred pill
+        // would collide with it, the button is nudged right to the nearest
+        // free slot (rd45), so it never overlaps another control.
+        var disconnectCenter = 0.75 * width;
+        final nearestFree = width / 2 + groupHalf + 8 + _disconnectDiameter / 2;
+        if (disconnectCenter < nearestFree) disconnectCenter = nearestFree;
+        final rightMost = width - _disconnectDiameter / 2;
+        if (disconnectCenter > rightMost) disconnectCenter = rightMost;
+        final leftMax = math.max(0.0, width / 2 - groupHalf - 8 - 12);
+
+        // The folded pill's More menu is an InkWell, which needs a Material
+        // to draw its splash on; the bar is its own glass surface, so the
+        // Material is transparent and paints nothing.
+        return Material(
+          type: MaterialType.transparency,
+          child: SizedBox(
+            key: const Key('session-bar'),
+            height: height,
+            child: Stack(
+              children: [
+                // The frosted navy glass: one continuous surface, a titanium
+                // hairline along the bottom edge and a soft shadow; rounded
+                // bottom corners where it overlays the frame.
+                Positioned.fill(
+                  child: DecoratedBox(
+                    decoration: BoxDecoration(
+                      gradient: const LinearGradient(
+                        begin: Alignment.topCenter,
+                        end: Alignment.bottomCenter,
+                        colors: [Color(0xD90c1626), Color(0xD9060c18)],
+                      ),
+                      borderRadius: overlay
+                          ? const BorderRadius.vertical(
+                              bottom: Radius.circular(14),
+                            )
+                          : null,
+                      border: Border(
+                        bottom: BorderSide(
+                          color: overlay
+                              ? const Color(0x1FFFFFFF)
+                              : Theme.of(context).dividerColor,
+                          width: 1,
+                        ),
+                      ),
+                      boxShadow: const [
+                        BoxShadow(
+                          color: Color(0x59000000),
+                          blurRadius: 12,
+                          offset: Offset(0, 2),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+                // LEFT: the brand, the peer, the mode chip and the stream dot.
+                Positioned(
+                  left: 12,
+                  top: 0,
+                  bottom: 0,
+                  child: Center(
+                    child: ConstrainedBox(
+                      constraints: BoxConstraints(maxWidth: leftMax),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          if (!narrow) ...[
+                            const BrandMark(size: 20),
+                            const SizedBox(width: 8),
+                          ],
+                          Flexible(
+                            child: Text(
+                              name,
+                              overflow: TextOverflow.ellipsis,
+                              style: const TextStyle(
+                                fontSize: 14,
+                                fontWeight: FontWeight.w600,
+                                color: Colors.white,
+                              ),
+                            ),
+                          ),
+                          const SizedBox(width: 8),
+                          _ModeChip(
+                            session: session,
+                            controlling: controlling,
+                            compact: compactChip,
+                          ),
+                          if (!narrow) ...[
+                            const SizedBox(width: 8),
+                            _StreamDot(live: live),
+                          ],
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
+                // CENTRE: the segmented pill, or its folded More menu with the
+                // full-screen toggle, which stays visible longest.
+                Positioned(
+                  left: width / 2 - groupHalf,
+                  top: 0,
+                  bottom: 0,
+                  child: _SessionPill(
+                    folded: folded,
+                    actualSize: actualSize,
+                    keyboardOpen: keyboardOpen,
+                    fullscreen: fullscreen,
+                    pinned: pinned,
+                    onFit: onFit,
+                    onActualSize: onActualSize,
+                    onKeyboard: onKeyboard,
+                    onCtrlAltDel: onCtrlAltDel,
+                    onToggleFullscreen: onToggleFullscreen,
+                    onTogglePin: onTogglePin,
+                  ),
+                ),
+                // AT 75%: the one disconnect — a red circle with a bold white
+                // X, joined to the bar, the only way out of the session.
+                Positioned(
+                  left: disconnectCenter - _disconnectDiameter / 2,
+                  top: (height - _disconnectDiameter) / 2,
+                  child: _DisconnectButton(onPressed: onDisconnect),
+                ),
+              ],
+            ),
+          ),
+        );
+      },
+    );
+  }
+}
+
+/// The segmented control pill (rd45): neutral glass segments, one 20 px icon
+/// family, each with a tooltip — clearly not the red disconnect. On narrow
+/// widths it folds into a More menu; the full-screen toggle stays visible
+/// longest, and the pin (full screen only) sits at its end.
+class _SessionPill extends StatelessWidget {
+  const _SessionPill({
+    required this.folded,
+    required this.actualSize,
+    required this.keyboardOpen,
+    required this.fullscreen,
+    required this.pinned,
+    required this.onFit,
+    required this.onActualSize,
+    required this.onKeyboard,
+    required this.onCtrlAltDel,
+    required this.onToggleFullscreen,
+    required this.onTogglePin,
+  });
+
+  final bool folded;
+  final bool actualSize;
+  final bool keyboardOpen;
+  final bool fullscreen;
+  final bool pinned;
+  final VoidCallback onFit;
+  final VoidCallback onActualSize;
+  final VoidCallback onKeyboard;
+  final VoidCallback onCtrlAltDel;
+  final VoidCallback onToggleFullscreen;
+  final VoidCallback onTogglePin;
+
+  @override
+  Widget build(BuildContext context) {
     return Container(
-      color: Colors.black87,
-      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+      key: const Key('session-pill'),
+      padding: const EdgeInsets.all(2),
+      decoration: BoxDecoration(
+        color: Colors.white.withValues(alpha: 0.08),
+        borderRadius: BorderRadius.circular(18),
+        border: Border.all(color: const Color(0x1FFFFFFF)),
+      ),
       child: Row(
+        mainAxisSize: MainAxisSize.min,
         children: [
-          const Icon(Icons.visibility, size: 16, color: Colors.white),
-          const SizedBox(width: 8),
-          Expanded(
-            child: Text(
-              session.control ? 'Viewing $name' : 'Viewing $name (view only)',
-              overflow: TextOverflow.ellipsis,
-              style: const TextStyle(
-                fontSize: 16,
-                fontWeight: FontWeight.w600,
-                color: Colors.white,
+          if (folded) ...[
+            PopupMenuButton<String>(
+              tooltip: 'More',
+              onSelected: (value) {
+                switch (value) {
+                  case 'fit':
+                    onFit();
+                  case 'actual':
+                    onActualSize();
+                  case 'keyboard':
+                    onKeyboard();
+                  case 'cad':
+                    onCtrlAltDel();
+                }
+              },
+              itemBuilder: (context) => const [
+                PopupMenuItem(value: 'fit', child: Text('Fit')),
+                PopupMenuItem(
+                  value: 'actual',
+                  child: Text('Actual size (1:1)'),
+                ),
+                PopupMenuItem(value: 'keyboard', child: Text('Keyboard')),
+                PopupMenuItem(value: 'cad', child: Text('Ctrl+Alt+Del')),
+              ],
+              child: const SizedBox(
+                width: 36,
+                height: 32,
+                child: Center(
+                  child: Icon(
+                    Icons.more_horiz,
+                    size: 20,
+                    color: Colors.white70,
+                  ),
+                ),
               ),
             ),
-          ),
-          if (granted.isNotEmpty) ...[
-            // Flexible so a long scope list ellipsizes instead of pushing the
-            // toolbar off the bar.
-            Flexible(
-              child: Text(
-                granted,
-                overflow: TextOverflow.ellipsis,
-                style: const TextStyle(color: Colors.white70),
-              ),
+            _PillSegment(
+              icon: fullscreen ? Icons.fullscreen_exit : Icons.fullscreen,
+              tooltip: fullscreen
+                  ? 'Exit full screen (F11)'
+                  : 'Enter full screen (F11)',
+              selected: fullscreen,
+              onPressed: onToggleFullscreen,
             ),
-            const SizedBox(width: 8),
+          ] else ...[
+            _PillSegment(
+              icon: Icons.fit_screen,
+              tooltip: 'Fit to window',
+              selected: !actualSize,
+              onPressed: onFit,
+            ),
+            _PillSegment(
+              icon: Icons.aspect_ratio,
+              tooltip: 'Actual size (1:1)',
+              selected: actualSize,
+              onPressed: onActualSize,
+            ),
+            _PillSegment(
+              icon: Icons.keyboard,
+              tooltip: 'Keyboard',
+              selected: keyboardOpen,
+              onPressed: onKeyboard,
+            ),
+            _PillSegment(
+              icon: Icons.delete_outline,
+              tooltip: 'Ctrl+Alt+Del',
+              onPressed: onCtrlAltDel,
+            ),
+            _PillSegment(
+              icon: fullscreen ? Icons.fullscreen_exit : Icons.fullscreen,
+              tooltip: fullscreen
+                  ? 'Exit full screen (F11)'
+                  : 'Enter full screen (F11)',
+              selected: fullscreen,
+              onPressed: onToggleFullscreen,
+            ),
           ],
-          IconButton(
-            onPressed: onToggleFit,
-            icon: Icon(
-              actualSize ? Icons.fit_screen : Icons.crop_free,
-              color: Colors.white,
+          if (fullscreen)
+            _PillSegment(
+              icon: Icons.push_pin,
+              tooltip: pinned ? 'Unpin controls' : 'Keep controls shown',
+              selected: pinned,
+              onPressed: onTogglePin,
             ),
-            tooltip: actualSize ? 'Fit' : 'Actual size',
-          ),
-          IconButton(
-            onPressed: onToggleFullscreen,
-            icon: const Icon(Icons.fullscreen, color: Colors.white),
-            tooltip: 'Full screen',
-          ),
-          IconButton(
-            onPressed: onToggleKeyboard,
-            icon: const Icon(Icons.keyboard, color: Colors.white),
-            tooltip: 'Keyboard',
-          ),
-          FilledButton(
-            onPressed: controller.disconnectSession,
-            child: const Text('Disconnect'),
-          ),
         ],
       ),
     );
   }
 }
 
-/// The view-only banner (task rd28): the host granted viewing but not
-/// control, so the screen forwards nothing (design 06).
-class _ViewOnlyBanner extends StatelessWidget {
-  const _ViewOnlyBanner();
+/// One segment of the control pill: a 36x32 glass tile with a 20 px icon.
+class _PillSegment extends StatelessWidget {
+  const _PillSegment({
+    required this.icon,
+    required this.tooltip,
+    required this.onPressed,
+    this.selected = false,
+  });
+
+  final IconData icon;
+  final String tooltip;
+  final VoidCallback onPressed;
+  final bool selected;
 
   @override
   Widget build(BuildContext context) {
-    return Container(
-      color: Colors.amber.shade800,
-      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 6),
-      child: Row(
-        children: [
-          const Icon(Icons.info_outline, size: 16, color: Colors.black),
-          const SizedBox(width: 8),
-          Expanded(
-            child: Text(
-              'View only — the host did not grant control.',
-              style: const TextStyle(
-                color: Colors.black,
-                fontWeight: FontWeight.w600,
+    return Tooltip(
+      message: tooltip,
+      child: Semantics(
+        button: true,
+        selected: selected,
+        label: tooltip,
+        child: GestureDetector(
+          onTap: onPressed,
+          child: MouseRegion(
+            cursor: SystemMouseCursors.click,
+            child: AnimatedContainer(
+              duration: const Duration(milliseconds: 120),
+              width: 36,
+              height: 32,
+              decoration: BoxDecoration(
+                color: selected
+                    ? Colors.white.withValues(alpha: 0.18)
+                    : Colors.transparent,
+                borderRadius: BorderRadius.circular(10),
+              ),
+              child: Icon(
+                icon,
+                size: 20,
+                color: selected ? Colors.white : Colors.white70,
               ),
             ),
           ),
-        ],
+        ),
+      ),
+    );
+  }
+}
+
+/// The mode chip (rd45): what this session is, colour-coded — it replaces the
+/// old view-only banner. Below 480 px its text shortens so the bar never
+/// wraps.
+class _ModeChip extends StatelessWidget {
+  const _ModeChip({
+    required this.session,
+    required this.controlling,
+    required this.compact,
+  });
+
+  final SessionState session;
+  final bool controlling;
+  final bool compact;
+
+  @override
+  Widget build(BuildContext context) {
+    final (label, background, foreground) = switch ((
+      session.control,
+      controlling,
+      compact,
+    )) {
+      (false, _, _) => ('View only', const Color(0xFFFFA000), Colors.black),
+      (true, false, true) => ('View', const Color(0x24FFFFFF), Colors.white),
+      (true, false, false) => (
+        'Viewing',
+        const Color(0x24FFFFFF),
+        Colors.white,
+      ),
+      (true, true, true) => (
+        'Ctrl',
+        const Color(0xFF79c4ff),
+        const Color(0xFF06121f),
+      ),
+      (true, true, false) => (
+        'Controlling',
+        const Color(0xFF79c4ff),
+        const Color(0xFF06121f),
+      ),
+    };
+    return Semantics(
+      label: 'Mode: $label',
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+        decoration: BoxDecoration(
+          color: background,
+          borderRadius: BorderRadius.circular(8),
+        ),
+        child: Text(
+          label,
+          style: TextStyle(
+            fontSize: 11,
+            fontWeight: FontWeight.w600,
+            color: foreground,
+            height: 1.2,
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// The stream dot (rd45): the latency/quality indicator beside the mode chip.
+/// The wire carries no latency metric yet, so it honestly reports whether the
+/// stream is live: electric blue while frames flow, dim while waiting.
+class _StreamDot extends StatelessWidget {
+  const _StreamDot({required this.live});
+
+  final bool live;
+
+  @override
+  Widget build(BuildContext context) {
+    return Tooltip(
+      message: live ? 'Stream live' : 'Waiting for the first frame…',
+      child: Container(
+        width: 8,
+        height: 8,
+        decoration: BoxDecoration(
+          color: live ? const Color(0xFF79c4ff) : Colors.white38,
+          shape: BoxShape.circle,
+        ),
+      ),
+    );
+  }
+}
+
+/// The one disconnect control (rd45): a red circle with a bold white X at 75%
+/// of the bar's width, joined to the bar, the only way out of the session.
+/// Hover grows and brightens it, press darkens it.
+class _DisconnectButton extends StatefulWidget {
+  const _DisconnectButton({required this.onPressed});
+
+  final VoidCallback onPressed;
+
+  @override
+  State<_DisconnectButton> createState() => _DisconnectButtonState();
+}
+
+class _DisconnectButtonState extends State<_DisconnectButton> {
+  bool _hover = false;
+  bool _pressed = false;
+
+  @override
+  Widget build(BuildContext context) {
+    const base = Color(0xFFE53935);
+    final color = _pressed
+        ? const Color(0xFFC62828)
+        : _hover
+        ? const Color(0xFFEF5350)
+        : base;
+    return Semantics(
+      button: true,
+      label: 'Disconnect',
+      child: Tooltip(
+        message: 'Disconnect',
+        child: MouseRegion(
+          cursor: SystemMouseCursors.click,
+          onEnter: (_) => setState(() => _hover = true),
+          onExit: (_) => setState(() {
+            _hover = false;
+            _pressed = false;
+          }),
+          child: GestureDetector(
+            onTap: widget.onPressed,
+            onTapDown: (_) => setState(() => _pressed = true),
+            onTapUp: (_) => setState(() => _pressed = false),
+            onTapCancel: () => setState(() => _pressed = false),
+            child: AnimatedScale(
+              duration: const Duration(milliseconds: 120),
+              scale: _hover ? 1.06 : 1.0,
+              child: Container(
+                width: 44,
+                height: 44,
+                decoration: BoxDecoration(
+                  color: color,
+                  shape: BoxShape.circle,
+                  border: Border.all(
+                    // A 1 px lighter rim so the button reads against the bar.
+                    color: Colors.white.withValues(alpha: 0.35),
+                    width: 1,
+                  ),
+                  boxShadow: const [
+                    BoxShadow(
+                      color: Color(0x66000000),
+                      blurRadius: 8,
+                      offset: Offset(0, 2),
+                    ),
+                  ],
+                ),
+                child: const Icon(Icons.close, size: 20, color: Colors.white),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// The phone's pull tab (rd45): a small translucent grip at the top centre.
+/// Tapping it — or dragging down on it — reveals the session bar; it is never
+/// a system-gesture swipe.
+class _PullTab extends StatelessWidget {
+  const _PullTab({required this.onShow});
+
+  final VoidCallback onShow;
+
+  @override
+  Widget build(BuildContext context) {
+    return Semantics(
+      button: true,
+      label: 'Show session controls',
+      child: Tooltip(
+        message: 'Show session controls',
+        child: GestureDetector(
+          key: const Key('session-pull-tab'),
+          onTap: onShow,
+          onVerticalDragUpdate: (details) {
+            final dy = details.primaryDelta;
+            if (dy != null && dy > 8) onShow();
+          },
+          child: Padding(
+            padding: const EdgeInsets.only(top: 4),
+            child: Container(
+              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 4),
+              decoration: BoxDecoration(
+                color: Colors.white.withValues(alpha: 0.16),
+                borderRadius: const BorderRadius.vertical(
+                  bottom: Radius.circular(10),
+                ),
+                border: Border.all(color: const Color(0x1FFFFFFF)),
+              ),
+              child: const Icon(
+                Icons.keyboard_arrow_down,
+                size: 20,
+                color: Colors.white70,
+              ),
+            ),
+          ),
+        ),
       ),
     );
   }
@@ -568,12 +1263,22 @@ class _FrameArea extends StatefulWidget {
     required this.frame,
     required this.control,
     required this.actualSize,
+    required this.onTopEdge,
+    required this.onInput,
   });
 
   final Controller controller;
   final FrameImage frame;
   final bool control;
   final bool actualSize;
+
+  /// Whether the pointer rests in the top 2 px of the frame (rd45): the
+  /// session screen turns that into the full-screen bar's top-edge dwell.
+  final ValueChanged<bool> onTopEdge;
+
+  /// Called once input is forwarded to the host (rd45): the bar's mode chip
+  /// turns from "Viewing" into "Controlling".
+  final VoidCallback onInput;
 
   @override
   State<_FrameArea> createState() => _FrameAreaState();
@@ -596,6 +1301,9 @@ class _FrameAreaState extends State<_FrameArea> {
   // past the delay is a long-press (a right-click).
   static const Duration _longPressDelay = Duration(milliseconds: 500);
   static const double _touchSlop = 18.0;
+
+  // The strip at the very top of the frame the bar's dwell watches (rd45).
+  static const double _topEdgeSlack = 2;
 
   Offset? _touchOrigin;
   bool _touchDragged = false;
@@ -625,15 +1333,18 @@ class _FrameAreaState extends State<_FrameArea> {
           // before the first image finishes decoding; the letterbox margins
           // belong to the remote screen too.
           behavior: HitTestBehavior.opaque,
-          // A mouse hover moves the pointer.
+          // A mouse hover moves the pointer, and the top edge of the frame is
+          // where the full-screen bar's dwell starts (rd45).
           onPointerHover: (event) {
+            widget.onTopEdge(event.position.dy <= _topEdgeSlack);
             if (widget.control) _move(context, constraints, event.position);
           },
           onPointerMove: (event) {
             if (event.kind == PointerDeviceKind.touch) {
               _touchMove(context, constraints, event);
-            } else if (widget.control) {
-              _move(context, constraints, event.position);
+            } else {
+              widget.onTopEdge(event.position.dy <= _topEdgeSlack);
+              if (widget.control) _move(context, constraints, event.position);
             }
           },
           onPointerDown: (event) {
@@ -732,6 +1443,7 @@ class _FrameAreaState extends State<_FrameArea> {
     final tapped = !_touchDragged && !_longPressFired;
     _touchDragged = false;
     if (origin == null || !widget.control || !tapped) return;
+    widget.onInput();
     widget.controller.sendButton(button: 'left', down: true);
     widget.controller.sendButton(button: 'left', down: false);
   }
@@ -766,11 +1478,17 @@ class _FrameAreaState extends State<_FrameArea> {
   }
 
   KeyEventResult _key(KeyEvent event) {
-    // F11 belongs to the viewer (full screen), never to the host.
+    // F11 belongs to the viewer (full screen), never to the host, and neither
+    // does Ctrl+Alt+Home (rd45): both bubble up to the session screen.
     if (event.logicalKey == LogicalKeyboardKey.f11) {
       return KeyEventResult.ignored;
     }
     final keyboard = HardwareKeyboard.instance;
+    if (event.logicalKey == LogicalKeyboardKey.home &&
+        keyboard.isControlPressed &&
+        keyboard.isAltPressed) {
+      return KeyEventResult.ignored;
+    }
     final shortcut =
         keyboard.isControlPressed ||
         keyboard.isAltPressed ||
@@ -786,11 +1504,15 @@ class _FrameAreaState extends State<_FrameArea> {
         // key itself and never its character as well (Backspace's character is
         // 0x08, which the host cannot type).
         _keysDown[event.logicalKey] = keysym;
+        widget.onInput();
         widget.controller.sendKey(keysym: keysym, down: true);
         return KeyEventResult.handled;
       }
       final text = printableText(event.character);
-      if (text.isNotEmpty) widget.controller.sendText(text: text);
+      if (text.isNotEmpty) {
+        widget.onInput();
+        widget.controller.sendText(text: text);
+      }
       return KeyEventResult.handled;
     }
     if (event is KeyUpEvent) {
@@ -842,9 +1564,12 @@ class _FrameAreaState extends State<_FrameArea> {
 /// keyboard, so letters, space, backspace and enter travel through the same
 /// authenticated input path. Shift is sticky: the next letter is upper case.
 class _KeyboardPanel extends StatefulWidget {
-  const _KeyboardPanel({required this.controller});
+  const _KeyboardPanel({required this.controller, required this.onInput});
 
   final Controller controller;
+
+  /// A key pressed on the panel counts as control input (rd45).
+  final VoidCallback onInput;
 
   @override
   State<_KeyboardPanel> createState() => _KeyboardPanelState();
@@ -854,6 +1579,7 @@ class _KeyboardPanelState extends State<_KeyboardPanel> {
   bool _shift = false;
 
   void _letter(String character) {
+    widget.onInput();
     widget.controller.sendText(
       text: _shift ? character.toUpperCase() : character,
     );
@@ -861,6 +1587,7 @@ class _KeyboardPanelState extends State<_KeyboardPanel> {
   }
 
   void _tap(int keysym) {
+    widget.onInput();
     widget.controller.sendKey(keysym: keysym, down: true);
     widget.controller.sendKey(keysym: keysym, down: false);
   }
@@ -896,7 +1623,10 @@ class _KeyboardPanelState extends State<_KeyboardPanel> {
               _PanelKey(
                 label: 'Space',
                 wide: true,
-                onPressed: () => widget.controller.sendText(text: ' '),
+                onPressed: () {
+                  widget.onInput();
+                  widget.controller.sendText(text: ' ');
+                },
               ),
               _PanelKey(label: 'Backspace', onPressed: () => _tap(0xff08)),
               _PanelKey(label: 'Enter', onPressed: () => _tap(0xff0d)),

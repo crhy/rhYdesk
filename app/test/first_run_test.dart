@@ -35,8 +35,10 @@ void main() {
     final incoming = tester.widget<Switch>(find.byType(Switch));
     expect(incoming.value, isFalse);
 
-    // The Computers list is empty and points at Add computer.
-    expect(find.text('No computers yet. Add one with Ctrl+N.'), findsOneWidget);
+    // The Computers list is empty: the connection art, the direction line
+    // and the one clear action (rd45).
+    expect(find.text('No computers yet.'), findsOneWidget);
+    expect(find.widgetWithText(FilledButton, 'Add computer'), findsOneWidget);
   });
 
   testWidgets('Add and Share before the identity ask for it first',

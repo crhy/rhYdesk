@@ -1,7 +1,7 @@
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart'
-    show Icons, Image, Offset, TextField;
+    show BoxFit, Icons, Image, Offset, TextField;
 import 'package:rhydesk/src/app.dart';
 import 'package:rhydesk/src/controller.dart';
 import 'package:rhydesk/src/fake_backend.dart';
@@ -43,6 +43,20 @@ FakeBackend seededBackend() => FakeBackend(
       routes: ['192.168.1.20:21001'],
     ),
   ],
+);
+
+/// The remote frame's image, and only that one (rd45): the session bar carries
+/// a brand-mark image beside it, so the frame is found by the gapless playback
+/// the viewer sets and the brand art does not.
+final frameImage = find.byWidgetPredicate(
+  (widget) => widget is Image && widget.gaplessPlayback,
+);
+
+/// The session bar's peer name, scoped to the overlay: the page behind it
+/// carries the same name in its own computer card.
+Finder barName(String name) => find.descendant(
+  of: find.byType(SessionOverlay),
+  matching: find.text(name),
 );
 
 SessionState viewing({bool control = true}) => SessionState(
@@ -263,12 +277,15 @@ void main() {
       await tester.tap(find.byIcon(Icons.fullscreen));
       await tester.pump();
       expect(calls, ['setFullscreen:true']);
-      expect(find.textContaining('press F11'), findsOneWidget);
+      expect(find.textContaining('F11 leaves full screen'), findsOneWidget);
+      // The bar and its toast slide away together after the intro, unless the
+      // bar is pinned.
       await tester.pump(fullscreenHintDuration);
-      expect(find.textContaining('press F11'), findsNothing);
+      await tester.pump();
+      expect(find.textContaining('F11 leaves full screen'), findsNothing);
 
       // F11 leaves full screen and is never sent to the host.
-      await tester.tap(find.byType(Image));
+      await tester.tap(frameImage);
       final before = backend.spawned.length;
       await tester.sendKeyEvent(LogicalKeyboardKey.f11);
       await tester.pump();
@@ -279,7 +296,7 @@ void main() {
       );
       expect(find.byIcon(Icons.fullscreen), findsOneWidget);
 
-      await tester.tap(find.text('Disconnect'));
+      await tester.tap(find.byTooltip('Disconnect'));
       await tester.pump();
       await tester.pumpAndSettle();
     },
@@ -294,24 +311,30 @@ void main() {
       backend.session = viewing();
       backend.frames.add(tinyFrame());
       await tester.pump(const Duration(seconds: 1));
-      expect(find.byIcon(Icons.crop_free), findsOneWidget); // fit mode active
-      expect(find.byIcon(Icons.fullscreen), findsOneWidget);
-      expect(find.byIcon(Icons.keyboard), findsOneWidget);
-      expect(find.text('Disconnect'), findsOneWidget);
-
-      // Actual size toggles the fit control.
-      await tester.tap(find.byIcon(Icons.crop_free));
-      await tester.pump();
+      // One continuous bar: the pill's five controls and the one red
+      // disconnect, and nothing else floating on its own.
       expect(find.byIcon(Icons.fit_screen), findsOneWidget);
+      expect(find.byIcon(Icons.aspect_ratio), findsOneWidget);
+      expect(find.byIcon(Icons.keyboard), findsOneWidget);
+      expect(find.byIcon(Icons.delete_outline), findsOneWidget);
+      expect(find.byIcon(Icons.fullscreen), findsOneWidget);
+      expect(find.byTooltip('Disconnect'), findsOneWidget);
 
-      // Full screen hides the bar and floats the way back.
+      // Actual size is a control of the pill: it changes how the frame paints.
+      expect(tester.widget<Image>(frameImage).fit, BoxFit.contain);
+      await tester.tap(find.byIcon(Icons.aspect_ratio));
+      await tester.pump();
+      expect(tester.widget<Image>(frameImage).fit, BoxFit.none);
+
+      // Full screen keeps the bar — it slides down with the intro — and the
+      // pill's own exit control gives the window back.
       await tester.tap(find.byIcon(Icons.fullscreen));
       await tester.pump();
       expect(find.byIcon(Icons.fullscreen_exit), findsOneWidget);
-      expect(find.byIcon(Icons.keyboard), findsNothing);
+      expect(find.byIcon(Icons.keyboard), findsOneWidget);
       await tester.tap(find.byIcon(Icons.fullscreen_exit));
       await tester.pump();
-      expect(find.byIcon(Icons.keyboard), findsOneWidget);
+      expect(find.byIcon(Icons.fullscreen), findsOneWidget);
 
       // The keyboard panel opens with the letter, shift, space and key rows.
       await tester.tap(find.byIcon(Icons.keyboard));
@@ -323,13 +346,13 @@ void main() {
       expect(find.text('a'), findsOneWidget);
       expect(find.text('z'), findsOneWidget);
 
-      await tester.tap(find.text('Disconnect'));
+      await tester.tap(find.byTooltip('Disconnect'));
       await tester.pump();
       await tester.pumpAndSettle();
     },
   );
 
-  testWidgets('the view-only banner shows and input stays dropped', (
+  testWidgets('the view-only mode chip shows and input stays dropped', (
     tester,
   ) async {
     final backend = seededBackend();
@@ -338,10 +361,13 @@ void main() {
     backend.session = viewing(control: false);
     backend.frames.add(tinyFrame());
     await tester.pump(const Duration(seconds: 1));
-    expect(find.text('Viewing Studio PC (view only)'), findsOneWidget);
+    // The mode chip replaces the old view-only banner: the bar says what the
+    // session is, and the host granted no control.
+    expect(barName('Studio PC'), findsOneWidget);
+    expect(find.text('View only'), findsOneWidget);
     expect(
       find.text('View only — the host did not grant control.'),
-      findsOneWidget,
+      findsNothing,
     );
 
     // A tap and a key forward nothing without control (design 06).
@@ -355,7 +381,7 @@ void main() {
     await tester.pump();
     expect(backend.spawned.length, before);
 
-    await tester.tap(find.text('Disconnect'));
+    await tester.tap(find.byTooltip('Disconnect'));
     await tester.pump();
     await tester.pumpAndSettle();
   });
@@ -397,7 +423,7 @@ void main() {
     await hold.up();
     await tester.pump();
 
-    await tester.tap(find.text('Disconnect'));
+    await tester.tap(find.byTooltip('Disconnect'));
     await tester.pump();
     await tester.pumpAndSettle();
   });
@@ -465,7 +491,7 @@ void main() {
       ]),
     );
 
-    await tester.tap(find.text('Disconnect'));
+    await tester.tap(find.byTooltip('Disconnect'));
     await tester.pump();
     await tester.pumpAndSettle();
   });
@@ -538,6 +564,8 @@ void main() {
       final controller = Controller(backend: backend, clock: () => now)
         ..refresh();
       await tester.pumpWidget(RhYdeskApp(controller: controller, mobile: true));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Computers'));
       await tester.pumpAndSettle();
       await tester.tap(find.text('Connect').first);
       await tester.pump(const Duration(milliseconds: 300));

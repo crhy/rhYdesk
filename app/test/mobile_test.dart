@@ -7,10 +7,11 @@ import 'package:rhydesk/src/native/api.dart';
 import 'package:rhydesk/src/native/wallet.dart';
 import 'package:rhydesk/src/scanner_page.dart';
 
-/// The phone app (task rd27, issue #3): the one clear screen, the link flow,
-/// the manual import, the camera denial recovery and the in-app session. The
-/// live camera is not pumped here (no device in a widget test); the scanner's
-/// recovery card and the flows around it are.
+/// The phone app (task rd27, issue #3, rd45's bottom nav): the Wallet and
+/// Computers tabs, the link flow, the manual import, the camera denial
+/// recovery and the in-app session. The live camera is not pumped here (no
+/// device in a widget test); the scanner's recovery card and the flows
+/// around it are.
 const int nowSecs = 1700000000;
 final DateTime now = DateTime.fromMillisecondsSinceEpoch(nowSecs * 1000, isUtc: true);
 
@@ -48,9 +49,14 @@ void main() {
     await tester.tap(find.text('Continue'));
     await tester.pumpAndSettle();
 
-    // The home screen replaces the first run: scan, words, recent computers.
+    // The home replaces the first run: scan and words. The remembered
+    // computers live on the bottom nav's Computers tab (rd45).
     expect(find.text("Scan a computer's QR code"), findsOneWidget);
     expect(find.text('Enter 12 words'), findsOneWidget);
+    expect(find.text('Recent computers'), findsNothing);
+
+    await tester.tap(find.text('Computers'));
+    await tester.pumpAndSettle();
     expect(find.text('Recent computers'), findsOneWidget);
   });
 
@@ -75,6 +81,8 @@ void main() {
     );
     await tester.pumpWidget(RhYdeskApp(controller: phone(backend: backend), mobile: true));
     await tester.pumpAndSettle();
+    await tester.tap(find.text('Computers'));
+    await tester.pumpAndSettle();
 
     expect(find.text('Studio PC'), findsOneWidget);
     expect(find.text('Connect'), findsOneWidget);
@@ -94,6 +102,8 @@ void main() {
     );
     await tester.pumpWidget(RhYdeskApp(controller: phone(backend: backend), mobile: true));
     await tester.pumpAndSettle();
+    await tester.tap(find.text('Computers'));
+    await tester.pumpAndSettle();
 
     expect(find.text('Road annex'), findsOneWidget);
     expect(find.text('Connect'), findsNothing);
@@ -111,6 +121,8 @@ void main() {
     );
     final controller = phone(backend: backend);
     await tester.pumpWidget(RhYdeskApp(controller: controller, mobile: true));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Computers'));
     await tester.pumpAndSettle();
 
     await tester.tap(find.text('Connect'));

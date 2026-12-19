@@ -2,8 +2,8 @@ import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 
 import 'controller.dart';
+import 'dialogs.dart';
 import 'native/api.dart';
-import 'theme.dart';
 import 'widgets.dart';
 
 /// The Computers list (design 01): "What can I connect to?". Pinned first,
@@ -19,8 +19,9 @@ class ComputersTab extends StatefulWidget {
 }
 
 class _ComputersTabState extends State<ComputersTab> {
-  late final TextEditingController _search =
-      TextEditingController(text: widget.controller.query);
+  late final TextEditingController _search = TextEditingController(
+    text: widget.controller.query,
+  );
   final FocusNode _searchFocus = FocusNode();
   final FocusNode _tabFocus = FocusNode();
   bool _wasRenaming = false;
@@ -111,8 +112,8 @@ class _ComputersTabState extends State<ComputersTab> {
     final controller = widget.controller;
     return CallbackShortcuts(
       bindings: {
-        const SingleActivator(LogicalKeyboardKey.keyF, control: true):
-            () => _searchFocus.requestFocus(),
+        const SingleActivator(LogicalKeyboardKey.keyF, control: true): () =>
+            _searchFocus.requestFocus(),
         const SingleActivator(LogicalKeyboardKey.f2): _renameSelected,
       },
       child: Focus(
@@ -147,12 +148,11 @@ class _ComputersTabState extends State<ComputersTab> {
             const Divider(height: 1),
             Expanded(
               child: controller.computers.isEmpty
-                  ? const Center(
-                      child: Text('No computers yet. Add one with Ctrl+N.'),
-                    )
+                  ? _emptyState(context)
                   : ListView.separated(
+                      padding: const EdgeInsets.all(16),
                       itemCount: controller.computers.length,
-                      separatorBuilder: (_, _) => const Divider(height: 1),
+                      separatorBuilder: (_, _) => const SizedBox(height: 8),
                       itemBuilder: (context, index) =>
                           _row(context, controller.computers[index]),
                     ),
@@ -163,53 +163,101 @@ class _ComputersTabState extends State<ComputersTab> {
     );
   }
 
+  /// The empty state (rd45): the connection art scaled down, the direction
+  /// line, and one clear action - Add computer.
+  Widget _emptyState(BuildContext context) {
+    return Center(
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          const BrandConnectionArt(height: 120),
+          const SizedBox(height: 16),
+          const Text(
+            'No computers yet.',
+            style: TextStyle(fontSize: 18, fontWeight: FontWeight.w600),
+          ),
+          const SizedBox(height: 4),
+          Text(
+            'Add one with Ctrl+N, or scan its QR code.',
+            style: Theme.of(context).textTheme.bodyMedium,
+          ),
+          const SizedBox(height: 16),
+          FilledButton.icon(
+            onPressed: () => showAddDialog(context, widget.controller),
+            icon: const Icon(Icons.add),
+            label: const Text('Add computer'),
+          ),
+        ],
+      ),
+    );
+  }
+
+  /// One computer as a card (rd45, the site's design preview): platform
+  /// artwork, name, platform · contact line, the status dot chip, Connect
+  /// and the menu - rounded 14 px, titanium hairline, 8 px gaps.
   Widget _row(BuildContext context, ComputerRow row) {
     final controller = widget.controller;
     final renaming = controller.renamingDeviceId == row.deviceId;
-    return InkWell(
-      onTap: () => controller.select(row.deviceId),
-      onDoubleTap: () {
-        controller.select(row.deviceId);
-        _connect(row);
-      },
-      child: Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
-        child: Row(
-          children: [
-            DeviceArtwork(platform: row.platform),
-            const SizedBox(width: 12),
-            Expanded(
-              child: renaming ? _RenameField(
-                initial: row.alias,
-                onCommit: controller.commitRename,
-                onCancel: controller.cancelRename,
-              ) : _nameColumn(row),
-            ),
-            const SizedBox(width: 12),
-            StatusChip(status: row.status),
-            const SizedBox(width: 12),
-            FilledButton(
-              onPressed: () {
-                controller.select(row.deviceId);
-                _connect(row);
-              },
-              child: const Text('Connect'),
-            ),
-            PopupMenuButton<String>(
-              tooltip: 'Menu',
-              icon: const Icon(Icons.more_vert),
-              onSelected: (value) => _onMenu(value, row),
-              itemBuilder: (context) => [
-                const PopupMenuItem(value: 'details', child: Text('Details')),
-                PopupMenuItem(
-                  value: 'pin',
-                  child: Text(row.pinned ? 'Unpin' : 'Pin'),
-                ),
-                const PopupMenuItem(value: 'rename', child: Text('Rename')),
-                const PopupMenuItem(value: 'forget', child: Text('Forget')),
-              ],
-            ),
-          ],
+    final selected = controller.selectedDeviceId == row.deviceId;
+    final accent = Theme.of(context).colorScheme.primary;
+    return Container(
+      decoration: BoxDecoration(
+        color: Theme.of(context).cardColor,
+        borderRadius: BorderRadius.circular(14),
+        border: Border.all(
+          color: selected
+              ? accent.withValues(alpha: 0.55)
+              : Theme.of(context).dividerColor,
+        ),
+      ),
+      child: InkWell(
+        borderRadius: BorderRadius.circular(14),
+        onTap: () => controller.select(row.deviceId),
+        onDoubleTap: () {
+          controller.select(row.deviceId);
+          _connect(row);
+        },
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+          child: Row(
+            children: [
+              DeviceArtwork(platform: row.platform),
+              const SizedBox(width: 12),
+              Expanded(
+                child: renaming
+                    ? _RenameField(
+                        initial: row.alias,
+                        onCommit: controller.commitRename,
+                        onCancel: controller.cancelRename,
+                      )
+                    : _nameColumn(row),
+              ),
+              const SizedBox(width: 12),
+              StatusChip(status: row.status),
+              const SizedBox(width: 12),
+              FilledButton(
+                onPressed: () {
+                  controller.select(row.deviceId);
+                  _connect(row);
+                },
+                child: const Text('Connect'),
+              ),
+              PopupMenuButton<String>(
+                tooltip: 'Menu',
+                icon: const Icon(Icons.more_vert),
+                onSelected: (value) => _onMenu(value, row),
+                itemBuilder: (context) => [
+                  const PopupMenuItem(value: 'details', child: Text('Details')),
+                  PopupMenuItem(
+                    value: 'pin',
+                    child: Text(row.pinned ? 'Unpin' : 'Pin'),
+                  ),
+                  const PopupMenuItem(value: 'rename', child: Text('Rename')),
+                  const PopupMenuItem(value: 'forget', child: Text('Forget')),
+                ],
+              ),
+            ],
+          ),
         ),
       ),
     );
@@ -227,7 +275,9 @@ class _ComputersTabState extends State<ComputersTab> {
                 row.alias,
                 overflow: TextOverflow.ellipsis,
                 style: const TextStyle(
-                    fontSize: 18, fontWeight: FontWeight.w600),
+                  fontSize: 18,
+                  fontWeight: FontWeight.w600,
+                ),
               ),
             ),
             if (row.alias != row.advertisedName) ...[
@@ -242,7 +292,11 @@ class _ComputersTabState extends State<ComputersTab> {
             ],
             if (row.pinned) ...[
               const SizedBox(width: 8),
-              Icon(Icons.push_pin, size: 14, color: kPrimary),
+              Icon(
+                Icons.push_pin,
+                size: 14,
+                color: Theme.of(context).colorScheme.primary,
+              ),
             ],
           ],
         ),
@@ -274,12 +328,12 @@ class _RenameField extends StatefulWidget {
 }
 
 class _RenameFieldState extends State<_RenameField> {
-  late final TextEditingController _controller = TextEditingController(
-    text: widget.initial,
-  )..selection = TextSelection(
-    baseOffset: 0,
-    extentOffset: widget.initial.length,
-  );
+  late final TextEditingController _controller =
+      TextEditingController(text: widget.initial)
+        ..selection = TextSelection(
+          baseOffset: 0,
+          extentOffset: widget.initial.length,
+        );
 
   @override
   void dispose() {

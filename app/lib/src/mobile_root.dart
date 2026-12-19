@@ -6,6 +6,7 @@ import 'native/api.dart';
 import 'native/wallet.dart';
 import 'scanner_page.dart';
 import 'session_overlay.dart';
+import 'widgets.dart';
 
 /// The phone app (task rd27, issue #3): one clear screen — scan a computer's
 /// QR code, enter 12 words, recent computers below — then the in-app session
@@ -28,6 +29,11 @@ class _MobileRootState extends State<MobileRoot> {
   // the manual dialog can be opened from either place.
   BuildContext? _context;
   bool _scanning = false;
+
+  // The phone's bottom nav (rd45, the site sidebar's phone counterpart):
+  // Wallet (scan, pair, the link flow) and Computers (the remembered
+  // computers). One screen stays one focus; the nav only switches which.
+  int _phoneTab = 0;
 
   @override
   void initState() {
@@ -99,10 +105,28 @@ class _MobileRootState extends State<MobileRoot> {
   Widget build(BuildContext context) {
     _context = context;
     final controller = widget.controller;
+    final firstRun = controller.firstRunNeeded;
     return Stack(
       children: [
         Scaffold(
-          body: controller.firstRunNeeded
+          bottomNavigationBar: firstRun || _scanning
+              ? null
+              : NavigationBar(
+                  selectedIndex: _phoneTab,
+                  onDestinationSelected: (index) =>
+                      setState(() => _phoneTab = index),
+                  destinations: const [
+                    NavigationDestination(
+                      icon: Icon(Icons.qr_code_scanner),
+                      label: 'Wallet',
+                    ),
+                    NavigationDestination(
+                      icon: Icon(Icons.computer),
+                      label: 'Computers',
+                    ),
+                  ],
+                ),
+          body: firstRun
               ? MobileFirstRun(controller: controller)
               : _scanning
                   ? QrScanner(
@@ -111,17 +135,26 @@ class _MobileRootState extends State<MobileRoot> {
                       onOpenSettings: _openSettings,
                       onClose: _closeScanner,
                     )
-                  : MobileHome(
-                      controller: controller,
-                      onScan: _openScanner,
-                      onManual: _manual,
-                    ),
+                  : _phoneTab == 0
+                      ? MobileHome(
+                          controller: controller,
+                          onScan: _openScanner,
+                          onManual: _manual,
+                        )
+                      : MobileComputers(
+                          controller: controller,
+                          onScan: _openScanner,
+                        ),
         ),
         // The in-app session screen (task rd26, rd28): it covers the phone
         // while the session is live, with the visible states and the actions
         // the desktop uses.
         if (controller.session != null)
-          SessionOverlay(controller: controller, onExchangeQr: _exchangeQr),
+          SessionOverlay(
+            controller: controller,
+            onExchangeQr: _exchangeQr,
+            phone: true,
+          ),
       ],
     );
   }
@@ -165,10 +198,7 @@ class _MobileFirstRunState extends State<MobileFirstRun> {
                   mainAxisSize: MainAxisSize.min,
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    const Text(
-                      'rhYdesk Wallet',
-                      style: TextStyle(fontSize: 24, fontWeight: FontWeight.w600),
-                    ),
+                    const BrandWordmark(height: 28),
                     const SizedBox(height: 8),
                     Text(
                       'Name this phone. Its identity is created here and stays '
@@ -204,10 +234,11 @@ class _MobileFirstRunState extends State<MobileFirstRun> {
   }
 }
 
-/// The one clear screen: scan, enter 12 words, recent computers below. While
+/// The phone's Wallet tab (rd45's bottom nav): scan and enter 12 words. While
 /// a link is live the flow panel replaces the two buttons; while a session is
 /// live the overlay covers all. The scanner itself lives at the root
-/// (task rd28), so [onScan] and [onManual] come from there.
+/// (task rd28), so [onScan] and [onManual] come from there. The remembered
+/// computers have their own tab (see [MobileComputers]).
 class MobileHome extends StatelessWidget {
   const MobileHome({
     super.key,
@@ -235,10 +266,7 @@ class MobileHome extends StatelessWidget {
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
-            const Text(
-              'rhYdesk Wallet',
-              style: TextStyle(fontSize: 24, fontWeight: FontWeight.w600),
-            ),
+            const BrandWordmark(height: 28),
             const SizedBox(height: 4),
             Text(
               controller.machine?.displayName ?? 'This phone',
@@ -265,10 +293,31 @@ class MobileHome extends StatelessWidget {
                 style: OutlinedButton.styleFrom(minimumSize: const Size.fromHeight(48)),
               ),
             ],
-            const SizedBox(height: 32),
-            RecentComputers(controller: controller),
           ],
         ),
+      ),
+    );
+  }
+}
+
+/// The phone's Computers tab (rd45): the remembered computers, one tap to
+/// view and control; one scan action when the list is empty.
+class MobileComputers extends StatelessWidget {
+  const MobileComputers({
+    super.key,
+    required this.controller,
+    required this.onScan,
+  });
+
+  final Controller controller;
+  final VoidCallback onScan;
+
+  @override
+  Widget build(BuildContext context) {
+    return SafeArea(
+      child: SingleChildScrollView(
+        padding: const EdgeInsets.all(24),
+        child: RecentComputers(controller: controller, onScan: onScan),
       ),
     );
   }
@@ -451,13 +500,14 @@ class _Panel extends StatelessWidget {
   }
 }
 
-/// Recent computers below the buttons (task rd27): the linked and remembered
-/// computers by name, one tap to view and control. The device id is never
-/// shown; an identity change names the next action instead of connecting.
+/// The remembered computers (task rd27, rd45): linked by name, one tap to
+/// view and control. The device id is never shown; an identity change names
+/// the next action, and an empty list offers exactly one action: scan.
 class RecentComputers extends StatelessWidget {
-  const RecentComputers({super.key, required this.controller});
+  const RecentComputers({super.key, required this.controller, required this.onScan});
 
   final Controller controller;
+  final VoidCallback onScan;
 
   @override
   Widget build(BuildContext context) {
@@ -468,9 +518,20 @@ class RecentComputers extends StatelessWidget {
         Text('Recent computers', style: Theme.of(context).textTheme.titleMedium),
         const SizedBox(height: 8),
         if (computers.isEmpty)
-          Text(
-            'No computers yet. Scan a computer’s QR code to add one.',
-            style: Theme.of(context).textTheme.bodySmall,
+          Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                'No computers yet. Scan a computer’s QR code to add one.',
+                style: Theme.of(context).textTheme.bodySmall,
+              ),
+              const SizedBox(height: 12),
+              OutlinedButton.icon(
+                onPressed: onScan,
+                icon: const Icon(Icons.qr_code_scanner),
+                label: const Text("Scan a computer's QR code"),
+              ),
+            ],
           )
         else
           ...computers.map((row) => _RecentRow(controller: controller, row: row)),

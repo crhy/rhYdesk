@@ -97,6 +97,12 @@ install -m 0644 packaging/desktop/rhydesk.desktop \
 install -m 0644 packaging/xdg-autostart/rhydeskd.desktop \
     "$stage/etc/xdg/autostart/rhydeskd.desktop"
 install -m 0755 packaging/sysvinit/rhydeskd "$stage/etc/init.d/rhydeskd"
+# The application icon (rd45): the hicolor set from packaging/icons, so the
+# .desktop Icon= line resolves under every icon theme that follows hicolor.
+for icon in packaging/icons/hicolor/*/apps/*; do
+    install -D -m 0644 "$icon" \
+        "$stage/usr/share/icons/hicolor/${icon#packaging/icons/hicolor/}"
+done
 
 echo "== building the .deb =="
 mkdir -p "$stage/DEBIAN"

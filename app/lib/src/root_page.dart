@@ -10,6 +10,7 @@ import 'native/api.dart';
 import 'session_overlay.dart';
 import 'theme.dart';
 import 'wallet_tab.dart';
+import 'widgets.dart';
 
 /// The window: first run, or the three tabs — Computers, Access and the
 /// Wallet (design 08) — with the navigation rail, the details column above
@@ -80,6 +81,13 @@ class _RootPageState extends State<RootPage> {
               return Row(
                 children: [
                   NavigationRail(
+                    // The brand mark heads the sidebar (rd45): the rail is
+                    // 80 px wide, so the full wordmark lives on the first-run
+                    // card and the mark carries the brand here.
+                    leading: const Padding(
+                      padding: EdgeInsets.only(top: 12),
+                      child: BrandMark(size: 24),
+                    ),
                     selectedIndex: controller.walletTab
                         ? 2
                         : controller.accessTab
@@ -252,7 +260,7 @@ class _HostStrip extends StatelessWidget {
     final strip = controller.daemonUi?.strip;
     if (strip == null) return const SizedBox.shrink();
     return Container(
-      color: kPrimary.withValues(alpha: 0.12),
+      color: Theme.of(context).colorScheme.primary.withValues(alpha: 0.12),
       padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 6),
       child: Row(
         children: [
@@ -289,7 +297,11 @@ class _BottomStrip extends StatelessWidget {
     return Container(
       decoration: BoxDecoration(
         color: Theme.of(context).cardColor,
-        border: Border(top: BorderSide(color: kPrimary.withValues(alpha: 0.35))),
+        border: Border(
+          top: BorderSide(
+            color: Theme.of(context).colorScheme.primary.withValues(alpha: 0.35),
+          ),
+        ),
       ),
       padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
       child: Row(
@@ -408,7 +420,12 @@ class _DetailsColumn extends StatelessWidget {
                 onChanged: controller.setStartupEnabled,
               ),
               const SizedBox(width: 8),
-              const Text('Start at sign-in'),
+              const Flexible(
+                child: Text(
+                  'Start at sign-in',
+                  overflow: TextOverflow.ellipsis,
+                ),
+              ),
             ],
           ),
           Text(
@@ -425,16 +442,21 @@ class _DetailsColumn extends StatelessWidget {
           ),
         ],
         const SizedBox(height: 8),
-        Row(
-          children: [
-            Switch(
-              value: machine.notifyConnected,
-              onChanged: controller.setNotifyConnected,
-            ),
-            const SizedBox(width: 8),
-            const Text('Show when someone is connected'),
-          ],
-        ),
+          Row(
+            children: [
+              Switch(
+                value: machine.notifyConnected,
+                onChanged: controller.setNotifyConnected,
+              ),
+              const SizedBox(width: 8),
+              const Flexible(
+                child: Text(
+                  'Show when someone is connected',
+                  overflow: TextOverflow.ellipsis,
+                ),
+              ),
+            ],
+          ),
         Text(
           'Announces every session on the desktop; the indicator never turns off.',
           style: Theme.of(context).textTheme.bodySmall,
