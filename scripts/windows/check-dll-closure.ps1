@@ -125,6 +125,19 @@ try {
     $proc = Start-Process -FilePath $setup.FullName -ArgumentList @("/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/DIR=$installDir") -Wait -PassThru
     if ($proc.ExitCode -ne 0) { throw "the silent install exited with code $($proc.ExitCode)" }
 
+    # The installer's firewall rule: inbound for the installed rhydeskd.exe on
+    # the Private and Domain profiles only (a phone timed out without it).
+    $rule = Get-NetFirewallRule -DisplayName "rhYdesk host" -ErrorAction SilentlyContinue | Select-Object -First 1
+    if (-not $rule) { throw "the installer added no 'rhYdesk host' firewall rule" }
+    $program = ($rule | Get-NetFirewallApplicationFilter).Program
+    $expected = Join-Path $installDir "bin\rhydeskd.exe"
+    if ($program -ne $expected) { throw "the firewall rule allows '$program', expected '$expected'" }
+    if ($rule.Direction -ne "Inbound" -or $rule.Action -ne "Allow") { throw "the firewall rule is not an inbound allow" }
+    $profiles = "$($rule.Profile)"
+    if ($profiles -match "Public" -or $profiles -eq "Any") { throw "the firewall rule opens public networks ($profiles)" }
+    if ($profiles -notmatch "Private") { throw "the firewall rule does not cover private networks ($profiles)" }
+    Write-Host "firewall rule OK: inbound allow for $program on $profiles"
+
     $missing = New-Object System.Collections.Generic.List[object]
     foreach ($tree in @(
         [pscustomobject]@{ Label = "extracted zip ($($zip.Name))"; Root = $zipTree },

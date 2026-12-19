@@ -76,13 +76,21 @@ Root: HKCU; Subkey: "Environment"; ValueType: string; ValueName: "RHYDESK_BIN_DI
 ; and connecting spawn the CLI, which the app finds in the bin directory
 ; beside itself and through RHYDESK_BIN_DIR (broadcast by ChangesEnvironment),
 ; so no sign-out is needed after installing.
+; Let other computers reach the host on home and work networks: one inbound
+; rule for rhydeskd.exe on the Private and Domain profiles. Public networks stay
+; blocked on purpose. Without the rule Windows asked once (or never, for a
+; background program) and a phone's connection simply timed out. The old rule
+; is deleted first so a reinstall never stacks duplicates.
+Filename: "{cmd}"; Parameters: "/C netsh advfirewall firewall delete rule name=""rhYdesk host"" >nul 2>&1 & netsh advfirewall firewall add rule name=""rhYdesk host"" dir=in action=allow program=""{app}\bin\rhydeskd.exe"" enable=yes profile=private,domain"; Flags: runhidden; StatusMsg: "Allowing rhYdesk through Windows Firewall on private networks..."
 Filename: "{app}\{#AppExeName}"; Description: "Start {#AppName}"; Flags: nowait postinstall skipifsilent
 
 [UninstallRun]
 ; Stop the daemon before its files are removed; the exit code is ignored when
 ; the process is not running. (skipifsilent belongs to [Run] only; an uninstall
 ; always runs its uninstall entries, silent or not.)
-Filename: "{cmd}"; Parameters: "/C taskkill /im rhydeskd.exe >nul 2>&1 || exit /b 0"; Flags: runhidden
+Filename: "{cmd}"; Parameters: "/C taskkill /im rhydeskd.exe >nul 2>&1 || exit /b 0"; Flags: runhidden; RunOnceId: "StopDaemon"
+; Remove the firewall rule the installer added.
+Filename: "{cmd}"; Parameters: "/C netsh advfirewall firewall delete rule name=""rhYdesk host"" >nul 2>&1 || exit /b 0"; Flags: runhidden; RunOnceId: "DeleteFirewallRule"
 
 [Code]
 // The Run entry is written by the app itself at first run (the sign-in

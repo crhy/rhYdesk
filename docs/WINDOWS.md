@@ -132,6 +132,11 @@ workflow leaves it unset there and those tests skip with a message.
 
 ## Install, start, stop, uninstall
 
+The installer adds one Windows Firewall rule, **rhYdesk host**: inbound connections to `rhydeskd.exe` are allowed
+on Private and Domain networks. Public networks stay blocked, so on a network Windows marks Public other computers
+cannot reach the host until you set the network to Private (Settings > Network & internet > the network > Private).
+Uninstalling removes the rule.
+
 `scripts/package-windows.ps1` builds the release binaries and the Flutter Windows bundle, stages them and
 produces a ZIP payload plus, when Inno Setup 6.3+ (`iscc.exe`) is installed, the installer
 `packaging/windows/rhydesk.iss` reproduces the same tree. Layout after install:
