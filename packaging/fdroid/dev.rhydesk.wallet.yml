@@ -3,7 +3,8 @@ Categories:
   - Internet
   - System
 License: AGPL-3.0-or-later
-AuthorName: rhY Thornton
+AuthorName: rhY
+WebSite: https://rhydesk.com
 SourceCode: https://github.com/crhy/rhYdesk
 IssueTracker: https://github.com/crhy/rhYdesk/issues
 Changelog: https://github.com/crhy/rhYdesk/releases
@@ -47,6 +48,6 @@ Builds:
     ndk: r28c
 
 AutoUpdateMode: Version
-UpdateCheckMode: Tags
+UpdateCheckMode: Tags ^v[0-9]+\.[0-9]+\.[0-9]+$
 CurrentVersion: 0.1.0
 CurrentVersionCode: 1
