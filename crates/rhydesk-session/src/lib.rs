@@ -49,6 +49,8 @@ pub mod codec;
 pub mod capture;
 #[cfg(any(target_os = "windows", all(unix, not(target_os = "android"))))]
 mod clipboard;
+#[cfg(any(target_os = "windows", all(unix, not(target_os = "android"))))]
+pub mod clipboard_sync;
 #[cfg(all(unix, not(target_os = "android")))]
 mod clipboard_x11;
 pub mod encode;
@@ -81,6 +83,8 @@ mod vpx;
 pub use capture::{display_info, Capturer};
 #[cfg(any(target_os = "windows", all(unix, not(target_os = "android"))))]
 pub use clipboard::{ClipboardGrant, SessionClipboard};
+#[cfg(any(target_os = "windows", all(unix, not(target_os = "android"))))]
+pub use clipboard_sync::{ClipboardSync, CLIPBOARD_SYNC_MAX_BYTES};
 pub use codec::{StreamCodec, VideoDecoder, VideoEncoder};
 pub use encode::{
     i420_to_bgra_into, psnr_bgra, DecodedFrame, Decoder, Encoder, Packet, VideoCodec,
