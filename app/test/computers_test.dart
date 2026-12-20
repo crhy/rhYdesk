@@ -81,6 +81,51 @@ Future<void> tapRow(WidgetTester tester, Finder finder) async {
 }
 
 void main() {
+  testWidgets('Design 01 large text keeps the directory usable', (
+    tester,
+  ) async {
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(1080, 720);
+    tester.platformDispatcher.textScaleFactorTestValue = 2;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+    await open(seeded(), tester);
+    expect(find.text('Connect').first.hitTestable(), findsOneWidget);
+  });
+
+  for (final width in [640, 1080, 1366]) {
+    testWidgets('Design 01 directory at $width logical pixels', (tester) async {
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = Size(
+        width.toDouble(),
+        width == 640 ? 480 : 720,
+      );
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      final controller = seeded();
+      await open(controller, tester);
+      final buttons = find.text('Connect');
+      final first = tester.getCenter(buttons.first);
+      final second = tester.getCenter(buttons.at(1));
+      if (width == 640) {
+        expect(second.dy, greaterThan(first.dy));
+        expect(find.byTooltip('Rename'), findsNothing);
+        return;
+      }
+      expect(second.dy, first.dy);
+      expect(second.dx, greaterThan(first.dx));
+      final third = tester.getCenter(buttons.at(2));
+      expect(
+        third.dy,
+        width == 1080 ? greaterThan(first.dy) : equals(first.dy),
+      );
+      await tapRow(tester, find.byTooltip('Rename').first);
+      await tester.pumpAndSettle();
+      expect(controller.renamingDeviceId, 'studio');
+    });
+  }
+
   testWidgets('pinned first, status in words, path or last contact', (
     tester,
   ) async {

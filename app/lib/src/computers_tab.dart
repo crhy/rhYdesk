@@ -125,23 +125,34 @@ class _ComputersTabState extends State<ComputersTab> {
               padding: const EdgeInsets.all(16),
               child: Row(
                 children: [
-                  const SectionHeading(
-                    text: 'Computers',
-                    subtitle: 'What can I connect to?',
+                  const Expanded(
+                    child: SectionHeading(
+                      text: 'Computers',
+                      subtitle: 'What can I connect to?',
+                    ),
                   ),
-                  const Spacer(),
                   SizedBox(
-                    width: 260,
+                    width: 220,
                     child: TextField(
                       controller: _search,
                       focusNode: _searchFocus,
                       decoration: const InputDecoration(
+                        prefixIcon: Icon(Icons.search),
                         hintText: 'Search (Ctrl+F)',
                         isDense: true,
                       ),
                       onChanged: controller.search,
                     ),
                   ),
+                  if (controller.computers.isNotEmpty &&
+                      MediaQuery.sizeOf(context).width >= 900) ...[
+                    const SizedBox(width: 16),
+                    FilledButton.icon(
+                      onPressed: () => showAddDialog(context, controller),
+                      icon: const Icon(Icons.add),
+                      label: const Text('Add computer'),
+                    ),
+                  ],
                 ],
               ),
             ),
@@ -149,13 +160,7 @@ class _ComputersTabState extends State<ComputersTab> {
             Expanded(
               child: controller.computers.isEmpty
                   ? _emptyState(context)
-                  : ListView.separated(
-                      padding: const EdgeInsets.all(16),
-                      itemCount: controller.computers.length,
-                      separatorBuilder: (_, _) => const SizedBox(height: 8),
-                      itemBuilder: (context, index) =>
-                          _row(context, controller.computers[index]),
-                    ),
+                  : _directory(context),
             ),
           ],
         ),
@@ -192,14 +197,97 @@ class _ComputersTabState extends State<ComputersTab> {
     );
   }
 
-  /// One computer as a card (rd45, the site's design preview): platform
-  /// artwork, name, platform · contact line, the status dot chip, Connect
-  /// and the menu - rounded 14 px, titanium hairline, 8 px gaps.
-  Widget _row(BuildContext context, ComputerRow row) {
+  Widget _directory(BuildContext context) {
+    final width = MediaQuery.sizeOf(context).width;
+    final scale = MediaQuery.textScalerOf(context).scale(14) / 14;
+    final rows = widget.controller.computers;
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final available = constraints.maxWidth - 32;
+        final columns = width >= 1360 && available >= 920 * scale
+            ? 3
+            : width >= 900 && available >= 620 * scale
+            ? 2
+            : 1;
+        final compact = columns == 1 && available >= 530 * scale;
+        return ListView.separated(
+          padding: const EdgeInsets.all(16),
+          itemCount: (rows.length + columns - 1) ~/ columns,
+          separatorBuilder: (_, _) => const SizedBox(height: 12),
+          itemBuilder: (context, line) {
+            final start = line * columns;
+            return Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                for (var col = 0; col < columns; col++) ...[
+                  if (col > 0) const SizedBox(width: 12),
+                  Expanded(
+                    child: start + col < rows.length
+                        ? _row(context, rows[start + col], compact)
+                        : const SizedBox.shrink(),
+                  ),
+                ],
+              ],
+            );
+          },
+        );
+      },
+    );
+  }
+
+  Widget _row(BuildContext context, ComputerRow row, bool compact) {
     final controller = widget.controller;
     final renaming = controller.renamingDeviceId == row.deviceId;
     final selected = controller.selectedDeviceId == row.deviceId;
     final accent = Theme.of(context).colorScheme.primary;
+    final identity = Row(
+      children: [
+        DeviceArtwork(platform: row.platform, width: compact ? 48 : 86),
+        const SizedBox(width: 12),
+        Expanded(
+          child: renaming
+              ? _RenameField(
+                  initial: row.alias,
+                  onCommit: controller.commitRename,
+                  onCancel: controller.cancelRename,
+                )
+              : _nameColumn(row, compact),
+        ),
+        if (!compact && !renaming)
+          IconButton(
+            tooltip: 'Rename',
+            icon: const Icon(Icons.edit_outlined, size: 18),
+            onPressed: () => controller.startRename(row.deviceId),
+          ),
+      ],
+    );
+    final actions = Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        FilledButton(
+          onPressed: () {
+            controller.select(row.deviceId);
+            _connect(row);
+          },
+          child: const Text('Connect'),
+        ),
+        PopupMenuButton<String>(
+          tooltip: 'Menu',
+          icon: const Icon(Icons.more_vert),
+          onSelected: (value) => _onMenu(value, row),
+          itemBuilder: (context) => [
+            const PopupMenuItem(value: 'details', child: Text('Details')),
+            PopupMenuItem(
+              value: 'pin',
+              child: Text(row.pinned ? 'Unpin' : 'Pin'),
+            ),
+            const PopupMenuItem(value: 'rename', child: Text('Rename')),
+            const PopupMenuItem(value: 'forget', child: Text('Forget')),
+          ],
+        ),
+      ],
+    );
+    final status = StatusChip(status: row.status);
     return Container(
       decoration: BoxDecoration(
         color: Theme.of(context).cardColor,
@@ -218,52 +306,43 @@ class _ComputersTabState extends State<ComputersTab> {
           _connect(row);
         },
         child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
-          child: Row(
-            children: [
-              DeviceArtwork(platform: row.platform),
-              const SizedBox(width: 12),
-              Expanded(
-                child: renaming
-                    ? _RenameField(
-                        initial: row.alias,
-                        onCommit: controller.commitRename,
-                        onCancel: controller.cancelRename,
-                      )
-                    : _nameColumn(row),
-              ),
-              const SizedBox(width: 12),
-              StatusChip(status: row.status),
-              const SizedBox(width: 12),
-              FilledButton(
-                onPressed: () {
-                  controller.select(row.deviceId);
-                  _connect(row);
-                },
-                child: const Text('Connect'),
-              ),
-              PopupMenuButton<String>(
-                tooltip: 'Menu',
-                icon: const Icon(Icons.more_vert),
-                onSelected: (value) => _onMenu(value, row),
-                itemBuilder: (context) => [
-                  const PopupMenuItem(value: 'details', child: Text('Details')),
-                  PopupMenuItem(
-                    value: 'pin',
-                    child: Text(row.pinned ? 'Unpin' : 'Pin'),
-                  ),
-                  const PopupMenuItem(value: 'rename', child: Text('Rename')),
-                  const PopupMenuItem(value: 'forget', child: Text('Forget')),
-                ],
-              ),
-            ],
-          ),
+          padding: const EdgeInsets.all(12),
+          child: compact
+              ? Row(
+                  children: [
+                    Expanded(child: identity),
+                    const SizedBox(width: 8),
+                    status,
+                    const SizedBox(width: 12),
+                    actions,
+                  ],
+                )
+              : Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    identity,
+                    const SizedBox(height: 10),
+                    Text(
+                      controller.describeContact(row),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: Theme.of(context).textTheme.bodySmall,
+                    ),
+                    const Divider(height: 20),
+                    Wrap(
+                      alignment: WrapAlignment.spaceBetween,
+                      crossAxisAlignment: WrapCrossAlignment.center,
+                      runSpacing: 8,
+                      children: [status, actions],
+                    ),
+                  ],
+                ),
         ),
       ),
     );
   }
 
-  Widget _nameColumn(ComputerRow row) {
+  Widget _nameColumn(ComputerRow row, bool compact) {
     final controller = widget.controller;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
@@ -280,7 +359,7 @@ class _ComputersTabState extends State<ComputersTab> {
                 ),
               ),
             ),
-            if (row.alias != row.advertisedName) ...[
+            if (compact && row.alias != row.advertisedName) ...[
               const SizedBox(width: 8),
               Flexible(
                 child: Text(
@@ -300,9 +379,20 @@ class _ComputersTabState extends State<ComputersTab> {
             ],
           ],
         ),
+        if (!compact && row.alias != row.advertisedName)
+          Text(
+            row.advertisedName,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: Theme.of(context).textTheme.bodySmall,
+          ),
         const SizedBox(height: 2),
         Text(
-          '${row.platform} · ${controller.describeContact(row)}',
+          compact
+              ? '${row.platform} · ${controller.describeContact(row)}'
+              : row.platform,
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
           style: Theme.of(context).textTheme.bodySmall,
         ),
       ],
