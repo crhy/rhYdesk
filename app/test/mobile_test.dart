@@ -113,6 +113,35 @@ void main() {
     );
   });
 
+  testWidgets('Forget confirms the changed computer and leaves others available',
+      (tester) async {
+    final backend = FakeBackend(machine: phoneMachine(), computers: [
+      testRow(deviceId: 'annex', alias: 'Road annex', identityChanged: true),
+      testRow(deviceId: 'studio', alias: 'Studio'),
+    ]);
+    await tester.pumpWidget(
+      RhYdeskApp(controller: phone(backend: backend), mobile: true),
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Computers'));
+    await tester.pumpAndSettle();
+
+    for (final answer in ['Cancel', 'Forget and scan']) {
+      await tester.tap(find.text('Forget'));
+      await tester.pumpAndSettle();
+      expect(find.text('Forget Road annex?'), findsOneWidget);
+      expect(backend.listComputers(), hasLength(2));
+      await tester.tap(find.widgetWithText(TextButton, answer).last);
+      await tester.pumpAndSettle();
+    }
+    expect(backend.listComputers().single.deviceId, 'studio');
+    final scanner = tester.widget<QrScanner>(find.byType(QrScanner));
+    scanner.onClose();
+    await tester.pumpAndSettle();
+    expect(find.text('Road annex'), findsNothing);
+    expect(find.text('Connect'), findsOneWidget);
+  });
+
   testWidgets('Connect opens the in-app session for the computer',
       (tester) async {
     final backend = FakeBackend(

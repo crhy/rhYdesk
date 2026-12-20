@@ -542,17 +542,52 @@ class RecentComputers extends StatelessWidget {
             ],
           )
         else
-          ...computers.map((row) => _RecentRow(controller: controller, row: row)),
+          for (final row in computers)
+            _RecentRow(controller: controller, row: row, onScan: onScan),
       ],
     );
   }
 }
 
 class _RecentRow extends StatelessWidget {
-  const _RecentRow({required this.controller, required this.row});
+  const _RecentRow({
+    required this.controller,
+    required this.row,
+    required this.onScan,
+  });
+
+  final VoidCallback onScan;
 
   final Controller controller;
   final ComputerRow row;
+
+  Future<void> _confirmForget(BuildContext context) async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (dialog) => AlertDialog(
+        title: Text('Forget ${row.alias}?'),
+        content: const Text(
+          'This removes the saved connection from this phone. Verify the '
+          'computer before scanning its new QR code.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dialog, false),
+            child: const Text('Cancel'),
+          ),
+          TextButton(
+            onPressed: () => Navigator.pop(dialog, true),
+            child: const Text('Forget and scan'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || !context.mounted) return;
+    controller.forget(row.deviceId);
+    if (!controller.computers.any((peer) => peer.deviceId == row.deviceId)) {
+      onScan();
+    }
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -570,7 +605,10 @@ class _RecentRow extends StatelessWidget {
                 'scan its QR code again.')
             : Text(controller.describeContact(row)),
         trailing: changed
-            ? null
+            ? TextButton(
+                onPressed: () => _confirmForget(context),
+                child: const Text('Forget'),
+              )
             : FilledButton(
                 onPressed: () => controller.connectComputer(row.alias),
                 child: const Text('Connect'),
