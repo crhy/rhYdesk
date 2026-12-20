@@ -1,7 +1,10 @@
+import 'package:flutter/gestures.dart'
+    show PointerDeviceKind, PointerScrollEvent;
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart' show Key, Offset, RawImage;
 import 'package:rhydesk/src/app.dart';
+import 'package:rhydesk/src/backend.dart' show SessionFrame;
 import 'package:rhydesk/src/controller.dart';
 import 'package:rhydesk/src/fake_backend.dart';
 import 'package:rhydesk/src/native/api.dart';
@@ -188,6 +191,66 @@ void main() {
     await tester.pump();
     await tester.pumpAndSettle();
   });
+
+  for (final action in ['click', 'wheel', 'hold']) {
+    testWidgets('$action targets the frame', (tester) async {
+      final backend = seededBackend();
+      await openConnected(tester, backend);
+
+      backend.session = const SessionState(
+        phase: 'viewing',
+        alias: 'Studio PC',
+        deviceId: 'studio',
+        route: '192.168.1.20:21001',
+        granted: ['view', 'control'],
+        control: true,
+      );
+      backend.frames.add(
+        SessionFrame(
+          seq: 1,
+          width: 101,
+          height: 101,
+          bgra: Uint8List(101 * 101 * 4),
+        ),
+      );
+      await tester.pump(const Duration(seconds: 1));
+      await tester.pump();
+      final point = tester.getCenter(find.byKey(const Key('session-frame')));
+      backend.spawned.clear();
+      expect(find.text('Viewing'), findsOneWidget);
+      if (action == 'wheel') {
+        await tester.sendEventToBinding(
+          PointerScrollEvent(
+            position: point,
+            scrollDelta: const Offset(0, 100),
+          ),
+        );
+      } else {
+        final gesture = await tester.startGesture(
+          point,
+          kind: action == 'hold'
+              ? PointerDeviceKind.touch
+              : PointerDeviceKind.mouse,
+        );
+        if (action == 'hold')
+          await tester.pump(const Duration(milliseconds: 550));
+        await gesture.up();
+      }
+      await tester.pump();
+      final button = action == 'hold' ? 'right' : 'left';
+      expect(backend.spawned, [
+        ['pointer-move', '50', '50'],
+        if (action == 'wheel')
+          ['scroll', '1']
+        else ...[
+          ['button', button, 'true'],
+          ['button', button, 'false'],
+        ],
+      ]);
+      await tester.tap(find.byTooltip('Disconnect'));
+      await tester.pumpAndSettle();
+    });
+  }
 
   testWidgets('pointer moves and keys flow while viewing with control', (
     tester,

@@ -1351,6 +1351,7 @@ class _FrameAreaState extends State<_FrameArea> {
             if (event.kind == PointerDeviceKind.touch) {
               _touchDown(context, constraints, event);
             } else {
+              if (widget.control) _move(context, constraints, event.position);
               _pointer(event);
             }
           },
@@ -1370,6 +1371,8 @@ class _FrameAreaState extends State<_FrameArea> {
           },
           onPointerSignal: (event) {
             if (widget.control && event is PointerScrollEvent) {
+              if (event.scrollDelta.dy == 0) return;
+              _move(context, constraints, event.position);
               widget.controller.sendScroll(
                 delta: _scrollClicks(event.scrollDelta.dy),
               );
