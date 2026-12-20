@@ -62,14 +62,17 @@ class _MobileRootState extends State<MobileRoot> {
 
   void _closeScanner() => setState(() => _scanning = false);
 
+  // The Wallet owns the progress, comparison and confirmation panels.
+  void _showLink() {
+    setState(() {
+      _scanning = false;
+      _phoneTab = 0;
+    });
+  }
+
   void _onScanned(String raw) {
-    // Hand the decoded text to the bridge; the bounded, versioned parse and
-    // the secret proof happen in Rust. The payload is never logged or stored.
-    widget.controller.joinLink(qrText: raw);
-    final phase = widget.controller.link?.phase ?? LinkPhase.idle;
-    if (phase != LinkPhase.idle && phase != LinkPhase.failed) {
-      setState(() => _scanning = false);
-    }
+    if (!_scanning) return;
+    if (widget.controller.joinLink(qrText: raw)) _showLink();
     // Otherwise the bridge's plain-language error is on screen already and the
     // scanner stays so the user can try again or switch to the words.
   }
@@ -81,9 +84,7 @@ class _MobileRootState extends State<MobileRoot> {
       context: context,
       builder: (_) => ManualImportDialog(
         controller: widget.controller,
-        onLinked: () {
-          if (_scanning) setState(() => _scanning = false);
-        },
+        onLinked: _showLink,
       ),
     );
   }
@@ -614,9 +615,10 @@ class _ManualImportDialogState extends State<ManualImportDialog> {
       return;
     }
     final words = _words.text.trim();
-    widget.controller.joinLink(qrText: text, words: words.isEmpty ? null : words);
-    final phase = widget.controller.link?.phase ?? LinkPhase.idle;
-    if (phase != LinkPhase.idle && phase != LinkPhase.failed) {
+    if (widget.controller.joinLink(
+      qrText: text,
+      words: words.isEmpty ? null : words,
+    )) {
       Navigator.of(context).pop();
       widget.onLinked?.call();
     }

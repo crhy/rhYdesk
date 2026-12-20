@@ -33,7 +33,71 @@ Controller phone({FakeBackend? backend}) {
   return controller;
 }
 
+class _DelayedLink extends FakeBackend {
+  _DelayedLink() : super(machine: phoneMachine());
+
+  @override
+  LinkState walletLinkJoin({required String qrText, String? words}) {
+    return link = const LinkState(phase: LinkPhase.waiting, hostName: 'Office PC');
+  }
+
+  @override
+  List<ComputerRow> listComputers() => link.phase == LinkPhase.linked
+      ? [testRow(deviceId: 'office', alias: 'Office PC')]
+      : [];
+}
+
 void main() {
+  testWidgets('Computers shows pending approval and refreshes after linking',
+      (tester) async {
+    final backend = _DelayedLink();
+    final controller = phone(backend: backend);
+    await tester.pumpWidget(RhYdeskApp(controller: controller, mobile: true));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Computers'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text("Scan a computer's QR code"));
+    await tester.pumpAndSettle();
+    tester.widget<QrScanner>(find.byType(QrScanner)).onScan('RHYD1:fake-link');
+    await tester.pump();
+    expect(find.text('Connecting to Office PC'), findsOneWidget);
+    backend.link = const LinkState(
+      phase: LinkPhase.phrase, hostName: 'Office PC', phrase: 'blue cloud',
+    );
+    await tester.pump(const Duration(seconds: 1));
+    expect(find.text('Compare the code with Office PC'), findsOneWidget);
+    backend.link = const LinkState(phase: LinkPhase.linked, hostName: 'Office PC');
+    await tester.pump(const Duration(seconds: 1));
+    expect(find.text('Office PC is connected'), findsOneWidget);
+    await tester.tap(find.text('Computers'));
+    await tester.pumpAndSettle();
+    expect(find.text('Office PC'), findsOneWidget);
+  });
+
+  for (final manual in [false, true]) {
+    testWidgets('Computers shows link confirmation after ${manual ? "manual entry" : "scan"}', (tester) async {
+      final controller = phone();
+      await tester.pumpWidget(RhYdeskApp(controller: controller, mobile: true));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Computers'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text("Scan a computer's QR code"));
+      await tester.pumpAndSettle();
+      final scanner = tester.widget<QrScanner>(find.byType(QrScanner));
+      if (manual) {
+        scanner.onManual();
+        await tester.pumpAndSettle();
+        await tester.enterText(find.widgetWithText(TextField, 'Invitation'), 'RHYD1:fake-link');
+        await tester.tap(find.text('Connect'));
+      } else {
+        scanner.onScan('RHYD1:fake-link');
+      }
+      await tester.pumpAndSettle();
+      expect(find.text('Office PC is connected'), findsOneWidget);
+      expect(find.byType(QrScanner), findsNothing);
+    });
+  }
+
   testWidgets('first run names the phone and creates the identity',
       (tester) async {
     final controller = phone(backend: FakeBackend());

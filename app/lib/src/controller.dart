@@ -591,9 +591,18 @@ class Controller extends ChangeNotifier {
 
   /// "Join a computer" (design 08): scan the computer's link QR and prove
   /// the invitation secret inside the session.
-  void joinLink({required String qrText, String? words}) => _apply(() {
-    _link = backend.walletLinkJoin(qrText: qrText, words: words);
-  });
+  /// Report only this attempt, even when a bridge error leaves an old link.
+  bool joinLink({required String qrText, String? words}) {
+    var accepted = false;
+    _apply(() {
+      final link = backend.walletLinkJoin(qrText: qrText, words: words);
+      _link = link;
+      accepted = link.phase == LinkPhase.waiting ||
+          link.phase == LinkPhase.phrase ||
+          link.phase == LinkPhase.linked;
+    });
+    return accepted;
+  }
 
   /// Answer the computer's pending link prompt: "yes" links, anything else
   /// denies.
@@ -787,6 +796,15 @@ class Controller extends ChangeNotifier {
     _share = share;
     _pair = pair;
     _daemonUi = ui;
+    if (link.phase == LinkPhase.linked && _link?.phase != LinkPhase.linked) {
+      try {
+        _computers = _query.isEmpty
+            ? backend.listComputers()
+            : backend.searchComputers(_query);
+      } on FfiError catch (error) {
+        _error = error.message;
+      }
+    }
     _link = link;
     _session = session;
     _frame = frame;
