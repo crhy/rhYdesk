@@ -176,6 +176,15 @@ void main() {
     // Design 06: without control the screen forwards nothing, so the wire
     // never sees a refusal. The gesture presses the frame surface itself.
     final before = backend.spawned.length;
+    final point = tester.getRect(find.byType(SessionOverlay)).center;
+    final mouse = await tester.startGesture(
+      point,
+      kind: PointerDeviceKind.mouse,
+    );
+    await mouse.up();
+    await tester.sendEventToBinding(
+      PointerScrollEvent(position: point, scrollDelta: const Offset(0, 100)),
+    );
     final gesture = await tester.startGesture(
       tester.getRect(find.byType(SessionOverlay)).center,
     );
@@ -193,7 +202,7 @@ void main() {
   });
 
   for (final action in ['click', 'wheel', 'hold']) {
-    testWidgets('$action targets the frame', (tester) async {
+    testWidgets('$action targets the frame and marks control', (tester) async {
       final backend = seededBackend();
       await openConnected(tester, backend);
 
@@ -232,8 +241,9 @@ void main() {
               ? PointerDeviceKind.touch
               : PointerDeviceKind.mouse,
         );
-        if (action == 'hold')
+        if (action == 'hold') {
           await tester.pump(const Duration(milliseconds: 550));
+        }
         await gesture.up();
       }
       await tester.pump();
@@ -247,6 +257,7 @@ void main() {
           ['button', button, 'false'],
         ],
       ]);
+      expect(find.text('Controlling'), findsOneWidget);
       await tester.tap(find.byTooltip('Disconnect'));
       await tester.pumpAndSettle();
     });

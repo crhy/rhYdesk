@@ -1373,6 +1373,7 @@ class _FrameAreaState extends State<_FrameArea> {
             if (widget.control && event is PointerScrollEvent) {
               if (event.scrollDelta.dy == 0) return;
               _move(context, constraints, event.position);
+              widget.onInput();
               widget.controller.sendScroll(
                 delta: _scrollClicks(event.scrollDelta.dy),
               );
@@ -1416,6 +1417,7 @@ class _FrameAreaState extends State<_FrameArea> {
     _longPressTimer = Timer(_longPressDelay, () {
       if (_touchOrigin == null || _touchDragged || !widget.control) return;
       _longPressFired = true;
+      widget.onInput();
       widget.controller.sendButton(button: 'right', down: true);
       widget.controller.sendButton(button: 'right', down: false);
     });
@@ -1471,6 +1473,7 @@ class _FrameAreaState extends State<_FrameArea> {
       final pressed = event.buttons & mask != 0;
       final wasPressed = previous & mask != 0;
       if (pressed && !wasPressed) {
+        widget.onInput();
         widget.controller.sendButton(button: name, down: true);
       } else if (!pressed && wasPressed) {
         widget.controller.sendButton(button: name, down: false);
