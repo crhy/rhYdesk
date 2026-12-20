@@ -3,6 +3,7 @@ import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import 'qr_plane_decoder.dart';
+import 'scan_filter.dart';
 
 /// The scanner's camera resolution. The host's share QR is a dense
 /// version-11 grid shown about 200 px tall: at `medium` (720x480 on most
@@ -72,8 +73,7 @@ class _QrScannerState extends State<QrScanner> {
   // DetectionSpeed.noDuplicates, in pure Dart): at most one decode every
   // 200 ms (~5/s), and the same code that stays in view fires once.
   final Stopwatch _throttle = Stopwatch()..start();
-  String? _lastScan;
-  int _sameInARow = 0;
+  final _detections = ScanFilter();
 
   @override
   void initState() {
@@ -84,6 +84,7 @@ class _QrScannerState extends State<QrScanner> {
   @override
   void dispose() {
     _throttle.stop();
+    _detections.reset();
     final camera = _camera;
     _camera = null;
     if (camera != null) {
@@ -97,6 +98,7 @@ class _QrScannerState extends State<QrScanner> {
   // plane through the pure-Dart decoder. Any failure lands on the recovery
   // card, which names the way around it.
   Future<void> _start() async {
+    _detections.reset();
     if (mounted) setState(() => _phase = _ScannerPhase.starting);
     try {
       final cameras = await availableCameras();
@@ -156,20 +158,7 @@ class _QrScannerState extends State<QrScanner> {
       image.height,
       plane.bytesPerRow,
     );
-    if (text == null) {
-      // Nothing decodable in this frame; the code may have left the view.
-      _sameInARow = 0;
-      return;
-    }
-    if (text == _lastScan) {
-      // The same code is still in view: it already fired, stay quiet.
-      _sameInARow++;
-      if (_sameInARow >= 8) return;
-    } else {
-      _sameInARow = 0;
-    }
-    _lastScan = text;
-    widget.onScan(text);
+    if (_detections.accept(text) && text != null) widget.onScan(text);
   }
 
   // Try the camera again: tear down whatever is left, then start. A refusal
