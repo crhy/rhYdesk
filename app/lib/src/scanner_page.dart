@@ -30,7 +30,11 @@ class QrScanner extends StatefulWidget {
     required this.onManual,
     required this.onOpenSettings,
     required this.onClose,
+    this.createCamera = _createCamera,
   });
+
+  /// Creates an uninitialized controller owned by this scanner.
+  final Future<CameraController?> Function() createCamera;
 
   /// The decoded QR text, once per detection.
   final void Function(String rawValue) onScan;
@@ -48,6 +52,16 @@ class QrScanner extends StatefulWidget {
   State<QrScanner> createState() => _QrScannerState();
 }
 
+Future<CameraController?> _createCamera() async {
+  final cameras = await availableCameras();
+  if (cameras.isEmpty) return null;
+  final back = cameras.firstWhere(
+    (camera) => camera.lensDirection == CameraLensDirection.back,
+    orElse: () => cameras.first,
+  );
+  return CameraController(back, kScannerResolution, enableAudio: false);
+}
+
 enum _ScannerPhase {
   /// The camera is being set up; the system permission prompt may be up.
   starting,
@@ -62,7 +76,11 @@ enum _ScannerPhase {
   noCamera,
 }
 
-class _QrScannerState extends State<QrScanner> {
+class _QrScannerState extends State<QrScanner> with WidgetsBindingObserver {
+  Future<void> _operations = Future.value();
+  int _generation = 0;
+  bool _suspended = false;
+
   static const MethodChannel _settings = MethodChannel('rhydesk/permissions');
 
   CameraController? _camera;
@@ -78,18 +96,67 @@ class _QrScannerState extends State<QrScanner> {
   @override
   void initState() {
     super.initState();
-    _start();
+    WidgetsBinding.instance.addObserver(this);
+    _restart();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) {
+      if (_suspended) {
+        _suspended = false;
+        _restart();
+      }
+      return;
+    }
+    // The permission prompt itself can briefly make the app inactive.
+    if (_suspended ||
+        (state == AppLifecycleState.inactive && _phase == _ScannerPhase.starting)) {
+      return;
+    }
+    _suspended = true;
+    _generation++;
+    setState(() => _phase = _ScannerPhase.starting);
+    _operations = _operations.then((_) => _release());
   }
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    _generation++;
     _throttle.stop();
     final camera = _camera;
     _camera = null;
     if (camera != null) {
-      camera.dispose();
+      _disposeCamera(camera);
     }
     super.dispose();
+  }
+
+  Future<void> _disposeCamera(CameraController camera) async {
+    try {
+      await camera.dispose();
+    } on CameraException {
+      // A failed initialization can also fail during plugin teardown.
+    }
+  }
+
+  Future<void> _release() async {
+    final camera = _camera;
+    _camera = null;
+    if (camera != null) await _disposeCamera(camera);
+  }
+
+  // Serialize shutdown and acquisition. Superseded starts never publish
+  // a preview or process frames after the app goes into the background.
+  void _restart() {
+    if (!mounted || _suspended) return;
+    final request = ++_generation;
+    _operations = _operations.then((_) async {
+      if (!mounted || request != _generation) return;
+      await _release();
+      if (mounted && request == _generation) await _start();
+    });
   }
 
   // Try the camera: list the cameras, initialize the back one (the plugin
@@ -98,46 +165,39 @@ class _QrScannerState extends State<QrScanner> {
   // card, which names the way around it.
   Future<void> _start() async {
     if (mounted) setState(() => _phase = _ScannerPhase.starting);
+    final request = _generation;
+    bool current() => mounted && request == _generation;
+    CameraController? pending;
     try {
-      final cameras = await availableCameras();
-      if (!mounted) return;
-      if (cameras.isEmpty) {
+      pending = await widget.createCamera();
+      if (!current()) return;
+      if (pending == null) {
         setState(() => _phase = _ScannerPhase.noCamera);
         return;
       }
-      final back = cameras.firstWhere(
-        (camera) => camera.lensDirection == CameraLensDirection.back,
-        orElse: () => cameras.first,
-      );
-      final controller = CameraController(
-        back,
-        kScannerResolution,
-        enableAudio: false,
-      );
-      await controller.initialize();
-      if (!mounted) {
-        await controller.dispose();
-        return;
-      }
-      await controller.startImageStream(_onCameraImage);
-      if (!mounted) {
-        await controller.dispose();
-        return;
-      }
-      _camera = controller;
+      await pending.initialize();
+      if (!current()) return;
+      await pending.startImageStream((image) {
+        if (current()) _onCameraImage(image);
+      });
+      if (!current()) return;
+      _camera = pending;
+      pending = null;
       _throttle
         ..reset()
         ..start();
       setState(() => _phase = _ScannerPhase.live);
     } on CameraException catch (error) {
-      if (!mounted) return;
+      if (!current()) return;
       setState(() => _phase = error.code == 'CameraAccessDenied'
           ? _ScannerPhase.denied
           : _ScannerPhase.noCamera);
     } catch (_) {
       // No platform (a widget test has none), or any other setup failure:
       // the recovery card answers with the way around it.
-      if (mounted) setState(() => _phase = _ScannerPhase.denied);
+      if (current()) setState(() => _phase = _ScannerPhase.denied);
+    } finally {
+      if (pending != null) await _disposeCamera(pending);
     }
   }
 
@@ -170,18 +230,6 @@ class _QrScannerState extends State<QrScanner> {
     }
     _lastScan = text;
     widget.onScan(text);
-  }
-
-  // Try the camera again: tear down whatever is left, then start. A refusal
-  // simply answers with the recovery card again; the system prompt appears
-  // whenever the permission can still be asked.
-  Future<void> _retry() async {
-    final camera = _camera;
-    _camera = null;
-    if (camera != null) {
-      await camera.dispose();
-    }
-    await _start();
   }
 
   void _openSettings() =>
@@ -230,7 +278,7 @@ class _QrScannerState extends State<QrScanner> {
       case _ScannerPhase.noCamera:
         return ScannerDeniedCard(
           denied: _phase == _ScannerPhase.denied,
-          onRetry: _retry,
+          onRetry: _restart,
           onManual: widget.onManual,
           onOpenSettings: _openSettings,
           onClose: widget.onClose,
