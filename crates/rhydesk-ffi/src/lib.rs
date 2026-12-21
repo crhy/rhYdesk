@@ -17,7 +17,11 @@ mod machine;
 mod session;
 mod spawn;
 mod startup;
+mod viewerlog;
 mod wallet;
+
+#[cfg(test)]
+pub(crate) use viewerlog::viewerlog_test_device_id;
 
 pub use api::{
     add_computer, complete_first_run, connect_computer, daemon_status, first_run_needed,
@@ -38,6 +42,7 @@ pub use session::{
     session_scroll, session_status, session_text, FrameImage, SessionState,
 };
 pub use startup::{set_startup_enabled, startup_status, StartupStatus};
+pub use viewerlog::{viewer_heartbeat, viewer_init, viewer_log, viewer_log_path};
 pub use wallet::{
     wallet_add_file, wallet_add_qr, wallet_import_file, wallet_import_qr, wallet_link_approve,
     wallet_link_cancel, wallet_link_join, wallet_link_start, wallet_link_status, wallet_list,

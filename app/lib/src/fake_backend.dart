@@ -551,6 +551,18 @@ class FakeBackend implements Backend {
     spawned.add(['wallet-link-cancel']);
     link = const LinkState(phase: 'idle');
   }
+
+  // The viewer log (task rd54) has no file behind the fake: the calls are
+  // accepted and dropped, so tests never touch the real log directory.
+
+  @override
+  String viewerInit() => '';
+
+  @override
+  void viewerLog(String message) {}
+
+  @override
+  void viewerHeartbeat() {}
 }
 
 /// A Computers row for tests: everything the UI shows, with defaults.

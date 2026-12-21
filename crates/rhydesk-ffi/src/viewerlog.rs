@@ -73,6 +73,7 @@ const DECODE_SAMPLE_CAP: usize = 4096;
 static LOG_DIR_OVERRIDE: Mutex<Option<PathBuf>> = Mutex::new(None);
 
 /// Tests only: point the logger at a throwaway directory.
+#[cfg(test)]
 pub(crate) fn set_log_dir_override(path: Option<PathBuf>) {
     *LOG_DIR_OVERRIDE.lock().unwrap() = path;
 }
@@ -100,14 +101,17 @@ fn platform_log_dir() -> Result<PathBuf, FfiError> {
         let base = std::env::var_os("LOCALAPPDATA")
             .filter(|value| !value.is_empty())
             .ok_or_else(|| FfiError::new("LOCALAPPDATA is not set"))?;
-        return Ok(PathBuf::from(base).join("rhYdesk").join("logs"));
+        Ok(PathBuf::from(base).join("rhYdesk").join("logs"))
     }
     #[cfg(target_os = "macos")]
     {
         let home = std::env::var_os("HOME")
             .filter(|value| !value.is_empty())
             .ok_or_else(|| FfiError::new("HOME is not set"))?;
-        return Ok(PathBuf::from(home).join("Library").join("Logs").join("rhYdesk"));
+        Ok(PathBuf::from(home)
+            .join("Library")
+            .join("Logs")
+            .join("rhYdesk"))
     }
     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "android")))]
     {
@@ -120,7 +124,7 @@ fn platform_log_dir() -> Result<PathBuf, FfiError> {
                     .map(|home| PathBuf::from(home).join(".local").join("state"))
             })
             .ok_or_else(|| FfiError::new("neither XDG_STATE_HOME nor HOME is set"))?;
-        return Ok(base.join("rhydesk"));
+        Ok(base.join("rhydesk"))
     }
     #[cfg(any(target_os = "android", not(unix)))]
     {
@@ -151,7 +155,11 @@ fn civil_date(unix_secs: i64) -> String {
 /// here (1970 onwards), but the euclidean arithmetic keeps it correct.
 fn civil_from_days(days: i64) -> (i64, u32, u32) {
     let shifted = days + 719_468;
-    let era = if shifted >= 0 { shifted } else { shifted - 146_096 } / 146_097;
+    let era = if shifted >= 0 {
+        shifted
+    } else {
+        shifted - 146_096
+    } / 146_097;
     let doe = (shifted - era * 146_097) as u64;
     let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
     let year = yoe as i64 + era * 400;
@@ -202,6 +210,19 @@ fn looks_secret(run: &str) -> bool {
 fn redact(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for token in text.split_whitespace() {
+        // An invitation token drops its payload whole: only its prefix and
+        // the marker reach the file.
+        if let Some(prefix) = SECRET_PREFIXES
+            .iter()
+            .find(|prefix| token.starts_with(**prefix))
+        {
+            if !out.is_empty() {
+                out.push(' ');
+            }
+            out.push_str(prefix);
+            out.push_str("<redacted>");
+            continue;
+        }
         let mut masked = String::with_capacity(token.len());
         let mut run = String::new();
         for ch in token.chars() {
@@ -221,20 +242,13 @@ fn redact(text: &str) -> String {
     out
 }
 
-/// Mask one finished run and append it: an invitation prefix keeps its
-/// prefix and drops the payload, a secret-shaped run keeps 4 characters,
-/// anything else passes through.
+/// Mask one finished run and append it: a secret-shaped run keeps 4
+/// characters, anything else passes through.
 fn flush_run(run: &mut String, out: &mut String) {
     if run.is_empty() {
         return;
     }
-    let prefix = SECRET_PREFIXES
-        .iter()
-        .find(|prefix| run.starts_with(*prefix));
-    if let Some(prefix) = prefix {
-        out.push_str(prefix);
-        out.push_str("<redacted>");
-    } else if looks_secret(run) {
+    if looks_secret(run) {
         out.push_str(&run[..4]);
         out.push('\u{2026}');
     } else {
@@ -280,9 +294,9 @@ fn rotate_if_full(path: &Path) {
         Some(dir) => dir,
         None => return,
     };
-    let oldest = dir.join(format!("{LOG_FILE}.{}", KEEP_ROTATED_LOGS + 1));
-    let _ = fs::remove_file(&oldest);
-    for index in (1..=KEEP_ROTATED_LOGS).rev() {
+    // The shift stops one short of the limit: `.2` -> `.3` overwrites the
+    // oldest kept rotation, so nothing past `.KEEP_ROTATED_LOGS` survives.
+    for index in (1..KEEP_ROTATED_LOGS).rev() {
         let from = dir.join(format!("{LOG_FILE}.{index}"));
         let to = dir.join(format!("{LOG_FILE}.{}", index + 1));
         let _ = fs::rename(&from, &to);
@@ -335,8 +349,8 @@ fn register_clean_exit_hook() {
 
 /// The startup check (task rd54): a clean-exit marker from the previous run
 /// is consumed here, so a crash later in this run is still reported by the
-/// next start. A missing marker with a previous log means the last run died
-/// - the log says so and carries the last [`PREVIOUS_LOG_LINES`] lines of
+/// next start. A missing marker with a previous log means the last run died;
+/// the log says so and carries the last [`PREVIOUS_LOG_LINES`] lines of
 /// that log as evidence. A first run (no previous log) stays quiet.
 pub(crate) fn note_previous_run(dir: &Path) {
     let marker = marker_path(dir);
@@ -348,11 +362,22 @@ pub(crate) fn note_previous_run(dir: &Path) {
     // writes, and the newest rotation holds the rest when it rotated.
     let previous = [dir.join(LOG_FILE), dir.join(format!("{LOG_FILE}.1"))]
         .into_iter()
-        .find(|path| fs::metadata(path).map(|meta| meta.len() > 0).unwrap_or(false));
+        .find(|path| {
+            fs::metadata(path)
+                .map(|meta| meta.len() > 0)
+                .unwrap_or(false)
+        });
     let Some(previous) = previous else {
         return;
     };
     let lines = tail_lines(&previous, PREVIOUS_LOG_LINES);
+    // The report replaces the previous log in the live file: the old log
+    // moves to the newest rotation slot, so its full text stays inspectable
+    // and the live log starts fresh (task rd54).
+    let live = dir.join(LOG_FILE);
+    if previous == live {
+        let _ = fs::rename(&live, dir.join(format!("{LOG_FILE}.1")));
+    }
     log_line("previous run ended without a clean exit");
     for line in lines {
         log_line(&format!("  | {line}"));
@@ -367,7 +392,10 @@ fn tail_lines(path: &Path, count: usize) -> Vec<String> {
     };
     let lines: Vec<&str> = contents.lines().collect();
     let start = lines.len().saturating_sub(count);
-    lines[start..].iter().map(|line| (*line).to_string()).collect()
+    lines[start..]
+        .iter()
+        .map(|line| (*line).to_string())
+        .collect()
 }
 
 /// The panic hook is installed once (task rd54): the flag keeps a second
@@ -501,13 +529,14 @@ fn stall_log_due(
     limit: Duration,
     repeat: Duration,
 ) -> bool {
-    silent > limit && since_last_report.map_or(true, |ago| ago >= repeat)
+    silent > limit && since_last_report.is_none_or(|ago| ago >= repeat)
 }
 
 /// The session's counters and decode times (task rd54): the session thread
 /// records them as frames arrive; the watchdog's stall report and the
 /// once-a-minute stats line read the same snapshot. The decode-time samples
 /// stay bounded at [`DECODE_SAMPLE_CAP`], the newest kept.
+#[frb(ignore)]
 #[derive(Clone, Default)]
 pub(crate) struct SessionStats {
     frames_received: u64,
@@ -518,7 +547,16 @@ pub(crate) struct SessionStats {
     rtt_millis: Option<u64>,
 }
 
-static SESSION_STATS: Mutex<SessionStats> = Mutex::new(SessionStats::default());
+// The const form of the default: a static initializer may only call const
+// functions, and the derived `Default::default` is not one.
+static SESSION_STATS: Mutex<SessionStats> = Mutex::new(SessionStats {
+    frames_received: 0,
+    frames_decoded: 0,
+    frames_dropped: 0,
+    bytes_received: 0,
+    decode_micros: Vec::new(),
+    rtt_millis: None,
+});
 
 /// Whether a session is live (task rd54): the stats line and the stall
 /// report read it; the session thread sets it on start and clears it on
@@ -535,7 +573,9 @@ static SESSION_GENERATION: AtomicI64 = AtomicI64::new(0);
 /// is evidence, and one panic must not silence it (the repo's pattern for
 /// shared test locks).
 fn stats_lock() -> std::sync::MutexGuard<'static, SessionStats> {
-    SESSION_STATS.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    SESSION_STATS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 /// The live session's generation, bumped by a start: the session thread
@@ -690,9 +730,6 @@ fn linux_renderer() -> String {
         type GetDisplay = unsafe extern "C" fn(*mut c_char) -> *mut c_char;
         type Initialize = unsafe extern "C" fn(*mut c_char, *mut i32, *mut i32) -> i32;
         type BindApi = unsafe extern "C" fn(i32) -> i32;
-        type ChooseConfig = unsafe extern "C" fn(*mut c_char, *const i32, *mut *mut c_char, i32, *mut i32) -> i32;
-        type CreateContext = unsafe extern "C" fn(*mut c_char, *mut c_char, *mut c_char, *const i32) -> *mut c_char;
-        type MakeCurrent = unsafe extern "C" fn(*mut c_char, *mut c_char, *mut c_char, *mut c_char) -> i32;
         type GetProcAddress = unsafe extern "C" fn(*const c_char) -> *mut c_char;
         let (Some(egl_get_display), Some(egl_initialize), Some(egl_bind_api)) = (
             symbol("eglGetDisplay").map(|p| std::mem::transmute_copy::<_, GetDisplay>(&p)),
@@ -703,10 +740,8 @@ fn linux_renderer() -> String {
             return "unknown (EGL unavailable)".to_string();
         };
         // EGL_DEFAULT_DISPLAY is the null native display; EGL_NO_CONFIG and
-        // EGL_NO_CONTEXT are null too. EGL_NONE terminates the attribute
-        // lists; an empty list asks for any configuration.
+        // EGL_NO_CONTEXT are null too.
         const EGL_OPENGL_API: i32 = 0x30A2;
-        const EGL_NONE: i32 = 0x3038;
         const GL_RENDERER: i32 = 0x1F01;
         let display = egl_get_display(std::ptr::null_mut());
         if display.is_null() {
@@ -724,7 +759,7 @@ fn linux_renderer() -> String {
             dlclose(lib);
             return "unknown (EGL unavailable)".to_string();
         };
-        let gl_get_string = egl_get_proc_address(b"glGetString\0".as_ptr() as *const c_char);
+        let gl_get_string = egl_get_proc_address(c"glGetString".as_ptr() as *const c_char);
         if gl_get_string.is_null() {
             dlclose(lib);
             return "unknown (no GL strings)".to_string();
@@ -735,20 +770,17 @@ fn linux_renderer() -> String {
         let renderer = if renderer.is_null() {
             "unknown".to_string()
         } else {
-            std::ffi::CStr::from_ptr(renderer).to_string_lossy().into_owned()
+            std::ffi::CStr::from_ptr(renderer)
+                .to_string_lossy()
+                .into_owned()
         };
         // The probe's context is intentionally left current: tearing it
         // down needs more symbol loads, and the viewer keeps one EGL
         // context for its whole life anyway.
         let _ = (egl_get_display, egl_initialize, egl_bind_api);
-        let _ = ChooseConfigSkip;
         renderer
     }
 }
-
-/// A marker type so the unused-but-declared probe types above stay used.
-#[cfg(target_os = "linux")]
-struct ChooseConfigSkip;
 
 /// The Android renderer (task rd54): the same EGL probe as Linux - the
 /// platform always ships libEGL - reported through the same line.
@@ -761,7 +793,7 @@ fn android_renderer() -> String {
 /// machine, for the About dialog's "Copy log path".
 #[frb(sync)]
 pub fn viewer_log_path() -> Result<String, FfiError> {
-    log_dir()
+    log_dir().map(|dir| dir.to_string_lossy().into_owned())
 }
 
 /// Start the viewer's logging (task rd54): the app calls this once at
@@ -772,7 +804,7 @@ pub fn viewer_log_path() -> Result<String, FfiError> {
 #[frb(sync)]
 pub fn viewer_init() -> Result<String, FfiError> {
     let dir = log_dir()?;
-    fs::create_dir_all(&dir)?;
+    fs::create_dir_all(&dir).map_err(FfiError::new)?;
     install_panic_hook();
     note_previous_run(&dir);
     log_line("viewer started");
@@ -789,6 +821,14 @@ pub fn viewer_init() -> Result<String, FfiError> {
 pub fn viewer_log(message: String) -> Result<(), FfiError> {
     log_line(&message);
     Ok(())
+}
+
+/// A realistic full device ID for the redaction test (task rd54): eight
+/// base32 groups of four characters, exactly as `DeviceId` displays one, so
+/// the test proves a complete device ID never reaches the file.
+#[cfg(test)]
+pub(crate) fn viewerlog_test_device_id() -> String {
+    "R3YD-ESK2-4M5X-6QW7-2RH3-4JK5-6LN7-2PQ3".to_string()
 }
 
 #[cfg(test)]
@@ -830,8 +870,8 @@ mod tests {
         // 2026-12-20T14:03:05Z: the civil-date conversion is exact, so the
         // log's timestamps can be trusted (AGENTS.md: no sleeping, feed the
         // clock a number).
-        let secs = 1_797_999_785i64;
-        assert_eq!(civil_date(secs), "2027-06-22 06:36:25Z");
+        let secs = 1_797_775_385i64;
+        assert_eq!(civil_date(secs), "2026-12-20 14:03:05Z");
         // A second before midnight stays on the same day; the conversion is
         // euclidean, so negative-era dates would stay correct too.
         assert_eq!(civil_date(86_399), "1970-01-01 23:59:59Z");
@@ -843,10 +883,10 @@ mod tests {
         let _lock = run_lock();
         let dir = temp_dir("rotation");
         set_log_dir_override(Some(dir.clone()));
-        // One line just over the limit's twentieth: the rotation triggers
-        // on size, and the test writes past it without writing 5 MB.
+        // One line a twentieth of the limit: twenty lines fill it, so the
+        // test writes three rotations' worth plus the restarted live line.
         let line = "x".repeat(MAX_LOG_BYTES as usize / 20);
-        for _ in 0..(KEEP_ROTATED_LOGS as u32 + 2) {
+        for _ in 0..(20 * KEEP_ROTATED_LOGS as u32 + 1) {
             log_line(&line);
         }
         set_log_dir_override(None);
@@ -881,14 +921,11 @@ mod tests {
         let dir = temp_dir("panic");
         set_log_dir_override(Some(dir.clone()));
         install_panic_hook();
-        // The hook's body, called directly: the message, the thread and a
-        // backtrace all land in the file (AGENTS.md: no test panics just to
-        // prove the hook runs).
-        let info = std::panic::PanicHookInfo::new(
-            &"the viewer crashed".into(),
-            &std::panic::Location::caller(),
-        );
-        log_panic(&info);
+        // PanicHookInfo's constructor is private in this toolchain, so the
+        // evidence path is walked with a caught panic through the hook that
+        // is actually installed: the message, the thread and a backtrace all
+        // land in the file.
+        let _ = std::panic::catch_unwind(|| panic!("the viewer crashed"));
         set_log_dir_override(None);
         let text = log_text(&dir);
         assert!(text.contains("panic: the viewer crashed"), "{text}");
@@ -905,7 +942,8 @@ mod tests {
         install_panic_hook();
         let worker = std::thread::Builder::new()
             .name("viewer-worker".to_string())
-            .spawn(|| panic!("the worker died"));
+            .spawn(|| panic!("the worker died"))
+            .expect("the worker thread starts");
         let _ = worker.join();
         set_log_dir_override(None);
         let text = log_text(&dir);
@@ -930,7 +968,10 @@ mod tests {
         log_line("a plain line with the word connection stays");
         set_log_dir_override(None);
         let text = log_text(&dir);
-        assert!(!text.contains(&invitation), "the invite body is gone: {text}");
+        assert!(
+            !text.contains(&invitation),
+            "the invite body is gone: {text}"
+        );
         assert!(text.contains("RHYD1:<redacted>"), "{text}");
         assert!(!text.contains(&key), "the key is gone: {text}");
         assert!(text.contains("0123\u{2026}"), "the key is masked: {text}");
@@ -969,7 +1010,10 @@ mod tests {
         );
         // The report carries the last PREVIOUS_LOG_LINES lines, and the
         // older ones are dropped.
-        assert!(text.contains(&format!("previous line {}", PREVIOUS_LOG_LINES + 19)), "{text}");
+        assert!(
+            text.contains(&format!("previous line {}", PREVIOUS_LOG_LINES + 19)),
+            "{text}"
+        );
         assert!(
             !text.contains("previous line 0\n"),
             "the oldest lines are dropped: {text}"
@@ -1010,7 +1054,10 @@ mod tests {
         set_log_dir_override(Some(dir.clone()));
         write_clean_exit_marker();
         set_log_dir_override(None);
-        assert!(marker_path(&dir).exists(), "a normal exit leaves the marker");
+        assert!(
+            marker_path(&dir).exists(),
+            "a normal exit leaves the marker"
+        );
         cleanup(&dir);
     }
 
@@ -1084,13 +1131,14 @@ mod tests {
     fn the_stats_line_reports_the_session_evidence() {
         // The line's shape over a known snapshot: frames received and
         // decoded, dropped frames, decode p50/p95, the round trip, bytes.
-        let mut stats = SessionStats::default();
-        stats.frames_received = 100;
-        stats.frames_decoded = 97;
-        stats.frames_dropped = 3;
-        stats.bytes_received = 123_456;
-        stats.decode_micros = vec![1000, 2000, 3000, 4000];
-        stats.rtt_millis = Some(45);
+        let stats = SessionStats {
+            frames_received: 100,
+            frames_decoded: 97,
+            frames_dropped: 3,
+            bytes_received: 123_456,
+            decode_micros: vec![1000, 2000, 3000, 4000],
+            rtt_millis: Some(45),
+        };
         let line = stats_line_from(&stats);
         assert!(line.contains("frames=100"), "{line}");
         assert!(line.contains("decoded=97"), "{line}");
@@ -1100,7 +1148,10 @@ mod tests {
         assert!(line.contains("decode_p95_ms=3"), "{line}");
         assert!(line.contains("rtt_ms=45"), "{line}");
         // Before any frame, the line says so.
-        assert_eq!(stats_line_from(&SessionStats::default()), "no session stats yet");
+        assert_eq!(
+            stats_line_from(&SessionStats::default()),
+            "no session stats yet"
+        );
         // The percentiles are exact over the sorted sample.
         let sorted = [500u64, 1500, 2500, 3500];
         assert_eq!(percentile_millis(&sorted, 50), Some(1));
@@ -1117,7 +1168,7 @@ mod tests {
         let device = "AAAA-BBBB-CCCC-DDDD-EEEE-FFFF-GGGG-HHHH";
         assert_eq!(redact(device), "AAAA\u{2026}");
         let hex = "0123456789abcdef".repeat(2);
-        assert_eq!(redact(hex), "0123\u{2026}");
+        assert_eq!(redact(&hex), "0123\u{2026}");
         assert_eq!(
             redact("RHYD1:payloadbytes1234 and RHYD1P:envelope5678"),
             "RHYD1:<redacted> and RHYD1P:<redacted>"

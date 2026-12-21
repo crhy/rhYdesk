@@ -15,6 +15,7 @@ import 'native/session.dart' as session;
 import 'native/session.dart' show SessionState;
 import 'native/startup.dart' as startup;
 import 'native/startup.dart' show StartupStatus;
+import 'native/viewerlog.dart' as viewerlog;
 import 'native/wallet.dart' as wallet;
 import 'native/wallet.dart'
     show ImportInfo, LinkState, SendInfo, WalletAdded, WalletRow, WalletSendRequest;
@@ -257,4 +258,13 @@ class FfiBackend implements Backend {
 
   @override
   void walletLinkCancel() => wallet.walletLinkCancel();
+
+  @override
+  String viewerInit() => viewerlog.viewerInit();
+
+  @override
+  void viewerLog(String message) => viewerlog.viewerLog(message: message);
+
+  @override
+  void viewerHeartbeat() => viewerlog.viewerHeartbeat();
 }

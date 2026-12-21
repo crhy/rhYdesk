@@ -201,6 +201,20 @@ abstract class Backend {
 
   /// Cancel the link; the state goes back to idle.
   void walletLinkCancel();
+
+  /// Start the viewer log (task rd54): installs the panic hook, reports what
+  /// the previous run left behind, starts the watchdog and registers the
+  /// clean-exit marker - then returns the log folder's path.
+  String viewerInit();
+
+  /// Write one line to the viewer log (task rd54): uncaught errors ride
+  /// here; the Rust side redacts secret material before it reaches the file.
+  void viewerLog(String message);
+
+  /// Tell the watchdog the UI thread is alive (task rd54): the app's timer
+  /// calls this once a second; five silent seconds and the log reports the
+  /// stall.
+  void viewerHeartbeat();
 }
 
 /// One decoded frame from the in-app session (task rd26): packed top-down
