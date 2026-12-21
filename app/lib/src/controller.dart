@@ -774,6 +774,15 @@ class Controller extends ChangeNotifier {
     final pair = backend.pairStatus();
     final ui = backend.daemonUiState();
     final link = backend.walletLinkStatus();
+    // The bridge saves the linked computer when the join finishes (the Rust
+    // run_join -> save_linked_computer), so the remembered list goes stale the
+    // moment the link lands. Refresh it on that transition so the Computers tab
+    // shows the new computer without a manual reload (task rd50, issue #21).
+    if (link.phase == LinkPhase.linked && _link?.phase != LinkPhase.linked) {
+      _computers = _query.isEmpty
+          ? backend.listComputers()
+          : backend.searchComputers(_query);
+    }
     final session = backend.sessionStatus();
     // Hold the newest frame until the next arrives (task rd28): a poll with
     // no new frame keeps the last one on screen instead of blanking it.
