@@ -63,37 +63,54 @@ enum _ScannerPhase {
 }
 
 /// The scanner's duplicate filter, extracted from the frame handler so the
-/// rule is testable on its own (issue #21, finding 4). The decoded text is
-/// only passed through — it is never logged or stored here.
+/// rule is testable on its own (issue #21, finding 4): a code that stays in
+/// view fires exactly once, then stays quiet until it re-arms. It re-arms
+/// after sustained absence (the code left the view), when a different code
+/// arrives, or on an explicit [rearm] — the scanner's Retry. The decoded
+/// text is only passed through; it is never logged or stored here.
 class ScanGate {
-  String? _lastScan;
-  int _sameInARow = 0;
+  /// Consecutive undecodable frames that count as the code having left the
+  /// view: at the scanner's five decodes per second, one second of absence.
+  static const int rearmAfterAbsentFrames = 5;
+
+  String? _seen;
+  int _absentFrames = 0;
 
   /// Feed the decode result of one throttled frame — [null] when nothing
   /// was decodable. Returns the text to emit, or null to stay quiet.
   String? feed(String? text) {
     if (text == null) {
-      // Nothing decodable in this frame; the code may have left the view.
-      _sameInARow = 0;
+      // A missed frame does not re-arm; only sustained absence does, so a
+      // code that stays in view stays quiet (issue #21, finding 4).
+      if (_seen != null && ++_absentFrames >= rearmAfterAbsentFrames) {
+        _seen = null;
+        _absentFrames = 0;
+      }
       return null;
     }
-    if (text == _lastScan) {
-      // The same code is still in view: it already fired, stay quiet.
-      _sameInARow++;
-      if (_sameInARow >= 8) return null;
-    } else {
-      _sameInARow = 0;
-    }
-    _lastScan = text;
+    _absentFrames = 0;
+    if (text == _seen) return null;
+    _seen = text;
     return text;
+  }
+
+  /// Re-arm the gate: the next detection fires again, even if it is the
+  /// same code. The scanner's Retry calls this.
+  void rearm() {
+    _seen = null;
+    _absentFrames = 0;
   }
 }
 
-class _QrScannerState extends State<QrScanner> {
+class _QrScannerState extends State<QrScanner> with WidgetsBindingObserver {
   static const MethodChannel _settings = MethodChannel('rhydesk/permissions');
 
   CameraController? _camera;
   _ScannerPhase _phase = _ScannerPhase.starting;
+
+  // True while an acquisition is running, so a second start (a fast Retry,
+  // or a resume) never races the first into two cameras (issue #21, finding 5).
+  bool _starting = false;
 
   // Decode throttling and duplicate suppression (the old scanner's
   // DetectionSpeed.noDuplicates, in pure Dart): at most one decode every
@@ -104,11 +121,13 @@ class _QrScannerState extends State<QrScanner> {
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _start();
   }
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _throttle.stop();
     final camera = _camera;
     _camera = null;
@@ -118,13 +137,42 @@ class _QrScannerState extends State<QrScanner> {
     super.dispose();
   }
 
+  // The OS does not share the camera with a backgrounded app: release it
+  // while away and take it up again on resume, so the two never fight over
+  // it (issue #21, finding 5). A camera that is still coming up, or a
+  // recovery card on screen, is left alone — Resume only re-acquires a
+  // scanner that was live and has since been released.
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.paused) {
+      final camera = _camera;
+      if (camera == null) return;
+      _camera = null;
+      camera.dispose();
+      if (mounted) setState(() => _phase = _ScannerPhase.starting);
+      return;
+    }
+    if (state == AppLifecycleState.resumed &&
+        _camera == null &&
+        !_starting &&
+        _phase == _ScannerPhase.starting) {
+      _start();
+    }
+  }
+
   // Try the camera: list the cameras, initialize the back one (the plugin
   // asks for the camera permission here, at scan time) and stream its Y
   // plane through the pure-Dart decoder. Any failure lands on the recovery
   // card, which names the way around it.
   Future<void> _start() async {
-    if (mounted) setState(() => _phase = _ScannerPhase.starting);
+    if (_starting) return;
+    _starting = true;
+    // A controller that initialized but was never claimed — a stream that
+    // failed to start, or a widget torn down mid-start — is disposed here,
+    // so a failed acquisition never leaks a camera (issue #21, finding 5).
+    CameraController? controller;
     try {
+      if (mounted) setState(() => _phase = _ScannerPhase.starting);
       final cameras = await availableCameras();
       if (!mounted) return;
       if (cameras.isEmpty) {
@@ -135,22 +183,19 @@ class _QrScannerState extends State<QrScanner> {
         (camera) => camera.lensDirection == CameraLensDirection.back,
         orElse: () => cameras.first,
       );
-      final controller = CameraController(
+      controller = CameraController(
         back,
         kScannerResolution,
         enableAudio: false,
       );
       await controller.initialize();
-      if (!mounted) {
-        await controller.dispose();
-        return;
-      }
+      if (!mounted) return;
       await controller.startImageStream(_onCameraImage);
-      if (!mounted) {
-        await controller.dispose();
-        return;
-      }
       _camera = controller;
+      controller = null;
+      // A fresh acquisition is a fresh detection: the same code in view
+      // fires again rather than staying suppressed by the last session.
+      _gate.rearm();
       _throttle
         ..reset()
         ..start();
@@ -164,6 +209,13 @@ class _QrScannerState extends State<QrScanner> {
       // No platform (a widget test has none), or any other setup failure:
       // the recovery card answers with the way around it.
       if (mounted) setState(() => _phase = _ScannerPhase.denied);
+    } finally {
+      _starting = false;
+      final unclaimed = controller;
+      controller = null;
+      if (unclaimed != null) {
+        await unclaimed.dispose();
+      }
     }
   }
 
