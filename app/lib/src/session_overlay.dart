@@ -1351,25 +1351,30 @@ class _FrameAreaState extends State<_FrameArea> {
             if (event.kind == PointerDeviceKind.touch) {
               _touchDown(context, constraints, event);
             } else {
-              _pointer(event);
+              _pointer(context, constraints, event);
             }
           },
           onPointerUp: (event) {
             if (event.kind == PointerDeviceKind.touch) {
               _touchUp();
             } else {
-              _pointer(event);
+              _pointer(context, constraints, event);
             }
           },
           onPointerCancel: (event) {
             if (event.kind == PointerDeviceKind.touch) {
               _touchCancel();
             } else {
-              _pointer(event);
+              _pointer(context, constraints, event);
             }
           },
           onPointerSignal: (event) {
             if (widget.control && event is PointerScrollEvent) {
+              // The wheel carries no coordinates either: the host scrolls
+              // wherever its pointer already is, so the mapped position goes
+              // first and the wheel lands under the cursor (issue #21).
+              _move(context, constraints, event.position);
+              widget.onInput();
               widget.controller.sendScroll(
                 delta: _scrollClicks(event.scrollDelta.dy),
               );
@@ -1413,6 +1418,10 @@ class _FrameAreaState extends State<_FrameArea> {
     _longPressTimer = Timer(_longPressDelay, () {
       if (_touchOrigin == null || _touchDragged || !widget.control) return;
       _longPressFired = true;
+      // The held press is real control input, so the mode chip turns too
+      // (issue #21): the right-click goes through the same callback a tap's
+      // click does.
+      widget.onInput();
       widget.controller.sendButton(button: 'right', down: true);
       widget.controller.sendButton(button: 'right', down: false);
     });
@@ -1460,10 +1469,24 @@ class _FrameAreaState extends State<_FrameArea> {
   // Name the buttons that changed between the last mouse event and this one
   // and forward each press or release; the bitmask is tracked even without
   // control so a later grant starts from the right state.
-  void _pointer(PointerEvent event) {
+  void _pointer(
+    BuildContext context,
+    BoxConstraints constraints,
+    PointerEvent event,
+  ) {
     final previous = _lastButtons;
     _lastButtons = event.buttons;
     if (!widget.control) return;
+    // A button event carries no coordinates, so a freshly pressed button —
+    // the first click of a session, or any click after a resize — sends the
+    // mapped position under the pointer first: without it the host would
+    // click wherever its pointer was last positioned (issue #21). The press
+    // is real control input, so the mode chip turns too; hover alone does not
+    // count (a cursor resting over the window acts on nothing).
+    if ((event.buttons & ~previous) != 0) {
+      _move(context, constraints, event.position);
+      widget.onInput();
+    }
     void check(int mask, String name) {
       final pressed = event.buttons & mask != 0;
       final wasPressed = previous & mask != 0;
