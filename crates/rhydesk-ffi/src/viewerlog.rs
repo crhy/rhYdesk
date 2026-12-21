@@ -23,6 +23,7 @@
 
 use std::fs::{self, OpenOptions};
 use std::io::Write;
+#[cfg(target_os = "linux")]
 use std::os::raw::c_char;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
@@ -126,10 +127,13 @@ fn platform_log_dir() -> Result<PathBuf, FfiError> {
             .ok_or_else(|| FfiError::new("neither XDG_STATE_HOME nor HOME is set"))?;
         Ok(base.join("rhydesk"))
     }
-    #[cfg(any(target_os = "android", not(unix)))]
+    // Android installs its data-directory override at startup; anything else
+    // that is neither unix nor Windows is a programming error the caller
+    // reports plainly. Windows is excluded here so exactly one block survives
+    // per platform: two blocks in the body make the first one a statement,
+    // whose tail is not the function's return value.
+    #[cfg(any(target_os = "android", not(any(unix, target_os = "windows"))))]
     {
-        // Android installs its data-directory override at startup; anything
-        // else here is a programming error the caller reports plainly.
         Err(FfiError::new(
             "the app has not set its log directory yet; restart it",
         ))
@@ -326,7 +330,7 @@ extern "C" fn write_clean_exit_marker() {
 /// runtime all provide it - and runs only on a normal exit, never on a
 /// crash or a signal, which is exactly the distinction the marker records.
 fn register_clean_exit_hook() {
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     {
         extern "C" {
             fn atexit(callback: extern "C" fn()) -> std::os::raw::c_int;
@@ -341,9 +345,10 @@ fn register_clean_exit_hook() {
             atexit(write_clean_exit_marker);
         }
     }
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     {
-        // The marker is best effort off Unix; the log itself is unaffected.
+        // The marker is best effort on any other platform; the log itself
+        // is unaffected.
     }
 }
 

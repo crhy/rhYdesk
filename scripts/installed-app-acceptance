@@ -41,8 +41,9 @@
 #
 # Environment: RHYDESK_ADB (adb path), RHYDESK_VM_ISO, RHYDESK_VM_WORKDIR,
 #   KEEP_WORKDIR=1 (leave the VMs and disks), FLUTTER, RUSTUP_HOME, CARGO_HOME,
-#   ANDROID_HOME, RHYDESK_ANDROID_SCRATCH, CARGO_TARGET_DIR, ANDROID_AVD_HOME
-#   (the home holding rhydesk.ini; auto-detected from /media/rhy/data/avd).
+#   ANDROID_HOME, JAVA_HOME (a JDK 21 home: AGP 9.3.1's lint needs the JDK 21
+#   List.removeLast() API), RHYDESK_ANDROID_SCRATCH, CARGO_TARGET_DIR,
+#   ANDROID_AVD_HOME (the home holding rhydesk.ini; auto-detected from /media/rhy/data/avd).
 #
 # Usage: bash scripts/installed-app-acceptance <mode>
 set -u
@@ -445,12 +446,16 @@ mode_build() {
 build_android_apk() {
     local rust_home=${RUSTUP_HOME:-/media/rhy/data/fleet-tmp/opencode/rd26-rust/rustup}
     local android_home=${ANDROID_HOME:-/media/rhy/data/android-sdk}
+    # AGP 9.3.1's lint runs on the Gradle JVM and needs JDK 21 (List.removeLast):
+    # under the system JDK 17 the release build dies in lintVital* of the camera
+    # plugin. The fleet keeps its toolchains under /media/rhy/data (root is full).
+    local java_home=${JAVA_HOME:-/media/rhy/data/rd43-jdk21}
     local cargo_home=${CARGO_HOME:-/media/rhy/data/fleet-tmp/opencode/rd26-rust/cargo}
     local scratch=${RHYDESK_ANDROID_SCRATCH:-/media/rhy/data/fleet-tmp/opencode/rd27}
     local target_dir=${CARGO_TARGET_DIR:-/media/rhy/data/fleet-tmp/opencode/rd27-target}
-    if [ ! -d "$rust_home" ] || [ ! -d "$android_home" ]; then
+    if [ ! -d "$rust_home" ] || [ ! -d "$android_home" ] || [ ! -d "$java_home" ]; then
         log "android toolchain not found; the APK is not rebuilt"
-        record pending "android APK rebuild needs RUSTUP_HOME/CARGO_HOME and ANDROID_HOME"
+        record pending "android APK rebuild needs RUSTUP_HOME/CARGO_HOME, ANDROID_HOME and a JDK 21 JAVA_HOME"
         return 0
     fi
     log "building the android bridge (both ABIs)"
@@ -464,7 +469,7 @@ build_android_apk() {
     local flutter=${FLUTTER:-$HOME/flutter/bin/flutter}
     [ -x "$flutter" ] || fail "flutter not found at $flutter (set FLUTTER)"
     log "building the release APK (android-x64)"
-    if ! ( cd "$REPO_ROOT/app" && ANDROID_HOME="$android_home" \
+    if ! ( cd "$REPO_ROOT/app" && ANDROID_HOME="$android_home" JAVA_HOME="$java_home" \
             "$flutter" build apk --release --target-platform android-x64 ) \
             >"$EVID_DIR/build-apk.log" 2>&1; then
         tail -5 "$EVID_DIR/build-apk.log"
@@ -480,8 +485,15 @@ build_android_apk() {
     pkg_hash=$(unzip -p "$apk" lib/x86_64/librhydesk_ffi.so 2>/dev/null | sha256sum | awk '{print $1}')
     [ -n "$pkg_hash" ] && [ "$staged_hash" = "$pkg_hash" ] ||
         fail "the APK carries a stale or missing x86_64 bridge library"
-    record artifact "rhydesk-x86_64-release.apk" "$apk"
-    log "apk sha256: $(sha256sum "$apk" | awk '{print $1}')"
+    # This is the emulator-only x86_64 build: name it per the rd56 rule so it
+    # is never mistaken for a phone release, and gate it the same way (the
+    # *-emulator-x64.apk name is what tells check-apk-abis.sh to require
+    # x86_64 alone).
+    local apk_emu="$REPO_ROOT/app/build/app/outputs/flutter-apk/rhydesk-emulator-x64.apk"
+    mv -f "$apk" "$apk_emu"
+    bash "$REPO_ROOT/scripts/check-apk-abis.sh" "$apk_emu"
+    record artifact "rhydesk-emulator-x64.apk" "$apk_emu"
+    log "apk sha256: $(sha256sum "$apk_emu" | awk '{print $1}')"
 }
 
 mode_smoke() {
@@ -1871,8 +1883,8 @@ Usage: bash scripts/installed-app-acceptance <mode>
   --verify  Validate the recorded evidence; nonzero on any failure.
 
 Environment: RHYDESK_ADB, RHYDESK_VM_ISO, RHYDESK_VM_WORKDIR, KEEP_WORKDIR=1,
-  FLUTTER, RUSTUP_HOME, CARGO_HOME, ANDROID_HOME, RHYDESK_ANDROID_SCRATCH,
-  CARGO_TARGET_DIR. Evidence: build/installed-acceptance/ (git-ignored).
+  FLUTTER, RUSTUP_HOME, CARGO_HOME, ANDROID_HOME, JAVA_HOME,
+  RHYDESK_ANDROID_SCRATCH, CARGO_TARGET_DIR. Evidence: build/installed-acceptance/ (git-ignored).
 EOF
 }
 

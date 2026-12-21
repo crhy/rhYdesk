@@ -96,22 +96,33 @@ jobs:
           path: build/release/
 
   android:
-    name: Android APK (bridge + libvpx for arm64-v8a and x86_64)
+    name: Android APK (bridge + libvpx for arm64-v8a, armeabi-v7a and x86_64)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-      # The APK must carry the Rust bridge for the phone ABIs (issue #3):
-      # build-android-libs.sh cross-compiles librhydesk_ffi.so against a
-      # static libvpx 1.17.0 for each ABI and stages it into jniLibs, and it
-      # fails the build when a required library is absent. The ubuntu runner
-      # image ships the Android SDK with its NDK under ANDROID_HOME.
+      # The APK must carry the Rust bridge for all three phone ABIs (issue #3,
+      # issue #21): build-android-libs.sh cross-compiles librhydesk_ffi.so
+      # against a static libvpx 1.17.0 for each ABI and stages it into
+      # jniLibs, and it fails the build when a required library is absent -
+      # so the toolchain has to carry armv7-linux-androideabi as well. The
+      # ubuntu runner image ships the Android SDK with its NDK under
+      # ANDROID_HOME.
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
-          targets: aarch64-linux-android, x86_64-linux-android
+          targets: aarch64-linux-android, armv7-linux-androideabi, x86_64-linux-android
       - uses: subosito/flutter-action@65e5822761c45b7f5db6a348c78e39e77e3ff2dc # v2
         with:
           channel: stable
           cache: true
+      # AGP 9.3.1's lint (32.3.1) runs on the Gradle JVM and calls
+      # java.util.List.removeLast(), a JDK 21 API: under JDK 17 every
+      # lintVital* task of a dependency dies with NoSuchMethodError (the
+      # camera plugin's AnalyzerProxyApi javadoc is what trips it). Pin the
+      # build JVM to 21 so the release build is deterministic.
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: 21
       - name: Version
         run: |
           ver="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)"
@@ -128,16 +139,8 @@ jobs:
         run: |
           flutter pub get
           flutter build apk --release
-      - name: The APK carries the bridge for both phone ABIs
-        run: |
-          apk=app/build/app/outputs/flutter-apk/app-release.apk
-          for abi in arm64-v8a x86_64; do
-            unzip -l "$apk" | grep -q "lib/$abi/librhydesk_ffi.so" || {
-              echo "error: $apk has no lib/$abi/librhydesk_ffi.so" >&2
-              exit 1
-            }
-          done
-          echo "ok: the bridge is inside the APK for arm64-v8a and x86_64"
+      - name: The APK carries the engine, the app and the bridge for all three phone ABIs
+        run: bash scripts/check-apk-abis.sh app/build/app/outputs/flutter-apk/app-release.apk
       - name: Collect
         run: |
           mkdir -p dist

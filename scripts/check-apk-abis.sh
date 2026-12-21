@@ -1,0 +1,64 @@
+#!/usr/bin/env bash
+# check-apk-abis.sh (task rd56): fail unless an APK carries, for every phone
+# ABI, the three native libraries a person needs on a real phone.
+#
+# A phone APK is only installable-and-runnable when it carries, per ABI:
+#   libflutter.so      the Flutter engine
+#   libapp.so          the Dart application
+#   librhydesk_ffi.so  the Rust bridge, staged by app/scripts/build-android-libs.sh
+# The ABIs are arm64-v8a, armeabi-v7a and x86_64 - the set
+# app/scripts/build-android-libs.sh stages the bridge into. The failure
+# names each missing lib/<abi>/<lib> entry so a partial build is never
+# mistaken for the release (issue #21: an earlier test APK carried x86_64
+# only and "silently crashed" on a real phone).
+#
+# An emulator-only build (`flutter build apk --release --target-platform
+# android-x64`) legitimately carries x86_64 alone; it must be named
+# *-emulator-x64.apk, and for that name only the x86_64 entries are
+# required. The release workflow (.github/workflows/release.yml) and the
+# installed-app acceptance script (scripts/installed-app-acceptance) both
+# call this script, so one naming rule gates both.
+#
+# Usage: scripts/check-apk-abis.sh <apk>
+set -euo pipefail
+
+if [ "$#" -ne 1 ]; then
+    echo "usage: scripts/check-apk-abis.sh <apk>" >&2
+    exit 2
+fi
+apk="$1"
+if [ ! -f "$apk" ]; then
+    echo "error: $apk does not exist" >&2
+    exit 2
+fi
+
+name="$(basename -- "$apk")"
+libs=(libflutter.so libapp.so librhydesk_ffi.so)
+if [[ "$name" == *-emulator-x64.apk ]]; then
+    # Emulator-only build: x86_64 alone, by the naming rule above.
+    abis=(x86_64)
+else
+    abis=(arm64-v8a armeabi-v7a x86_64)
+fi
+
+if ! listing="$(unzip -l "$apk" 2>/dev/null)"; then
+    echo "error: $apk is not a readable zip/APK" >&2
+    exit 2
+fi
+
+missing=0
+for abi in "${abis[@]}"; do
+    for lib in "${libs[@]}"; do
+        entry="lib/$abi/$lib"
+        if ! awk '{print $NF}' <<<"$listing" | grep -qx "$entry"; then
+            echo "error: $name is missing $entry" >&2
+            missing=1
+        fi
+    done
+done
+if [ "$missing" -ne 0 ]; then
+    echo "error: $apk does not carry every native library for ${abis[*]}" >&2
+    exit 1
+fi
+
+echo "ok: $name carries libflutter.so, libapp.so and librhydesk_ffi.so for ${abis[*]}"

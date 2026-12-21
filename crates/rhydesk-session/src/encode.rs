@@ -469,8 +469,7 @@ fn collect_packets(ctx: *mut vpx::vpx_codec_ctx_t) -> Result<Vec<Packet>> {
             // which are copied out immediately.
             if (*pkt).kind == vpx::VPX_CODEC_CX_FRAME_PKT {
                 out.push(Packet {
-                    data: slice::from_raw_parts((*pkt).frame_buf, (*pkt).frame_sz as usize)
-                        .to_vec(),
+                    data: slice::from_raw_parts((*pkt).frame_buf, (*pkt).frame_sz).to_vec(),
                     key: ((*pkt).frame_flags & vpx::VPX_FRAME_IS_KEY) != 0,
                     pts: (*pkt).frame_pts,
                 });

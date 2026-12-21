@@ -1,0 +1,59 @@
+# Windows CI record for rd56 (issue #21)
+# Run 50736003508, branch ci/rd56-integrate @ 2bfe021 (dispatched; ci/rd56-integrate does not match the windows.yml push trigger)
+# URL: https://github.com/crhy/rhYdesk/actions/runs/50736003508
+
+
+✓ ci/rd56-integrate windows · 50736003508
+Triggered via workflow_dispatch about 18 minutes ago
+
+JOBS
+✓ Rust checks + Flutter (windows-msvc) in 17m48s (ID 156560305043)
+✓ Windows bundle (zip + installer) in 10m32s (ID 156560305458)
+
+ANNOTATIONS
+! Node.js 20 is deprecated. The following actions target Node.js 20 but are being forced to run on Node.js 24: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02. For more information see: https://github.blog/changelog/2025-09-19-deprecation-of-node-20-on-github-actions-runners/
+Windows bundle (zip + installer): .github#3
+
+
+ARTIFACTS
+rhYdesk-windows
+
+For more information about a job, try: gh run view --job=<job-id>
+View this run on GitHub: https://github.com/crhy/rhYdesk/actions/runs/50736003508
+
+## Per-job conclusions and steps (gh run view --json jobs)
+job: Rust checks + Flutter (windows-msvc)
+conclusion: success
+  step: Set up job -> success
+  step: Run actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 -> success
+  step: Run dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 -> success
+  step: Run subosito/flutter-action@65e5822761c45b7f5db6a348c78e39e77e3ff2dc -> success
+  step: libvpx 1.17.0 (vcpkg build, source checksum-pinned) -> success
+  step: Point the session build script at vcpkg's libvpx -> success
+  step: cargo fmt --check -> success
+  step: cargo clippy -> success
+  step: cargo test -> success
+  step: cargo test (1080p encode speed, release) -> success
+  step: flutter analyze -> success
+  step: flutter test -> success
+  step: Post Run subosito/flutter-action@65e5822761c45b7f5db6a348c78e39e77e3ff2dc -> success
+  step: Post Run actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 -> success
+  step: Complete job -> success
+job: Windows bundle (zip + installer)
+conclusion: success
+  step: Set up job -> success
+  step: Run actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 -> success
+  step: Run dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 -> success
+  step: Run subosito/flutter-action@65e5822761c45b7f5db6a348c78e39e77e3ff2dc -> success
+  step: libvpx 1.17.0 (vcpkg build, source checksum-pinned) -> success
+  step: Point the session build script at vcpkg's libvpx -> success
+  step: Inno Setup -> success
+  step: Package (zip + installer + SHA256SUMS) -> success
+  step: Verify SHA256SUMS (sha256sum -c) -> success
+  step: DLL closure check (VCRUNTIME140 app-local; zip + installer) -> success
+  step: Run actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 -> success
+  step: Post Run subosito/flutter-action@65e5822761c45b7f5db6a348c78e39e77e3ff2dc -> success
+  step: Post Run actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 -> success
+  step: Complete job -> success
+
+Artifacts: rhYdesk-windows (zip + installer + SHA256SUMS).

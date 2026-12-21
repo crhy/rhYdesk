@@ -47,11 +47,13 @@ dev_dependencies:
   flutter_test:
     sdk: flutter
 
-  # The camera platform interface (task rd50, issue #21): the scanner's
-  # camera is stood in for in the pairing-flow tests, so the QR scan path can
-  # be driven without a device. The camera plugin already depends on it; the
-  # test only needs the interface to subclass.
-  camera_platform_interface: ^2.15.0
+  # The camera platform interface (tasks rd50 and rd52, issue #21): the
+  # scanner's camera is stood in for in the pairing-flow tests, so the QR scan
+  # path can be driven without a device, and the scanner's camera lifecycle
+  # tests drive the real CameraController through a fake platform, which needs
+  # the interface's types. The camera plugin already depends on it; the tests
+  # only need the interface to subclass.
+  camera_platform_interface: ^2.15.1
 
   # The "flutter_lints" package below contains a set of recommended lints to
   # encourage good coding practices. The lint set provided by the package is

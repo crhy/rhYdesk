@@ -123,18 +123,25 @@ pub struct vpx_image_t {
 
 /// `vpx_codec_cx_pkt_t` (vpx_encoder.h), 136 bytes: the encoded-packet half
 /// of the kind/data union, flattened. `kind` picks the variant; frame fields
-/// sit at the union's start.
+/// sit at the union's start. C's `unsigned long duration` is 8 bytes on Linux
+/// and 4 on Windows, so the field keeps the platform's `raw::c_ulong` (like
+/// C's `unsigned long`) and `_rest` pads the struct back to 136 bytes; a
+/// fixed-width `duration` would shift `frame_flags` onto `partition_id` on
+/// Windows and mark every packet a keyframe.
 #[repr(C)]
 pub struct vpx_codec_cx_pkt_t {
     pub kind: raw::c_int,
     _pad_kind: raw::c_int,
     pub frame_buf: *mut raw::c_uchar,
-    pub frame_sz: raw::c_ulong,
+    pub frame_sz: usize,
     pub frame_pts: i64,
-    pub frame_duration: i64,
+    pub frame_duration: raw::c_ulong,
     pub frame_flags: raw::c_uint,
     _partition_id: raw::c_int,
+    #[cfg(not(windows))]
     _rest: [u8; 88],
+    #[cfg(windows)]
+    _rest: [u8; 92],
 }
 
 /// `vpx_codec_dec_cfg_t` (vpx_decoder.h), 12 bytes.
@@ -266,5 +273,34 @@ impl Default for vpx_image_t {
             // pattern).
             std::mem::zeroed()
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::mem::{offset_of, size_of};
+
+    // C's `duration` is `unsigned long`: 8 bytes on Linux, 4 on Windows. The
+    // field type must follow the platform C ABI or, on Windows (LLP64),
+    // `frame_flags` overlaps C's `partition_id` - which libvpx sets to -1 for
+    // unpartitioned output - and every packet reads back as a keyframe. This
+    // pin only compiles while the field is exactly `raw::c_ulong`.
+    const _DURATION_IS_C_ULONG: fn(&vpx_codec_cx_pkt_t) -> raw::c_ulong = |p| p.frame_duration;
+
+    /// The packet struct must sit at libvpx's C offsets on this platform:
+    /// `buf`@8, `sz`@16, `pts`@24, `duration`@32, then `flags` immediately
+    /// after it (40 on Linux LP64, 36 on Windows LLP64), in a 136-byte struct.
+    #[test]
+    fn the_cx_packet_layout_matches_libvpx_c_on_this_platform() {
+        assert_eq!(size_of::<vpx_codec_cx_pkt_t>(), 136);
+        assert_eq!(offset_of!(vpx_codec_cx_pkt_t, frame_buf), 8);
+        assert_eq!(offset_of!(vpx_codec_cx_pkt_t, frame_sz), 16);
+        assert_eq!(offset_of!(vpx_codec_cx_pkt_t, frame_pts), 24);
+        assert_eq!(offset_of!(vpx_codec_cx_pkt_t, frame_duration), 32);
+        assert_eq!(
+            offset_of!(vpx_codec_cx_pkt_t, frame_flags),
+            32 + size_of::<raw::c_ulong>()
+        );
     }
 }
