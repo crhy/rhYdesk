@@ -18,7 +18,7 @@ use std::collections::VecDeque;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use flutter_rust_bridge::frb;
 use rhydesk_core::client::{establish, ClientOptions, ConnectPhase, Established};
@@ -240,7 +240,12 @@ pub(crate) fn start_session_in(dir: &Path, name: &str) -> Result<SessionState, F
         keys,
         computers,
     };
+    // The generation is taken here, not on the thread: consecutive starts
+    // must bump it in order or the generation guard below inverts.
+    let generation = crate::viewerlog::session_generation();
     let handle = std::thread::spawn(move || {
+        crate::viewerlog::stats_reset();
+        crate::viewerlog::SESSION_ACTIVE.store(true, Ordering::Relaxed);
         run_session(
             prepared,
             thread_state,
@@ -248,6 +253,11 @@ pub(crate) fn start_session_in(dir: &Path, name: &str) -> Result<SessionState, F
             thread_cancel,
             thread_inputs,
         );
+        // A session cancelled and still winding down must not clear the
+        // replacement session's flag (task rd54).
+        if crate::viewerlog::generation_is_current(generation) {
+            crate::viewerlog::SESSION_ACTIVE.store(false, Ordering::Relaxed);
+        }
     });
     let initial = state.lock().unwrap().clone();
     *SESSION_RUN.lock().unwrap() = Some(SessionRun {
@@ -510,6 +520,9 @@ fn pump(
     let mut codec = 0u8;
     let mut buffer = Vec::new();
     let mut shown = ShownFrame::default();
+    // The last input this pump sent: the first frame after it is the round
+    // trip the viewer can measure (task rd54).
+    let mut last_input_sent: Option<Instant> = None;
     loop {
         if cancel.load(Ordering::Relaxed) {
             return PumpOutcome::Cancelled;
@@ -526,6 +539,7 @@ fn pump(
                 if let Err(error) = established.session.send(&message) {
                     return PumpOutcome::Failed(error);
                 }
+                last_input_sent = Some(Instant::now());
             }
         }
         match established.session.recv(&mut buffer) {
@@ -539,10 +553,19 @@ fn pump(
                     continue;
                 }
                 let frame = match assembler.feed(&buffer) {
-                    Ok(Some(frame)) => frame,
+                    Ok(Some(frame)) => {
+                        crate::viewerlog::stats_frame_received(frame.bytes.len());
+                        if let Some(sent) = last_input_sent.take() {
+                            crate::viewerlog::stats_rtt(sent.elapsed().as_millis() as u64);
+                        }
+                        frame
+                    }
                     Ok(None) => continue,
                     // A malformed frame is skipped, never fatal.
-                    Err(_) => continue,
+                    Err(_) => {
+                        crate::viewerlog::stats_frame_dropped();
+                        continue;
+                    }
                 };
                 if decoder.is_none() || codec != frame.codec {
                     codec = frame.codec;
@@ -560,12 +583,19 @@ fn pump(
                 // A frame whose reference keyframe was dropped cannot be
                 // decoded: skip it and wait for the next keyframe, as the CLI
                 // viewer does.
-                if let Ok(screen) = decoded.decode(&frame.bytes) {
-                    if let Some(screen) = screen.last() {
-                        if shown.replace_if_changed(screen) {
-                            store_frame(screen, frame.seq, frames);
+                let decode_started = Instant::now();
+                match decoded.decode(&frame.bytes) {
+                    Ok(screen) => {
+                        crate::viewerlog::stats_frame_decoded(
+                            decode_started.elapsed().as_micros() as u64
+                        );
+                        if let Some(screen) = screen.last() {
+                            if shown.replace_if_changed(screen) {
+                                store_frame(screen, frame.seq, frames);
+                            }
                         }
                     }
+                    Err(_) => crate::viewerlog::stats_frame_dropped(),
                 }
             }
             Err(TransportError::Io(error)) if error.kind() == std::io::ErrorKind::WouldBlock => {}
