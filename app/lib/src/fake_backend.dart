@@ -24,7 +24,7 @@ class FakeBackend implements Backend {
     this.shareStartFailure,
     this.pair = const PairState(phase: '', scope: []),
     this.daemonUi = const UiState(connected: false),
-    this.link = const LinkState(phase: 'idle'),
+    this.link = const LinkState(phase: 'idle', triedAddresses: []),
     this.session = const SessionState(phase: 'idle', granted: [], control: false),
     DateTime Function()? clock,
   })  : _computers = List.of(computers),
@@ -43,6 +43,12 @@ class FakeBackend implements Backend {
 
   /// Whether the supervised daemon is running.
   bool daemonRunning;
+
+  /// Whether this machine holds a 100.64.x.x mesh address (task rd57);
+  /// tests set it false to drive the phone's "not on your mesh" advice and
+  /// the host's share-window warn. Defaults to true so the ordinary share
+  /// and link tests see no mesh complaint.
+  bool onMesh = true;
 
   /// Every program call the UI asked for, in order: connect, add, share,
   /// pair, answer, stop.
@@ -71,6 +77,9 @@ class FakeBackend implements Backend {
 
   @override
   bool firstRunNeeded() => machine == null;
+
+  @override
+  bool deviceOnMesh() => onMesh;
 
   @override
   MachineInfo? machineInfo() => machine;
@@ -520,7 +529,11 @@ class FakeBackend implements Backend {
   @override
   LinkState walletLinkStart() {
     spawned.add(['wallet-link-start']);
-    link = const LinkState(phase: 'waiting', code: 'FAKE01', qrText: 'rhYdesk:fake-link');
+    link = const LinkState(
+        phase: 'waiting',
+        code: 'FAKE01',
+        qrText: 'rhYdesk:fake-link',
+        triedAddresses: []);
     return link;
   }
 
@@ -531,7 +544,8 @@ class FakeBackend implements Backend {
     // its own thread and reports "waiting" while the computer listens; the
     // computer is saved only when the thread finishes and the link is linked
     // (walletLinkStatus below, like save_linked_computer).
-    link = const LinkState(phase: 'waiting', hostName: 'Office PC');
+    link = const LinkState(
+        phase: 'waiting', hostName: 'Office PC', triedAddresses: []);
     return link;
   }
 
@@ -565,23 +579,31 @@ class FakeBackend implements Backend {
     final approved = answer == 'yes' || answer == 'y' || answer == 'approved';
     if (approved) {
       link = link.hostName != null
-          ? LinkState(phase: 'linked', hostName: link.hostName)
-          : const LinkState(phase: 'linked', peerName: 'Pixel');
+          ? LinkState(
+              phase: 'linked', hostName: link.hostName, triedAddresses: const [])
+          : const LinkState(
+              phase: 'linked', peerName: 'Pixel', triedAddresses: []);
     } else if (link.hostName != null) {
+      // A refusal happens on a live connection, so no candidate failed and
+      // the tried list stays empty (wallet.rs run_join -> Decided).
       link = LinkState(
           phase: 'failed',
           error: 'the computer refused the link',
-          hostName: link.hostName);
+          hostName: link.hostName,
+          triedAddresses: const []);
     } else {
-      link =
-          LinkState(phase: 'phrase', phrase: link.phrase, error: 'the request was denied');
+      link = LinkState(
+          phase: 'phrase',
+          phrase: link.phrase,
+          error: 'the request was denied',
+          triedAddresses: const []);
     }
   }
 
   @override
   void walletLinkCancel() {
     spawned.add(['wallet-link-cancel']);
-    link = const LinkState(phase: 'idle');
+    link = const LinkState(phase: 'idle', triedAddresses: []);
   }
 
   // The viewer log (task rd54) has no file behind the fake: the calls are

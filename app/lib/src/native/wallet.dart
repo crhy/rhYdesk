@@ -8,7 +8,7 @@ import 'frb_generated.dart';
 
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
-// These functions are ignored because they are not marked as `pub`: `attempt_join`, `cancel_join_run`, `cancel_link_run`, `deliver_to_computer`, `deliver_to_file`, `fail`, `handle_claim`, `hex_decode`, `hex_encode`, `hex_to_array`, `import_delivery`, `import_info`, `join_link_in`, `link_code`, `link_payload_fits`, `load_links`, `load_vault_identity`, `machine_name`, `parse_device_id`, `read_bounded_file`, `redeem_reason`, `refuse`, `remove_wallet_in`, `rename_wallet_in`, `resolve_invitation`, `run_join`, `run_link`, `save_link_card`, `save_linked_computer`, `save_links`, `selection_from`, `send_outcome`, `service_route`, `set_owner_only`, `start_link_in`, `wait_for_answer`, `wallet_add_file_in`, `wallet_add_qr_in`, `wallet_added_from`, `wallet_import_file_in`, `wallet_import_qr_in`, `wallet_list_in`, `wallet_row`, `wallet_send_in`, `wipe_wallet_in`
+// These functions are ignored because they are not marked as `pub`: `attempt_join`, `cancel_join_run`, `cancel_link_run`, `default_join_dial`, `deliver_to_computer`, `deliver_to_file`, `fail_join`, `fail`, `handle_claim`, `hex_decode`, `hex_encode`, `hex_to_array`, `import_delivery`, `import_info`, `join_link_in_with`, `join_link_in`, `join_over_stream`, `link_code`, `link_payload_fits`, `load_links`, `load_vault_identity`, `machine_name`, `parse_device_id`, `race_join_connects`, `read_bounded_file`, `redeem_reason`, `refuse`, `remove_wallet_in`, `rename_wallet_in`, `resolve_invitation`, `run_join`, `run_link`, `save_link_card`, `save_linked_computer`, `save_links`, `selection_from`, `send_outcome`, `service_route`, `set_owner_only`, `start_link_in`, `wait_for_answer`, `wallet_add_file_in`, `wallet_add_qr_in`, `wallet_added_from`, `wallet_import_file_in`, `wallet_import_qr_in`, `wallet_list_in`, `wallet_row`, `wallet_send_in`, `wipe_wallet_in`
 // These types are ignored because they are neither used by any `pub` functions nor (for structs and enums) marked `#[frb(unignore)]`: `ApprovalSlot`, `ClaimResult`, `DeliveryOutcome`, `JoinResult`, `JoinRun`, `LinkAnswer`, `LinkCard`, `LinkRun`, `LinksFile`, `WaitResult`
 // These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `eq`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`
 
@@ -137,6 +137,12 @@ class LinkState {
   /// The last failure, when the flow failed.
   final String? error;
 
+  /// The addresses the join dialled, in the order it tried them, when every
+  /// candidate failed (task rd57). Empty unless the whole list was tried,
+  /// so the phone can name the routes it reached for without parsing the
+  /// error text.
+  final List<String> triedAddresses;
+
   /// The last delivery's result (computer side), once linked.
   final ImportInfo? lastDelivery;
 
@@ -149,6 +155,7 @@ class LinkState {
     this.phrase,
     this.peerName,
     this.error,
+    required this.triedAddresses,
     this.lastDelivery,
   });
 
@@ -165,6 +172,7 @@ class LinkState {
       phrase.hashCode ^
       peerName.hashCode ^
       error.hashCode ^
+      triedAddresses.hashCode ^
       lastDelivery.hashCode;
 
   @override
@@ -180,6 +188,7 @@ class LinkState {
           phrase == other.phrase &&
           peerName == other.peerName &&
           error == other.error &&
+          triedAddresses == other.triedAddresses &&
           lastDelivery == other.lastDelivery;
 }
 

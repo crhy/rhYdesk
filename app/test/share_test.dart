@@ -108,6 +108,19 @@ void main() {
     expect(backend.spawned, isEmpty);
   });
 
+  testWidgets('a host with no mesh address is warned while the QR is up',
+      (tester) async {
+    // rd57 (issue #26): a host off the tailnet only advertises LAN routes,
+    // so a phone away from home can never dial it. The window says so while
+    // the QR is on screen, not after a failed join.
+    final backend = FakeBackend(machine: machine('light'), share: waiting())
+      ..onMesh = false;
+    await openShare(tester, backend);
+
+    expect(find.textContaining('no rhYdesk mesh address'), findsOneWidget);
+    expect(find.textContaining('LAN routes only'), findsOneWidget);
+  });
+
   testWidgets('the QR is dark modules on white in the light theme',
       (tester) async {
     final backend = FakeBackend(machine: machine('light'), share: waiting());

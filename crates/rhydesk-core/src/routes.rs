@@ -32,7 +32,9 @@ use rhydesk_invite::EndpointHint;
 // The interface enumeration lives in this core crate, which offers the same
 // addresses as post-handshake endpoint hints; the daemon and the CLI re-export
 // them for the share QR and their own resolvers.
-pub use crate::iface::{interface_addresses, usable_interface_addresses, InterfaceAddress};
+pub use crate::iface::{
+    interface_addresses, is_mesh_address, usable_interface_addresses, InterfaceAddress,
+};
 
 /// How long one candidate's TCP connect may take before the resolver moves on
 /// to the next candidate. A candidate that does not answer in time is not a

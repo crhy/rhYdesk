@@ -130,7 +130,10 @@ void main() {
     // The phone claims: both devices show the same phrase and the computer
     // knows the phone's name.
     backend.link = const LinkState(
-        phase: 'phrase', phrase: 'alpha bravo', peerName: 'Pixel');
+        phase: 'phrase',
+        phrase: 'alpha bravo',
+        peerName: 'Pixel',
+        triedAddresses: []);
     controller.refresh();
     await tester.pumpAndSettle();
     expect(selectable('alpha bravo'), findsOneWidget);

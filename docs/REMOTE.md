@@ -82,6 +82,37 @@ link-local address (`fe80::`) is not a route — zone ids have no scope in a soc
 
 The name resolves when the session dials it, bounded at 5 seconds.
 
+## The phone dials every address the QR carries (rd57)
+
+A share QR carries every address the host answers on: the LAN address of the
+default route first, then — when the host is on the owner's mesh — the
+100.64.x.x mesh address. The phone's join does not stop at the first one:
+
+- **The candidates are raced.** Every address is dialled on its own thread at
+  the same time and the first to answer wins (its connect is bounded at 5
+  seconds, as every dial here is), so an unreachable LAN address never blocks
+  the mesh one: a phone away from home joins over the mesh while the LAN
+  candidate times out in the background and is abandoned.
+- **A dead end falls through.** If the winner answers but the pairing flow does
+  not complete on it, the join tries the remaining candidates one by one before
+  giving up.
+- **The computer is remembered with every address.** The linked entry keeps all
+  the routes the QR carried, the one that answered first, so later reconnects
+  try what worked before anything else.
+
+When every candidate fails, the failure panel names the addresses it dialled
+and, when the phone itself holds no 100.64.x.x address, says plainly:
+
+> This phone is not on your rhYdesk mesh yet. Scan the computer's QR code
+> again to join it.
+
+The wording lives in one function (`meshJoinAdvice()` in
+`app/lib/src/mobile_root.dart`) that rd58's built-in mesh client replaces with
+the real join; there are no Tailscale-app instructions here because rhYdesk
+never asks for one. The host's share window warns while its QR is up when the
+host itself has no mesh address: that invitation then carries LAN routes only,
+and a phone off that network will never dial through.
+
 ## Away from home in five steps
 
 The optional managed mesh ([MESH.md](MESH.md)) turns one machine at home into the

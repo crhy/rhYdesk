@@ -395,8 +395,18 @@ class LinkFlowPanel extends StatelessWidget {
   }
 }
 
+/// rd57's mesh advice: when every join candidate failed and this phone has
+/// no 100.64.x.x address of its own, the missing piece is the phone's own
+/// mesh membership, not the host. rd58b builds the mesh client into the app
+/// and replaces this with the real join flow, so the wording lives in this
+/// one function and nowhere else (the gate greps app/lib for it).
+String meshJoinAdvice() => 'This phone is not on your rhYdesk mesh yet. '
+    "Scan the computer's QR code again to join it.";
+
 /// The failed link (task rd27): the bridge's plain-language reason and the
-/// ways forward — scan again, or enter the invitation by hand.
+/// ways forward — scan again, or enter the invitation by hand. When every
+/// candidate failed (rd57) the panel also names the addresses it dialled and,
+/// when the phone itself is off the mesh, says what to do first.
 class LinkFailedPanel extends StatelessWidget {
   const LinkFailedPanel({
     super.key,
@@ -413,9 +423,19 @@ class LinkFailedPanel extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    // rd57: the tried list is the signal that the whole candidate list was
+    // dialled and every one failed; the mesh advice is added only when this
+    // phone has no mesh address of its own to blame the failure on.
+    final tried = link.triedAddresses;
+    final body = [
+      link.error ?? 'The computer did not accept the request.',
+      if (tried.isNotEmpty) 'Tried: ${tried.join(', ')}',
+      if (tried.isNotEmpty && !controller.backend.deviceOnMesh())
+        meshJoinAdvice(),
+    ].join('\n');
     return _Panel(
       title: 'The connection did not go through',
-      body: link.error ?? 'The computer did not accept the request.',
+      body: body,
       busy: false,
       failed: true,
       actions: [

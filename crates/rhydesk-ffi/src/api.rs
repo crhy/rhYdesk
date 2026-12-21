@@ -146,6 +146,17 @@ pub fn first_run_needed() -> bool {
     }
 }
 
+/// Task rd57 (issue #26): whether this device itself holds an address on the
+/// rhYdesk mesh (100.64.0.0/10). The phone uses it to explain a failed join -
+/// a phone without a mesh address is not on the mesh yet - and the host's
+/// Share screen warns when it has no mesh address to offer.
+#[frb(sync)]
+pub fn device_on_mesh() -> bool {
+    rhydesk_cli::interface_addresses()
+        .iter()
+        .any(|addr| rhydesk_cli::is_mesh_address(*addr))
+}
+
 /// Android startup (task rd27): the app passes its private files directory
 /// and this installs the Android key store sealer for the identity vault.
 /// Desktop builds never call this; the call is refused there with a plain

@@ -16,6 +16,12 @@ import 'session.dart';
 /// True until first run has created the identity vault.
 bool firstRunNeeded() => RustLib.instance.api.crateApiFirstRunNeeded();
 
+/// Task rd57 (issue #26): whether this device itself holds an address on the
+/// rhYdesk mesh (100.64.0.0/10). The phone uses it to explain a failed join -
+/// a phone without a mesh address is not on the mesh yet - and the host's
+/// Share screen warns when it has no mesh address to offer.
+bool deviceOnMesh() => RustLib.instance.api.crateApiDeviceOnMesh();
+
 /// Android startup (task rd27): the app passes its private files directory
 /// and this installs the Android key store sealer for the identity vault.
 /// Desktop builds never call this; the call is refused there with a plain

@@ -448,6 +448,18 @@ class _ShareDialogState extends State<_ShareDialog> {
                           color: Theme.of(context).colorScheme.error),
                     ),
                   ],
+                  // rd57: a host with no mesh address only advertises its LAN
+                  // route, so a phone off this network can never reach it.
+                  // Say so while the QR is on screen, not after a failed join.
+                  if (!widget.controller.backend.deviceOnMesh()) ...[
+                    const SizedBox(height: 8),
+                    Text(
+                      'This computer has no rhYdesk mesh address: the QR '
+                      'carries LAN routes only, so a phone off this network '
+                      'will not find it.',
+                      style: Theme.of(context).textTheme.bodySmall,
+                    ),
+                  ],
                 ],
               ),
             ),

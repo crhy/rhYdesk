@@ -8,8 +8,8 @@ import 'frb_generated.dart';
 
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
-// These functions are ignored because they are not marked as `pub`: `civil_date`, `civil_from_days`, `flush_run`, `generation_is_current`, `install_panic_hook`, `linux_renderer`, `log_dir`, `log_line`, `log_panic`, `looks_secret`, `marker_path`, `note_previous_run`, `percentile_millis`, `platform_log_dir`, `redact`, `register_clean_exit_hook`, `renderer_info`, `rotate_if_full`, `session_generation`, `set_log_dir_override`, `spawn_watchdog`, `stall_log_due`, `start_watchdog`, `stats_frame_decoded`, `stats_frame_dropped`, `stats_frame_received`, `stats_line_from`, `stats_line`, `stats_lock`, `stats_reset`, `stats_rtt`, `tail_lines`, `utc_stamp`, `write_clean_exit_marker`
-// These types are ignored because they are neither used by any `pub` functions nor (for structs and enums) marked `#[frb(unignore)]`: `ChooseConfigSkip`, `SessionStats`
+// These functions are ignored because they are not marked as `pub`: `civil_date`, `civil_from_days`, `flush_run`, `generation_is_current`, `install_panic_hook`, `linux_renderer`, `log_dir`, `log_line`, `log_panic`, `looks_secret`, `marker_path`, `note_previous_run`, `percentile_millis`, `platform_log_dir`, `redact`, `register_clean_exit_hook`, `renderer_info`, `rotate_if_full`, `session_generation`, `spawn_watchdog`, `stall_log_due`, `start_watchdog`, `stats_frame_decoded`, `stats_frame_dropped`, `stats_frame_received`, `stats_line_from`, `stats_line`, `stats_lock`, `stats_reset`, `stats_rtt`, `tail_lines`, `utc_stamp`, `write_clean_exit_marker`
+// These types are ignored because they are neither used by any `pub` functions nor (for structs and enums) marked `#[frb(unignore)]`: `SessionStats`
 // These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `clone`
 // These functions are ignored (category: IgnoreBecauseOwnerTyShouldIgnore): `default`
 

@@ -45,6 +45,18 @@ pub fn interface_addresses() -> Vec<IpAddr> {
     usable_interface_addresses(&raw_interface_addresses())
 }
 
+/// Whether an address is inside the rhYdesk mesh: Headscale hands tailnet
+/// members addresses from 100.64.0.0/10 (the CGNAT range), the block other
+/// members dial from anywhere. Task rd57: the phone checks its own addresses
+/// against this to tell "the computer is unreachable" from "this phone is not
+/// on the mesh yet".
+pub fn is_mesh_address(addr: IpAddr) -> bool {
+    match addr {
+        IpAddr::V4(v4) => v4.octets()[0] == 100 && (64..=127).contains(&v4.octets()[1]),
+        IpAddr::V6(_) => false,
+    }
+}
+
 /// The interface addresses as the system reports them, before filtering.
 #[cfg(target_os = "linux")]
 fn raw_interface_addresses() -> Vec<InterfaceAddress> {
@@ -228,6 +240,59 @@ mod tests {
                 IpAddr::from(Ipv4Addr::new(10, 0, 0, 5)),
                 IpAddr::from(Ipv4Addr::new(192, 168, 1, 5)),
             ]
+        );
+    }
+
+    /// Task rd57: the mesh range is exactly 100.64.0.0/10, the CGNAT block
+    /// Headscale hands tailnet members.
+    #[test]
+    fn is_mesh_address_covers_exactly_the_cgnat_mesh_range() {
+        assert!(is_mesh_address(Ipv4Addr::new(100, 64, 0, 1).into()));
+        assert!(is_mesh_address(Ipv4Addr::new(100, 127, 255, 255).into()));
+        assert!(!is_mesh_address(Ipv4Addr::new(100, 63, 255, 255).into()));
+        assert!(!is_mesh_address(Ipv4Addr::new(100, 128, 0, 0).into()));
+        assert!(!is_mesh_address(Ipv4Addr::new(10, 0, 0, 5).into()));
+        assert!(!is_mesh_address(Ipv6Addr::LOCALHOST.into()));
+    }
+
+    /// Task rd57: a tailnet member's 100.64.x.x address is a usable hint, so
+    /// the share QR carries it next to the LAN address.
+    #[test]
+    fn the_mesh_address_survives_the_usable_hint_filter() {
+        let ifaces = vec![
+            InterfaceAddress {
+                name: "tailscale0".into(),
+                addr: IpAddr::from(Ipv4Addr::new(100, 64, 0, 1)),
+                up: true,
+                loopback: false,
+            },
+            InterfaceAddress {
+                name: "wlan0".into(),
+                addr: IpAddr::from(Ipv4Addr::new(192, 168, 1, 5)),
+                up: true,
+                loopback: false,
+            },
+        ];
+        let usable = usable_interface_addresses(&ifaces);
+        assert!(usable.contains(&IpAddr::from(Ipv4Addr::new(100, 64, 0, 1))));
+    }
+
+    /// Task rd57: a host on the mesh offers its 100.64.x.x address to the
+    /// share QR. The Windows hints come from [`route_addresses`]; the Linux
+    /// ones from getifaddrs - on a tailnet-joined host both carry the mesh
+    /// address, so the phone's QR never depends on which platform built it.
+    #[test]
+    fn a_host_on_the_mesh_offers_its_mesh_address_to_the_share_hints() {
+        let Some(mesh) = route_addresses()
+            .into_iter()
+            .find(|addr| is_mesh_address(*addr))
+        else {
+            // The host is not on the tailnet: there is no mesh address to offer.
+            return;
+        };
+        assert!(
+            interface_addresses().contains(&mesh),
+            "the routable mesh address {mesh} is missing from the share hints"
         );
     }
 }

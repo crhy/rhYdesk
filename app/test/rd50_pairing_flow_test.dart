@@ -232,14 +232,18 @@ void main() {
 
     // The computer claims the join: the flow moves to the comparison phrase.
     backend.link = const LinkState(
-        phase: 'phrase', phrase: 'ABCD1234', hostName: 'Office PC');
+        phase: 'phrase',
+        phrase: 'ABCD1234',
+        hostName: 'Office PC',
+        triedAddresses: []);
     await tester.pump(const Duration(seconds: 1));
     await tester.pump();
     expect(find.text('Compare the code with Office PC'), findsOneWidget);
     expect(find.text('ABCD1234'), findsOneWidget);
 
     // The computer approves: the link goes live and the computer is saved.
-    backend.link = const LinkState(phase: 'linked', hostName: 'Office PC');
+    backend.link =
+        const LinkState(phase: 'linked', hostName: 'Office PC', triedAddresses: []);
     await tester.pump(const Duration(seconds: 1));
     await tester.pump();
     expect(find.text('Office PC is connected'), findsOneWidget);
@@ -337,7 +341,8 @@ void main() {
     backend.link = const LinkState(
         phase: 'failed',
         error: 'the computer refused the link',
-        hostName: 'Office PC');
+        hostName: 'Office PC',
+        triedAddresses: []);
     await tester.pump(const Duration(seconds: 1));
     await tester.pump();
     expect(find.text('The connection did not go through'), findsOneWidget);

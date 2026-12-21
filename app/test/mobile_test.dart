@@ -155,7 +155,8 @@ void main() {
 
     // The computer answers on its own screen; the poll picks the finished run
     // up and the home shows the linked confirmation.
-    backend.link = const LinkState(phase: 'linked', hostName: 'Office PC');
+    backend.link = const LinkState(
+        phase: 'linked', hostName: 'Office PC', triedAddresses: []);
     await tester.pump(const Duration(seconds: 1));
     await tester.pump();
 
@@ -183,7 +184,10 @@ void main() {
       (tester) async {
     final backend = FakeBackend(machine: phoneMachine());
     backend.link = const LinkState(
-        phase: 'phrase', phrase: 'ABCD1234', hostName: 'Studio PC');
+        phase: 'phrase',
+        phrase: 'ABCD1234',
+        hostName: 'Studio PC',
+        triedAddresses: []);
     await tester.pumpWidget(RhYdeskApp(controller: phone(backend: backend), mobile: true));
     await tester.pump(); // the spinner animates; do not settle.
 
@@ -195,7 +199,7 @@ void main() {
   testWidgets('a failed link names the ways forward', (tester) async {
     final backend = FakeBackend(machine: phoneMachine());
     backend.link = const LinkState(
-        phase: 'failed', error: 'The computer did not answer.');
+        phase: 'failed', error: 'The computer did not answer.', triedAddresses: []);
     await tester.pumpWidget(RhYdeskApp(controller: phone(backend: backend), mobile: true));
     await tester.pumpAndSettle();
 
@@ -207,6 +211,44 @@ void main() {
     // A failure never wears the green success check.
     expect(find.byIcon(Icons.check_circle), findsNothing);
     expect(find.byIcon(Icons.error), findsOneWidget);
+  });
+
+  testWidgets('a failed join names the addresses tried and, off mesh, how to join',
+      (tester) async {
+    // rd57 (issue #26): every candidate failed, so the panel lists the routes
+    // it dialled and — because this phone holds no 100.64.x.x address — says
+    // plainly what is missing. The wording is the gate's grep target.
+    final backend = FakeBackend(machine: phoneMachine())..onMesh = false;
+    backend.link = const LinkState(
+        phase: 'failed',
+        error: 'no route reached the computer',
+        triedAddresses: ['192.168.88.50:53317', '100.64.0.2:53317']);
+    await tester.pumpWidget(RhYdeskApp(controller: phone(backend: backend), mobile: true));
+    await tester.pumpAndSettle();
+
+    expect(find.text('The connection did not go through'), findsOneWidget);
+    expect(
+        find.textContaining('Tried: 192.168.88.50:53317, 100.64.0.2:53317'),
+        findsOneWidget);
+    expect(
+        find.textContaining("This phone is not on your rhYdesk mesh yet. "
+            "Scan the computer's QR code again to join it."),
+        findsOneWidget);
+  });
+
+  testWidgets('a phone on the mesh is never told to join one', (tester) async {
+    // rd57: the advice is for a phone with no mesh address at all; a phone
+    // that is on the mesh still gets the tried list, never the advice.
+    final backend = FakeBackend(machine: phoneMachine()); // onMesh stays true
+    backend.link = const LinkState(
+        phase: 'failed',
+        error: 'the computer did not answer',
+        triedAddresses: ['100.64.0.2:53317']);
+    await tester.pumpWidget(RhYdeskApp(controller: phone(backend: backend), mobile: true));
+    await tester.pumpAndSettle();
+
+    expect(find.textContaining('Tried: 100.64.0.2:53317'), findsOneWidget);
+    expect(find.textContaining('not on your rhYdesk mesh'), findsNothing);
   });
 
   testWidgets('the camera denial explains how to enable it and offers manual',

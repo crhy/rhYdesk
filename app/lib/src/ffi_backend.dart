@@ -48,6 +48,9 @@ class FfiBackend implements Backend {
   bool firstRunNeeded() => api.firstRunNeeded();
 
   @override
+  bool deviceOnMesh() => api.deviceOnMesh();
+
+  @override
   MachineInfo? machineInfo() => api.machineInfo();
 
   @override

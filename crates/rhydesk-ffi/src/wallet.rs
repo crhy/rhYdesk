@@ -24,7 +24,7 @@ use std::io::Read;
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use flutter_rust_bridge::frb;
@@ -166,6 +166,11 @@ pub struct LinkState {
     pub peer_name: Option<String>,
     /// The last failure, when the flow failed.
     pub error: Option<String>,
+    /// The addresses the join dialled, in the order it tried them, when every
+    /// candidate failed (task rd57). Empty unless the whole list was tried,
+    /// so the phone can name the routes it reached for without parsing the
+    /// error text.
+    pub tried_addresses: Vec<String>,
     /// The last delivery's result (computer side), once linked.
     pub last_delivery: Option<ImportInfo>,
 }
@@ -181,6 +186,7 @@ impl Default for LinkState {
             phrase: None,
             peer_name: None,
             error: None,
+            tried_addresses: Vec::new(),
             last_delivery: None,
         }
     }
@@ -506,15 +512,21 @@ fn save_link_card(dir: &Path, card: LinkCard) -> Result<(), FfiError> {
 /// Record the linked computer in the directory so the ordinary connect flow
 /// can reach it (design 04: the directory is where routes live). The route is
 /// the computer's address at the session service port, not the link's
-/// temporary listener, which dies with the link. A record already held for
-/// the same device keeps its identity and gains the refreshed route; a record
-/// whose key differs means the device's identity changed, which is never
-/// overwritten silently.
-fn save_linked_computer(dir: &Path, card: &LinkCard) -> Result<(), FfiError> {
+/// temporary listener, which dies with the link. Task rd57: the QR can carry
+/// more than one address (the LAN and the mesh); every one of them is kept -
+/// `others` are the candidates that did not win the join race - so a later
+/// connect retries all of them, the one that worked last first. A record
+/// already held for the same device keeps its identity and gains the
+/// refreshed routes; a record whose key differs means the device's identity
+/// changed, which is never overwritten silently.
+fn save_linked_computer(
+    dir: &Path,
+    card: &LinkCard,
+    others: &[SocketAddr],
+) -> Result<(), FfiError> {
     let device_id = parse_device_id(&card.device_id)?;
     let public_key = hex_to_array::<32>(&card.public_key)?;
     let static_key = hex_to_array::<32>(&card.static_key)?;
-    let route = service_route(&card.addr);
     let mut computers = Computers::open(dir).map_err(FfiError::new)?;
     let identity_conflict = computers
         .get(&device_id)
@@ -537,6 +549,15 @@ fn save_linked_computer(dir: &Path, card: &LinkCard) -> Result<(), FfiError> {
             ))
             .map_err(FfiError::new)?;
     }
+    // add_route inserts most recent first: the losing candidates go in first,
+    // the dialed address last, so the route that worked comes first.
+    for addr in others {
+        let route = service_route(&addr.to_string());
+        computers
+            .add_route(&device_id, &route)
+            .map_err(FfiError::new)?;
+    }
+    let route = service_route(&card.addr);
     computers
         .add_route(&device_id, &route)
         .map_err(FfiError::new)?;
@@ -881,12 +902,36 @@ pub fn wallet_link_join(qr_text: &str, words: Option<String>) -> Result<LinkStat
     join_link_in(&dir, qr_text, words.as_deref())
 }
 
+/// The dialer the join race uses for one candidate: a bounded connect. The
+/// real path is [`connect_bounded`]; tests inject their own to drive the race
+/// deterministically (task rd57).
+type JoinDial = dyn Fn(SocketAddr) -> std::io::Result<TcpStream> + Send + Sync;
+
+/// The default join dialer: the same bounded connect the route resolver uses.
+fn default_join_dial(addr: SocketAddr) -> std::io::Result<TcpStream> {
+    connect_bounded(addr, Duration::from_secs(CONNECT_TIMEOUT_SECS))
+}
+
 /// Join a link against an explicit directory (tests).
 pub(crate) fn join_link_in(
     dir: &Path,
     qr_text: &str,
     words: Option<&str>,
 ) -> Result<LinkState, FfiError> {
+    join_link_in_with(dir, qr_text, words, default_join_dial)
+}
+
+/// Join a link with an injected dialer (tests): the join race and its
+/// fallback dial every candidate through `dial` (task rd57).
+pub(crate) fn join_link_in_with<F>(
+    dir: &Path,
+    qr_text: &str,
+    words: Option<&str>,
+    dial: F,
+) -> Result<LinkState, FfiError>
+where
+    F: Fn(SocketAddr) -> std::io::Result<TcpStream> + Send + Sync + 'static,
+{
     cancel_join_run()?;
     let invitation = resolve_invitation(qr_text, words)?;
     let (identity, mut static_secret) = load_vault_identity(dir)?;
@@ -900,7 +945,9 @@ pub(crate) fn join_link_in(
     }));
     let cancel = Arc::new(AtomicBool::new(false));
     let dir_owned = dir.to_path_buf();
-    let (thread_state, thread_cancel) = (Arc::clone(&state), Arc::clone(&cancel));
+    let dial: Arc<JoinDial> = Arc::new(dial);
+    let (thread_state, thread_cancel, thread_dial) =
+        (Arc::clone(&state), Arc::clone(&cancel), Arc::clone(&dial));
     let handle = std::thread::spawn(move || {
         run_join(
             dir_owned,
@@ -910,6 +957,7 @@ pub(crate) fn join_link_in(
             name,
             thread_state,
             thread_cancel,
+            thread_dial,
         )
     });
     let current = state.lock().unwrap().clone();
@@ -1266,7 +1314,11 @@ fn wait_for_answer(approval: &ApprovalSlot, cancel: &AtomicBool, deadline: Insta
 }
 
 /// The phone's join thread: race the invitation's hints, prove the secret
-/// and save the computer's card once it approves.
+/// and save the computer's card once it approves. Task rd57: the candidates
+/// are raced, not tried one by one, so an unreachable address never blocks a
+/// reachable one; when every candidate fails the tried addresses are recorded
+/// so the phone can name the routes it reached for.
+#[allow(clippy::too_many_arguments)]
 fn run_join(
     dir: PathBuf,
     identity: Arc<Identity>,
@@ -1275,6 +1327,7 @@ fn run_join(
     name: String,
     state: Arc<Mutex<LinkState>>,
     cancel: Arc<AtomicBool>,
+    dial: Arc<JoinDial>,
 ) {
     let candidates = {
         let mut resolver = RouteResolver::new();
@@ -1285,43 +1338,122 @@ fn run_join(
         fail(&state, "the invitation carries no reachable address");
         return;
     }
-    let mut last_error = String::new();
-    for addr in candidates {
-        if cancel.load(Ordering::Relaxed) {
-            fail(&state, "link cancelled");
+    // Save the winner's card and keep every QR address as a route: the one
+    // that answered is dialed last so it lands first (add_route inserts at 0).
+    let finish = |card: LinkCard, dialed: SocketAddr| -> Result<(), FfiError> {
+        let others: Vec<SocketAddr> = candidates
+            .iter()
+            .copied()
+            .filter(|addr| *addr != dialed)
+            .collect();
+        save_link_card(&dir, card.clone()).and_then(|()| save_linked_computer(&dir, &card, &others))
+    };
+    let (winner_addr, stream) = match race_join_connects(&candidates, &cancel, &dial) {
+        Ok(winner) => winner,
+        Err(failures) => {
+            if cancel.load(Ordering::Relaxed) {
+                fail(&state, "link cancelled");
+            } else {
+                let reason = failures
+                    .last()
+                    .cloned()
+                    .unwrap_or_else(|| "no candidate answered".to_string());
+                fail_join(&state, &reason, &candidates);
+            }
             return;
         }
-        match attempt_join(&identity, &keys, &invitation, &name, &state, addr) {
-            JoinResult::Linked(card) => {
-                let saved = save_link_card(&dir, card.clone())
-                    .and_then(|()| save_linked_computer(&dir, &card));
-                if let Err(error) = saved {
-                    fail(&state, &error.message);
+    };
+    match join_over_stream(
+        stream,
+        winner_addr,
+        &identity,
+        &keys,
+        &invitation,
+        &name,
+        &state,
+    ) {
+        JoinResult::Linked(card) => {
+            if let Err(error) = finish(card, winner_addr) {
+                fail(&state, &error.message);
+                return;
+            }
+            let mut guard = state.lock().unwrap();
+            guard.phase = LINK_PHASE_LINKED.to_string();
+            guard.error = None;
+        }
+        JoinResult::Decided(reason) => fail(&state, &reason),
+        JoinResult::Failed(reason) => {
+            // The winning candidate answered but the pairing flow did not
+            // complete: fall back to the remaining candidates one by one, as
+            // before the race (design 04: keep trying the next route).
+            let mut last_error = reason;
+            for addr in candidates.iter().copied().filter(|a| *a != winner_addr) {
+                if cancel.load(Ordering::Relaxed) {
+                    fail(&state, "link cancelled");
                     return;
                 }
-                let mut guard = state.lock().unwrap();
-                guard.phase = LINK_PHASE_LINKED.to_string();
-                guard.error = None;
-                return;
+                match attempt_join(&identity, &keys, &invitation, &name, &state, addr, &dial) {
+                    JoinResult::Linked(card) => {
+                        if let Err(error) = finish(card, addr) {
+                            fail(&state, &error.message);
+                            return;
+                        }
+                        let mut guard = state.lock().unwrap();
+                        guard.phase = LINK_PHASE_LINKED.to_string();
+                        guard.error = None;
+                        return;
+                    }
+                    JoinResult::Decided(reason) => {
+                        fail(&state, &reason);
+                        return;
+                    }
+                    JoinResult::Failed(reason) => last_error = reason,
+                }
             }
-            JoinResult::Decided(reason) => {
-                fail(&state, &reason);
-                return;
-            }
-            JoinResult::Failed(reason) => last_error = reason,
+            fail_join(&state, &last_error, &candidates);
         }
     }
-    let reason = if last_error.is_empty() {
-        "no candidate answered".to_string()
-    } else {
-        last_error
-    };
-    fail(&state, &reason);
 }
 
-/// One join candidate: connect pinning the invitation's host key, handshake,
-/// show the phrase, prove the invitation secret inside the session and read
-/// the computer's decision.
+/// Race the join candidates (design 04: "the design races viable paths"):
+/// every candidate's connect runs on its own thread and the first one to
+/// answer wins, its stream carrying the pairing flow. The losers are
+/// abandoned - a bounded connect ends on its own. When every candidate fails,
+/// every reason comes back in completion order so the failure can name them.
+fn race_join_connects(
+    candidates: &[SocketAddr],
+    cancel: &AtomicBool,
+    dial: &Arc<JoinDial>,
+) -> Result<(SocketAddr, TcpStream), Vec<String>> {
+    let (tx, rx) = mpsc::channel();
+    for &addr in candidates {
+        let tx = tx.clone();
+        let dial = Arc::clone(dial);
+        std::thread::spawn(move || {
+            let _ = tx.send((addr, dial(addr)));
+        });
+    }
+    // Drop the original sender: the channel closes once every candidate has
+    // answered, so the wait below ends even when none of them connects.
+    drop(tx);
+    let mut failures = Vec::new();
+    loop {
+        match rx.recv_timeout(Duration::from_millis(100)) {
+            Ok((addr, Ok(stream))) => return Ok((addr, stream)),
+            Ok((addr, Err(error))) => failures.push(format!("cannot reach {addr}: {error}")),
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                if cancel.load(Ordering::Relaxed) {
+                    return Err(failures);
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    Err(failures)
+}
+
+/// One join candidate: dial it and run the pairing flow over the stream. Used
+/// by the join fallback after the race winner dead-ends (task rd57).
 fn attempt_join(
     identity: &Identity,
     keys: &StaticKeys,
@@ -1329,11 +1461,29 @@ fn attempt_join(
     name: &str,
     state: &Arc<Mutex<LinkState>>,
     addr: SocketAddr,
+    dial: &Arc<JoinDial>,
 ) -> JoinResult {
-    let mut stream = match connect_bounded(addr, Duration::from_secs(CONNECT_TIMEOUT_SECS)) {
+    let stream = match dial(addr) {
         Ok(stream) => stream,
         Err(error) => return JoinResult::Failed(format!("cannot reach {addr}: {error}")),
     };
+    join_over_stream(stream, addr, identity, keys, invitation, name, state)
+}
+
+/// The pairing flow over one connected candidate's stream: preface, pinned
+/// handshake, the verification phrase, the in-session possession proof and
+/// the computer's decision. Split from the connect so the join race can dial
+/// first and hand the winning stream here (task rd57).
+#[allow(clippy::too_many_arguments)]
+fn join_over_stream(
+    mut stream: TcpStream,
+    addr: SocketAddr,
+    identity: &Identity,
+    keys: &StaticKeys,
+    invitation: &Invitation,
+    name: &str,
+    state: &Arc<Mutex<LinkState>>,
+) -> JoinResult {
     stream
         .set_read_timeout(Some(Duration::from_secs(LINK_WINDOW_SECS)))
         .ok();
@@ -1441,6 +1591,16 @@ fn fail(state: &Arc<Mutex<LinkState>>, reason: &str) {
     guard.error = Some(reason.to_string());
 }
 
+/// Mark the join failed after every candidate was tried: the reason is the
+/// last failure and `tried` records the routes the phone reached for, so the
+/// failure panel can name them without parsing the error text (task rd57).
+fn fail_join(state: &Arc<Mutex<LinkState>>, reason: &str, tried: &[SocketAddr]) {
+    let mut guard = state.lock().unwrap();
+    guard.phase = LINK_PHASE_FAILED.to_string();
+    guard.error = Some(reason.to_string());
+    guard.tried_addresses = tried.iter().map(ToString::to_string).collect();
+}
+
 /// Send one JSON outcome over the session, ignoring a broken pipe.
 fn send_outcome(session: &mut Session<TcpStream>, outcome: &SessionOutcome) {
     if let Ok(reply) = serde_json::to_vec(outcome) {
@@ -1488,6 +1648,7 @@ fn import_delivery(dir: &Path, raw: &[u8]) -> DeliveryOutcome {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rhydesk_core::iface::route_addresses;
     use rhydesk_directory::Access;
     use std::net::{IpAddr, Ipv4Addr};
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1882,7 +2043,7 @@ mod tests {
             name: "Studio PC".to_string(),
             addr: "10.0.0.5:9999".to_string(),
         };
-        save_linked_computer(&phone_dir, &card).unwrap();
+        save_linked_computer(&phone_dir, &card, &[]).unwrap();
         let computers = Computers::open(&phone_dir).unwrap();
         let refreshed = SocketAddr::from((Ipv4Addr::new(10, 0, 0, 5), rhydesk_core::DEFAULT_PORT));
         assert_eq!(
@@ -1890,6 +2051,239 @@ mod tests {
             refreshed.to_string()
         );
 
+        cleanup(&desktop_dir);
+        cleanup(&phone_dir);
+    }
+
+    /// Task rd57, issue #26: the phone's QR carries the LAN and the mesh
+    /// address. A phone away from home blackholes the LAN hint — the join
+    /// must not wait out that candidate's 5 s connect timeout before the
+    /// mesh one is dialled.
+    #[test]
+    fn an_unreachable_lan_address_never_blocks_the_mesh_candidate() {
+        let _lock = run_lock();
+        let desktop_dir = temp_dir("race-desktop");
+        let phone_dir = temp_dir("race-phone");
+        crate::api::complete_first_run_in(&desktop_dir, "Studio PC").unwrap();
+        crate::api::complete_first_run_in(&phone_dir, "Pixel").unwrap();
+
+        // The host listens on every interface, so the phone can reach it on
+        // the mesh address as well as on loopback.
+        let listener = TcpListener::bind("0.0.0.0:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        // The QR lists the LAN hint first, as a real host's getifaddrs order
+        // does, then the mesh one. 192.0.2.1 is TEST-NET-1: it has the default
+        // route and nothing answers past the router, so the connect hangs —
+        // the blackhole a phone away from home meets. The mesh address is the
+        // host's own 100.64.x.x address (the 100.100.100.100 probe yields it
+        // on a tailnet-joined host); without a tailnet the loopback stands in,
+        // and the race is what the test is really about.
+        let mesh_addr = route_addresses()
+            .into_iter()
+            .find(|addr| match addr {
+                IpAddr::V4(v4) => v4.octets()[0] == 100 && (64..=127).contains(&v4.octets()[1]),
+                IpAddr::V6(_) => false,
+            })
+            .unwrap_or_else(|| IpAddr::from(Ipv4Addr::LOCALHOST));
+        let hints = vec![
+            EndpointHint::new(IpAddr::from(Ipv4Addr::new(192, 0, 2, 1)), addr.port()),
+            EndpointHint::new(mesh_addr, addr.port()),
+        ];
+        let state = start_link_in(&desktop_dir, listener, hints).unwrap();
+        let link_qr = state.qr_text.clone().unwrap();
+
+        let started = Instant::now();
+        let join = join_link_in(&phone_dir, &link_qr, None).unwrap();
+        assert_eq!(join.phase, LINK_PHASE_WAITING);
+        spin_until("both devices show the phrase", || {
+            link_status().phase == LINK_PHASE_PHRASE && join_status().phase == LINK_PHASE_PHRASE
+        });
+        wallet_link_approve("yes").unwrap();
+        spin_until("the link completes over the mesh", || {
+            link_status().phase == LINK_PHASE_LINKED && join_status().phase == LINK_PHASE_LINKED
+        });
+        let elapsed = started.elapsed();
+
+        // The reachable candidate wins the race in milliseconds; the
+        // unreachable LAN address never blocks it for more than ~2 s.
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "the join took {elapsed:?}; the unreachable LAN address blocked the mesh candidate"
+        );
+        wallet_link_cancel().unwrap();
+        cleanup(&desktop_dir);
+        cleanup(&phone_dir);
+    }
+
+    /// Task rd57, issue #26: a QR carrying the LAN and the mesh address, a
+    /// phone with no LAN reach. The injected dialer records every address the
+    /// join dials: the mesh address must be dialled, not skipped because the
+    /// LAN hint comes first or because it is unreachable.
+    #[test]
+    fn a_phone_without_lan_reach_dials_the_mesh_address() {
+        let _lock = run_lock();
+        let desktop_dir = temp_dir("mesh-dial-desktop");
+        let phone_dir = temp_dir("mesh-dial-phone");
+        crate::api::complete_first_run_in(&desktop_dir, "Studio PC").unwrap();
+        crate::api::complete_first_run_in(&phone_dir, "Pixel").unwrap();
+
+        let listener = TcpListener::bind("0.0.0.0:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mesh_addr = route_addresses()
+            .into_iter()
+            .find(|addr| match addr {
+                IpAddr::V4(v4) => v4.octets()[0] == 100 && (64..=127).contains(&v4.octets()[1]),
+                IpAddr::V6(_) => false,
+            })
+            .unwrap_or_else(|| IpAddr::from(Ipv4Addr::LOCALHOST));
+        let mesh_endpoint = SocketAddr::from((mesh_addr, addr.port()));
+        let lan = IpAddr::from(Ipv4Addr::new(192, 0, 2, 1));
+        let hints = vec![
+            EndpointHint::new(lan, addr.port()),
+            EndpointHint::new(mesh_addr, addr.port()),
+        ];
+        let state = start_link_in(&desktop_dir, listener, hints).unwrap();
+        let link_qr = state.qr_text.clone().unwrap();
+
+        // The dialer records every address the join dials. The LAN hint is a
+        // blackhole for a phone away from home, so it is refused at once here;
+        // the mesh hint is dialled for real against the host's listener.
+        let dialed = Arc::new(Mutex::new(Vec::new()));
+        let recorder = Arc::clone(&dialed);
+        let join = join_link_in_with(&phone_dir, &link_qr, None, move |addr| {
+            recorder.lock().unwrap().push(addr);
+            if addr.ip() == lan {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::AddrNotAvailable,
+                    "no route to the LAN address from here",
+                ));
+            }
+            connect_bounded(addr, Duration::from_secs(CONNECT_TIMEOUT_SECS))
+        })
+        .unwrap();
+        assert_eq!(join.phase, LINK_PHASE_WAITING);
+        spin_until("both devices show the phrase", || {
+            link_status().phase == LINK_PHASE_PHRASE && join_status().phase == LINK_PHASE_PHRASE
+        });
+        wallet_link_approve("yes").unwrap();
+        spin_until("the link completes over the mesh", || {
+            link_status().phase == LINK_PHASE_LINKED && join_status().phase == LINK_PHASE_LINKED
+        });
+
+        assert!(
+            dialed.lock().unwrap().contains(&mesh_endpoint),
+            "the mesh address {mesh_endpoint} was never dialled"
+        );
+        wallet_link_cancel().unwrap();
+        cleanup(&desktop_dir);
+        cleanup(&phone_dir);
+    }
+
+    /// Task rd57: when the candidate that won the race answers but the pairing
+    /// flow does not complete, the join falls back to the remaining candidates
+    /// one by one - the old "try the next route" behaviour, kept.
+    #[test]
+    fn a_candidate_that_dead_ends_falls_back_to_the_next() {
+        let _lock = run_lock();
+        let desktop_dir = temp_dir("fallback-desktop");
+        let phone_dir = temp_dir("fallback-phone");
+        crate::api::complete_first_run_in(&desktop_dir, "Studio PC").unwrap();
+        crate::api::complete_first_run_in(&phone_dir, "Pixel").unwrap();
+
+        // The real host the phone must end up linked to.
+        let host = TcpListener::bind("127.0.0.1:0").unwrap();
+        let host_addr = host.local_addr().unwrap();
+
+        // A dead end: it accepts the TCP connect and closes at once, so a
+        // candidate landing on it wins the race but the pairing flow fails.
+        let dead_end = TcpListener::bind("127.0.0.1:0").unwrap();
+        let dead_end_addr = dead_end.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for stream in dead_end.incoming() {
+                drop(stream);
+            }
+        });
+
+        // The QR lists the dead end first; the real host second.
+        let hints = vec![
+            EndpointHint::new(IpAddr::from(Ipv4Addr::LOCALHOST), dead_end_addr.port()),
+            EndpointHint::new(IpAddr::from(Ipv4Addr::LOCALHOST), host_addr.port()),
+        ];
+        let state = start_link_in(&desktop_dir, host, hints).unwrap();
+        let link_qr = state.qr_text.clone().unwrap();
+
+        // The dead end connects at once and wins the race; the real host is
+        // dialled a beat later so the fallback is what completes the join.
+        let dead_end_port = dead_end_addr.port();
+        let join = join_link_in_with(&phone_dir, &link_qr, None, move |addr| {
+            if addr.port() == dead_end_port {
+                connect_bounded(addr, Duration::from_secs(CONNECT_TIMEOUT_SECS))
+            } else {
+                std::thread::sleep(Duration::from_millis(100));
+                connect_bounded(addr, Duration::from_secs(CONNECT_TIMEOUT_SECS))
+            }
+        })
+        .unwrap();
+        assert_eq!(join.phase, LINK_PHASE_WAITING);
+        spin_until("both devices show the phrase", || {
+            link_status().phase == LINK_PHASE_PHRASE && join_status().phase == LINK_PHASE_PHRASE
+        });
+        wallet_link_approve("yes").unwrap();
+        spin_until("the link completes through the fallback", || {
+            link_status().phase == LINK_PHASE_LINKED && join_status().phase == LINK_PHASE_LINKED
+        });
+        wallet_link_cancel().unwrap();
+        cleanup(&desktop_dir);
+        cleanup(&phone_dir);
+    }
+
+    /// Task rd57: a linked computer keeps every address its QR carried, not
+    /// just the one the join dialled, so a later connect can retry them all -
+    /// the route that worked last first.
+    #[test]
+    fn a_linked_computer_remembers_every_address_its_qr_carried() {
+        let _lock = run_lock();
+        let desktop_dir = temp_dir("routes-desktop");
+        let phone_dir = temp_dir("routes-phone");
+        crate::api::complete_first_run_in(&desktop_dir, "Studio PC").unwrap();
+        crate::api::complete_first_run_in(&phone_dir, "Pixel").unwrap();
+
+        let listener = TcpListener::bind("0.0.0.0:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        // The QR carries a dead LAN hint and the reachable one; the race
+        // dials both and the reachable one answers.
+        let hints = vec![
+            EndpointHint::new(IpAddr::from(Ipv4Addr::new(192, 0, 2, 1)), addr.port()),
+            EndpointHint::new(IpAddr::from(Ipv4Addr::LOCALHOST), addr.port()),
+        ];
+        let state = start_link_in(&desktop_dir, listener, hints).unwrap();
+        let link_qr = state.qr_text.clone().unwrap();
+
+        let join = join_link_in(&phone_dir, &link_qr, None).unwrap();
+        assert_eq!(join.phase, LINK_PHASE_WAITING);
+        spin_until("both devices show the phrase", || {
+            link_status().phase == LINK_PHASE_PHRASE && join_status().phase == LINK_PHASE_PHRASE
+        });
+        wallet_link_approve("yes").unwrap();
+        spin_until("the link completes", || {
+            link_status().phase == LINK_PHASE_LINKED && join_status().phase == LINK_PHASE_LINKED
+        });
+
+        // The phone's directory holds both addresses at the session service
+        // port, the one that answered first.
+        let (desktop_identity, _) = load_vault_identity(&desktop_dir).unwrap();
+        let computers = Computers::open(&phone_dir).unwrap();
+        let record = computers.get(desktop_identity.device_id()).unwrap();
+        let service = |ip: IpAddr| SocketAddr::from((ip, rhydesk_core::DEFAULT_PORT));
+        assert_eq!(
+            record.routes()[0],
+            service(IpAddr::from(Ipv4Addr::LOCALHOST)).to_string()
+        );
+        assert!(record
+            .routes()
+            .contains(&service(IpAddr::from(Ipv4Addr::new(192, 0, 2, 1))).to_string()));
+        wallet_link_cancel().unwrap();
         cleanup(&desktop_dir);
         cleanup(&phone_dir);
     }
@@ -1923,7 +2317,7 @@ mod tests {
             name: "New PC".to_string(),
             addr: "127.0.0.1:9999".to_string(),
         };
-        let error = save_linked_computer(&dir, &card).unwrap_err();
+        let error = save_linked_computer(&dir, &card, &[]).unwrap_err();
         assert!(error.message.contains("identity changed"));
 
         let computers = Computers::open(&dir).unwrap();

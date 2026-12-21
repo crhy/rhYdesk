@@ -14,6 +14,12 @@ abstract class Backend {
   /// True until first run has created the identity vault.
   bool firstRunNeeded();
 
+  /// Whether this machine itself holds an address in the owner's Headscale
+  /// mesh (the 100.64.0.0/10 range), rd57: the phone's join flow reads this
+  /// to decide whether a failed link is the phone's missing mesh address or
+  /// simply an unreachable host.
+  bool deviceOnMesh();
+
   /// This machine's record, null before first run.
   MachineInfo? machineInfo();
 

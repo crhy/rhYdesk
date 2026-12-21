@@ -44,8 +44,8 @@ pub use discovery::{discovered_host, DISCOVER_TIMEOUT};
 pub use host::{run_share, ClaimOutcome, ShareOptions, DEFAULT_PORT, DEFAULT_TIMEOUT_SECS};
 pub use rhydesk_core::preface::{read_preface, write_preface, PREFACE_MAX_BYTES};
 pub use rhydesk_core::routes::{
-    connect_bounded, interface_addresses, usable_interface_addresses, InterfaceAddress,
-    RouteResolver, CONNECT_TIMEOUT_SECS,
+    connect_bounded, interface_addresses, is_mesh_address, usable_interface_addresses,
+    InterfaceAddress, RouteResolver, CONNECT_TIMEOUT_SECS,
 };
 pub use status::{run_status, StatusOptions};
 
