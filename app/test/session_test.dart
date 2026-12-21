@@ -1,6 +1,6 @@
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:material_ui/material_ui.dart' show Image, Offset;
+import 'package:material_ui/material_ui.dart' show Key, Offset, RawImage;
 import 'package:rhydesk/src/app.dart';
 import 'package:rhydesk/src/controller.dart';
 import 'package:rhydesk/src/fake_backend.dart';
@@ -20,19 +20,10 @@ final DateTime now = DateTime.fromMillisecondsSinceEpoch(
   isUtc: true,
 );
 
-/// The remote frame's image, and only that one (rd45): the session bar carries
-/// a brand-mark image beside it, so the frame is found by the gapless playback
-/// the viewer sets and the brand art does not.
-final frameImage = find.byWidgetPredicate(
-  (widget) => widget is Image && widget.gaplessPlayback,
-);
-
 /// The session bar's peer name, scoped to the overlay: the page behind it
 /// carries the same name in its own computer card.
-Finder barName(String name) => find.descendant(
-  of: find.byType(SessionOverlay),
-  matching: find.text(name),
-);
+Finder barName(String name) =>
+    find.descendant(of: find.byType(SessionOverlay), matching: find.text(name));
 
 FakeBackend seededBackend() => FakeBackend(
   machine: MachineInfo(
@@ -110,12 +101,28 @@ void main() {
     );
     backend.frames.add(tinyFrame());
     await tester.pump(const Duration(seconds: 1));
+    // The bar names the peer and shows the mode chip (rd45), and the frame
+    // fills the screen as the controller's uploaded picture (rd48b).
     expect(barName('Studio PC'), findsOneWidget);
     expect(find.text('Viewing'), findsOneWidget);
-    expect(frameImage, findsOneWidget);
-    // The previous frame stays painted while the next decodes: without
-    // gapless playback every frame blanked the view (the flicker rhY saw).
-    expect(tester.widget<Image>(frameImage).gaplessPlayback, isTrue);
+    expect(find.byKey(const Key('session-frame')), findsOneWidget);
+    // The previous frame stays painted while the next uploads: blanking
+    // between frames made the view flicker (what rhY saw).
+    await tester.runAsync(
+      () => Future<void>.delayed(const Duration(milliseconds: 50)),
+    );
+    await tester.pump();
+    expect(
+      tester.widget<RawImage>(find.byKey(const Key('session-frame'))).image,
+      isNotNull,
+    );
+    backend.frames.add(tinyFrame(seq: 2));
+    await tester.pump(const Duration(seconds: 1));
+    expect(
+      tester.widget<RawImage>(find.byKey(const Key('session-frame'))).image,
+      isNotNull,
+      reason: 'the old picture stays up while the new one uploads',
+    );
 
     // Backspace travels as its key only: never also as its character (0x08),
     // which the host cannot type ("no keycode for keysym 0x8").
@@ -133,6 +140,10 @@ void main() {
     await tester.pump();
     expect(backend.spawned.last, ['disconnect']);
     expect(controller.session!.phase, 'idle');
+    // Leaving Viewing releases the uploaded picture and the frame size, and
+    // the session bar (rd45) is gone with it.
+    expect(controller.sessionPicture, isNull);
+    expect(controller.sessionFrame, isNull);
     expect(barName('Studio PC'), findsNothing);
     await tester.pumpAndSettle();
   });
@@ -153,10 +164,11 @@ void main() {
     );
     backend.frames.add(tinyFrame());
     await tester.pump(const Duration(seconds: 1));
+    // The mode chip replaces the old view-only banner (rd45), and the frame
+    // is the controller's uploaded picture (rd48b).
     expect(barName('Studio PC'), findsOneWidget);
-    // The mode chip replaces the old view-only banner.
     expect(find.text('View only'), findsOneWidget);
-    expect(frameImage, findsOneWidget);
+    expect(find.byKey(const Key('session-frame')), findsOneWidget);
 
     // Design 06: without control the screen forwards nothing, so the wire
     // never sees a refusal. The gesture presses the frame surface itself.

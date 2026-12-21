@@ -8,24 +8,18 @@ import 'package:rhydesk/src/native/api.dart';
 import 'package:rhydesk/src/native/session.dart';
 import 'package:rhydesk/src/session_overlay.dart';
 
-/// The remote frame's image, and only that one (rd45): the session bar carries
-/// a brand-mark image beside it, so the frame is found by the gapless playback
-/// the viewer sets and the brand art does not.
-final frameImage = find.byWidgetPredicate(
-  (widget) => widget is Image && widget.gaplessPlayback,
-);
-
 /// The session bar's peer name, scoped to the overlay: the page behind it
 /// carries the same name in its own computer card.
-Finder barName(String name) => find.descendant(
-  of: find.byType(SessionOverlay),
-  matching: find.text(name),
-);
+Finder barName(String name) =>
+    find.descendant(of: find.byType(SessionOverlay), matching: find.text(name));
 
 /// Design 01: the Computers list — pinned first, status in words, path or
 /// last contact, rename by F2, connect, forget, search, Ctrl+N.
 const int nowSecs = 1700000000;
-final DateTime now = DateTime.fromMillisecondsSinceEpoch(nowSecs * 1000, isUtc: true);
+final DateTime now = DateTime.fromMillisecondsSinceEpoch(
+  nowSecs * 1000,
+  isUtc: true,
+);
 
 MachineInfo machine() => MachineInfo(
   deviceId: 'fake-machine-device-id',
@@ -55,11 +49,7 @@ List<ComputerRow> rows() => [
     statusHint: 'No direct route from here.',
     lastAuthenticatedSecs: nowSecs - 7200,
   ),
-  testRow(
-    deviceId: 'work',
-    alias: 'Work laptop',
-    advertisedName: 'work.local',
-  ),
+  testRow(deviceId: 'work', alias: 'Work laptop', advertisedName: 'work.local'),
   testRow(
     deviceId: 'old',
     alias: 'Old machine',
@@ -70,7 +60,10 @@ List<ComputerRow> rows() => [
 ];
 
 Controller seeded({List<ComputerRow>? computers}) {
-  final backend = FakeBackend(machine: machine(), computers: computers ?? rows());
+  final backend = FakeBackend(
+    machine: machine(),
+    computers: computers ?? rows(),
+  );
   return Controller(backend: backend, clock: () => now)..refresh();
 }
 
@@ -88,8 +81,9 @@ Future<void> tapRow(WidgetTester tester, Finder finder) async {
 }
 
 void main() {
-  testWidgets('pinned first, status in words, path or last contact',
-      (tester) async {
+  testWidgets('pinned first, status in words, path or last contact', (
+    tester,
+  ) async {
     final controller = seeded();
     await open(controller, tester);
 
@@ -114,8 +108,9 @@ void main() {
     expect(find.textContaining('Last contact 3 d ago'), findsOneWidget);
   });
 
-  testWidgets('F2 renames the selected computer; Enter saves, Escape cancels',
-      (tester) async {
+  testWidgets('F2 renames the selected computer; Enter saves, Escape cancels', (
+    tester,
+  ) async {
     final controller = seeded();
     await open(controller, tester);
 
@@ -147,10 +142,12 @@ void main() {
     expect(find.text('Annex renamed'), findsNothing);
   });
 
-  testWidgets('double-click and Connect open the in-app session screen',
-      (tester) async {
+  testWidgets('double-click and Connect open the in-app session screen', (
+    tester,
+  ) async {
     final backend = FakeBackend(machine: machine(), computers: rows());
-    final controller = Controller(backend: backend, clock: () => now)..refresh();
+    final controller = Controller(backend: backend, clock: () => now)
+      ..refresh();
     await open(controller, tester);
 
     // The row's double-tap recognizer holds the arena, so the second tap must
@@ -177,9 +174,10 @@ void main() {
     );
     backend.frames.add(tinyFrame());
     await tester.pump(const Duration(seconds: 1));
-    // The bar names the peer and the frame fills the screen (rd45).
+    // The bar names the peer (rd45) and the frame fills the screen as the
+    // controller's uploaded picture (rd48b).
     expect(barName('Studio PC'), findsOneWidget);
-    expect(frameImage, findsOneWidget);
+    expect(find.byKey(const Key('session-frame')), findsOneWidget);
 
     // The one red disconnect ends it: the screen closes and nothing polls.
     await tester.tap(find.byTooltip('Disconnect'));
@@ -247,8 +245,7 @@ void main() {
     expect(find.text('Invitation'), findsNothing);
   });
 
-  testWidgets('the bottom strip toggles the incoming policy',
-      (tester) async {
+  testWidgets('the bottom strip toggles the incoming policy', (tester) async {
     final controller = seeded();
     await open(controller, tester);
 

@@ -1,7 +1,7 @@
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart'
-    show BoxFit, Icons, Image, Offset, TextField;
+    show BoxFit, Icons, Key, Offset, RawImage, TextField;
 import 'package:rhydesk/src/app.dart';
 import 'package:rhydesk/src/controller.dart';
 import 'package:rhydesk/src/fake_backend.dart';
@@ -45,19 +45,10 @@ FakeBackend seededBackend() => FakeBackend(
   ],
 );
 
-/// The remote frame's image, and only that one (rd45): the session bar carries
-/// a brand-mark image beside it, so the frame is found by the gapless playback
-/// the viewer sets and the brand art does not.
-final frameImage = find.byWidgetPredicate(
-  (widget) => widget is Image && widget.gaplessPlayback,
-);
-
 /// The session bar's peer name, scoped to the overlay: the page behind it
 /// carries the same name in its own computer card.
-Finder barName(String name) => find.descendant(
-  of: find.byType(SessionOverlay),
-  matching: find.text(name),
-);
+Finder barName(String name) =>
+    find.descendant(of: find.byType(SessionOverlay), matching: find.text(name));
 
 SessionState viewing({bool control = true}) => SessionState(
   phase: 'viewing',
@@ -285,7 +276,7 @@ void main() {
       expect(find.textContaining('F11 leaves full screen'), findsNothing);
 
       // F11 leaves full screen and is never sent to the host.
-      await tester.tap(frameImage);
+      await tester.tap(find.byKey(const Key('session-frame')));
       final before = backend.spawned.length;
       await tester.sendKeyEvent(LogicalKeyboardKey.f11);
       await tester.pump();
@@ -321,10 +312,11 @@ void main() {
       expect(find.byTooltip('Disconnect'), findsOneWidget);
 
       // Actual size is a control of the pill: it changes how the frame paints.
-      expect(tester.widget<Image>(frameImage).fit, BoxFit.contain);
+      final frameFinder = find.byKey(const Key('session-frame'));
+      expect(tester.widget<RawImage>(frameFinder).fit, BoxFit.contain);
       await tester.tap(find.byIcon(Icons.aspect_ratio));
       await tester.pump();
-      expect(tester.widget<Image>(frameImage).fit, BoxFit.none);
+      expect(tester.widget<RawImage>(frameFinder).fit, BoxFit.none);
 
       // Full screen keeps the bar — it slides down with the intro — and the
       // pill's own exit control gives the window back.

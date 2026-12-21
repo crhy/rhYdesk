@@ -620,7 +620,7 @@ class _ViewingScreenState extends State<_ViewingScreen> {
     );
   }
 
-  Widget _frameOrWaiting(FrameImage? frame, SessionState session) {
+  Widget _frameOrWaiting(FrameInfo? frame, SessionState session) {
     return frame == null
         ? const Center(
             child: Text(
@@ -1251,7 +1251,7 @@ class _PullTab extends StatelessWidget {
   }
 }
 
-/// The frame area: the BMP through `Image.memory`, scaled to fit or shown at
+/// The frame area: the controller's uploaded picture, scaled to fit or shown at
 /// actual size, with the input forwarding. Touch: drag moves the pointer, tap
 /// clicks, long-press right-clicks (task rd28). Mouse: hover and drag move the
 /// pointer and the button bitmask names press and release. Everything is
@@ -1268,7 +1268,7 @@ class _FrameArea extends StatefulWidget {
   });
 
   final Controller controller;
-  final FrameImage frame;
+  final FrameInfo frame;
   final bool control;
   final bool actualSize;
 
@@ -1381,13 +1381,15 @@ class _FrameAreaState extends State<_FrameArea> {
                 widget.control ? _key(event) : KeyEventResult.ignored,
             child: Center(
               child: ClipRect(
-                child: Image.memory(
-                  frame.bmp,
+                // The controller uploads each frame as it arrives and swaps
+                // the picture only once the next is ready, so the view never
+                // blanks between frames (30+ flashes a second otherwise).
+                child: RawImage(
+                  key: const Key('session-frame'),
+                  image: widget.controller.sessionPicture,
+                  width: frame.width.toDouble(),
+                  height: frame.height.toDouble(),
                   fit: widget.actualSize ? BoxFit.none : BoxFit.contain,
-                  // Keep painting the previous frame while the next decodes:
-                  // without it every frame blanks the view (30+ flashes a
-                  // second).
-                  gaplessPlayback: true,
                 ),
               ),
             ),

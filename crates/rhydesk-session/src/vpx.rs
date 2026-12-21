@@ -72,7 +72,7 @@ pub struct vpx_codec_enc_cfg_t {
     pub g_timebase: vpx_rational_t,
     pub g_error_resilient: raw::c_uint,
     g_pass: raw::c_uint,
-    g_lag_in_frames: raw::c_uint,
+    pub g_lag_in_frames: raw::c_uint,
     pub rc_dropframe_thresh: raw::c_uint,
     rc_resize_allowed: raw::c_uint,
     rc_scaled_width: raw::c_uint,
@@ -154,6 +154,8 @@ pub const VPX_CBR: raw::c_uint = 1;
 pub const VPX_KF_AUTO: raw::c_uint = 1;
 pub const VPX_KF_DISABLED: raw::c_uint = 0;
 pub const VPX_DL_REALTIME: raw::c_long = 1;
+/// `VPX_EFLAG_FORCE_KF` (vpx_encoder.h): encode this frame as a keyframe.
+pub const VPX_EFLAG_FORCE_KF: raw::c_long = 1;
 pub const VPX_FRAME_IS_KEY: raw::c_uint = 0x1;
 pub const VPX_ERROR_RESILIENT_DEFAULT: raw::c_uint = 0x1;
 pub const VPX_CODEC_CX_FRAME_PKT: raw::c_int = 0;

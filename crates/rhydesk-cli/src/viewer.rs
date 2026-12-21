@@ -32,10 +32,10 @@ use std::path::Path;
 use std::ptr;
 
 use rhydesk_daemon::protocol::{
-    message_kind, FrameAssembler, InputEvent, MouseButton, CODEC_VP8, CODEC_VP9, KIND_FRAME,
-    KIND_INPUT,
+    message_kind, FrameAssembler, InputEvent, MouseButton, CODEC_H264, CODEC_VP8, CODEC_VP9,
+    KIND_FRAME, KIND_INPUT,
 };
-use rhydesk_session::{DecodedFrame, Decoder};
+use rhydesk_session::{DecodedFrame, StreamCodec, VideoDecoder};
 use rhydesk_transport::{Session, TransportError};
 
 use crate::connect::session_error;
@@ -202,6 +202,16 @@ union XEventUnion {
 }
 
 /// `XWindowAttributes` (Xlib.h), truncated to the geometry the tests read.
+/// The stream codec a frame's codec byte names, if this build knows it.
+fn stream_codec(byte: u8) -> Option<StreamCodec> {
+    match byte {
+        CODEC_VP8 => Some(StreamCodec::Vp8),
+        CODEC_VP9 => Some(StreamCodec::Vp9),
+        CODEC_H264 => Some(StreamCodec::H264),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 #[repr(C)]
 struct XWindowAttributes {
@@ -527,7 +537,7 @@ impl Window {
         save: Option<&Path>,
     ) -> Result<u64, CliError> {
         let mut assembler = FrameAssembler::new();
-        let mut decoder: Option<Decoder> = None;
+        let mut decoder: Option<(u8, VideoDecoder)> = None;
         let mut message = Vec::new();
         let mut frames = 0u64;
         let mut fds = [
@@ -601,24 +611,26 @@ impl Window {
                         }
                         if let Some(frame) = assembler.feed(&message).map_err(session_error)? {
                             frames += 1;
-                            if decoder.is_none() {
-                                decoder = Some(match frame.codec {
-                                    CODEC_VP8 => Decoder::vp8()?,
-                                    CODEC_VP9 => Decoder::vp9()?,
-                                    other => {
-                                        return Err(CliError::Protocol(format!(
-                                            "unknown frame codec {other}"
-                                        )));
-                                    }
-                                });
+                            // The host may switch codec when a session starts
+                            // (H.264 on NVENC hosts): follow each frame's codec.
+                            if decoder.as_ref().map(|(codec, _)| *codec) != Some(frame.codec) {
+                                let Some(codec) = stream_codec(frame.codec) else {
+                                    return Err(CliError::Protocol(format!(
+                                        "unknown frame codec {}",
+                                        frame.codec
+                                    )));
+                                };
+                                decoder = Some((frame.codec, VideoDecoder::new(codec)?));
                             }
-                            // A frame whose reference keyframe was dropped from
-                            // the daemon's queue cannot be decoded. Skip it and
-                            // wait for the next keyframe instead of ending the
-                            // session; the encoder emits one periodically.
+                            // A frame whose reference frame was dropped from
+                            // the daemon's queue is undecodable. Skip it and
+                            // don't end the session, wait for the next keyframe
+                            // (VP8/VP9 outputs one periodically; H.264 streams recover
+                            // within one intra-refresh period).
                             if let Ok(decoded) = decoder
                                 .as_mut()
                                 .expect("decoder set above")
+                                .1
                                 .decode(&frame.bytes)
                             {
                                 if let Some(screen) = decoded.last() {
@@ -828,6 +840,7 @@ fn save_frame(path: &Path, screen: &DecodedFrame) -> Result<(), CliError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rhydesk_session::Decoder;
     use std::net::SocketAddr;
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicUsize, Ordering};

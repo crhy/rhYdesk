@@ -8,9 +8,10 @@ import 'frb_generated.dart';
 
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
-// These functions are ignored because they are not marked as `pub`: `bounded_coordinate`, `cancel_session_run`, `drain`, `establish_is_final`, `fail`, `load_identity`, `loss_is_retryable`, `new`, `pump`, `push`, `reconnect`, `run_session`, `send_input`, `set_reconnecting`, `set_viewing`, `sleep_slices`, `start_session_in`, `store_frame`
-// These types are ignored because they are neither used by any `pub` functions nor (for structs and enums) marked `#[frb(unignore)]`: `InputQueue`, `PumpOutcome`, `Reconnect`, `SessionInputs`, `SessionRun`
+// These functions are ignored because they are not marked as `pub`: `bounded_coordinate`, `cancel_session_run`, `drain`, `establish_is_final`, `fail`, `lend`, `load_identity`, `loss_is_retryable`, `new`, `pump`, `push`, `reconnect`, `replace_if_changed`, `run_session`, `send_input`, `set_reconnecting`, `set_viewing`, `sleep_slices`, `start_session_in`, `store_frame`
+// These types are ignored because they are neither used by any `pub` functions nor (for structs and enums) marked `#[frb(unignore)]`: `InputQueue`, `PumpOutcome`, `Reconnect`, `SessionInputs`, `SessionRun`, `ShownFrame`
 // These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `clone`, `clone`, `fmt`, `fmt`
+// These functions are ignored (category: IgnoreBecauseOwnerTyShouldIgnore): `default`
 
 /// The session state (task rd26): the app polls this for the
 /// Connecting -> Waiting for host approval -> Viewing flow.
@@ -18,7 +19,8 @@ SessionState sessionStatus() =>
     RustLib.instance.api.crateSessionSessionStatus();
 
 /// The newest decoded frame, once per frame (task rd26): `None` when no new
-/// frame has arrived since the last call. The BMP feeds `Image.memory`.
+/// frame has arrived since the last call. The pixels are lent, not copied:
+/// see [`FrameImage`].
 FrameImage? sessionFrame() => RustLib.instance.api.crateSessionSessionFrame();
 
 /// Move the pointer (task rd26): coordinates in host pixels.
@@ -54,18 +56,18 @@ class FrameDelivery {
   final BigInt seq;
   final int width;
   final int height;
-  final Uint8List bmp;
+  final Uint8List bgra;
 
   const FrameDelivery({
     required this.seq,
     required this.width,
     required this.height,
-    required this.bmp,
+    required this.bgra,
   });
 
   @override
   int get hashCode =>
-      seq.hashCode ^ width.hashCode ^ height.hashCode ^ bmp.hashCode;
+      seq.hashCode ^ width.hashCode ^ height.hashCode ^ bgra.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -75,11 +77,15 @@ class FrameDelivery {
           seq == other.seq &&
           width == other.width &&
           height == other.height &&
-          bmp == other.bmp;
+          bgra == other.bgra;
 }
 
-/// One decoded frame as BMP bytes (task rd26): `dart:ui` decodes it with
-/// `Image.memory`, so the app shows frames without spawning a viewer.
+/// One decoded frame, lent to the app in place (task rd26): `address` and
+/// `len` name packed top-down BGRA (`width * 4` bytes a row, alpha 0xFF)
+/// that stays valid until the next `session_frame` call or the end of the
+/// session. The app wraps it as a byte view and hands it to
+/// `decodeImageFromPixels`, whose first step copies it into the engine, so
+/// an 8 MB frame crosses the bridge without being serialised.
 class FrameImage {
   /// The frame's sequence number from the host.
   final BigInt seq;
@@ -90,19 +96,27 @@ class FrameImage {
   /// The frame height in pixels.
   final int height;
 
-  /// The 24-bit bottom-up BMP encoding of the frame.
-  final Uint8List bmp;
+  /// Where the pixels start.
+  final BigInt address;
+
+  /// How many bytes they span: `width * height * 4`.
+  final BigInt len;
 
   const FrameImage({
     required this.seq,
     required this.width,
     required this.height,
-    required this.bmp,
+    required this.address,
+    required this.len,
   });
 
   @override
   int get hashCode =>
-      seq.hashCode ^ width.hashCode ^ height.hashCode ^ bmp.hashCode;
+      seq.hashCode ^
+      width.hashCode ^
+      height.hashCode ^
+      address.hashCode ^
+      len.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -112,7 +126,8 @@ class FrameImage {
           seq == other.seq &&
           width == other.width &&
           height == other.height &&
-          bmp == other.bmp;
+          address == other.address &&
+          len == other.len;
 }
 
 /// The newest frame for the app: each stored frame is delivered once, and a
@@ -120,20 +135,24 @@ class FrameImage {
 class FrameSlot {
   final FrameDelivery? latest;
 
-  const FrameSlot({this.latest});
+  /// The pixels last lent to the app; kept alive until the next lend.
+  final Uint8List lent;
+
+  const FrameSlot({this.latest, required this.lent});
 
   static Future<FrameSlot> default_() =>
       RustLib.instance.api.crateSessionFrameSlotDefault();
 
   @override
-  int get hashCode => latest.hashCode;
+  int get hashCode => latest.hashCode ^ lent.hashCode;
 
   @override
   bool operator ==(Object other) =>
       identical(this, other) ||
       other is FrameSlot &&
           runtimeType == other.runtimeType &&
-          latest == other.latest;
+          latest == other.latest &&
+          lent == other.lent;
 }
 
 /// The state of the one in-app remote-control session (task rd26).
