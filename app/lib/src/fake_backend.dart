@@ -527,23 +527,55 @@ class FakeBackend implements Backend {
   @override
   LinkState walletLinkJoin({required String qrText, String? words}) {
     spawned.add(['wallet-link-join', qrText]);
-    link = const LinkState(phase: 'linked', hostName: 'Office PC');
+    // As the Rust bridge does (wallet.rs wallet_link_join): the join runs on
+    // its own thread and reports "waiting" while the computer listens; the
+    // computer is saved only when the thread finishes and the link is linked
+    // (walletLinkStatus below, like save_linked_computer).
+    link = const LinkState(phase: 'waiting', hostName: 'Office PC');
     return link;
   }
 
   @override
-  LinkState walletLinkStatus() => link;
+  LinkState walletLinkStatus() {
+    // The real bridge saves the linked computer when the join thread
+    // finishes (wallet.rs run_join -> save_linked_computer); the fake does
+    // it the first time the linked state is seen, once per computer.
+    if (link.phase == 'linked' &&
+        link.hostName != null &&
+        !_computers.any((row) => row.alias == link.hostName)) {
+      _computers.add(testRow(
+        deviceId: 'office-pc',
+        alias: link.hostName!,
+        advertisedName: 'office-pc.local',
+        routes: const ['192.168.1.20:21001'],
+        status: 'Online',
+      ));
+    }
+    return link;
+  }
 
   @override
   void walletLinkApprove({required String answer}) {
     spawned.add(['wallet-link-approve', answer]);
     if (link.phase != 'phrase') return;
-    // The computer links on "yes" and denies anything else, as the Rust side
-    // does; the fake keeps the prompt open on a denial.
+    // The fake stands in for the computer's local answer (wallet.rs
+    // attempt_join): "yes" links and keeps the computer's name; on the
+    // phone's join a denial fails the run with the reason, as run_join's
+    // Decided does, while the host's prompt stays open on a denial.
     final approved = answer == 'yes' || answer == 'y' || answer == 'approved';
-    link = approved
-        ? const LinkState(phase: 'linked', peerName: 'Pixel')
-        : LinkState(phase: 'phrase', phrase: link.phrase, error: 'the request was denied');
+    if (approved) {
+      link = link.hostName != null
+          ? LinkState(phase: 'linked', hostName: link.hostName)
+          : const LinkState(phase: 'linked', peerName: 'Pixel');
+    } else if (link.hostName != null) {
+      link = LinkState(
+          phase: 'failed',
+          error: 'the computer refused the link',
+          hostName: link.hostName);
+    } else {
+      link =
+          LinkState(phase: 'phrase', phrase: link.phrase, error: 'the request was denied');
+    }
   }
 
   @override
