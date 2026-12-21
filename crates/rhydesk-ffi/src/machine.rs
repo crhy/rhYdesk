@@ -105,6 +105,13 @@ pub(crate) fn set_data_dir_override(path: Option<PathBuf>) {
     *DATA_DIR_OVERRIDE.lock().unwrap() = path;
 }
 
+/// The test/Android data-directory override, if one is set: the viewer log
+/// resolves its directory through here too (task rd54), so a test that
+/// redirects the data directory keeps its log in the throwaway directory.
+pub(crate) fn data_dir_override() -> Option<PathBuf> {
+    DATA_DIR_OVERRIDE.lock().unwrap().clone()
+}
+
 /// The data directory: the test override, else the daemon's XDG location.
 /// On Android the app must pass its private directory at startup
 /// (`set_android_data_dir`); there is no XDG or HOME there to fall back to.
