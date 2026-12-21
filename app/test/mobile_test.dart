@@ -134,8 +134,8 @@ void main() {
   });
 
   testWidgets('the manual import links a pasted invitation', (tester) async {
-    final controller = phone();
-    await tester.pumpWidget(RhYdeskApp(controller: controller, mobile: true));
+    final backend = FakeBackend(machine: phoneMachine());
+    await tester.pumpWidget(RhYdeskApp(controller: phone(backend: backend), mobile: true));
     await tester.pumpAndSettle();
 
     await tester.tap(find.text('Enter 12 words'));
@@ -147,9 +147,18 @@ void main() {
       'RHYD1:fake-link',
     );
     await tester.tap(find.text('Connect'));
-    await tester.pumpAndSettle();
+    await tester.pump(); // the join runs on its own thread; do not settle.
 
-    // The fake bridge links at once; the home shows the linked confirmation.
+    // As the bridge does, the run starts and the invitation goes straight to
+    // "waiting" with the computer's name; the home shows that progress.
+    expect(find.text('Connecting to Office PC'), findsOneWidget);
+
+    // The computer answers on its own screen; the poll picks the finished run
+    // up and the home shows the linked confirmation.
+    backend.link = const LinkState(phase: 'linked', hostName: 'Office PC');
+    await tester.pump(const Duration(seconds: 1));
+    await tester.pump();
+
     expect(find.text('Office PC is connected'), findsOneWidget);
     expect(find.text('View and control Office PC'), findsOneWidget);
   });

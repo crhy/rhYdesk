@@ -68,10 +68,21 @@ class _MobileRootState extends State<MobileRoot> {
     widget.controller.joinLink(qrText: raw);
     final phase = widget.controller.link?.phase ?? LinkPhase.idle;
     if (phase != LinkPhase.idle && phase != LinkPhase.failed) {
-      setState(() => _scanning = false);
+      _joinStarted();
     }
     // Otherwise the bridge's plain-language error is on screen already and the
     // scanner stays so the user can try again or switch to the words.
+  }
+
+  // A join has started, whether from the camera or from the words: leave the
+  // scanner and bring the link flow into view on the Wallet tab. One shared
+  // transition so the progress and the success are shown no matter which tab
+  // the pairing was started from (task rd50, issue #21).
+  void _joinStarted() {
+    setState(() {
+      _scanning = false;
+      _phoneTab = 0;
+    });
   }
 
   void _manual() {
@@ -81,9 +92,7 @@ class _MobileRootState extends State<MobileRoot> {
       context: context,
       builder: (_) => ManualImportDialog(
         controller: widget.controller,
-        onLinked: () {
-          if (_scanning) setState(() => _scanning = false);
-        },
+        onLinked: _joinStarted,
       ),
     );
   }
@@ -542,17 +551,51 @@ class RecentComputers extends StatelessWidget {
             ],
           )
         else
-          ...computers.map((row) => _RecentRow(controller: controller, row: row)),
+          ...computers.map(
+            (row) => _RecentRow(controller: controller, row: row, onScan: onScan),
+          ),
       ],
     );
   }
 }
 
 class _RecentRow extends StatelessWidget {
-  const _RecentRow({required this.controller, required this.row});
+  const _RecentRow({required this.controller, required this.row, required this.onScan});
 
   final Controller controller;
   final ComputerRow row;
+  final VoidCallback onScan;
+
+  // The changed-identity record can no longer be trusted, so Connect stays
+  // off and the only way forward is to forget it and scan its QR again (task
+  // rd50, issue #21). The forget is confirmed and names the computer; after
+  // it the camera opens so the fresh code can be scanned straight away.
+  void _confirmForget(BuildContext context) {
+    showDialog<void>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: Text('Forget ${row.alias}?'),
+        content: Text(
+          'Its identity changed, so this record can no longer be trusted. '
+          'Forget it, then scan its QR code again to pair it afresh.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(dialogContext).pop(),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            onPressed: () {
+              Navigator.of(dialogContext).pop();
+              controller.forget(row.deviceId);
+              onScan();
+            },
+            child: const Text('Forget'),
+          ),
+        ],
+      ),
+    );
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -570,7 +613,10 @@ class _RecentRow extends StatelessWidget {
                 'scan its QR code again.')
             : Text(controller.describeContact(row)),
         trailing: changed
-            ? null
+            ? OutlinedButton(
+                onPressed: () => _confirmForget(context),
+                child: const Text('Forget'),
+              )
             : FilledButton(
                 onPressed: () => controller.connectComputer(row.alias),
                 child: const Text('Connect'),
