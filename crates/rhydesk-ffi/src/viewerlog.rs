@@ -330,7 +330,7 @@ extern "C" fn write_clean_exit_marker() {
 /// runtime all provide it - and runs only on a normal exit, never on a
 /// crash or a signal, which is exactly the distinction the marker records.
 fn register_clean_exit_hook() {
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     {
         extern "C" {
             fn atexit(callback: extern "C" fn()) -> std::os::raw::c_int;
@@ -345,9 +345,10 @@ fn register_clean_exit_hook() {
             atexit(write_clean_exit_marker);
         }
     }
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     {
-        // The marker is best effort off Unix; the log itself is unaffected.
+        // The marker is best effort on any other platform; the log itself
+        // is unaffected.
     }
 }
 
