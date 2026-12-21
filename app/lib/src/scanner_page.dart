@@ -62,6 +62,33 @@ enum _ScannerPhase {
   noCamera,
 }
 
+/// The scanner's duplicate filter, extracted from the frame handler so the
+/// rule is testable on its own (issue #21, finding 4). The decoded text is
+/// only passed through — it is never logged or stored here.
+class ScanGate {
+  String? _lastScan;
+  int _sameInARow = 0;
+
+  /// Feed the decode result of one throttled frame — [null] when nothing
+  /// was decodable. Returns the text to emit, or null to stay quiet.
+  String? feed(String? text) {
+    if (text == null) {
+      // Nothing decodable in this frame; the code may have left the view.
+      _sameInARow = 0;
+      return null;
+    }
+    if (text == _lastScan) {
+      // The same code is still in view: it already fired, stay quiet.
+      _sameInARow++;
+      if (_sameInARow >= 8) return null;
+    } else {
+      _sameInARow = 0;
+    }
+    _lastScan = text;
+    return text;
+  }
+}
+
 class _QrScannerState extends State<QrScanner> {
   static const MethodChannel _settings = MethodChannel('rhydesk/permissions');
 
@@ -72,8 +99,7 @@ class _QrScannerState extends State<QrScanner> {
   // DetectionSpeed.noDuplicates, in pure Dart): at most one decode every
   // 200 ms (~5/s), and the same code that stays in view fires once.
   final Stopwatch _throttle = Stopwatch()..start();
-  String? _lastScan;
-  int _sameInARow = 0;
+  final ScanGate _gate = ScanGate();
 
   @override
   void initState() {
@@ -156,20 +182,8 @@ class _QrScannerState extends State<QrScanner> {
       image.height,
       plane.bytesPerRow,
     );
-    if (text == null) {
-      // Nothing decodable in this frame; the code may have left the view.
-      _sameInARow = 0;
-      return;
-    }
-    if (text == _lastScan) {
-      // The same code is still in view: it already fired, stay quiet.
-      _sameInARow++;
-      if (_sameInARow >= 8) return;
-    } else {
-      _sameInARow = 0;
-    }
-    _lastScan = text;
-    widget.onScan(text);
+    final emit = _gate.feed(text);
+    if (emit != null) widget.onScan(emit);
   }
 
   // Try the camera again: tear down whatever is left, then start. A refusal
