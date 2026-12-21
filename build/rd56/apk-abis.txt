@@ -1,0 +1,22 @@
+# scripts/check-apk-abis.sh proof (issue #21, rd56 step 4/5)
+# Date: 2026-12-21T05:48:38Z  Branch: strata/rd56-rhydesk-release-integrate @ 2bfe021
+
+## FAIL: the emulator-only x86_64 APK must NOT pass the three-ABI gate
+$ bash scripts/check-apk-abis.sh app/build/app/outputs/flutter-apk/app-release.apk   # android-x64-only build, JDK 21, exit code:
+error: app-release.apk is missing lib/arm64-v8a/libflutter.so
+error: app-release.apk is missing lib/arm64-v8a/libapp.so
+error: app-release.apk is missing lib/armeabi-v7a/libflutter.so
+error: app-release.apk is missing lib/armeabi-v7a/libapp.so
+error: app/build/app/outputs/flutter-apk/app-release.apk does not carry every native library for arm64-v8a armeabi-v7a x86_64
+exit=1
+
+## PASS: the universal release APK carries all three ABIs
+$ bash scripts/check-apk-abis.sh app/build/app/outputs/flutter-apk/app-release.apk   # flutter build apk --release (universal), JDK 21, exit code:
+ok: app-release.apk carries libflutter.so, libapp.so and librhydesk_ffi.so for arm64-v8a armeabi-v7a x86_64
+exit=0
+
+sha256: a64a67a218e6c87973326bf3edb8a515f3045fb5a9811aba87df443fe41fab99
+size: 60M
+root cause of the earlier lintVitalAnalyzeRelease crash: AGP 9.3.1 lint needs a JDK 21 Gradle JVM (java.util.List.removeLast);
+the system default is JDK 17. Fixed by pinning JAVA_HOME to the fleet's Temurin 21 (/media/rhy/data/rd43-jdk21)
+in scripts/installed-app-acceptance and actions/setup-java (temurin 21) in the release.yml android job.
