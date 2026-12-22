@@ -445,6 +445,8 @@ fn save_host(
         &pairing.device_id,
         &SocketAddr::new(pairing.addr.ip(), rhydesk_core::DEFAULT_PORT).to_string(),
     )?;
+    // Receipt recovery still needs the exact listener that approved the claim.
+    computers.add_route(&pairing.device_id, &pairing.addr.to_string())?;
     computers.note_authenticated(&pairing.device_id)?;
     Ok(alias)
 }

@@ -2262,7 +2262,7 @@ mod tests {
         let card = LinkCard {
             device_id: device_id.to_string(),
             public_key: hex_encode(desktop_identity.public_key().as_bytes()),
-            static_key: hex_encode(&[5u8; 32]),
+            static_key: hex_encode(record.static_key()),
             name: "Studio PC".to_string(),
             addr: "10.0.0.5:9999".to_string(),
         };
@@ -2272,6 +2272,19 @@ mod tests {
         assert_eq!(
             computers.get(device_id).unwrap().routes()[0],
             refreshed.to_string()
+        );
+
+        // A different static key is not a route refresh.
+        let changed = LinkCard {
+            static_key: hex_encode(&[5u8; 32]),
+            ..card
+        };
+        assert!(save_linked_computer(&phone_dir, &changed, &[]).is_err());
+        let blocked = Computers::open(&phone_dir).unwrap();
+        assert!(blocked.get(device_id).unwrap().is_identity_changed());
+        assert_eq!(
+            blocked.get(device_id).unwrap().static_key(),
+            record.static_key()
         );
 
         cleanup(&desktop_dir);
