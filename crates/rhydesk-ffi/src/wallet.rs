@@ -287,8 +287,8 @@ static LINK_RUN: Mutex<Option<LinkRun>> = Mutex::new(None);
 static JOIN_RUN: Mutex<Option<JoinRun>> = Mutex::new(None);
 
 /// Serializes the link tests: they share the two run slots above.
-#[cfg(test)]
-pub(crate) static RUN_LOCK: Mutex<()> = Mutex::new(());
+#[cfg(any(test, feature = "integration"))]
+pub static RUN_LOCK: Mutex<()> = Mutex::new(());
 
 const HEX: &[u8; 16] = b"0123456789abcdef";
 
@@ -962,8 +962,9 @@ pub(crate) fn start_link_in(
 /// Start a link from an invitation the test issued itself (task rd58b): the
 /// mesh-join tests drive the host side of the join race against a version-3
 /// invitation carrying the owner's mesh invite, so the book that issued it -
-/// and consumes the claim - rides along.
-pub(crate) fn start_link_with_invitation_in(
+/// and consumes the claim - rides along. The enrollment integration test
+/// (issue #27) drives it against a real owner.
+pub fn start_link_with_invitation_in(
     dir: &Path,
     listener: TcpListener,
     identity: Arc<Identity>,
@@ -1075,7 +1076,7 @@ where
 /// through that node, the LAN ones through `dial`. A plain invitation never
 /// touches the mesh, and the tests inject a fake, so no mesh server is
 /// needed to prove it.
-pub(crate) fn join_link_in_with_mesh<F>(
+pub fn join_link_in_with_mesh<F>(
     dir: &Path,
     qr_text: &str,
     words: Option<&str>,
@@ -1141,8 +1142,8 @@ pub fn wallet_link_status() -> Result<LinkState, FfiError> {
 }
 
 /// The host's link state (tests).
-#[cfg(test)]
-pub(crate) fn link_status() -> LinkState {
+#[cfg(any(test, feature = "integration"))]
+pub fn link_status() -> LinkState {
     LINK_RUN
         .lock()
         .unwrap()
@@ -1152,8 +1153,8 @@ pub(crate) fn link_status() -> LinkState {
 }
 
 /// The phone's join state (tests).
-#[cfg(test)]
-pub(crate) fn join_status() -> LinkState {
+#[cfg(any(test, feature = "integration"))]
+pub fn join_status() -> LinkState {
     JOIN_RUN
         .lock()
         .unwrap()

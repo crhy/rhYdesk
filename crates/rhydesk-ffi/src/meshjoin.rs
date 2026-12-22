@@ -33,9 +33,9 @@ const MESH_JOIN_FILE: &str = "mesh-join.json";
 const MESH_JOIN_VERSION: u32 = 1;
 
 /// The phase words [`crate::api::mesh_status`] reports.
-pub(crate) const MESH_PHASE_NOT_JOINED: &str = "not joined";
-pub(crate) const MESH_PHASE_CONNECTING: &str = "connecting";
-pub(crate) const MESH_PHASE_JOINED: &str = "joined";
+pub const MESH_PHASE_NOT_JOINED: &str = "not joined";
+pub const MESH_PHASE_CONNECTING: &str = "connecting";
+pub const MESH_PHASE_JOINED: &str = "joined";
 
 /// While a join thread runs [`MeshClient::ensure_joined`], so the phone's
 /// Settings screen can show "connecting" without a mesh server in sight.
@@ -52,7 +52,7 @@ static LIVE_NODE: Mutex<Option<rhydesk_tsnet::Node>> = Mutex::new(None);
 /// the phone shows as-is - the task's "clear message" rule for an expired or
 /// used invite, an unreachable control server and a revoked node.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum MeshJoinError {
+pub enum MeshJoinError {
     /// The invite's single-use preauth key outlived its fifteen-minute
     /// window.
     InviteExpired,
@@ -69,7 +69,7 @@ pub(crate) enum MeshJoinError {
 impl MeshJoinError {
     /// The plain-language reason the phone shows. No key, and no server
     /// detail beyond what helps the owner act on it.
-    pub(crate) fn message(&self) -> String {
+    pub fn message(&self) -> String {
         match self {
             MeshJoinError::InviteExpired => {
                 "the mesh invite has expired; ask the owner for a new QR".to_string()
@@ -177,7 +177,7 @@ fn wipe_mesh_state(dir: &Path) {
 /// owner's mesh and dial tailnet addresses through it. The app injects the
 /// tsnet-backed [`TsnetMeshClient`]; the tests inject a fake, so every join
 /// rule is proven without a mesh server (task rd58b: tests before fixes).
-pub(crate) trait MeshClient: Send + Sync {
+pub trait MeshClient: Send + Sync {
     /// Bring the phone's embedded node up on the owner's mesh and return its
     /// 100.64 address. `login_server` and `auth_key` come from the scanned
     /// invitation, `hostname` is the phone's own name. The auth key is
@@ -197,7 +197,7 @@ pub(crate) trait MeshClient: Send + Sync {
 /// Settings screen shows "connecting" while it runs), bring the node up
 /// through `mesh`, then persist the membership record beside the vault. The
 /// record is what survives a restart and what [`status`] reports.
-pub(crate) fn ensure_mesh_joined(
+pub fn ensure_mesh_joined(
     dir: &Path,
     mesh: &Arc<dyn MeshClient>,
     login_server: &str,
@@ -216,7 +216,7 @@ pub(crate) fn ensure_mesh_joined(
 /// runs, "joined" with the phone's own 100.64 address once the record exists,
 /// "not joined" otherwise. The record lives in the app's private directory,
 /// so the state survives restarts (task rd58b).
-pub(crate) fn status(dir: &Path) -> crate::api::MeshStatus {
+pub fn status(dir: &Path) -> crate::api::MeshStatus {
     if MESH_JOINING.load(Ordering::SeqCst) {
         return crate::api::MeshStatus {
             phase: MESH_PHASE_CONNECTING.to_string(),
@@ -240,12 +240,12 @@ pub(crate) fn status(dir: &Path) -> crate::api::MeshStatus {
 /// key that lives there. On a platform libtailscale has no backend for,
 /// [`rhydesk_tsnet::start`] fails with a plain reason and the join reports
 /// it - the phone never falls back to a third-party server.
-pub(crate) struct TsnetMeshClient {
+pub struct TsnetMeshClient {
     dir: PathBuf,
 }
 
 impl TsnetMeshClient {
-    pub(crate) fn new(dir: &Path) -> Self {
+    pub fn new(dir: &Path) -> Self {
         Self {
             dir: dir.to_path_buf(),
         }

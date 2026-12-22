@@ -21,11 +21,17 @@ pub const MESH_INVITE_VERSION: u8 = 3;
 /// Maximum login server URL length in the mesh section, in bytes.
 pub const MAX_LOGIN_SERVER_BYTES: usize = 100;
 
-/// Maximum preauth key length in the mesh section, in bytes.
-pub const MAX_AUTH_KEY_BYTES: usize = 64;
+/// Maximum preauth key length in the mesh section, in bytes. Headscale v0.29
+/// issues 88-byte `tskey-auth-` keys, so the ceiling must cover them (issue
+/// #27); the mesh invite still rides inside [`MAX_INPUT_BYTES`], which fits.
+pub const MAX_AUTH_KEY_BYTES: usize = 128;
 
-/// The invitation and its QR input are bounded to 1 KiB (design section 03).
-pub const MAX_INPUT_BYTES: usize = 1024;
+/// The invitation and its QR input are bounded (design section 03). The bound
+/// is 1280 bytes, not 1 KiB: a version-3 mesh invite carries an 88-byte
+/// headscale preauth key (issue #27), and the capped worst case - max name,
+/// eight IPv6 hints, max login server, max auth key - must still fit, or issue
+/// would hand out an unscannable QR.
+pub const MAX_INPUT_BYTES: usize = 1280;
 
 /// Maximum number of endpoint hints in one invitation.
 pub const MAX_HINTS: usize = 8;

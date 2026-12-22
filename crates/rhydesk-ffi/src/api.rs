@@ -301,10 +301,7 @@ pub fn complete_first_run(display_name: &str) -> Result<MachineInfo, FfiError> {
 }
 
 /// First run against an explicit directory (tests).
-pub(crate) fn complete_first_run_in(
-    dir: &Path,
-    display_name: &str,
-) -> Result<MachineInfo, FfiError> {
+pub fn complete_first_run_in(dir: &Path, display_name: &str) -> Result<MachineInfo, FfiError> {
     let name = rhydesk_directory::validate_name(display_name).map_err(FfiError::new)?;
     let vault = Vault::new(dir);
     match vault.load() {

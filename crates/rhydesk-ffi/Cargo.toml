@@ -9,6 +9,13 @@ repository.workspace = true
 [lib]
 crate-type = ["cdylib", "lib"]
 
+[features]
+# The enrollment integration test (tests/enrollment.rs, issue #27): a phone
+# joins a real loopback Headscale owner through the real tsnet client and
+# completes a link over the mesh-invite QR. Behind a feature like the tsnet
+# crate's, so the ordinary gate stays fast and offline.
+integration = []
+
 [dependencies]
 flutter_rust_bridge = "=2.13.0"
 rhydesk-cli = { path = "../rhydesk-cli" }
@@ -32,3 +39,8 @@ jni = "0.21"
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(frb_expand)'] }
+
+[[test]]
+name = "enrollment"
+path = "tests/enrollment.rs"
+required-features = ["integration"]

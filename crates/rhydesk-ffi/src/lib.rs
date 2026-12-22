@@ -14,24 +14,26 @@ mod frb_generated; /* AUTO INJECTED BY flutter_rust_bridge. */
 #[cfg(target_os = "android")]
 mod keystore;
 mod machine;
-mod meshjoin;
+// The enrollment integration test (issue #27) drives the wallet join flow and
+// the mesh-join client against a real loopback owner, so both are reachable.
+pub mod meshjoin;
 mod session;
 mod spawn;
 mod startup;
 mod viewerlog;
-mod wallet;
+pub mod wallet;
 
 #[cfg(test)]
 pub(crate) use viewerlog::viewerlog_test_device_id;
 
 pub use api::{
-    add_computer, cancel_mesh_invite, complete_first_run, connect_computer, daemon_status,
-    first_run_needed, forget_computer, list_access, list_computers, list_mesh_phones, machine_info,
-    mesh_status, new_qr_code, rename_computer, revoke_access, revoke_all_access, revoke_mesh_phone,
-    search_computers, set_android_data_dir, set_incoming_enabled, set_notify_connected, set_pinned,
-    set_theme, set_unattended, share_computer, start_daemon, stop_daemon, update_computer_route,
-    AccessRow, ComputerRow, DaemonStatus, FfiError, InvitationInfo, MachineInfo, MeshPhoneRow,
-    MeshStatus,
+    add_computer, cancel_mesh_invite, complete_first_run, complete_first_run_in, connect_computer,
+    daemon_status, first_run_needed, forget_computer, list_access, list_computers,
+    list_mesh_phones, machine_info, mesh_status, new_qr_code, rename_computer, revoke_access,
+    revoke_all_access, revoke_mesh_phone, search_computers, set_android_data_dir,
+    set_incoming_enabled, set_notify_connected, set_pinned, set_theme, set_unattended,
+    share_computer, start_daemon, stop_daemon, update_computer_route, AccessRow, ComputerRow,
+    DaemonStatus, FfiError, InvitationInfo, MachineInfo, MeshPhoneRow, MeshStatus,
 };
 pub use flows::{
     answer_sharing, cancel_pairing, daemon_ui_answer, daemon_ui_state, daemon_ui_stop_sharing,
