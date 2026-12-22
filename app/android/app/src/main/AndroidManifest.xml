@@ -13,7 +13,7 @@
     <uses-feature android:name="android.hardware.camera" android:required="false"/>
     <uses-feature android:name="android.hardware.camera.any" android:required="false"/>
     <application
-        android:label="rhYdesk Wallet"
+        android:label="rhYdesk test2"
         android:name="${applicationName}"
         android:icon="@mipmap/ic_launcher">
         <activity
