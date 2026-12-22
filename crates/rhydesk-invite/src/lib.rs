@@ -6,6 +6,11 @@
 //! limits and the host signature, all through [`parse_signed`]. Content is
 //! never interpreted as a URL or a command.
 //!
+//! A version-3 invitation additionally carries the owner's [`MeshInvite`]:
+//! the login server URL and the single-use preauth key a phone uses to join
+//! the owner's own Headscale (task rd58c). A plain version-2 invitation, the
+//! format every earlier QR used, stays byte-identical.
+//!
 //! The canonical byte encoding is hand-written, big-endian, fixed field
 //! order; the host signs exactly those bytes with its [`rhydesk_identity`]
 //! identity. The invitation carries the host's static X25519 key beside its
@@ -33,8 +38,9 @@ pub use envelope::{
 };
 pub use invitation::{
     canonical_bytes, parse_signed, signed_bytes, DecodeError, EndpointHint, Invitation,
-    InvitationId, IssueSpec, Mode, Permissions, ID_LEN, INVITE_VERSION, MAX_EXPIRY_SECS, MAX_HINTS,
-    MAX_INPUT_BYTES, MAX_NAME_CHARS, PUBLIC_KEY_LEN, SECRET_LEN, SIGNATURE_LEN, STATIC_KEY_LEN,
+    InvitationId, IssueSpec, MeshInvite, Mode, Permissions, ID_LEN, INVITE_VERSION,
+    MAX_AUTH_KEY_BYTES, MAX_EXPIRY_SECS, MAX_HINTS, MAX_INPUT_BYTES, MAX_LOGIN_SERVER_BYTES,
+    MAX_NAME_CHARS, MESH_INVITE_VERSION, PUBLIC_KEY_LEN, SECRET_LEN, SIGNATURE_LEN, STATIC_KEY_LEN,
 };
 pub use proof::{open_proof, seal_proof, ProofError};
 pub use qr::{decode_qr, encode_qr, QR_PREFIX};

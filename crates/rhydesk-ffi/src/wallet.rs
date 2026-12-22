@@ -849,6 +849,7 @@ pub(crate) fn start_link_in(
                 expires_in_secs: MAX_EXPIRY_SECS,
                 // The link delivers invitations only; it grants nothing.
                 permissions: Permissions::NONE,
+                mesh_invite: None,
             },
         )
         .map_err(FfiError::new)?;
@@ -1710,6 +1711,7 @@ mod tests {
                     hints,
                     expires_in_secs: MAX_EXPIRY_SECS,
                     permissions: Permissions::VIEW | Permissions::CONTROL,
+                    mesh_invite: None,
                 },
             )
             .unwrap();

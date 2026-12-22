@@ -5,11 +5,24 @@ use rhydesk_identity::{Identity, Signature, VerifyingKey};
 use thiserror::Error;
 use zeroize::Zeroize;
 
-/// Invitation format version this crate writes and accepts. Version 2 adds
-/// the host's static X25519 key beside the Ed25519 public key, so the client
-/// can pin the host before connecting and the handshake authenticates that
-/// exact host.
+/// Invitation format version this crate writes and accepts for a plain
+/// invitation. Version 2 adds the host's static X25519 key beside the
+/// Ed25519 public key, so the client can pin the host before connecting and
+/// the handshake authenticates that exact host.
 pub const INVITE_VERSION: u8 = 2;
+
+/// The payload version an invitation carrying the owner's mesh invite is
+/// stamped with (task rd58c): the canonical bytes gain the mesh section -
+/// the owner's login server URL and the single-use preauth key the phone
+/// enrolls with. A plain invitation stays [`INVITE_VERSION`], so every QR
+/// this crate wrote before rd58c still decodes unchanged.
+pub const MESH_INVITE_VERSION: u8 = 3;
+
+/// Maximum login server URL length in the mesh section, in bytes.
+pub const MAX_LOGIN_SERVER_BYTES: usize = 100;
+
+/// Maximum preauth key length in the mesh section, in bytes.
+pub const MAX_AUTH_KEY_BYTES: usize = 64;
 
 /// The invitation and its QR input are bounded to 1 KiB (design section 03).
 pub const MAX_INPUT_BYTES: usize = 1024;
@@ -185,6 +198,52 @@ impl fmt::Debug for InvitationId {
     }
 }
 
+/// The owner's mesh invite carried inside a version-3 invitation (task
+/// rd58c): the phone enrolls into the owner's own Headscale with the login
+/// server URL and the single-use preauth key. The auth key is secret -
+/// single-use and short-lived: never log it, zeroize on drop. The login
+/// server URL is public information of the owner's own mesh.
+#[derive(Clone, Eq, PartialEq)]
+pub struct MeshInvite {
+    login_server: String,
+    auth_key: String,
+}
+
+impl MeshInvite {
+    /// A mesh invite for `login_server` with the single-use `auth_key`.
+    pub fn new(login_server: String, auth_key: String) -> Self {
+        Self {
+            login_server,
+            auth_key,
+        }
+    }
+
+    /// The owner's Headscale login server URL. Public: safe to log.
+    pub fn login_server(&self) -> &str {
+        &self.login_server
+    }
+
+    /// The single-use preauth key. Read-only access; never log it.
+    pub fn auth_key(&self) -> &str {
+        &self.auth_key
+    }
+}
+
+impl Drop for MeshInvite {
+    fn drop(&mut self) {
+        self.auth_key.zeroize();
+    }
+}
+
+impl fmt::Debug for MeshInvite {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MeshInvite")
+            .field("login_server", &self.login_server)
+            .field("auth_key", &"[redacted]")
+            .finish()
+    }
+}
+
 /// The contents of an invitation, before the host stamps it with an issue
 /// counter, ID and pairing secret (design section 03).
 #[derive(Clone, Debug)]
@@ -199,15 +258,21 @@ pub struct IssueSpec {
     pub expires_in_secs: u16,
     /// The permission ceiling.
     pub permissions: Permissions,
+    /// The owner's mesh invite (login server + single-use preauth key),
+    /// carried when the host shares with the phone invite enabled; the
+    /// invitation is then stamped [`MESH_INVITE_VERSION`]. `None` keeps the
+    /// plain [`INVITE_VERSION`] payload every earlier QR used.
+    pub mesh_invite: Option<MeshInvite>,
 }
 
 /// One signed invitation (design section 03), bounded to 1 KiB.
 ///
 /// Invariants, enforced at construction and again by [`parse_canonical`]:
-/// version 2, a known mode, a display name of at most 64 characters, at most
-/// 8 endpoint hints, an expiry of at most 300 seconds and known permission
-/// bits. The pairing secret comes from the OS random source, is zeroized on
-/// drop and is never printed by `Debug`.
+/// version 2 (or 3 when it carries [`MeshInvite`]), a known mode, a display
+/// name of at most 64 characters, at most 8 endpoint hints, an expiry of at
+/// most 300 seconds and known permission bits. The pairing secret comes from
+/// the OS random source, is zeroized on drop and is never printed by `Debug`;
+/// the mesh auth key is zeroized on drop the same way.
 #[derive(Clone, PartialEq)]
 pub struct Invitation {
     version: u8,
@@ -221,6 +286,7 @@ pub struct Invitation {
     issue_counter: u64,
     permissions: Permissions,
     pairing_secret: [u8; SECRET_LEN],
+    mesh_invite: Option<MeshInvite>,
 }
 
 impl Invitation {
@@ -236,7 +302,11 @@ impl Invitation {
         host_static_key: [u8; STATIC_KEY_LEN],
     ) -> Self {
         Self {
-            version: INVITE_VERSION,
+            version: if spec.mesh_invite.is_some() {
+                MESH_INVITE_VERSION
+            } else {
+                INVITE_VERSION
+            },
             mode: spec.mode,
             id,
             host_public_key,
@@ -247,10 +317,12 @@ impl Invitation {
             issue_counter,
             permissions: spec.permissions,
             pairing_secret,
+            mesh_invite: spec.mesh_invite.clone(),
         }
     }
 
-    /// The format version (always 2 here).
+    /// The format version: 2 for a plain invitation, 3 when it carries a
+    /// [`MeshInvite`].
     pub fn version(&self) -> u8 {
         self.version
     }
@@ -306,11 +378,22 @@ impl Invitation {
     pub fn pairing_secret(&self) -> &[u8; SECRET_LEN] {
         &self.pairing_secret
     }
+
+    /// The owner's mesh invite this invitation carries, when it is a
+    /// version-3 invitation; `None` for a plain version-2 invitation. The
+    /// wallet-add path on the phone keeps only the public card and ignores
+    /// these fields; the phone's mesh enrollment consumes them.
+    pub fn mesh_invite(&self) -> Option<&MeshInvite> {
+        self.mesh_invite.as_ref()
+    }
 }
 
 impl Drop for Invitation {
     fn drop(&mut self) {
         self.pairing_secret.zeroize();
+        if let Some(mesh) = &mut self.mesh_invite {
+            mesh.auth_key.zeroize();
+        }
     }
 }
 
@@ -328,6 +411,7 @@ impl fmt::Debug for Invitation {
             .field("issue_counter", &self.issue_counter)
             .field("permissions", &self.permissions)
             .field("pairing_secret", &"[redacted]")
+            .field("mesh_invite", &self.mesh_invite)
             .finish()
     }
 }
@@ -335,7 +419,7 @@ impl fmt::Debug for Invitation {
 /// The canonical byte encoding: big-endian, fixed field order.
 ///
 /// ```text
-/// u8        version (2)
+/// u8        version (2, or 3 when a mesh invite follows)
 /// u8        mode (1 Quick, 2 Protected)
 /// [u8; 16]  invitation ID
 /// [u8; 32]  host public key
@@ -347,6 +431,9 @@ impl fmt::Debug for Invitation {
 /// u64       issue counter
 /// u8        permission bits
 /// [u8; 16]  pairing secret
+/// version 3 only, the mesh section (task rd58c):
+/// u16       login server byte length (<= 100) + UTF-8 bytes
+/// u16       auth key byte length (<= 64) + UTF-8 bytes
 /// ```
 ///
 /// The host signs exactly these bytes.
@@ -378,6 +465,14 @@ pub fn canonical_bytes(invitation: &Invitation) -> Vec<u8> {
     out.extend_from_slice(&invitation.issue_counter.to_be_bytes());
     out.push(invitation.permissions.as_bits());
     out.extend_from_slice(invitation.pairing_secret());
+    if let Some(mesh) = invitation.mesh_invite() {
+        let server = mesh.login_server().as_bytes();
+        let key = mesh.auth_key().as_bytes();
+        out.extend_from_slice(&(server.len() as u16).to_be_bytes());
+        out.extend_from_slice(server);
+        out.extend_from_slice(&(key.len() as u16).to_be_bytes());
+        out.extend_from_slice(key);
+    }
     out
 }
 
@@ -414,11 +509,13 @@ pub fn parse_signed(bytes: &[u8]) -> Result<Invitation, DecodeError> {
 }
 
 /// Parse canonical bytes with every limit re-checked. Trailing bytes, unknown
-/// versions or modes, over-limit names, hints and expiries are errors.
+/// versions or modes, over-limit names, hints and expiries are errors. A
+/// version-3 payload additionally carries the mesh section, parsed with its
+/// own limits; a version-2 payload ends at the pairing secret.
 pub(crate) fn parse_canonical(bytes: &[u8]) -> Result<Invitation, DecodeError> {
     let mut reader = Reader::new(bytes);
     let version = reader.u8()?;
-    if version != INVITE_VERSION {
+    if version != INVITE_VERSION && version != MESH_INVITE_VERSION {
         return Err(DecodeError::UnsupportedVersion(version));
     }
     let mode_byte = reader.u8()?;
@@ -458,6 +555,11 @@ pub(crate) fn parse_canonical(bytes: &[u8]) -> Result<Invitation, DecodeError> {
     let permissions = Permissions::from_bits(permission_bits)
         .ok_or(DecodeError::InvalidPermissions(permission_bits))?;
     let pairing_secret = array_of(reader.take(SECRET_LEN)?);
+    let mesh_invite = if version == MESH_INVITE_VERSION {
+        Some(parse_mesh_section(&mut reader)?)
+    } else {
+        None
+    };
     if reader.remaining() > 0 {
         return Err(DecodeError::TrailingBytes(reader.remaining()));
     }
@@ -467,6 +569,7 @@ pub(crate) fn parse_canonical(bytes: &[u8]) -> Result<Invitation, DecodeError> {
         hints,
         expires_in_secs,
         permissions,
+        mesh_invite,
     };
     Ok(Invitation::from_parts(
         &spec,
@@ -476,6 +579,33 @@ pub(crate) fn parse_canonical(bytes: &[u8]) -> Result<Invitation, DecodeError> {
         host_public_key,
         host_static_key,
     ))
+}
+
+/// The mesh section of a version-3 invitation (task rd58c): the owner's
+/// login server URL and the single-use preauth key, each a length-prefixed
+/// UTF-8 string with its own limit, checked before anything else (design
+/// section 03). The phone's wallet-add path never sees these fields; only
+/// the phone's mesh enrollment consumes them.
+fn parse_mesh_section(reader: &mut Reader<'_>) -> Result<MeshInvite, DecodeError> {
+    let server_len = usize::from(reader.u16()?);
+    if server_len == 0 {
+        return Err(DecodeError::EmptyLoginServer);
+    }
+    if server_len > MAX_LOGIN_SERVER_BYTES {
+        return Err(DecodeError::LoginServerTooLong(server_len));
+    }
+    let login_server = String::from_utf8(reader.take(server_len)?.to_vec())
+        .map_err(|_| DecodeError::InvalidLoginServer)?;
+    let key_len = usize::from(reader.u16()?);
+    if key_len == 0 {
+        return Err(DecodeError::EmptyAuthKey);
+    }
+    if key_len > MAX_AUTH_KEY_BYTES {
+        return Err(DecodeError::AuthKeyTooLong(key_len));
+    }
+    let auth_key = String::from_utf8(reader.take(key_len)?.to_vec())
+        .map_err(|_| DecodeError::InvalidAuthKey)?;
+    Ok(MeshInvite::new(login_server, auth_key))
 }
 
 /// Errors while parsing untrusted invitation input (QR text, files).
@@ -509,6 +639,18 @@ pub enum DecodeError {
     ExpiryTooLong(u16),
     #[error("unknown permission bits {0}")]
     InvalidPermissions(u8),
+    #[error("mesh login server is {0} bytes, over the {MAX_LOGIN_SERVER_BYTES}-byte limit")]
+    LoginServerTooLong(usize),
+    #[error("mesh auth key is {0} bytes, over the {MAX_AUTH_KEY_BYTES}-byte limit")]
+    AuthKeyTooLong(usize),
+    #[error("mesh login server is empty")]
+    EmptyLoginServer,
+    #[error("mesh auth key is empty")]
+    EmptyAuthKey,
+    #[error("mesh login server is not valid UTF-8")]
+    InvalidLoginServer,
+    #[error("mesh auth key is not valid UTF-8")]
+    InvalidAuthKey,
     #[error("canonical invitation has {0} trailing bytes")]
     TrailingBytes(usize),
     #[error("canonical invitation is truncated")]
@@ -601,6 +743,7 @@ mod tests {
             ],
             expires_in_secs: 300,
             permissions: Permissions::VIEW | Permissions::CONTROL,
+            mesh_invite: None,
         };
         Invitation::from_parts(
             &spec,
@@ -609,6 +752,32 @@ mod tests {
             secret,
             Identity::generate().public_key(),
             [0x22; STATIC_KEY_LEN],
+        )
+    }
+
+    fn mesh_invite() -> MeshInvite {
+        MeshInvite::new(
+            "https://mesh.example.org:443".to_string(),
+            "hsk_phone_single_use_key".to_string(),
+        )
+    }
+
+    fn mesh_invitation() -> Invitation {
+        let spec = IssueSpec {
+            mode: Mode::Quick,
+            display_name: "Studio PC".to_string(),
+            hints: Vec::new(),
+            expires_in_secs: 300,
+            permissions: Permissions::VIEW,
+            mesh_invite: Some(mesh_invite()),
+        };
+        Invitation::from_parts(
+            &spec,
+            3,
+            InvitationId::from_bytes([0xcd; ID_LEN]),
+            [0x33; SECRET_LEN],
+            Identity::generate().public_key(),
+            [0x44; STATIC_KEY_LEN],
         )
     }
 
@@ -626,6 +795,120 @@ mod tests {
         assert!(shown.contains("[redacted]"), "{shown}");
         assert!(!shown.contains(&"11".repeat(SECRET_LEN)), "{shown}");
         assert!(!shown.contains("17, 17"), "{shown}");
+    }
+
+    #[test]
+    fn a_plain_invitation_stays_version_two_and_a_mesh_invitation_is_version_three() {
+        let plain = sample_invitation();
+        assert_eq!(plain.version(), INVITE_VERSION);
+        assert_eq!(plain.mesh_invite(), None);
+        let mesh = mesh_invitation();
+        assert_eq!(mesh.version(), MESH_INVITE_VERSION);
+        assert_eq!(
+            mesh.mesh_invite().unwrap().login_server(),
+            "https://mesh.example.org:443"
+        );
+        assert_eq!(
+            mesh.mesh_invite().unwrap().auth_key(),
+            "hsk_phone_single_use_key"
+        );
+    }
+
+    #[test]
+    fn a_mesh_invite_survives_the_canonical_round_trip() {
+        let invitation = mesh_invitation();
+        let parsed = parse_canonical(&canonical_bytes(&invitation)).unwrap();
+        assert_eq!(parsed, invitation);
+        assert_eq!(parsed.version(), MESH_INVITE_VERSION);
+        assert_eq!(parsed.mesh_invite(), invitation.mesh_invite());
+    }
+
+    #[test]
+    fn debug_never_shows_the_mesh_auth_key() {
+        // The auth key is single-use secret material: Debug may show the
+        // login server (public) but never the key itself.
+        let shown = format!("{:?}", mesh_invitation());
+        assert!(shown.contains("mesh.example.org"), "{shown}");
+        assert!(shown.contains("[redacted]"), "{shown}");
+        assert!(!shown.contains("hsk_phone_single_use_key"), "{shown}");
+    }
+
+    #[test]
+    fn a_tampered_mesh_field_fails_the_signature() {
+        let identity = Identity::generate();
+        let invitation = mesh_invitation();
+        let mut signed = signed_bytes(&invitation, &identity);
+        // The mesh section is the last field of the canonical bytes: flip the
+        // final byte of the auth key, one byte before the signature.
+        let last = signed.len() - SIGNATURE_LEN - 1;
+        signed[last] ^= 0x01;
+        assert_eq!(parse_signed(&signed), Err(DecodeError::BadSignature));
+    }
+
+    #[test]
+    fn a_version_four_is_rejected() {
+        let mut bytes = canonical_bytes(&mesh_invitation());
+        bytes[0] = MESH_INVITE_VERSION + 1;
+        assert_eq!(
+            parse_canonical(&bytes),
+            Err(DecodeError::UnsupportedVersion(MESH_INVITE_VERSION + 1))
+        );
+    }
+
+    #[test]
+    fn a_version_two_reader_rejects_the_mesh_section_cleanly() {
+        // The version byte is checked first, so a version-2 reader (the
+        // parser the released phones run) never misreads a version-3
+        // payload: stamping the version back to 2 leaves the whole mesh
+        // section as trailing bytes, one clean error.
+        let mesh = mesh_invite();
+        let trailing = 2 + mesh.login_server().len() + 2 + mesh.auth_key().len();
+        let mut bytes = canonical_bytes(&mesh_invitation());
+        bytes[0] = INVITE_VERSION;
+        assert_eq!(
+            parse_canonical(&bytes),
+            Err(DecodeError::TrailingBytes(trailing))
+        );
+    }
+
+    #[test]
+    fn the_mesh_section_is_parsed_with_its_own_limits() {
+        let mesh = mesh_invitation();
+        let canonical = canonical_bytes(&mesh);
+        let server_len = mesh.mesh_invite().unwrap().login_server().len();
+        let key_len = mesh.mesh_invite().unwrap().auth_key().len();
+        // The mesh section sits at the end of the canonical bytes: its first
+        // two bytes are the login server length, then the server, then the
+        // auth key length.
+        let mesh_start = canonical.len() - (2 + server_len + 2 + key_len);
+        let key_start = mesh_start + 2 + server_len;
+
+        // An over-limit length is refused before the bytes are read.
+        let mut too_long = canonical.clone();
+        too_long[mesh_start..mesh_start + 2]
+            .copy_from_slice(&(MAX_LOGIN_SERVER_BYTES as u16 + 1).to_be_bytes());
+        assert_eq!(
+            parse_canonical(&too_long),
+            Err(DecodeError::LoginServerTooLong(MAX_LOGIN_SERVER_BYTES + 1))
+        );
+        let mut key_too_long = canonical.clone();
+        key_too_long[key_start..key_start + 2]
+            .copy_from_slice(&(MAX_AUTH_KEY_BYTES as u16 + 1).to_be_bytes());
+        assert_eq!(
+            parse_canonical(&key_too_long),
+            Err(DecodeError::AuthKeyTooLong(MAX_AUTH_KEY_BYTES + 1))
+        );
+
+        // Empty fields are refused.
+        let mut empty_server = canonical.clone();
+        empty_server[mesh_start..mesh_start + 2].copy_from_slice(&0u16.to_be_bytes());
+        assert_eq!(
+            parse_canonical(&empty_server),
+            Err(DecodeError::EmptyLoginServer)
+        );
+        let mut empty_key = canonical.clone();
+        empty_key[key_start..key_start + 2].copy_from_slice(&0u16.to_be_bytes());
+        assert_eq!(parse_canonical(&empty_key), Err(DecodeError::EmptyAuthKey));
     }
 
     #[test]
@@ -663,6 +946,7 @@ mod tests {
             hints,
             expires_in_secs: MAX_EXPIRY_SECS,
             permissions: Permissions::VIEW | Permissions::CONTROL | Permissions::CLIPBOARD,
+            mesh_invite: None,
         };
         let invitation = Invitation::from_parts(
             &spec,
@@ -684,6 +968,7 @@ mod tests {
             hints: Vec::new(),
             expires_in_secs: 300,
             permissions: Permissions::VIEW,
+            mesh_invite: None,
         };
         let invitation = Invitation::from_parts(
             &spec,

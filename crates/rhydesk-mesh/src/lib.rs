@@ -23,12 +23,18 @@
 
 pub mod config;
 pub mod invite;
+pub mod phone;
 pub mod pin;
 pub mod policy;
 pub mod service;
 
 pub use config::{MeshSettings, OwnerConfig};
 pub use invite::invite_member;
+pub use phone::{
+    cancel_phone_key, invite_phone, mesh_owner_for_invite, phone_nodes, revoke_phone_node,
+    MeshOwnerPointer, PhoneInvite, PhoneNode, OWNER_POINTER_FILE, PHONE_INVITE_KEY_EXPIRY,
+    PHONE_USER_PREFIX,
+};
 pub use pin::{verify_binary, HEADSCALE_SHA256, HEADSCALE_VERSION};
 pub use policy::{
     mesh_username, policy_for_directory, policy_for_directory_with_clock, render_policy, MeshRule,

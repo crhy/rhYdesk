@@ -220,7 +220,9 @@ mod tests {
     use super::*;
     use crate::book::InvitationBook;
     use crate::clock::FakeClock;
-    use crate::invitation::{EndpointHint, IssueSpec, Permissions, STATIC_KEY_LEN};
+    use crate::invitation::{
+        EndpointHint, IssueSpec, MeshInvite, Permissions, MESH_INVITE_VERSION, STATIC_KEY_LEN,
+    };
 
     fn sample() -> (Identity, Invitation) {
         let identity = Identity::generate();
@@ -232,6 +234,7 @@ mod tests {
             hints: vec![EndpointHint::new(IpAddr::from([192, 168, 1, 20]), 21000)],
             expires_in_secs: 300,
             permissions: Permissions::VIEW | Permissions::CONTROL,
+            mesh_invite: None,
         };
         let invitation = book
             .issue(&identity, &[0x5a; STATIC_KEY_LEN], &clock, &spec)
@@ -247,6 +250,44 @@ mod tests {
         assert!(sealed.qr_text().starts_with(ENVELOPE_QR_PREFIX));
         let opened = open(sealed.bytes(), &words).unwrap();
         assert_eq!(opened, signed_bytes(&invitation, &identity));
+    }
+
+    #[test]
+    fn a_mesh_invite_survives_the_protected_envelope() {
+        // The mesh invite rides inside the sealed payload: the words unlock
+        // it and the parsed invitation comes back as version 3 with the
+        // owner's login server and single-use preauth key intact.
+        let identity = Identity::generate();
+        let book = InvitationBook::new();
+        let clock = FakeClock::new(0);
+        let spec = IssueSpec {
+            mode: Mode::Protected,
+            display_name: "Studio PC".to_string(),
+            hints: vec![EndpointHint::new(IpAddr::from([192, 168, 1, 20]), 21000)],
+            expires_in_secs: 300,
+            permissions: Permissions::VIEW | Permissions::CONTROL,
+            mesh_invite: Some(MeshInvite::new(
+                "https://mesh.example.org:443".to_string(),
+                "hsk_phone_single_use_key".to_string(),
+            )),
+        };
+        let invitation = book
+            .issue(&identity, &[0x5a; STATIC_KEY_LEN], &clock, &spec)
+            .unwrap();
+        assert_eq!(invitation.version(), MESH_INVITE_VERSION);
+        let words = InvitationWords::generate();
+        let sealed = seal(&invitation, &identity, &words);
+        let opened = open(sealed.bytes(), &words).unwrap();
+        let parsed = crate::parse_signed(&opened).unwrap();
+        assert_eq!(parsed.version(), MESH_INVITE_VERSION);
+        assert_eq!(
+            parsed.mesh_invite().unwrap().login_server(),
+            "https://mesh.example.org:443"
+        );
+        assert_eq!(
+            parsed.mesh_invite().unwrap().auth_key(),
+            "hsk_phone_single_use_key"
+        );
     }
 
     #[test]

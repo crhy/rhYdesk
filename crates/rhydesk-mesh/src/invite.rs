@@ -75,7 +75,7 @@ pub fn member_command(login_server: &str, key: &str, name: &str) -> String {
 /// the default https port implicitly, so a public owner's `:443` is dropped
 /// and the command reads `--login-server https://<name>` (task rd38); any
 /// other port stays as the owner configured it.
-fn login_server(server_url: &str) -> &str {
+pub(crate) fn login_server(server_url: &str) -> &str {
     server_url.strip_suffix(":443").unwrap_or(server_url)
 }
 
@@ -84,7 +84,7 @@ fn login_server(server_url: &str) -> &str {
 /// letters, digits, hyphens, dots and underscores (the rule
 /// [`crate::policy::mesh_username`] is built for). A name that fails here
 /// never reaches the server.
-fn validate_member_name(name: &str) -> Result<(), MeshError> {
+pub(crate) fn validate_member_name(name: &str) -> Result<(), MeshError> {
     let starts_with_letter = name.chars().next().is_some_and(|c| c.is_ascii_alphabetic());
     let valid = starts_with_letter
         && name.chars().count() >= 2
@@ -101,9 +101,13 @@ fn validate_member_name(name: &str) -> Result<(), MeshError> {
 }
 
 /// Run the headscale CLI against the owner configuration (its unix socket
-/// comes from the config), with JSON output. The binary is the one
-/// [`invite_member`] already verified.
-fn headscale_cli(binary: &Path, config_path: &Path, args: &[&str]) -> Result<String, MeshError> {
+/// comes from the config), with JSON output. The binary is the one the caller
+/// already verified ([`invite_member`], [`crate::phone::invite_phone`]).
+pub(crate) fn headscale_cli(
+    binary: &Path,
+    config_path: &Path,
+    args: &[&str],
+) -> Result<String, MeshError> {
     let output = Command::new(binary)
         .arg("-c")
         .arg(config_path)
@@ -130,21 +134,21 @@ fn headscale_cli(binary: &Path, config_path: &Path, args: &[&str]) -> Result<Str
 }
 
 /// Read one `key: "value"` line from a configuration this crate rendered.
-fn config_string_value(config: &str, key: &str) -> Option<String> {
+pub(crate) fn config_string_value(config: &str, key: &str) -> Option<String> {
     config
         .lines()
         .find_map(|line| line.strip_prefix(&format!("{key}: \"")))
         .map(|rest| rest.trim_end_matches('"').to_string())
 }
 
-fn json_u64(text: &str, field: &str) -> Option<u64> {
+pub(crate) fn json_u64(text: &str, field: &str) -> Option<u64> {
     serde_json::from_str::<serde_json::Value>(text)
         .ok()?
         .get(field)?
         .as_u64()
 }
 
-fn json_str(text: &str, field: &str) -> Option<String> {
+pub(crate) fn json_str(text: &str, field: &str) -> Option<String> {
     serde_json::from_str::<serde_json::Value>(text)
         .ok()?
         .get(field)?

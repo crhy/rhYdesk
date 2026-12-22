@@ -41,8 +41,9 @@ mod tests {
     use crate::book::InvitationBook;
     use crate::clock::FakeClock;
     use crate::invitation::{
-        canonical_bytes, EndpointHint, IssueSpec, Mode, Permissions, ID_LEN, INVITE_VERSION,
-        PUBLIC_KEY_LEN, SIGNATURE_LEN, STATIC_KEY_LEN,
+        canonical_bytes, EndpointHint, IssueSpec, MeshInvite, Mode, Permissions, ID_LEN,
+        INVITE_VERSION, MAX_AUTH_KEY_BYTES, MAX_LOGIN_SERVER_BYTES, MAX_NAME_CHARS,
+        MESH_INVITE_VERSION, PUBLIC_KEY_LEN, SIGNATURE_LEN, STATIC_KEY_LEN,
     };
 
     const HOST_STATIC_KEY: [u8; STATIC_KEY_LEN] = [0x5a; STATIC_KEY_LEN];
@@ -58,6 +59,7 @@ mod tests {
             hints: vec![EndpointHint::new(IpAddr::from([192, 168, 1, 20]), 21000)],
             expires_in_secs: 300,
             permissions: Permissions::VIEW | Permissions::CONTROL,
+            mesh_invite: None,
         }
     }
 
@@ -173,13 +175,76 @@ mod tests {
     fn wrong_version_is_rejected() {
         let (id, invitation) = issued();
         let mut tampered = signed_bytes(&invitation, &id);
-        // One past the version this crate accepts.
-        tampered[0] = INVITE_VERSION.wrapping_add(1);
+        // One past the version this crate accepts (the mesh version).
+        tampered[0] = MESH_INVITE_VERSION + 1;
         assert_eq!(
             decode_qr(&qr_text(&tampered)),
-            Err(DecodeError::UnsupportedVersion(
-                INVITE_VERSION.wrapping_add(1)
-            ))
+            Err(DecodeError::UnsupportedVersion(MESH_INVITE_VERSION + 1))
+        );
+    }
+
+    #[test]
+    fn a_mesh_invite_round_trips_through_qr() {
+        let id = identity();
+        let book = InvitationBook::new();
+        let clock = FakeClock::new(0);
+        let mut spec = spec();
+        spec.mesh_invite = Some(MeshInvite::new(
+            "https://mesh.example.org:443".to_string(),
+            "hsk_phone_single_use_key".to_string(),
+        ));
+        let invitation = book.issue(&id, &HOST_STATIC_KEY, &clock, &spec).unwrap();
+        assert_eq!(invitation.version(), MESH_INVITE_VERSION);
+        let text = encode_qr(&invitation, &id);
+        assert!(text.len() <= MAX_INPUT_BYTES);
+        let decoded = decode_qr(&text).unwrap();
+        assert_eq!(decoded, invitation);
+        assert_eq!(decoded.version(), MESH_INVITE_VERSION);
+        assert_eq!(
+            decoded.mesh_invite().unwrap().login_server(),
+            "https://mesh.example.org:443"
+        );
+        assert_eq!(
+            decoded.mesh_invite().unwrap().auth_key(),
+            "hsk_phone_single_use_key"
+        );
+    }
+
+    #[test]
+    fn worst_case_with_a_mesh_invite_stays_within_the_qr_limit() {
+        // The existing worst case (64 four-byte UTF-8 characters and eight
+        // IPv6 hints) plus every mesh field at its cap must still fit the
+        // 1 KiB QR input limit, or issue would hand out an unscannable QR.
+        let id = identity();
+        let book = InvitationBook::new();
+        let clock = FakeClock::new(0);
+        let mut worst = spec();
+        worst.display_name = "\u{10437}".repeat(MAX_NAME_CHARS); // 4-byte UTF-8 chars
+        worst.hints = (0..8)
+            .map(|i| {
+                EndpointHint::new(
+                    IpAddr::from([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, i]),
+                    21000,
+                )
+            })
+            .collect();
+        worst.mesh_invite = Some(MeshInvite::new(
+            "s".repeat(MAX_LOGIN_SERVER_BYTES),
+            "k".repeat(MAX_AUTH_KEY_BYTES),
+        ));
+        let invitation = book.issue(&id, &HOST_STATIC_KEY, &clock, &worst).unwrap();
+        let text = encode_qr(&invitation, &id);
+        assert!(
+            text.len() <= MAX_INPUT_BYTES,
+            "QR text is {} bytes",
+            text.len()
+        );
+        let decoded = decode_qr(&text).unwrap();
+        assert_eq!(decoded.display_name().chars().count(), MAX_NAME_CHARS);
+        assert_eq!(decoded.hints().len(), 8);
+        assert_eq!(
+            decoded.mesh_invite().unwrap().auth_key().len(),
+            MAX_AUTH_KEY_BYTES
         );
     }
 

@@ -23,9 +23,10 @@ use rhydesk_directory::{
 use rhydesk_discovery::Announcer;
 use rhydesk_identity::{DeviceId, Identity, VerifyingKey};
 use rhydesk_invite::{
-    encode_qr, open_proof, seal, EndpointHint, InvitationBook, InvitationWords, IssueSpec, Mode,
-    MonotonicClock, Permissions, RedeemError, MAX_EXPIRY_SECS,
+    encode_qr, open_proof, seal, EndpointHint, InvitationBook, InvitationWords, IssueSpec,
+    MeshInvite, Mode, MonotonicClock, Permissions, RedeemError, MAX_EXPIRY_SECS,
 };
+use rhydesk_mesh::{invite_phone, mesh_owner_for_invite, HEADSCALE_SHA256};
 use rhydesk_transport::{accept, SessionConfig, StaticKeys};
 use zeroize::Zeroize;
 
@@ -57,6 +58,11 @@ pub struct ShareOptions {
     /// Advertise the rotating invitation identifier over mDNS while the window
     /// is open, so a client can discover this host with `add --discover`.
     pub advertise: bool,
+    /// Carry a phone invite in the share QR (task rd58c): the owner's Headscale
+    /// login server URL and a single-use fifteen-minute preauth key, so a phone
+    /// joins the owner's own mesh through the built-in client. Only the mesh
+    /// owner can issue it; the consent and the Cancel/Revoke live in the app.
+    pub mesh_invite: bool,
     /// Length of the share window, in seconds.
     pub timeout_secs: u64,
 }
@@ -84,6 +90,29 @@ pub fn run_share(
     let book = InvitationBook::new();
     let listener = TcpListener::bind(("0.0.0.0", options.port))?;
     let addr = listener.local_addr()?;
+    // The phone invite (task rd58c): only the mesh owner can issue it, and
+    // only when the host asked with --mesh-invite. The login server URL and
+    // the single-use key ride in the share QR; the app's consent and the
+    // Cancel/Revoke are the phone side of the same flow.
+    let mesh_invite = if options.mesh_invite {
+        let Some((binary, config_path)) = mesh_owner_for_invite(data_dir)
+            .map_err(|error| CliError::Argument(error.to_string()))?
+        else {
+            return Err(CliError::Argument(
+                "this machine is not the mesh owner; run the owner setup (rhydesk-meshd owner) first".into(),
+            ));
+        };
+        let invite = invite_phone(&binary, &config_path, HEADSCALE_SHA256)
+            .map_err(|error| CliError::Argument(error.to_string()))?;
+        writeln!(out, "mesh-invite: {}", invite.username())?;
+        writeln!(out, "mesh-key-id: {}", invite.key_id())?;
+        Some(MeshInvite::new(
+            invite.login_server().to_string(),
+            invite.auth_key().to_string(),
+        ))
+    } else {
+        None
+    };
     let invitation = book
         .issue(
             &identity,
@@ -104,6 +133,7 @@ pub fn run_share(
                 hints: interface_hints(addr.port()),
                 expires_in_secs: MAX_EXPIRY_SECS,
                 permissions: Permissions::VIEW | Permissions::CONTROL,
+                mesh_invite,
             },
         )
         .map_err(|error| CliError::Argument(error.to_string()))?;

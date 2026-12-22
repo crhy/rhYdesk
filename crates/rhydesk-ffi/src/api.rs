@@ -461,6 +461,7 @@ pub(crate) fn issue_invitation_in(
             .collect(),
         expires_in_secs: MAX_EXPIRY_SECS,
         permissions: Permissions::VIEW | Permissions::CONTROL,
+        mesh_invite: None,
     };
     let invitation = if regenerate {
         book.regenerate(&identity, &public_static, &clock, &spec)

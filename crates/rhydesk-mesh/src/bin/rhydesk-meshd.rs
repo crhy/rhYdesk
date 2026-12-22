@@ -152,7 +152,8 @@ fn run_owner(args: &[String]) -> Result<(), String> {
     if let Some(listen) = listen {
         config.listen_addr = listen;
     }
-    let setup = write_owner_files(&config, &directory).map_err(|error| error.to_string())?;
+    let setup =
+        write_owner_files(&config, &directory, &binary).map_err(|error| error.to_string())?;
     println!("owner setup written: {}", setup.config_path.display());
     println!("policy: {}", setup.policy_path.display());
 

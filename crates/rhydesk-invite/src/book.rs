@@ -7,8 +7,8 @@ use thiserror::Error;
 
 use crate::clock::Clock;
 use crate::invitation::{
-    Invitation, InvitationId, IssueSpec, ID_LEN, MAX_EXPIRY_SECS, MAX_HINTS, MAX_NAME_CHARS,
-    SECRET_LEN, STATIC_KEY_LEN,
+    Invitation, InvitationId, IssueSpec, ID_LEN, MAX_AUTH_KEY_BYTES, MAX_EXPIRY_SECS, MAX_HINTS,
+    MAX_LOGIN_SERVER_BYTES, MAX_NAME_CHARS, SECRET_LEN, STATIC_KEY_LEN,
 };
 
 /// Errors while issuing an invitation.
@@ -20,6 +20,14 @@ pub enum IssueError {
     TooManyHints(usize),
     #[error("expiry is {0} seconds, over the {MAX_EXPIRY_SECS}-second limit")]
     ExpiryTooLong(u16),
+    #[error("mesh login server is {0} bytes, over the {MAX_LOGIN_SERVER_BYTES}-byte limit")]
+    LoginServerTooLong(usize),
+    #[error("mesh auth key is {0} bytes, over the {MAX_AUTH_KEY_BYTES}-byte limit")]
+    AuthKeyTooLong(usize),
+    #[error("mesh login server is empty")]
+    EmptyLoginServer,
+    #[error("mesh auth key is empty")]
+    EmptyAuthKey,
 }
 
 /// Errors while redeeming an invitation on the host.
@@ -176,6 +184,22 @@ fn check_limits(spec: &IssueSpec) -> Result<(), IssueError> {
     if spec.expires_in_secs > MAX_EXPIRY_SECS {
         return Err(IssueError::ExpiryTooLong(spec.expires_in_secs));
     }
+    if let Some(mesh) = &spec.mesh_invite {
+        let server = mesh.login_server();
+        let key = mesh.auth_key();
+        if server.is_empty() {
+            return Err(IssueError::EmptyLoginServer);
+        }
+        if server.len() > MAX_LOGIN_SERVER_BYTES {
+            return Err(IssueError::LoginServerTooLong(server.len()));
+        }
+        if key.is_empty() {
+            return Err(IssueError::EmptyAuthKey);
+        }
+        if key.len() > MAX_AUTH_KEY_BYTES {
+            return Err(IssueError::AuthKeyTooLong(key.len()));
+        }
+    }
     Ok(())
 }
 
@@ -219,7 +243,10 @@ mod tests {
 
     use super::*;
     use crate::clock::FakeClock;
-    use crate::invitation::{EndpointHint, Mode, Permissions, STATIC_KEY_LEN};
+    use crate::invitation::{
+        EndpointHint, MeshInvite, Mode, Permissions, INVITE_VERSION, MAX_AUTH_KEY_BYTES,
+        MAX_LOGIN_SERVER_BYTES, MESH_INVITE_VERSION, STATIC_KEY_LEN,
+    };
 
     const HOST_STATIC_KEY: [u8; STATIC_KEY_LEN] = [7u8; STATIC_KEY_LEN];
 
@@ -230,6 +257,7 @@ mod tests {
             hints: vec![EndpointHint::new(IpAddr::from([192, 168, 1, 20]), 21000)],
             expires_in_secs: 300,
             permissions: Permissions::VIEW | Permissions::CONTROL,
+            mesh_invite: None,
         }
     }
 
@@ -311,6 +339,77 @@ mod tests {
         assert_eq!(
             book.issue(&identity, &HOST_STATIC_KEY, &clock, &crowded),
             Err(IssueError::TooManyHints(9))
+        );
+    }
+
+    #[test]
+    fn a_mesh_invitation_issues_as_version_three_and_a_plain_one_stays_two() {
+        let book = InvitationBook::new();
+        let identity = Identity::generate();
+        let clock = FakeClock::new(0);
+        let plain = book
+            .issue(&identity, &HOST_STATIC_KEY, &clock, &spec())
+            .unwrap();
+        assert_eq!(plain.version(), INVITE_VERSION);
+        assert_eq!(plain.mesh_invite(), None);
+
+        let mut with_mesh = spec();
+        with_mesh.mesh_invite = Some(MeshInvite::new(
+            "https://mesh.example.org:443".to_string(),
+            "hsk_phone_single_use_key".to_string(),
+        ));
+        let issued = book
+            .issue(&identity, &HOST_STATIC_KEY, &clock, &with_mesh)
+            .unwrap();
+        assert_eq!(issued.version(), MESH_INVITE_VERSION);
+        assert_eq!(
+            issued.mesh_invite().unwrap().login_server(),
+            "https://mesh.example.org:443"
+        );
+        assert_eq!(
+            issued.mesh_invite().unwrap().auth_key(),
+            "hsk_phone_single_use_key"
+        );
+    }
+
+    #[test]
+    fn an_over_limit_or_empty_mesh_field_is_rejected_at_issue() {
+        let book = InvitationBook::new();
+        let identity = Identity::generate();
+        let clock = FakeClock::new(0);
+
+        let mut server_too_long = spec();
+        server_too_long.mesh_invite = Some(MeshInvite::new(
+            "s".repeat(MAX_LOGIN_SERVER_BYTES + 1),
+            "k".to_string(),
+        ));
+        assert_eq!(
+            book.issue(&identity, &HOST_STATIC_KEY, &clock, &server_too_long),
+            Err(IssueError::LoginServerTooLong(MAX_LOGIN_SERVER_BYTES + 1))
+        );
+
+        let mut key_too_long = spec();
+        key_too_long.mesh_invite = Some(MeshInvite::new(
+            "s".to_string(),
+            "k".repeat(MAX_AUTH_KEY_BYTES + 1),
+        ));
+        assert_eq!(
+            book.issue(&identity, &HOST_STATIC_KEY, &clock, &key_too_long),
+            Err(IssueError::AuthKeyTooLong(MAX_AUTH_KEY_BYTES + 1))
+        );
+
+        let mut empty_server = spec();
+        empty_server.mesh_invite = Some(MeshInvite::new(String::new(), "k".to_string()));
+        assert_eq!(
+            book.issue(&identity, &HOST_STATIC_KEY, &clock, &empty_server),
+            Err(IssueError::EmptyLoginServer)
+        );
+
+        let mut empty_key = spec();
+        empty_key.mesh_invite = Some(MeshInvite::new("s".to_string(), String::new()));
+        assert_eq!(
+            book.issue(&identity, &HOST_STATIC_KEY, &clock, &empty_key),
+            Err(IssueError::EmptyAuthKey)
         );
     }
 

@@ -214,6 +214,7 @@ mod tests {
             hints,
             expires_in_secs: 300,
             permissions: Permissions::VIEW | Permissions::CONTROL,
+            mesh_invite: None,
         };
         let invitation = book.issue(&host, &HOST_STATIC_KEY, &clock, &spec).unwrap();
         (host, invitation)
@@ -289,6 +290,7 @@ mod tests {
                     hints: one_hint(),
                     expires_in_secs: 300,
                     permissions: Permissions::VIEW,
+                    mesh_invite: None,
                 },
             )
             .unwrap();
@@ -332,6 +334,7 @@ mod tests {
                     hints: one_hint(),
                     expires_in_secs: 300,
                     permissions: Permissions::VIEW,
+                    mesh_invite: None,
                 },
             )
             .unwrap();

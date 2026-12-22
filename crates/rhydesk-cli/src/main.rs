@@ -147,12 +147,14 @@ fn parse_share_args(args: &[String]) -> Result<ShareOptions, CliError> {
     let mut name = local_hostname();
     let mut words = false;
     let mut advertise = false;
+    let mut mesh_invite = false;
     let mut timeout_secs = DEFAULT_TIMEOUT_SECS;
     let mut index = 0;
     while index < args.len() {
         match args[index].as_str() {
             "--words" => words = true,
             "--advertise" => advertise = true,
+            "--mesh-invite" => mesh_invite = true,
             "--port" => {
                 port = flag_value(args, &mut index, "--port")?
                     .parse()
@@ -173,6 +175,7 @@ fn parse_share_args(args: &[String]) -> Result<ShareOptions, CliError> {
         name,
         words,
         advertise,
+        mesh_invite,
         timeout_secs,
     })
 }
@@ -374,8 +377,9 @@ fn print_usage() {
 
 usage:
   rhydesk init                                   create this install's identity
-  rhydesk share [--words] [--advertise] [--port N] [--name NAME] [--timeout SECS]
+  rhydesk share [--words] [--advertise] [--mesh-invite] [--port N] [--name NAME] [--timeout SECS]
                                                 --name is the host's own name, shown in the invitation
+                                                --mesh-invite rides the owner's Headscale login server and a single-use phone key in the QR
   rhydesk new-qr                                 a fresh invitation, like share
   rhydesk add <qr-text> [--discover] [--host ip:port] [--name NAME]
   rhydesk add <protected-qr> --words "..." [--discover] [--host ip:port] [--name NAME]

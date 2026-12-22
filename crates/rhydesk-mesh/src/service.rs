@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 
 use crate::config::{render_headscale_config, settings_path, MeshSettings, OwnerConfig};
+use crate::phone::MeshOwnerPointer;
 use crate::pin::{verify_binary, HEADSCALE_SHA256, HEADSCALE_VERSION};
 use crate::policy::policy_for_directory;
 use crate::MeshError;
@@ -22,9 +23,16 @@ pub struct OwnerSetup {
 }
 
 /// Write the owner setup into `config.data_dir`: the Headscale configuration,
-/// the default-deny policy generated from the rhYdesk directory, and the
-/// settings record marking the mesh enabled. Returns the three paths.
-pub fn write_owner_files(config: &OwnerConfig, directory: &Path) -> Result<OwnerSetup, MeshError> {
+/// the default-deny strategy generated from the rhYdesk directory, and the
+/// settings record marking the mesh enabled. Also records the owner pointer
+/// ([`MeshOwnerPointer`]) in the rhYdesk directory, so the host CLI and the app
+/// find the owner's binary and data directory without extra flags (task rd58c).
+/// Returns the three paths.
+pub fn write_owner_files(
+    config: &OwnerConfig,
+    directory: &Path,
+    binary: &Path,
+) -> Result<OwnerSetup, MeshError> {
     std::fs::create_dir_all(&config.data_dir)?;
     let config_path = config.data_dir.join("config.yaml");
     std::fs::write(&config_path, render_headscale_config(config))?;
@@ -38,6 +46,13 @@ pub fn write_owner_files(config: &OwnerConfig, directory: &Path) -> Result<Owner
     };
     let settings_path = settings_path(&config.data_dir);
     std::fs::write(&settings_path, serde_json::to_string_pretty(&settings)?)?;
+    MeshOwnerPointer::save(
+        directory,
+        &MeshOwnerPointer {
+            binary: binary.to_path_buf(),
+            data_dir: config.data_dir.clone(),
+        },
+    )?;
     Ok(OwnerSetup {
         config_path,
         policy_path,
@@ -199,7 +214,7 @@ mod tests {
             )
             .unwrap();
         let config = OwnerConfig::new("https://10.0.2.2:8443", dir.join("owner"));
-        let setup = write_owner_files(&config, &directory).unwrap();
+        let setup = write_owner_files(&config, &directory, &dir.join("headscale")).unwrap();
         assert!(setup.config_path.is_file());
         assert!(setup.policy_path.is_file());
         assert!(setup.settings_path.is_file());
@@ -212,6 +227,35 @@ mod tests {
             serde_json::from_str(&std::fs::read_to_string(&setup.settings_path).unwrap()).unwrap();
         assert_eq!(settings["enabled"], json!(true));
         assert_eq!(settings["headscale_version"], json!(HEADSCALE_VERSION));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    // The owner setup records the owner pointer (task rd58c): the phone invite
+    // flow on the host CLI and in the app reads it to find the owner's headscale
+    // binary and data directory, so the setup has to write it here.
+    #[test]
+    fn the_owner_setup_records_the_phone_invite_owner_pointer() {
+        let dir = temp_dir("pointer-setup");
+        let directory = dir.join("rhYdesk-directory");
+        std::fs::create_dir_all(&directory).unwrap();
+        GrantStore::open(&directory)
+            .unwrap()
+            .issue(
+                DeviceId::from_public_key(&[2u8; 32]),
+                DeviceId::from_public_key(&[1u8; 32]),
+                "controller",
+                ScopeFlags::from_flags([ScopeFlag::View, ScopeFlag::Control]),
+                None,
+            )
+            .unwrap();
+        let binary = dir.join("headscale");
+        let config = OwnerConfig::new("https://10.0.2.2:8443", dir.join("owner"));
+        write_owner_files(&config, &directory, &binary).unwrap();
+        let pointer = MeshOwnerPointer::load(&directory)
+            .unwrap()
+            .expect("the owner setup must record the owner pointer");
+        assert_eq!(pointer.binary, binary);
+        assert_eq!(pointer.data_dir, dir.join("owner"));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

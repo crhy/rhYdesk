@@ -2065,6 +2065,7 @@ dependencies = [
  "rhydesk-discovery",
  "rhydesk-identity",
  "rhydesk-invite",
+ "rhydesk-mesh",
  "rhydesk-session",
  "rhydesk-status",
  "rhydesk-transport",
@@ -2183,12 +2184,14 @@ dependencies = [
 name = "rhydesk-mesh"
 version = "0.1.0"
 dependencies = [
+ "rand_core 0.6.4",
  "rhydesk-directory",
  "rhydesk-identity",
  "serde",
  "serde_json",
  "sha2 0.10.9",
  "thiserror 2.0.21",
+ "zeroize",
 ]
 
 [[package]]
