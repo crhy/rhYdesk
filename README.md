@@ -2,17 +2,21 @@
 
 # rhYdesk
 
-Remote desktop between your own computers, with no servers. Open rhYdesk, pick the computer you want, click Connect.
-A phone carries an invitation from one computer to another; after that the two computers work without it.
+Use your Android phone to introduce two computers. Once the invitation arrives, you can put the phone away. The host approves access and the controller connects directly.
 
-- **Direct by default:** works on your LAN and across networks when there is a usable route. No sign-up, no relay, no cloud.
-- **Pair with a QR code or 12 words:** each invitation is single-use, expires in five minutes, and the host always approves.
-- **Optional managed mesh:** run Headscale on a PC you own when you want one.
+[Download test2 for Spaced Linux, Windows and Android](https://github.com/crhy/rhYdesk/releases/tag/test2). Use the same test build on all three devices. The Android test app installs alongside the earlier wallet and starts with a new identity.
 
-Status: implemented and gated — the libraries and CLI are tested in this tree, the
-packaged apps are proven on Spaced Linux and the Android emulator, and nothing is
-tagged for download yet. The Windows host is unsupported in 0.1.0. Read [the design](docs/DESIGN.md),
-[the architecture plan](docs/ARCHITECTURE.md) and [what 0.1.0 ships](docs/RELEASE.md).
+## Connect two computers
+
+1. On the **controller**, open **Wallet → Link this computer**. Scan its QR with Android, compare the verification phrase on both screens and approve the link.
+2. On the **host**, turn on **Incoming**, choose **Show QR code** and keep the Quick Share window open.
+3. On the phone, tap **Send a desktop to** the controller and scan the host's QR. The phone sends a single-use invitation. It cannot grant control.
+4. Choose **Review invitation** on the controller. Compare the phrase on both computers. If it matches, approve pairing on the host.
+5. On the controller, select the host in **Computers** and click **Connect**. The host can deny, allow viewing or allow control.
+
+Start on the same LAN. Across networks, use a reachable route or [an owner-operated Headscale mesh](docs/REMOTE.md). Both computers need a route to each other. The phone needs to reach the controller during delivery. Enroll the phone separately using the mesh owner's **Let a phone join my mesh** option. Leave that option off when forwarding a host invitation. Mesh traffic may use the owner's DERP relay if direct connectivity fails.
+
+This is a test release. See [the design](docs/DESIGN.md), [architecture](docs/ARCHITECTURE.md) and [Windows testing notes](docs/WINDOWS.md).
 
 ![Computer list (design mockup)](docs/design/computers-list.png)
 

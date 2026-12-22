@@ -58,10 +58,13 @@ find_ndk() {
     done
     return 1
 }
-NDK_BIN=$(find_ndk) || {
-    echo "build-tsnet: no Android NDK clang found (set NDK_ROOT or ANDROID_NDK_ROOT)" >&2
-    exit 1
-}
+# The native Headscale integration test builds only the Linux library.
+if [ "${1:-}" != "--only" ] || [ "${2:-}" != "x86_64-linux" ]; then
+    NDK_BIN=$(find_ndk) || {
+        echo "build-tsnet: no Android NDK clang found (set NDK_ROOT or ANDROID_NDK_ROOT)" >&2
+        exit 1
+    }
+fi
 
 # ---------------------------------------------------------------- the source
 mkdir -p "$CACHE/src" "$OUT"
