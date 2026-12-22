@@ -14,9 +14,15 @@ import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
 /// "Share this computer": spawn `rhydesk share`, the real host flow (design
 /// 03). `protected` seals the invitation into an envelope and shows the twelve
-/// words separately.
-ShareState startSharing({required bool protected}) =>
-    RustLib.instance.api.crateFlowsStartSharing(protected: protected);
+/// words separately. `mesh_invite` is the owner's explicit "Let a phone join my
+/// mesh" consent (task rd58c): it asks the CLI to carry the owner's Headscale
+/// login server and a single-use preauth key in the QR, and only the mesh owner
+/// can honour it - the CLI reports why when this machine is not the owner.
+ShareState startSharing({required bool protected, required bool meshInvite}) =>
+    RustLib.instance.api.crateFlowsStartSharing(
+      protected: protected,
+      meshInvite: meshInvite,
+    );
 
 /// The share window's current state (the app polls this).
 ShareState shareStatus() => RustLib.instance.api.crateFlowsShareStatus();
@@ -191,6 +197,14 @@ class ShareState {
   /// The host display name the peer sees.
   final String? hostName;
 
+  /// The phone's tagged mesh user name, when this share carries a mesh invite
+  /// (task rd58c). Public information of the owner's mesh: safe to log.
+  final String? meshUsername;
+
+  /// The pending phone invite's preauth key id, which the host UI's Cancel
+  /// expires (task rd58c). The key itself never appears here - only its id.
+  final BigInt? meshKeyId;
+
   /// Seconds the share window stays open.
   final BigInt? timeoutSecs;
 
@@ -206,6 +220,8 @@ class ShareState {
     this.words,
     this.hostDeviceId,
     this.hostName,
+    this.meshUsername,
+    this.meshKeyId,
     this.timeoutSecs,
     this.claim,
     this.error,
@@ -221,6 +237,8 @@ class ShareState {
       words.hashCode ^
       hostDeviceId.hashCode ^
       hostName.hashCode ^
+      meshUsername.hashCode ^
+      meshKeyId.hashCode ^
       timeoutSecs.hashCode ^
       claim.hashCode ^
       error.hashCode;
@@ -235,6 +253,8 @@ class ShareState {
           words == other.words &&
           hostDeviceId == other.hostDeviceId &&
           hostName == other.hostName &&
+          meshUsername == other.meshUsername &&
+          meshKeyId == other.meshKeyId &&
           timeoutSecs == other.timeoutSecs &&
           claim == other.claim &&
           error == other.error;

@@ -6,7 +6,14 @@ import 'package:flutter/services.dart';
 import 'backend.dart';
 import 'native/api.dart' as api;
 import 'native/api.dart'
-    show AccessRow, ComputerRow, DaemonStatus, FfiError, InvitationInfo, MachineInfo;
+    show
+        AccessRow,
+        ComputerRow,
+        DaemonStatus,
+        FfiError,
+        InvitationInfo,
+        MachineInfo,
+        MeshPhoneRow;
 import 'native/flows.dart' as flows;
 import 'native/flows.dart'
     show PairState, ShareState, UiState;
@@ -178,8 +185,8 @@ class FfiBackend implements Backend {
   void stopDaemon() => api.stopDaemon();
 
   @override
-  ShareState startSharing({required bool protected}) =>
-      flows.startSharing(protected: protected);
+  ShareState startSharing({required bool protected, required bool meshInvite}) =>
+      flows.startSharing(protected: protected, meshInvite: meshInvite);
 
   @override
   ShareState shareStatus() => flows.shareStatus();
@@ -190,6 +197,17 @@ class FfiBackend implements Backend {
 
   @override
   void stopSharing() => flows.stopSharing();
+
+  @override
+  List<MeshPhoneRow> listMeshPhones() => api.listMeshPhones();
+
+  @override
+  void cancelMeshInvite({required BigInt keyId}) =>
+      api.cancelMeshInvite(keyId: keyId);
+
+  @override
+  void revokeMeshPhone({required BigInt nodeId}) =>
+      api.revokeMeshPhone(nodeId: nodeId);
 
   @override
   PairState startPairing({required String invitation, String? words}) =>

@@ -96,6 +96,40 @@ peer's desk port is a manual route like any other:
 over the mesh exactly when the mesh route is first and works — the connect
 line names the route it used.
 
+## A phone joins from the host's share QR (task rd58c)
+
+The host's "Share this computer" window can let a phone join the owner's mesh
+without typing anything: the owner flips **"Let a phone join my mesh"** and
+the QR then carries the owner's Headscale login server and a single-use
+preauth key. Only the mesh owner can honour the consent — on any other
+machine the share window fails with the CLI's plain reason and nothing is
+sent anywhere (`rhydesk share --mesh-invite`; the owner pointer
+`mesh-owner.json` in the rhYdesk directory names the pinned binary and its
+configuration, written by the owner setup).
+
+The invite is a tagged mesh user and a key that expires on its own, both made
+through the pinned headscale CLI, never the database:
+
+    headscale ... users create phone-<random>
+    headscale ... preauthkeys create --user <id> --expiration 15m
+
+Single-use and fifteen minutes long, so an abandoned QR never stays open
+(`crates/rhydesk-mesh/src/phone.rs`: `PHONE_INVITE_KEY_EXPIRY`). The QR is
+the invite envelope at version 3: the mesh section — the login server URL and
+the key — follows the invitation bytes and the whole payload stays within the
+QR's limit even at its worst size (`crates/rhydesk-invite`). The phone joins
+like any member:
+
+    tailscale up --login-server <the owner's URL> --auth-key <the key from the QR>
+
+The share window also manages what it issued: the pending invite shows with a
+**Cancel** that expires its key now, closing the fifteen-minute window early,
+and every phone already on the mesh shows with a **Revoke** that expires its
+node. The preauth key itself never appears in the share state, the logs or
+the bridge — only its id — and the joined list is read back through the CLI
+(`crates/rhydesk-ffi`: `list_mesh_phones`, `cancel_mesh_invite`,
+`revoke_mesh_phone`).
+
 ## The mesh never authorizes control
 
 Mesh membership is transport only. A device that joined the owner's Headscale

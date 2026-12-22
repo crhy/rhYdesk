@@ -131,6 +131,10 @@ class Controller extends ChangeNotifier {
   ShareState? _share;
   PairState? _pair;
   UiState? _daemonUi;
+  // The phones that joined the owner's mesh (task rd58c). Read once per share
+  // window and after a revoke, so the once-a-second poll never re-runs the
+  // headscale CLI; null until the first read.
+  List<MeshPhoneRow>? _meshPhones;
 
   // The rd26 in-app session: the state the session screen reads, the newest
   // frame, the name being connected to, and the poll period (a live session
@@ -371,16 +375,17 @@ class Controller extends ChangeNotifier {
   /// window; it expires on its own. A failed start stays as a failed share
   /// state with its message (issue #4), so the dialog shows the error and a
   /// "Try again" button; it is never a spinner that runs forever.
-  void openShareWindow({required bool protected}) {
+  void openShareWindow({required bool protected, bool meshInvite = false}) {
     final phase = _share?.phase ?? '';
     final spent = phase.isEmpty ||
         phase == SharePhase.closed ||
         phase == SharePhase.failed ||
         phase == SharePhase.approved;
     if (spent) {
-      _share = _startShare(protected: protected);
+      _share = _startShare(protected: protected, meshInvite: meshInvite);
       _shareDeadline = null;
     }
+    _refreshMeshPhones();
     _syncPolling();
     notifyListeners();
   }
@@ -389,9 +394,10 @@ class Controller extends ChangeNotifier {
   /// which cancels every outstanding invitation at once, and opens a fresh
   /// window. Used by the dialog's protected toggle too. A failed start
   /// stays as a failed share state with its message, like [openShareWindow].
-  void reissueShare({required bool protected}) {
-    _share = _startShare(protected: protected);
+  void reissueShare({required bool protected, required bool meshInvite}) {
+    _share = _startShare(protected: protected, meshInvite: meshInvite);
     _shareDeadline = null;
+    _refreshMeshPhones();
     _syncPolling();
     notifyListeners();
   }
@@ -399,12 +405,75 @@ class Controller extends ChangeNotifier {
   /// Start the share program, or keep its failure as a failed share state:
   /// the dialog reads the failed state (the message and "Try again"), so a
   /// failed start is never a spinner that runs forever (issue #4).
-  ShareState _startShare({required bool protected}) {
+  /// `meshInvite` is the owner's "Let a phone join my mesh" consent (task
+  /// rd58c); only the mesh owner's CLI can honour it, and a machine that is
+  /// not the owner fails here with the CLI's plain reason.
+  ShareState _startShare({required bool protected, required bool meshInvite}) {
     try {
-      return backend.startSharing(protected: protected);
+      return backend.startSharing(protected: protected, meshInvite: meshInvite);
     } on FfiError catch (error) {
       return ShareState(phase: SharePhase.failed, error: error.message);
     }
+  }
+
+  /// The phones that joined the owner's mesh (task rd58c): the host UI lists
+  /// them with a Revoke. A machine that is not the mesh owner has none, so the
+  /// bridge's plain refusal reads as an empty list here - never a crash while
+  /// the window builds.
+  List<MeshPhoneRow> meshPhones() {
+    if (_meshPhones == null) _refreshMeshPhones();
+    return _meshPhones!;
+  }
+
+  void _refreshMeshPhones() {
+    try {
+      _meshPhones = backend.listMeshPhones();
+    } on FfiError {
+      _meshPhones = const [];
+    }
+  }
+
+  /// Cancel the pending phone invite (task rd58c): the host UI's Cancel
+  /// expires its single-use preauth key now, closing the fifteen-minute window
+  /// early. The key id is the one the CLI reported with the invite. A cancelled
+  /// invite leaves the share state without its mesh fields, so the dialog's
+  /// pending row disappears.
+  void cancelMeshInvite() {
+    final keyId = _share?.meshKeyId;
+    if (keyId == null) return;
+    try {
+      backend.cancelMeshInvite(keyId: keyId);
+    } on FfiError catch (error) {
+      _share = ShareState(phase: SharePhase.failed, error: error.message);
+      notifyListeners();
+      return;
+    }
+    final current = _share;
+    if (current != null) {
+      _share = ShareState(
+        phase: current.phase,
+        qrText: current.qrText,
+        words: current.words,
+        hostDeviceId: current.hostDeviceId,
+        hostName: current.hostName,
+        timeoutSecs: current.timeoutSecs,
+        claim: current.claim,
+        error: current.error,
+      );
+    }
+    notifyListeners();
+  }
+
+  /// Revoke one joined phone (task rd58c): expires its node so the phone is
+  /// off the mesh, then reads the list back so the row disappears.
+  void revokeMeshPhone(BigInt nodeId) {
+    try {
+      backend.revokeMeshPhone(nodeId: nodeId);
+    } on FfiError {
+      // A refused revoke leaves the list as it was; there is nothing to clear.
+    }
+    _refreshMeshPhones();
+    notifyListeners();
   }
 
   /// Answer the share window's pairing prompt (design 03): "y" allows

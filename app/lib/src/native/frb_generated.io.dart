@@ -116,6 +116,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   List<ComputerRow> dco_decode_list_computer_row(dynamic raw);
 
   @protected
+  List<MeshPhoneRow> dco_decode_list_mesh_phone_row(dynamic raw);
+
+  @protected
   Uint8List dco_decode_list_prim_u_8_strict(dynamic raw);
 
   @protected
@@ -126,6 +129,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   MachineInfo dco_decode_machine_info(dynamic raw);
+
+  @protected
+  MeshPhoneRow dco_decode_mesh_phone_row(dynamic raw);
 
   @protected
   String? dco_decode_opt_String(dynamic raw);
@@ -305,6 +311,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   List<ComputerRow> sse_decode_list_computer_row(SseDeserializer deserializer);
 
   @protected
+  List<MeshPhoneRow> sse_decode_list_mesh_phone_row(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   Uint8List sse_decode_list_prim_u_8_strict(SseDeserializer deserializer);
 
   @protected
@@ -315,6 +326,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   MachineInfo sse_decode_machine_info(SseDeserializer deserializer);
+
+  @protected
+  MeshPhoneRow sse_decode_mesh_phone_row(SseDeserializer deserializer);
 
   @protected
   String? sse_decode_opt_String(SseDeserializer deserializer);
@@ -537,6 +551,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  void sse_encode_list_mesh_phone_row(
+    List<MeshPhoneRow> self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_list_prim_u_8_strict(
     Uint8List self,
     SseSerializer serializer,
@@ -553,6 +573,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   void sse_encode_machine_info(MachineInfo self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_mesh_phone_row(MeshPhoneRow self, SseSerializer serializer);
 
   @protected
   void sse_encode_opt_String(String? self, SseSerializer serializer);

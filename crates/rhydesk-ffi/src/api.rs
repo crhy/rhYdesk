@@ -3,7 +3,7 @@
 //! the invitation issue, the identity vault and the `rhydesk`/`rhydeskd`
 //! binaries. Nothing here implements a parallel protocol or storage.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Child;
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -15,6 +15,9 @@ use rhydesk_identity::{Identity, Vault, VaultError};
 use rhydesk_invite::{
     encode_qr, seal, EndpointHint, InvitationBook, InvitationWords, IssueSpec, Mode,
     MonotonicClock, Permissions, MAX_EXPIRY_SECS,
+};
+use rhydesk_mesh::{
+    cancel_phone_key, mesh_owner_for_invite, phone_nodes, revoke_phone_node, HEADSCALE_SHA256,
 };
 use rhydesk_status::{Path as StatusPath, Status, ONLINE_WINDOW};
 use rhydesk_transport::StaticKeys;
@@ -113,6 +116,20 @@ pub struct AccessRow {
     pub unattended_until_secs: Option<u32>,
 }
 
+/// One phone that joined the owner's mesh (task rd58c): a row of the host UI's
+/// joined-phone list, each with its Revoke. Public values only - the phone's
+/// preauth key never rides here; only its node, which [`revoke_mesh_phone`]
+/// expires.
+#[derive(Clone, Debug)]
+pub struct MeshPhoneRow {
+    /// The phone's tagged mesh user name (`phone-<random>`).
+    pub username: String,
+    /// The node's id, which [`revoke_mesh_phone`] expires.
+    pub node_id: u64,
+    /// The node's hostname as Headscale reports it.
+    pub hostname: String,
+}
+
 /// A fresh invitation for "Share this computer" (design 03).
 #[derive(Clone, Debug)]
 pub struct InvitationInfo {
@@ -155,6 +172,73 @@ pub fn device_on_mesh() -> bool {
     rhydesk_cli::interface_addresses()
         .iter()
         .any(|addr| rhydesk_cli::is_mesh_address(*addr))
+}
+
+/// The mesh owner - the pinned headscale binary and its configuration - that the
+/// phone invites run against (task rd58c), resolved from the owner pointer the
+/// owner setup wrote into the rhYdesk directory. An error when this machine is
+/// not the mesh owner, so the host UI reports why there is no phone to list,
+/// cancel or revoke.
+fn mesh_owner_for_phone(dir: &Path) -> Result<(PathBuf, PathBuf), FfiError> {
+    match mesh_owner_for_invite(dir).map_err(FfiError::new)? {
+        Some(owner) => Ok(owner),
+        None => Err(FfiError::new(
+            "this machine is not the mesh owner; run the owner setup first",
+        )),
+    }
+}
+
+/// The phones that joined the owner's mesh (task rd58c): the host UI lists them
+/// with a Revoke. Only the pinned headscale CLI is asked, never the database.
+#[frb(sync)]
+pub fn list_mesh_phones() -> Result<Vec<MeshPhoneRow>, FfiError> {
+    list_mesh_phones_in(&machine::data_dir()?)
+}
+
+/// The joined-phone list against an explicit directory (tests).
+pub(crate) fn list_mesh_phones_in(dir: &Path) -> Result<Vec<MeshPhoneRow>, FfiError> {
+    let (binary, config_path) = mesh_owner_for_phone(dir)?;
+    let phones = phone_nodes(&binary, &config_path, HEADSCALE_SHA256).map_err(FfiError::new)?;
+    Ok(phones
+        .into_iter()
+        .map(|phone| MeshPhoneRow {
+            username: phone.username,
+            node_id: phone.node_id,
+            hostname: phone.hostname,
+        })
+        .collect())
+}
+
+/// Cancel the pending phone invite now (task rd58c): the host UI's Cancel
+/// expires the single-use preauth key by its id, closing the fifteen-minute
+/// window early so a key the owner abandoned can never be spent. The spent
+/// invite is also cleared from the share state, so the app's share polling
+/// does not bring the cancelled pending row back.
+#[frb(sync)]
+pub fn cancel_mesh_invite(key_id: u64) -> Result<(), FfiError> {
+    cancel_mesh_invite_in(&machine::data_dir()?, key_id)?;
+    crate::flows::clear_mesh_invite();
+    Ok(())
+}
+
+/// Cancel the pending invite against an explicit directory (tests).
+pub(crate) fn cancel_mesh_invite_in(dir: &Path, key_id: u64) -> Result<(), FfiError> {
+    let (binary, config_path) = mesh_owner_for_phone(dir)?;
+    cancel_phone_key(&binary, &config_path, key_id, HEADSCALE_SHA256).map_err(FfiError::new)
+}
+
+/// Revoke one joined phone now (task rd58c): the host UI's Revoke expires its
+/// node, forcing it to reauthenticate; with the single-use invite key already
+/// spent, the phone is off the mesh.
+#[frb(sync)]
+pub fn revoke_mesh_phone(node_id: u64) -> Result<(), FfiError> {
+    revoke_mesh_phone_in(&machine::data_dir()?, node_id)
+}
+
+/// Revoke one phone against an explicit directory (tests).
+pub(crate) fn revoke_mesh_phone_in(dir: &Path, node_id: u64) -> Result<(), FfiError> {
+    let (binary, config_path) = mesh_owner_for_phone(dir)?;
+    revoke_phone_node(&binary, &config_path, node_id, HEADSCALE_SHA256).map_err(FfiError::new)
 }
 
 /// Android startup (task rd27): the app passes its private files directory
@@ -788,6 +872,24 @@ mod tests {
     fn a_blank_display_name_is_refused() {
         let dir = temp_dir("blank-name");
         assert!(complete_first_run_in(&dir, "   ").is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_mesh_phone_flows_report_why_when_this_machine_is_not_the_owner() {
+        // task rd58c: the phone invite, cancel and revoke all run against the
+        // owner's mesh, resolved from the owner pointer the owner setup wrote.
+        // Without it the host UI is told why - it is never shown an empty list
+        // that looks like "no phones joined" when it is really "not the owner".
+        let dir = temp_dir("mesh-not-owner");
+        let listed = list_mesh_phones_in(&dir);
+        assert!(listed.is_err(), "no owner pointer means no phone list");
+        assert!(
+            listed.unwrap_err().message.contains("mesh owner"),
+            "the refusal must say why"
+        );
+        assert!(cancel_mesh_invite_in(&dir, 3).is_err());
+        assert!(revoke_mesh_phone_in(&dir, 42).is_err());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

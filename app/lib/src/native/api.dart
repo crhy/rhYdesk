@@ -9,9 +9,9 @@ import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
 import 'session.dart';
 
-// These functions are ignored because they are not marked as `pub`: `access_row_from`, `complete_first_run_in`, `computer_row_from`, `forget_computer_in`, `is_local_address`, `issue_invitation_in`, `list_access_in`, `list_computers_in`, `machine_info_for`, `machine_info_in`, `now_unix_secs`, `parse_device_id`, `rename_computer_in`, `require_config`, `revoke_access_in`, `revoke_all_access_in`, `route_path`, `scope_word`, `search_computers_in`, `set_incoming_enabled_in`, `set_notify_connected_in`, `set_pinned_in`, `set_theme_in`, `set_unattended_in`, `status_for`, `update_computer_route_in`
+// These functions are ignored because they are not marked as `pub`: `access_row_from`, `cancel_mesh_invite_in`, `complete_first_run_in`, `computer_row_from`, `forget_computer_in`, `is_local_address`, `issue_invitation_in`, `list_access_in`, `list_computers_in`, `list_mesh_phones_in`, `machine_info_for`, `machine_info_in`, `mesh_owner_for_phone`, `now_unix_secs`, `parse_device_id`, `rename_computer_in`, `require_config`, `revoke_access_in`, `revoke_all_access_in`, `revoke_mesh_phone_in`, `route_path`, `scope_word`, `search_computers_in`, `set_incoming_enabled_in`, `set_notify_connected_in`, `set_pinned_in`, `set_theme_in`, `set_unattended_in`, `status_for`, `update_computer_route_in`
 // These functions are ignored because they have generic arguments: `new`
-// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `clone`, `clone`, `clone`, `clone`, `clone`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`
+// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`
 
 /// True until first run has created the identity vault.
 bool firstRunNeeded() => RustLib.instance.api.crateApiFirstRunNeeded();
@@ -21,6 +21,23 @@ bool firstRunNeeded() => RustLib.instance.api.crateApiFirstRunNeeded();
 /// a phone without a mesh address is not on the mesh yet - and the host's
 /// Share screen warns when it has no mesh address to offer.
 bool deviceOnMesh() => RustLib.instance.api.crateApiDeviceOnMesh();
+
+/// The phones that joined the owner's mesh (task rd58c): the host UI lists them
+/// with a Revoke. Only the pinned headscale CLI is asked, never the database.
+List<MeshPhoneRow> listMeshPhones() =>
+    RustLib.instance.api.crateApiListMeshPhones();
+
+/// Cancel the pending phone invite now (task rd58c): the host UI's Cancel
+/// expires the single-use preauth key by its id, closing the fifteen-minute
+/// window early so a key the owner abandoned can never be spent.
+void cancelMeshInvite({required BigInt keyId}) =>
+    RustLib.instance.api.crateApiCancelMeshInvite(keyId: keyId);
+
+/// Revoke one joined phone now (task rd58c): the host UI's Revoke expires its
+/// node, forcing it to reauthenticate; with the single-use invite key already
+/// spent, the phone is off the mesh.
+void revokeMeshPhone({required BigInt nodeId}) =>
+    RustLib.instance.api.crateApiRevokeMeshPhone(nodeId: nodeId);
 
 /// Android startup (task rd27): the app passes its private files directory
 /// and this installs the Android key store sealer for the identity vault.
@@ -403,4 +420,37 @@ class MachineInfo {
           incomingEnabled == other.incomingEnabled &&
           theme == other.theme &&
           notifyConnected == other.notifyConnected;
+}
+
+/// One phone that joined the owner's mesh (task rd58c): a row of the host UI's
+/// joined-phone list, each with its Revoke. Public values only - the phone's
+/// preauth key never rides here; only its node, which [`revoke_mesh_phone`]
+/// expires.
+class MeshPhoneRow {
+  /// The phone's tagged mesh user name (`phone-<random>`).
+  final String username;
+
+  /// The node's id, which [`revoke_mesh_phone`] expires.
+  final BigInt nodeId;
+
+  /// The node's hostname as Headscale reports it.
+  final String hostname;
+
+  const MeshPhoneRow({
+    required this.username,
+    required this.nodeId,
+    required this.hostname,
+  });
+
+  @override
+  int get hashCode => username.hashCode ^ nodeId.hashCode ^ hostname.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is MeshPhoneRow &&
+          runtimeType == other.runtimeType &&
+          username == other.username &&
+          nodeId == other.nodeId &&
+          hostname == other.hostname;
 }

@@ -276,6 +276,10 @@ class _ShareDialog extends StatefulWidget {
 
 class _ShareDialogState extends State<_ShareDialog> {
   late bool _protected = widget.protected;
+  // The owner's "Let a phone join my mesh" consent (task rd58c): a toggle like
+  // the protection, because turning it on re-issues the window so the QR
+  // carries the owner's login server and the single-use preauth key.
+  bool _meshInvite = false;
 
   @override
   void initState() {
@@ -294,10 +298,19 @@ class _ShareDialogState extends State<_ShareDialog> {
   void _onChange() => setState(() {});
 
   // Toggling the protection re-issues the window: the QR and the words belong
-  // to one invitation, so switching mode regenerates it (design 03).
+  // to one invitation, so switching mode regenerates it (design 03). The mesh
+  // consent rides along: the re-issued QR carries or drops the phone invite.
   void _toggleProtected(bool value) {
     setState(() => _protected = value);
-    widget.controller.reissueShare(protected: value);
+    widget.controller.reissueShare(protected: value, meshInvite: _meshInvite);
+  }
+
+  // Toggling the mesh consent (task rd58c) re-issues the window too: the QR
+  // only carries the owner's login server and preauth key when the owner
+  // agreed here, so the toggle decides whether the invite exists at all.
+  void _toggleMeshInvite(bool value) {
+    setState(() => _meshInvite = value);
+    widget.controller.reissueShare(protected: _protected, meshInvite: value);
   }
 
   void _revokeAndNew() {
@@ -316,7 +329,8 @@ class _ShareDialogState extends State<_ShareDialog> {
           FilledButton(
             onPressed: () {
               Navigator.of(context).pop();
-              widget.controller.reissueShare(protected: _protected);
+              widget.controller.reissueShare(
+                  protected: _protected, meshInvite: _meshInvite);
             },
             child: const Text('Revoke and new QR'),
           ),
@@ -330,7 +344,8 @@ class _ShareDialogState extends State<_ShareDialog> {
   // state, so the error and the retry live in one place until the user
   // acts; the error stays on screen, it is not a snackbar that vanishes.
   void _tryAgain() {
-    widget.controller.openShareWindow(protected: _protected);
+    widget.controller.openShareWindow(
+        protected: _protected, meshInvite: _meshInvite);
   }
 
   void _copy(String text) {
@@ -406,81 +421,142 @@ class _ShareDialogState extends State<_ShareDialog> {
 
   // The QR sits beside the host details so the whole window fits a 600 px-tall
   // window even with the twelve words (design asks for condensed rows in small
-  // windows); the 8 px base spacing is kept throughout.
+  // windows); the 8 px base spacing is kept throughout. The scroll view keeps
+  // the dialog inside the window once the mesh section adds its rows.
   Widget _windowContent(ShareState share) {
     final countdown = widget.controller.shareCountdown;
+    return SingleChildScrollView(
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(
+            'Share this computer lets another computer connect here; the host '
+            'approves this peer.',
+            style: Theme.of(context).textTheme.bodyMedium,
+          ),
+          const SizedBox(height: 8),
+          Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              RepaintBoundary(
+                key: const ValueKey('shareQrBoundary'),
+                child: _qr(share.qrText ?? ''),
+              ),
+              const SizedBox(width: 12),
+              Expanded(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    if (share.hostName != null)
+                      Text('Host: ${share.hostName}'),
+                    if (share.hostDeviceId != null)
+                      Text('Device ID: ${share.hostDeviceId}'),
+                    if (countdown != null) ...[
+                      const SizedBox(height: 8),
+                      Text(countdown,
+                          style: Theme.of(context).textTheme.bodySmall),
+                    ],
+                    if (share.error != null) ...[
+                      const SizedBox(height: 8),
+                      Text(
+                        share.error!,
+                        style: TextStyle(
+                            color: Theme.of(context).colorScheme.error),
+                      ),
+                    ],
+                    // rd57: a host with no mesh address only advertises its LAN
+                    // route, so a phone off this network can never reach it.
+                    // Say so while the QR is on screen, not after a failed join.
+                    if (!widget.controller.backend.deviceOnMesh()) ...[
+                      const SizedBox(height: 8),
+                      Text(
+                        'This computer has no rhYdesk mesh address: the QR '
+                        'carries LAN routes only, so a phone off this network '
+                        'will not find it.',
+                        style: Theme.of(context).textTheme.bodySmall,
+                      ),
+                    ],
+                  ],
+                ),
+              ),
+            ],
+          ),
+          if (share.words != null) ...[
+            const SizedBox(height: 8),
+            const Text('Twelve words (protected):'),
+            SelectableText(
+              share.words!,
+              style: const TextStyle(fontFamily: 'monospace', fontSize: 13),
+            ),
+          ],
+          const SizedBox(height: 8),
+          Row(
+            children: [
+              Switch(value: _protected, onChanged: _toggleProtected),
+              const SizedBox(width: 8),
+              const Text('Protected invitation (twelve words)'),
+            ],
+          ),
+          Row(
+            children: [
+              Switch(value: _meshInvite, onChanged: _toggleMeshInvite),
+              const SizedBox(width: 8),
+              const Text('Let a phone join my mesh'),
+            ],
+          ),
+          _meshSection(share),
+        ],
+      ),
+    );
+  }
+
+  // The mesh section (task rd58c): the pending invite the QR carries, which
+  // the owner can cancel now to close its fifteen-minute window early, and
+  // the phones already on the owner's mesh, each with a Revoke. A machine
+  // that is not the mesh owner shows neither: its phone list reads as empty.
+  Widget _meshSection(ShareState share) {
+    final pending = share.meshUsername;
+    final phones = widget.controller.meshPhones();
+    if (pending == null && phones.isEmpty) return const SizedBox.shrink();
     return Column(
       mainAxisSize: MainAxisSize.min,
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        Text(
-          'Share this computer lets another computer connect here; the host '
-          'approves this peer.',
-          style: Theme.of(context).textTheme.bodyMedium,
-        ),
-        const SizedBox(height: 8),
-        Row(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            RepaintBoundary(
-              key: const ValueKey('shareQrBoundary'),
-              child: _qr(share.qrText ?? ''),
-            ),
-            const SizedBox(width: 12),
-            Expanded(
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  if (share.hostName != null) Text('Host: ${share.hostName}'),
-                  if (share.hostDeviceId != null)
-                    Text('Device ID: ${share.hostDeviceId}'),
-                  if (countdown != null) ...[
-                    const SizedBox(height: 8),
-                    Text(countdown,
-                        style: Theme.of(context).textTheme.bodySmall),
-                  ],
-                  if (share.error != null) ...[
-                    const SizedBox(height: 8),
-                    Text(
-                      share.error!,
-                      style: TextStyle(
-                          color: Theme.of(context).colorScheme.error),
-                    ),
-                  ],
-                  // rd57: a host with no mesh address only advertises its LAN
-                  // route, so a phone off this network can never reach it.
-                  // Say so while the QR is on screen, not after a failed join.
-                  if (!widget.controller.backend.deviceOnMesh()) ...[
-                    const SizedBox(height: 8),
-                    Text(
-                      'This computer has no rhYdesk mesh address: the QR '
-                      'carries LAN routes only, so a phone off this network '
-                      'will not find it.',
-                      style: Theme.of(context).textTheme.bodySmall,
-                    ),
-                  ],
-                ],
-              ),
-            ),
-          ],
-        ),
-        if (share.words != null) ...[
+        if (pending != null) ...[
           const SizedBox(height: 8),
-          const Text('Twelve words (protected):'),
-          SelectableText(
-            share.words!,
-            style: const TextStyle(fontFamily: 'monospace', fontSize: 13),
+          Row(
+            children: [
+              Expanded(
+                child: Text(
+                  'Phone invite pending: $pending (single-use key, 15 minutes).',
+                  style: Theme.of(context).textTheme.bodySmall,
+                ),
+              ),
+              TextButton(
+                onPressed: widget.controller.cancelMeshInvite,
+                child: const Text('Cancel'),
+              ),
+            ],
           ),
         ],
-        const SizedBox(height: 8),
-        Row(
-          children: [
-            Switch(value: _protected, onChanged: _toggleProtected),
-            const SizedBox(width: 8),
-            const Text('Protected invitation (twelve words)'),
-          ],
-        ),
+        for (final phone in phones)
+          Row(
+            children: [
+              Expanded(
+                child: Text(
+                  '${phone.username} (${phone.hostname})',
+                  style: Theme.of(context).textTheme.bodySmall,
+                ),
+              ),
+              TextButton(
+                onPressed: () =>
+                    widget.controller.revokeMeshPhone(phone.nodeId),
+                child: const Text('Revoke'),
+              ),
+            ],
+          ),
       ],
     );
   }

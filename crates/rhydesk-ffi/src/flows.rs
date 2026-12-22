@@ -74,6 +74,12 @@ pub struct ShareState {
     pub host_device_id: Option<String>,
     /// The host display name the peer sees.
     pub host_name: Option<String>,
+    /// The phone's tagged mesh user name, when this share carries a mesh invite
+    /// (task rd58c). Public information of the owner's mesh: safe to log.
+    pub mesh_username: Option<String>,
+    /// The pending phone invite's preauth key id, which the host UI's Cancel
+    /// expires (task rd58c). The key itself never appears here - only its id.
+    pub mesh_key_id: Option<u64>,
     /// Seconds the share window stays open.
     pub timeout_secs: Option<u64>,
     /// The claim waiting for the host's answer, when the prompt is open.
@@ -206,6 +212,10 @@ fn apply_share_line(state: &mut ShareState, line: &str) {
         state.qr_text = Some(rest.to_string());
     } else if let Some(rest) = line.strip_prefix("words: ") {
         state.words = Some(rest.to_string());
+    } else if let Some(rest) = line.strip_prefix("mesh-invite: ") {
+        state.mesh_username = Some(rest.to_string());
+    } else if let Some(rest) = line.strip_prefix("mesh-key-id: ") {
+        state.mesh_key_id = rest.trim().parse().ok();
     } else if let Some(secs) = parse_window(line) {
         state.timeout_secs = Some(secs);
         if state.phase == PHASE_STARTING {
@@ -310,9 +320,12 @@ fn spawn_reader<T: Send + 'static>(
 
 /// "Share this computer": spawn `rhydesk share`, the real host flow (design
 /// 03). `protected` seals the invitation into an envelope and shows the twelve
-/// words separately.
+/// words separately. `mesh_invite` is the owner's explicit "Let a phone join my
+/// mesh" consent (task rd58c): it asks the CLI to carry the owner's Headscale
+/// login server and a single-use preauth key in the QR, and only the mesh owner
+/// can honour it - the CLI reports why when this machine is not the owner.
 #[frb(sync)]
-pub fn start_sharing(protected: bool) -> Result<ShareState, FfiError> {
+pub fn start_sharing(protected: bool, mesh_invite: bool) -> Result<ShareState, FfiError> {
     stop_sharing()?;
     let program = spawn::resolve_binary("rhydesk")?;
     let name = machine::data_dir()
@@ -323,6 +336,9 @@ pub fn start_sharing(protected: bool) -> Result<ShareState, FfiError> {
     let mut args = vec!["share".to_string(), "--name".to_string(), name];
     if protected {
         args.push("--words".to_string());
+    }
+    if mesh_invite {
+        args.push("--mesh-invite".to_string());
     }
     let run = spawn::spawn_piped(program, args)?;
     let state = Arc::new(Mutex::new(ShareState {
@@ -365,6 +381,19 @@ pub fn share_status() -> Result<ShareState, FfiError> {
     }
     let current = run.state.lock().unwrap().clone();
     Ok(current)
+}
+
+/// Forget a pending phone invite (task rd58c): the host UI's Cancel expired
+/// its single-use preauth key, so the share state must not keep carrying the
+/// invite - the app polls `share_status` every second and a cancelled invite
+/// would otherwise come back as a dead pending row. Called by the bridge's
+/// cancel once the key is expired; a no-op when no share window is open.
+pub fn clear_mesh_invite() {
+    if let Some(run) = SHARE_RUN.lock().unwrap().as_ref() {
+        let mut state = run.state.lock().unwrap();
+        state.mesh_username = None;
+        state.mesh_key_id = None;
+    }
 }
 
 /// Answer the open pairing prompt: "control", "view" or anything else denies.
@@ -746,6 +775,28 @@ mod tests {
     }
 
     #[test]
+    fn the_mesh_invite_lines_carry_the_phone_user_and_the_key_id_only() {
+        // The CLI prints the phone's tagged mesh user and the preauth key's id;
+        // the key itself never rides stdout, so the share state can hold both
+        // safely and the host UI's Cancel can expire the key by its id (rd58c).
+        let mut state = ShareState {
+            phase: PHASE_STARTING.to_string(),
+            ..Default::default()
+        };
+        apply_share_line(&mut state, "mesh-invite: phone-abc123");
+        apply_share_line(&mut state, "mesh-key-id: 3");
+        assert_eq!(state.mesh_username.as_deref(), Some("phone-abc123"));
+        assert_eq!(state.mesh_key_id, Some(3));
+        // A share without the consent carries neither field.
+        let plain = ShareState {
+            phase: PHASE_STARTING.to_string(),
+            ..Default::default()
+        };
+        assert!(plain.mesh_username.is_none());
+        assert!(plain.mesh_key_id.is_none());
+    }
+
+    #[test]
     fn the_allow_line_opens_the_consent_prompt() {
         let mut state = ShareState {
             phase: PHASE_CLAIM.to_string(),
@@ -857,12 +908,65 @@ mod tests {
             },
         )));
 
-        start_sharing(true).unwrap();
+        start_sharing(true, false).unwrap();
         let args = recorded.lock().unwrap().clone();
         assert_eq!(args.len(), 1);
         assert_eq!(args[0][0], "share");
         assert_eq!(args[0][1], "--name");
         assert!(args[0].contains(&"--words".to_string()));
+        assert!(
+            !args[0].contains(&"--mesh-invite".to_string()),
+            "no mesh invite without the owner's consent: {:?}",
+            args[0]
+        );
+        spawn::set_piped_override(None);
+        stop_sharing().unwrap();
+        std::env::remove_var(spawn::BIN_DIR_VAR);
+        std::fs::remove_dir_all(&bin).unwrap();
+    }
+
+    // The owner's "Let a phone join my mesh" consent (task rd58c) is the only
+    // thing that puts --mesh-invite on the CLI, which is what makes the share QR
+    // carry the login server and the single-use preauth key. Driven through the
+    // fake CLI on Unix, like the words-flag test above.
+    #[cfg(unix)]
+    #[test]
+    fn start_sharing_passes_the_mesh_invite_flag_only_with_the_consent() {
+        let _lock = spawn::ENV_LOCK.lock().unwrap();
+        let bin = temp_dir("share-mesh-bin");
+        write_script(&bin, "rhydesk", "exit 0");
+        std::env::set_var(spawn::BIN_DIR_VAR, &bin);
+
+        let recorded: Arc<Mutex<Vec<Vec<String>>>> = Arc::new(Mutex::new(Vec::new()));
+        let recorder = Arc::clone(&recorded);
+        spawn::set_piped_override(Some(Box::new(
+            move |_program: PathBuf, args: Vec<String>| {
+                recorder.lock().unwrap().push(args);
+                let mut child = std::process::Command::new("/bin/sh")
+                    .arg("-c")
+                    .arg("echo 'listening on 0.0.0.0:21000'; echo 'qr: rhYdesk:x'; sleep 30")
+                    .stdin(std::process::Stdio::piped())
+                    .stdout(std::process::Stdio::piped())
+                    .stderr(std::process::Stdio::piped())
+                    .spawn()
+                    .unwrap();
+                Ok(spawn::PipedChild {
+                    stdin: child.stdin.take().unwrap(),
+                    stdout: child.stdout.take().unwrap(),
+                    stderr: child.stderr.take().unwrap(),
+                    child,
+                })
+            },
+        )));
+
+        start_sharing(false, true).unwrap();
+        let args = recorded.lock().unwrap().clone();
+        assert_eq!(args.len(), 1);
+        assert!(
+            args[0].contains(&"--mesh-invite".to_string()),
+            "the owner's consent must reach the CLI: {:?}",
+            args[0]
+        );
         spawn::set_piped_override(None);
         stop_sharing().unwrap();
         std::env::remove_var(spawn::BIN_DIR_VAR);
@@ -898,7 +1002,7 @@ mod tests {
             })
         })));
 
-        start_sharing(false).unwrap();
+        start_sharing(false, false).unwrap();
         spin_until("the share lines", || {
             let current = share_status().unwrap();
             current.phase == PHASE_WAITING && current.qr_text.is_some()
@@ -907,6 +1011,54 @@ mod tests {
         assert_eq!(state.phase, PHASE_WAITING);
         assert_eq!(state.qr_text.as_deref(), Some("rhYdesk:payload"));
         assert_eq!(state.timeout_secs, Some(300));
+
+        spawn::set_piped_override(None);
+        stop_sharing().unwrap();
+        std::env::remove_var(spawn::BIN_DIR_VAR);
+        std::fs::remove_dir_all(&bin).unwrap();
+    }
+
+    // Cancelling the pending phone invite (task rd58c) clears it from the
+    // share state: the app polls share_status every second, and a cancelled
+    // invite must not come back as a dead pending row. Driven through the
+    // fake CLI on Unix, like the lines test above.
+    #[cfg(unix)]
+    #[test]
+    fn a_cancelled_phone_invite_leaves_the_share_state() {
+        let _lock = spawn::ENV_LOCK.lock().unwrap();
+        let bin = temp_dir("share-cancel-bin");
+        write_script(&bin, "rhydesk", "exit 0");
+        std::env::set_var(spawn::BIN_DIR_VAR, &bin);
+        spawn::set_piped_override(Some(Box::new(|_program: PathBuf, _args: Vec<String>| {
+            let mut child = std::process::Command::new("/bin/sh")
+                .arg("-c")
+                .arg(
+                    "echo 'mesh-invite: phone-abc123'; \
+                     echo 'mesh-key-id: 3'; \
+                     sleep 30",
+                )
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            Ok(spawn::PipedChild {
+                stdin: child.stdin.take().unwrap(),
+                stdout: child.stdout.take().unwrap(),
+                stderr: child.stderr.take().unwrap(),
+                child,
+            })
+        })));
+
+        start_sharing(false, true).unwrap();
+        spin_until("the phone invite lines", || {
+            let current = share_status().unwrap();
+            current.mesh_username.is_some() && current.mesh_key_id.is_some()
+        });
+        clear_mesh_invite();
+        let state = share_status().unwrap();
+        assert_eq!(state.mesh_username, None, "a cancelled invite is gone");
+        assert_eq!(state.mesh_key_id, None, "a cancelled invite is gone");
 
         spawn::set_piped_override(None);
         stop_sharing().unwrap();

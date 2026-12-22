@@ -63,6 +63,12 @@ class FakeBackend implements Backend {
   /// when it is set.
   FfiError? shareStartFailure;
 
+  /// The phones that joined the owner's mesh (task rd58c); tests seed it to
+  /// drive the host UI's joined-phone list and its Revoke buttons. Empty by
+  /// default, which is also what the real bridge returns for an owner with no
+  /// phones yet.
+  List<MeshPhoneRow> meshPhones = const [];
+
   /// The wallet's desktops and the link's state; tests set the link's phase
   /// directly to drive the phrase and linked screens.
   final List<WalletRow> _wallet;
@@ -337,10 +343,14 @@ class FakeBackend implements Backend {
   void stopDaemon() => daemonRunning = false;
 
   @override
-  ShareState startSharing({required bool protected}) {
+  ShareState startSharing({required bool protected, required bool meshInvite}) {
     final failure = shareStartFailure;
     if (failure != null) throw failure;
-    spawned.add(['share', protected ? '--words' : 'quick']);
+    spawned.add([
+      'share',
+      protected ? '--words' : 'quick',
+      if (meshInvite) '--mesh-invite',
+    ]);
     share = const ShareState(phase: 'starting');
     return share;
   }
@@ -361,6 +371,8 @@ class FakeBackend implements Backend {
       words: share.words,
       hostDeviceId: share.hostDeviceId,
       hostName: share.hostName,
+      meshUsername: share.meshUsername,
+      meshKeyId: share.meshKeyId,
       timeoutSecs: share.timeoutSecs,
       claim: approved ? share.claim : null,
       error: approved ? null : 'the request was denied',
@@ -371,6 +383,35 @@ class FakeBackend implements Backend {
   void stopSharing() {
     spawned.add(['stop-share']);
     share = const ShareState(phase: '');
+  }
+
+  @override
+  List<MeshPhoneRow> listMeshPhones() => meshPhones;
+
+  @override
+  void cancelMeshInvite({required BigInt keyId}) {
+    spawned.add(['cancel-mesh-invite', '$keyId']);
+    // The bridge clears the spent invite from the share state, so the fake
+    // does too: the app polls shareStatus every second and a cancelled invite
+    // must not come back as a dead pending row.
+    if (share.meshUsername != null || share.meshKeyId != null) {
+      share = ShareState(
+        phase: share.phase,
+        qrText: share.qrText,
+        words: share.words,
+        hostDeviceId: share.hostDeviceId,
+        hostName: share.hostName,
+        timeoutSecs: share.timeoutSecs,
+        claim: share.claim,
+        error: share.error,
+      );
+    }
+  }
+
+  @override
+  void revokeMeshPhone({required BigInt nodeId}) {
+    spawned.add(['revoke-mesh-phone', '$nodeId']);
+    meshPhones = meshPhones.where((phone) => phone.nodeId != nodeId).toList();
   }
 
   @override

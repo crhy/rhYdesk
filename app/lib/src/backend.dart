@@ -132,7 +132,10 @@ abstract class Backend {
 
   /// "Share this computer": spawn the real host flow (design 03). `protected`
   /// seals the invitation into an envelope and shows the twelve words.
-  ShareState startSharing({required bool protected});
+  /// `meshInvite` is the owner's "Let a phone join my mesh" consent (task
+  /// rd58c): it asks the CLI to carry the owner's Headscale login server and a
+  /// single-use preauth key in the QR, and only the mesh owner can honour it.
+  ShareState startSharing({required bool protected, required bool meshInvite});
 
   /// The share window's current state (the app polls this).
   ShareState shareStatus();
@@ -144,6 +147,19 @@ abstract class Backend {
   /// Close the share window now; killing the program cancels every outstanding
   /// invitation at once (design 08, "Instant revoke and new QR").
   void stopSharing();
+
+  /// The phones that joined the owner's mesh (task rd58c): the host UI lists
+  /// them with a Revoke. A plain refusal - never a silent empty list - when
+  /// this machine is not the mesh owner.
+  List<MeshPhoneRow> listMeshPhones();
+
+  /// Cancel the pending phone invite now (task rd58c): expires its single-use
+  /// preauth key by id, closing the fifteen-minute window early.
+  void cancelMeshInvite({required BigInt keyId});
+
+  /// Revoke one joined phone now (task rd58c): expires its node, so the phone
+  /// is off the mesh.
+  void revokeMeshPhone({required BigInt nodeId});
 
   /// "Add computer": spawn the real pairing flow (design 02).
   PairState startPairing({required String invitation, String? words});

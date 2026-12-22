@@ -17,6 +17,7 @@ rhydesk-daemon = { path = "../rhydesk-daemon" }
 rhydesk-directory = { path = "../rhydesk-directory" }
 rhydesk-identity = { path = "../rhydesk-identity" }
 rhydesk-invite = { path = "../rhydesk-invite" }
+rhydesk-mesh = { path = "../rhydesk-mesh" }
 rhydesk-session = { path = "../rhydesk-session" }
 rhydesk-status = { path = "../rhydesk-status" }
 rhydesk-transport = { path = "../rhydesk-transport" }
