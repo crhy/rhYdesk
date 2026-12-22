@@ -46,6 +46,15 @@ if [ -z "$version" ]; then
     exit 1
 fi
 
+# Increment the Debian revision when publishing another build of the same
+# workspace version. A filename alone does not affect APT upgrade ordering.
+revision=${RHYDESK_DEB_REVISION:-2}
+if [[ ! "$revision" =~ ^[1-9][0-9]*$ ]]; then
+    echo "error: RHYDESK_DEB_REVISION must be a positive integer" >&2
+    exit 1
+fi
+deb_version="$version-$revision"
+
 if [ -n "${FLUTTER:-}" ]; then
     flutter="$FLUTTER"
 elif command -v flutter >/dev/null 2>&1; then
@@ -121,7 +130,7 @@ if [ -z "$vpx_pkg" ]; then
 fi
 cat > "$stage/DEBIAN/control" <<EOF
 Package: rhydesk
-Version: $version
+Version: $deb_version
 Architecture: amd64
 Maintainer: rhYdesk <crhy@users.noreply.github.com>
 Section: utils
@@ -164,17 +173,17 @@ EOF
 chmod 0755 "$stage/DEBIAN/postrm"
 ( cd "$stage" && find usr etc -type f -print0 | sort -z | xargs -0 -r md5sum ) \
     > "$stage/DEBIAN/md5sums"
-dpkg-deb --build --root-owner-group "$stage" "$out/rhydesk_${version}_amd64.deb"
+dpkg-deb --build --root-owner-group "$stage" "$out/rhydesk_${deb_version}_amd64.deb"
 
 echo "== building the tar.gz =="
 cat > "$out/INSTALL" <<EOF
 rhYdesk $version - Linux x86_64
 
-This tree is exactly what rhydesk_${version}_amd64.deb installs.
+This tree is exactly what rhydesk_${deb_version}_amd64.deb installs.
 
 Prefer the .deb:
 
-    dpkg -i rhydesk_${version}_amd64.deb
+    sudo apt install ./rhydesk_${deb_version}_amd64.deb
 
 Or install this tree by hand:
 
@@ -206,7 +215,7 @@ rm -rf "$tarball_dir" "$stage"
 echo "== writing SHA256SUMS =="
 ( cd "$out" && sha256sum \
     "rhydesk-${version}-linux-x86_64.tar.gz" \
-    "rhydesk_${version}_amd64.deb" > SHA256SUMS )
+    "rhydesk_${deb_version}_amd64.deb" > SHA256SUMS )
 
 echo "done: $out"
 ls -l "$out"

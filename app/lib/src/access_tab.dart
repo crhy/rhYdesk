@@ -66,7 +66,8 @@ class AccessTab extends StatelessWidget {
   /// The host daemon this app supervises (existing code, no new protocol).
   Widget _hostCard(BuildContext context) {
     final daemon = controller.daemon;
-    final running = daemon?.running ?? false;
+    final managed = daemon?.running ?? false;
+    final running = managed || (controller.daemonUi?.connected ?? false);
     return Card(
       margin: const EdgeInsets.fromLTRB(16, 0, 16, 16),
       child: Padding(
@@ -92,7 +93,9 @@ class AccessTab extends StatelessWidget {
                 ],
               ),
             ),
-            if (running)
+            if (running && !managed)
+              const Text('Started outside the app')
+            else if (managed)
               OutlinedButton(
                 onPressed: controller.stopDaemon,
                 child: const Text('Stop'),

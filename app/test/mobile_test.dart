@@ -236,7 +236,8 @@ void main() {
     // it dialled and — because this phone holds no 100.64.x.x address — says
     // plainly what is missing. rd58b reworded the advice: the app carries the
     // mesh client itself, so scanning the computer's QR is a real join.
-    final backend = FakeBackend(machine: phoneMachine())..onMesh = false;
+    final backend = FakeBackend(machine: phoneMachine())..onMesh = false
+      ..mesh = const MeshStatus(phase: 'not joined');
     backend.link = const LinkState(
         phase: 'failed',
         error: 'no route reached the computer',
@@ -250,8 +251,19 @@ void main() {
         findsOneWidget);
     expect(
         find.textContaining("This phone is not on your rhYdesk mesh yet. "
-            "Scan the computer's QR code again - the app joins your mesh itself."),
+            "For remote access, open Show QR code on the mesh owner, enable Let a phone join my mesh and scan that fresh code here. Then retry the computer link."),
         findsOneWidget);
+  });
+
+  testWidgets('embedded mesh works without an Android VPN interface', (tester) async {
+    final backend = FakeBackend(machine: phoneMachine())
+      ..onMesh = false
+      ..mesh = const MeshStatus(phase: 'joined', address: '100.64.0.7')
+      ..link = const LinkState(phase: 'failed', triedAddresses: ['100.64.0.2:53317']);
+    await tester.pumpWidget(RhYdeskApp(controller: phone(backend: backend), mobile: true));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('Tried: 100.64.0.2'), findsOneWidget);
+    expect(find.textContaining('not on your rhYdesk mesh'), findsNothing);
   });
 
   testWidgets('a phone on the mesh is never told to join one', (tester) async {

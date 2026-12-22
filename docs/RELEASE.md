@@ -165,9 +165,11 @@ work" for its key-storage exception).
 
 ## Install
 
+Set `RHYDESK_DEB_REVISION` to a higher positive integer when shipping a new package of the same workspace version. Check the embedded version with `dpkg-deb -f package.deb Version`.
+
 Both Linux releases install from the same package:
 
-    sudo apt install ./rhydesk_0.1.0_amd64.deb
+    sudo apt install ./rhydesk_0.1.0-2_amd64.deb
 
 The .deb puts `/usr/bin/rhydesk` (CLI) and `/usr/bin/rhydeskd` (daemon) on PATH, the app under
 `/usr/lib/rhydesk/`, the XDG autostart entry for the daemon and the sysvinit script in
@@ -244,7 +246,7 @@ artefact attached to the GitHub release:
 
 - `rhydesk-0.1.0-linux-x86_64.tar.gz` - the desktop bundle: the Flutter app with its Rust bridge beside it,
   plus the `rhydesk` CLI and the `rhydeskd` daemon. Unpack and run, or copy the tree onto the system.
-- `rhydesk_0.1.0_amd64.deb` - the same payload installed system-wide: `/usr/bin/rhydesk` (CLI) and
+- `rhydesk_0.1.0-2_amd64.deb` - the same payload installed system-wide: `/usr/bin/rhydesk` (CLI) and
   `/usr/bin/rhydeskd` (daemon) on PATH, the app under `/usr/lib/rhydesk/`, the XDG autostart entry for the
   daemon, and the sysvinit script in `/etc/init.d/rhydeskd`. The service is **not** started automatically:
   attended desktop use goes through the autostart entry, and the sysvinit script is for a headless boot

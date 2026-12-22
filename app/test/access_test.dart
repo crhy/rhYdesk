@@ -5,6 +5,7 @@ import 'package:rhydesk/src/app.dart';
 import 'package:rhydesk/src/controller.dart';
 import 'package:rhydesk/src/fake_backend.dart';
 import 'package:rhydesk/src/native/api.dart';
+import 'package:rhydesk/src/native/flows.dart' show UiState;
 
 /// Design 06: the Access tab — who can connect here, fingerprints,
 /// permissions, expiry and instant revoke; the host daemon card.
@@ -43,6 +44,28 @@ Future<void> confirm(WidgetTester tester, String action) async {
 }
 
 void main() {
+  test('enabling incoming starts a fresh host without waiting for sign-in', () {
+    final backend = FakeBackend(machine: machine());
+    final controller = Controller(backend: backend)..refresh();
+    addTearDown(controller.dispose);
+    controller.setIncomingEnabled(false);
+    expect(backend.daemonRunning, isFalse);
+    controller.setIncomingEnabled(true);
+    expect(backend.daemonRunning, isTrue);
+  });
+
+  testWidgets('a sign-in host is recognized without spawning a second host',
+      (tester) async {
+    final backend = FakeBackend(machine: machine(),
+        daemonUi: const UiState(connected: true));
+    final controller = await openAccess(backend, tester);
+    controller.setIncomingEnabled(true);
+    await tester.pump();
+    expect(backend.daemonRunning, isFalse);
+    expect(find.text('Started outside the app'), findsOneWidget);
+    controller.dispose();
+  });
+
   testWidgets('access lists scopes and expiry; revoke closes the grant',
       (tester) async {
     final backend = FakeBackend(

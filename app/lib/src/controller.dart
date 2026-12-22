@@ -110,6 +110,7 @@ class Controller extends ChangeNotifier {
   List<ComputerRow> _computers = const [];
   List<AccessRow> _access = const [];
   DaemonStatus? _daemon;
+  String? _joiningPhase;
   String _query = '';
   String? _error;
   String? _renaming;
@@ -271,6 +272,11 @@ class Controller extends ChangeNotifier {
   /// The incoming policy of the bottom strip.
   void setIncomingEnabled(bool enabled) => _apply(() {
     backend.setIncomingEnabled(enabled);
+    // On a fresh install the sign-in startup entry has not run yet.
+    if (enabled && !backend.daemonStatus().running &&
+        !backend.daemonUiState().connected) {
+      backend.startDaemon();
+    }
     _machine = backend.machineInfo();
   });
 
@@ -822,6 +828,7 @@ class Controller extends ChangeNotifier {
         linkLive ||
         sessionLive ||
         _daemonUi?.consent != null ||
+        (_machine?.incomingEnabled == true && _daemonUi?.connected == true) ||
         (_daemon?.running ?? false);
   }
 
@@ -856,12 +863,19 @@ class Controller extends ChangeNotifier {
     // Hold the newest frame until the next arrives (task rd28): a poll with
     // no new frame keeps the last one on screen instead of blanking it.
     final frame = _takeFrame(session);
-    final changed = _share != share ||
+    final daemon = _daemon?.running == true ? backend.daemonStatus() : _daemon;
+    final joiningPhase = link.phase == LinkPhase.waiting
+        ? backend.meshStatus().phase : null;
+    final changed = _daemon?.running != daemon?.running ||
+        _joiningPhase != joiningPhase ||
+        _share != share ||
         _pair != pair ||
         _daemonUi != ui ||
         _link != link ||
         _session != session ||
         _frame != frame;
+    _joiningPhase = joiningPhase;
+    _daemon = daemon;
     _share = share;
     _pair = pair;
     _daemonUi = ui;

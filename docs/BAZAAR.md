@@ -11,7 +11,7 @@ says so plainly rather than forcing an entry that would fail verification:
   catalogued app ID, architecture, branch, runtime and AppStream component
   (crhy/spacedbazaar, `docs/spaced-github.md`).
 - The 0.1.0 release ships `rhydesk-0.1.0-linux-x86_64.tar.gz` and
-  `rhydesk_0.1.0_amd64.deb` (`.github/workflows/release.yml`,
+  `rhydesk_0.1.0-2_amd64.deb` (`.github/workflows/release.yml`,
   `scripts/package-linux.sh`) - no `.flatpak`. That choice is deliberate:
   Spaced Linux is sysvinit-only, and the release gate
   (`scripts/vm/two-vm-gate.sh`) exercises the bare `rhydesk`/`rhydeskd`
@@ -22,7 +22,7 @@ says so plainly rather than forcing an entry that would fail verification:
 
 Spaced users install the .deb straight from the GitHub release:
 
-    dpkg -i rhydesk_0.1.0_amd64.deb
+    sudo apt install ./rhydesk_0.1.0-2_amd64.deb
 
 This is a manual install, consistent with the catalog policy
 `unverified_github_assets: never-install-automatically`: nothing is fetched or

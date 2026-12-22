@@ -340,6 +340,8 @@ class MobileHome extends StatelessWidget {
               LinkFailedPanel(
                   controller: controller, link: link, onManual: onManual, onScan: onScan)
             else ...[
+              if (controller.backend.meshStatus().phase == 'not joined')
+                const Text('Using Headscale? First scan a fresh QR from the mesh owner with “Let a phone join my mesh” enabled.'),
               const Text('To connect two computers, open Wallet → Link this computer on the one that will take control. Scan its QR first.'),
               const SizedBox(height: 12),
               FilledButton.icon(
@@ -464,7 +466,7 @@ class LinkFlowPanel extends StatelessWidget {
 /// owner's Headscale in-process, with no Tailscale app and no VPN permission.
 /// The wording lives in this one function and nowhere else.
 String meshJoinAdvice() => 'This phone is not on your rhYdesk mesh yet. '
-    "Scan the computer's QR code again - the app joins your mesh itself.";
+    "For remote access, open Show QR code on the mesh owner, enable Let a phone join my mesh and scan that fresh code here. Then retry the computer link.";
 
 /// The phone's mesh row (task rd58b): the embedded mesh client's own state -
 /// "joined" with this phone's 100.64 address, "connecting" while the join
@@ -505,7 +507,9 @@ class LinkFailedPanel extends StatelessWidget {
     final body = [
       link.error ?? 'The computer did not accept the request.',
       if (tried.isNotEmpty) 'Tried: ${tried.join(', ')}',
-      if (tried.isNotEmpty && !controller.backend.deviceOnMesh())
+      if (tried.isNotEmpty &&
+          controller.backend.meshStatus().phase == 'not joined' &&
+          !controller.backend.deviceOnMesh())
         meshJoinAdvice(),
     ].join('\n');
     return _Panel(

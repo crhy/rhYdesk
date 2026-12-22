@@ -254,5 +254,7 @@ void main() {
     await tester.pumpAndSettle();
     expect(tester.widget<Switch>(find.byType(Switch)).value, isTrue);
     expect(controller.machine!.incomingEnabled, isTrue);
+    expect(controller.daemon!.running, isTrue);
+    controller.dispose();
   });
 }
