@@ -6,6 +6,10 @@ Use your Android phone to introduce two computers. Once the invitation arrives, 
 
 [Download test2 for Spaced Linux, Windows and Android](https://github.com/crhy/rhYdesk/releases/tag/test2). Use the same test build on all three devices. The Android test app installs alongside the earlier wallet and starts with a new identity.
 
+[Install and troubleshoot test2](docs/TEST2.md) · [Verified builds, checksums and open tests](docs/TEST2-VALIDATION.md)
+
+**Start on the same trusted LAN.** The refreshed installers use the original filenames. Download fresh copies. The default Headscale policy can block first pairing even when enrollment succeeds ([#29](https://github.com/crhy/rhYdesk/issues/29)).
+
 ## Connect two computers
 
 1. On the **controller**, open **Wallet → Link this computer**. Scan its QR with Android, compare the verification phrase on both screens and approve the link.

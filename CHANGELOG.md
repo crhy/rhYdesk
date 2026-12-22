@@ -4,6 +4,14 @@ All notable changes to rhYdesk. The format follows [Keep a Changelog](https://ke
 versions follow semantic versioning. The first release runs on Spaced Linux and Windows and ships an
 Android controller ([docs/RELEASE.md](docs/RELEASE.md) lists what works and what does not yet).
 
+## test2 refresh - 2026-12-22
+
+- Start the host when Incoming is enabled and recognize a running sign-in host.
+- Show Android embedded enrollment status and explain which owner QR to scan.
+- Ship Debian version 0.1.0-2 so earlier test packages upgrade through APT.
+- Retain the test2 Android signer and application ID with version code 3.
+- See the [setup guide](docs/TEST2.md) and [test record](docs/TEST2-VALIDATION.md) for verified downloads, hardware checks and the Headscale pairing limitation.
+
 ## 0.1.0 - 2026-12-18
 
 First public release: remote desktop between your own computers, with no servers. Open rhYdesk, pick the

@@ -1,9 +1,10 @@
-# Reaching a computer remotely (plan 0.1, 2026-12-14)
+# Reaching a computer remotely
 
-How to connect to a computer that is not on the local network. rhYdesk is direct-only: no
-server, no relay, no hosted directory ([DESIGN.md](DESIGN.md), "Find a route"). A remote
-session works exactly when one machine can reach the other's daemon over TCP. This document
-lists the routes a user can supply and what rhYdesk will never do to fake one.
+For the [test2 handoff](TEST2.md), start on a trusted LAN. Across networks, the
+phone needs a route to the controller during delivery and the controller needs
+a route to the host. rhYdesk provides no hosted pairing broker. A mesh may
+use the owner's DERP relay. See the [network test record](TEST2-VALIDATION.md#network-boundaries)
+for the difference between enrollment, pairing and session reachability.
 
 ## What a remote session needs
 
@@ -100,18 +101,16 @@ default route first, then — when the host is on the owner's mesh — the
   the routes the QR carried, the one that answered first, so later reconnects
   try what worked before anything else.
 
-When every candidate fails, the failure panel names the addresses it dialled
-and, when the phone itself holds no 100.64.x.x address, says plainly:
+When all candidates fail, inspect the attempted addresses on the phone.
+A Wallet link QR cannot enroll a phone. On the configured mesh owner, open
+**Show QR code**, enable **Let a phone join my mesh** and scan a fresh
+code on Android. Leave enrollment off when forwarding a host invitation.
+An embedded membership can exist without a system VPN interface.
 
-> This phone is not on your rhYdesk mesh yet. Scan the computer's QR code
-> again to join it.
-
-The wording lives in one function (`meshJoinAdvice()` in
-`app/lib/src/mobile_root.dart`) that rd58's built-in mesh client replaces with
-the real join; there are no Tailscale-app instructions here because rhYdesk
-never asks for one. The host's share window warns while its QR is up when the
-host itself has no mesh address: that invitation then carries LAN routes only,
-and a phone off that network will never dial through.
+A LAN-only invitation cannot reach the host from another network without a
+route. Even with a mesh address, the generated grant policy may block first
+pairing ([#29](https://github.com/crhy/rhYdesk/issues/29)). The following
+owner setup assumes separately installed tools. See [#30](https://github.com/crhy/rhYdesk/issues/30).
 
 ## Away from home in five steps
 
