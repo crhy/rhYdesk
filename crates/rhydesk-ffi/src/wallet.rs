@@ -33,7 +33,9 @@ use rhydesk_cli::preface::{
     parse_client_preface, read_preface, write_preface, ClientPreface, HostError, HostPreface,
     PREFACE_VERSION,
 };
-use rhydesk_cli::{connect_bounded, interface_addresses, RouteResolver, CONNECT_TIMEOUT_SECS};
+#[cfg(test)]
+use rhydesk_cli::{connect_bounded, CONNECT_TIMEOUT_SECS};
+use rhydesk_cli::{interface_addresses, RouteResolver};
 use rhydesk_directory::{validate_name, Computers, PeerRecord, Platform, SystemClock};
 use rhydesk_identity::{DeviceId, Identity, Vault, VaultError, VerifyingKey};
 use rhydesk_invite::{
@@ -173,6 +175,9 @@ pub struct LinkState {
     pub tried_addresses: Vec<String>,
     /// The last delivery's result (computer side), once linked.
     pub last_delivery: Option<ImportInfo>,
+    /// One pending Quick invitation. Never persisted or dialled on receipt.
+    pub pending_invitation: Option<String>,
+    pub pending_host: Option<String>,
 }
 
 impl Default for LinkState {
@@ -188,6 +193,8 @@ impl Default for LinkState {
             error: None,
             tried_addresses: Vec::new(),
             last_delivery: None,
+            pending_invitation: None,
+            pending_host: None,
         }
     }
 }
@@ -549,6 +556,9 @@ fn save_linked_computer(
             ))
             .map_err(FfiError::new)?;
     }
+    computers
+        .complete_pending_pairing(&device_id, public_key, static_key)
+        .map_err(FfiError::new)?;
     // add_route inserts most recent first: the losing candidates go in first,
     // the dialed address last, so the route that worked comes first.
     for addr in others {
@@ -739,11 +749,94 @@ fn deliver_to_computer(
             "the bundle is over the {MAX_PAYLOAD_BYTES}-byte link limit; send it by QR or file"
         )));
     }
+    send_link_payload(
+        dir,
+        identity,
+        keys,
+        request.target_device_id.as_deref(),
+        bundle.signed_bytes(),
+    )
+}
+
+// Only the approved phone link accepts this message. A share QR remains a
+// one-use invitation, never a grant. Mesh enrollment keys belong to the
+// scanning device and must never be copied to another machine.
+const HANDOFF: &[u8] = b"RHYDESK-HANDOFF-1\0";
+
+fn handoff_host(qr: &str, target: &str) -> Result<String, FfiError> {
+    let invitation = resolve_invitation(qr, None)?;
+    if invitation.mesh_invite().is_some() {
+        return Err(FfiError::new(
+            "Turn off phone mesh enrollment and scan a fresh Share QR.",
+        ));
+    }
+    if invitation.permissions().is_empty() || invitation.hints().is_empty() {
+        return Err(FfiError::new(
+            "Scan a Quick Share QR with a reachable address.",
+        ));
+    }
+    if DeviceId::from_public_key(invitation.host_public_key().as_bytes()).to_string() == target {
+        return Err(FfiError::new("Scan the other computer's Share QR."));
+    }
+    Ok(invitation.display_name().to_string())
+}
+
+/// Send a fresh invitation to the computer that just approved this phone.
+/// Runs on the bridge worker pool so network delays cannot freeze the camera.
+pub fn forward_invitation(target: String, qr: String) -> Result<(), FfiError> {
+    forward_in(&machine::data_dir()?, &target, &qr)
+}
+
+fn forward_in(dir: &Path, target: &str, qr: &str) -> Result<(), FfiError> {
+    handoff_host(qr, target)?;
+    let payload = [HANDOFF, qr.as_bytes()].concat();
+    if !link_payload_fits(payload.len()) {
+        return Err(FfiError::new("Invitation too large"));
+    }
+    let (identity, mut secret) = load_vault_identity(dir)?;
+    let keys = StaticKeys::from_secret_bytes(secret);
+    secret.zeroize();
+    send_link_payload(dir, &identity, &keys, Some(target), &payload)
+}
+
+fn receive_handoff(state: &Mutex<LinkState>, bytes: &[u8]) -> DeliveryOutcome {
+    let mut link = state.lock().unwrap();
+    let result = (|| {
+        if link.phase != LINK_PHASE_LINKED || link.pending_invitation.is_some() {
+            return Err(FfiError::new("Finish the current handoff first."));
+        }
+        let qr = std::str::from_utf8(bytes).map_err(|_| FfiError::new("Invalid invitation"))?;
+        let host = handoff_host(qr, link.host_device_id.as_deref().unwrap_or_default())?;
+        link.pending_host = Some(host);
+        link.pending_invitation = Some(qr.to_owned());
+        Ok(())
+    })();
+    DeliveryOutcome {
+        r#type: if result.is_ok() {
+            "imported"
+        } else {
+            "rejected"
+        }
+        .to_string(),
+        added: 0,
+        already_present: 0,
+        identity_changed: Vec::new(),
+        detail: result.err().map(|e| e.message),
+    }
+}
+
+fn send_link_payload(
+    dir: &Path,
+    identity: &Identity,
+    keys: &StaticKeys,
+    target: Option<&str>,
+    payload: &[u8],
+) -> Result<(), FfiError> {
     let links = load_links(dir)?;
-    let card = match &request.target_device_id {
+    let card = match target {
         Some(device_id) => links
             .iter()
-            .find(|card| card.device_id == *device_id)
+            .find(|card| card.device_id == device_id)
             .ok_or_else(|| FfiError::new("no linked computer with that device ID"))?,
         None => match links.as_slice() {
             [only] => only,
@@ -758,16 +851,19 @@ fn deliver_to_computer(
     let host_key = VerifyingKey::from_bytes(&hex_to_array::<32>(&card.public_key)?)
         .map_err(|_| FfiError::new("the linked computer's stored key is invalid"))?;
     let static_key: [u8; 32] = hex_to_array(&card.static_key)?;
-    let stream = connect_bounded(addr, Duration::from_secs(CONNECT_TIMEOUT_SECS))
+    let stream = crate::meshjoin::dial_saved(addr)
         .map_err(|error| FfiError::new(format!("cannot reach the linked computer: {error}")))?;
     stream
-        .set_read_timeout(Some(Duration::from_secs(LINK_WINDOW_SECS)))
-        .ok();
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .map_err(FfiError::new)?;
     let config = SessionConfig::new(host_key).with_remote_static_key(&static_key);
+    stream
+        .set_write_timeout(Some(Duration::from_secs(10)))
+        .map_err(FfiError::new)?;
     let mut session = connect(identity, keys, &config, stream).map_err(|error| {
         FfiError::new(format!("the linked computer refused the bundle: {error}"))
     })?;
-    session.send(bundle.signed_bytes()).map_err(FfiError::new)?;
+    session.send(payload).map_err(FfiError::new)?;
     let mut buffer = Vec::new();
     session.recv(&mut buffer).map_err(FfiError::new)?;
     let outcome: DeliveryOutcome = serde_json::from_slice(&buffer)
@@ -938,13 +1034,13 @@ pub fn wallet_link_join(qr_text: &str, words: Option<String>) -> Result<LinkStat
 }
 
 /// The dialer the join race uses for one candidate: a bounded connect. The
-/// real path is [`connect_bounded`]; tests inject their own to drive the race
+/// real path is the saved mesh or OS route; tests inject their own to drive the race
 /// deterministically (task rd57).
 type JoinDial = dyn Fn(SocketAddr) -> std::io::Result<TcpStream> + Send + Sync;
 
 /// The default join dialer: the same bounded connect the route resolver uses.
 fn default_join_dial(addr: SocketAddr) -> std::io::Result<TcpStream> {
-    connect_bounded(addr, Duration::from_secs(CONNECT_TIMEOUT_SECS))
+    crate::meshjoin::dial_saved(addr)
 }
 
 /// Join a link against an explicit directory (tests).
@@ -997,6 +1093,11 @@ where
     let name = machine_name(dir);
     let state = Arc::new(Mutex::new(LinkState {
         phase: LINK_PHASE_WAITING.to_string(),
+        // A Share QR pairs this phone directly. Only a Wallet link
+        // keeps a delivery listener open after the claim.
+        host_device_id: invitation.permissions().is_empty().then(|| {
+            DeviceId::from_public_key(invitation.host_public_key().as_bytes()).to_string()
+        }),
         host_name: Some(invitation.display_name().to_string()),
         ..Default::default()
     }));
@@ -1191,9 +1292,17 @@ fn run_link(
                 if let Ok(mut session) = accept(&identity, &keys, &config, stream) {
                     let mut buffer = Vec::new();
                     if session.recv(&mut buffer).is_ok() {
-                        let outcome = import_delivery(&dir, &buffer);
+                        let handoff = buffer.strip_prefix(HANDOFF);
+                        let outcome = match handoff {
+                            Some(bytes) => receive_handoff(&state, bytes),
+                            None => import_delivery(&dir, &buffer),
+                        };
                         if let Ok(reply) = serde_json::to_vec(&outcome) {
                             let _ = session.send(&reply);
+                        }
+                        if handoff.is_some() {
+                            let _ = session.close();
+                            continue;
                         }
                         let mut guard = state.lock().unwrap();
                         guard.last_delivery = Some(ImportInfo {
@@ -1335,6 +1444,7 @@ fn handle_claim(
             {
                 let mut guard = state.lock().unwrap();
                 guard.phase = LINK_PHASE_LINKED.to_string();
+                guard.qr_text = None;
                 guard.error = None;
             }
             ClaimResult::Linked(claimed.public_key, *session.peer_static_key())
@@ -2020,8 +2130,11 @@ mod tests {
         crate::api::complete_first_run_in(&phone_dir, "Pixel").unwrap();
 
         // The phone's wallet holds the desktop's public card.
-        let (desktop_identity, invitation) =
-            issue_host_invitation(&desktop_dir, "Studio PC", vec![]);
+        let (desktop_identity, invitation) = issue_host_invitation(
+            &desktop_dir,
+            "Studio PC",
+            vec![EndpointHint::new(IpAddr::from(Ipv4Addr::LOCALHOST), 4444)],
+        );
         let added =
             wallet_add_qr_in(&phone_dir, &encode_qr(&invitation, &desktop_identity), None).unwrap();
 
@@ -2059,6 +2172,15 @@ mod tests {
         spin_until("the link completes", || {
             link_status().phase == LINK_PHASE_LINKED && join_status().phase == LINK_PHASE_LINKED
         });
+
+        let target = join_status().host_device_id.unwrap();
+        let qr = encode_qr(&invitation, &desktop_identity);
+        assert!(forward_in(&phone_dir, &target, "invalid").is_err());
+        forward_in(&phone_dir, &target, &qr).unwrap();
+        assert_eq!(link_status().pending_host.as_deref(), Some("Studio PC"));
+        assert_eq!(link_status().pending_invitation.as_ref(), Some(&qr));
+        assert!(Access::open(&computer_dir).unwrap().list().is_empty());
+        assert!(forward_in(&phone_dir, &target, &qr).is_err());
 
         // The phone delivers its bundle to the linked computer.
         let sent = wallet_send_in(

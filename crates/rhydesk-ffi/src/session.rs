@@ -21,7 +21,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use flutter_rust_bridge::frb;
-use rhydesk_core::client::{establish, ClientOptions, ConnectPhase, Established};
+use rhydesk_core::client::{establish_with_dial, ClientOptions, ConnectPhase, Established};
 use rhydesk_core::protocol::{
     message_kind, FrameAssembler, InputEvent, MouseButton, CODEC_H264, CODEC_VP8, CODEC_VP9,
     INPUT_TEXT_MAX_BYTES, KIND_FRAME, KIND_INPUT,
@@ -311,8 +311,14 @@ fn run_session(
             ConnectPhase::WaitingForApproval => SESSION_PHASE_WAITING_FOR_APPROVAL.to_string(),
         };
     };
-    let mut established = match establish(&mut computers, &identity, &keys, &options, &mut progress)
-    {
+    let mut established = match establish_with_dial(
+        &mut computers,
+        &identity,
+        &keys,
+        &options,
+        &mut progress,
+        &crate::meshjoin::dial_saved,
+    ) {
         Ok(established) => established,
         Err(error) => {
             if !cancel.load(Ordering::Relaxed) {
@@ -425,7 +431,14 @@ fn reconnect(
         if sleep_slices(RECONNECT_DELAY, cancel) {
             return Reconnect::Ended(CoreError::Argument("disconnected".into()));
         }
-        match establish(computers, identity, keys, options, &mut |_| {}) {
+        match establish_with_dial(
+            computers,
+            identity,
+            keys,
+            options,
+            &mut |_| {},
+            &crate::meshjoin::dial_saved,
+        ) {
             Ok(mut established) => {
                 if established
                     .session

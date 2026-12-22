@@ -123,6 +123,21 @@ pub fn establish(
     options: &ClientOptions,
     progress: &mut dyn FnMut(ConnectPhase),
 ) -> Result<Established, CoreError> {
+    establish_with_dial(computers, identity, keys, options, progress, &|addr| {
+        connect_bounded(addr, Duration::from_secs(CONNECT_TIMEOUT_SECS))
+    })
+}
+
+/// Use an application-owned mesh socket for selected routes. All routes
+/// still go through the same pinned handshake and host consent.
+pub fn establish_with_dial(
+    computers: &mut Computers,
+    identity: &Identity,
+    keys: &StaticKeys,
+    options: &ClientOptions,
+    progress: &mut dyn FnMut(ConnectPhase),
+    dial: &dyn Fn(SocketAddr) -> std::io::Result<TcpStream>,
+) -> Result<Established, CoreError> {
     progress(ConnectPhase::Connecting);
     let record = select_peer(computers, &options.name)?;
     if record.is_identity_changed() {
@@ -141,7 +156,14 @@ pub fn establish(
     let mut established = None;
     let mut last_error = None;
     for addr in &candidates {
-        match handshake_candidate(*addr, identity, keys, &pinned_key, record.static_key()) {
+        match handshake_candidate(
+            *addr,
+            identity,
+            keys,
+            &pinned_key,
+            record.static_key(),
+            dial,
+        ) {
             Ok((session, viewer_stream)) => {
                 established = Some((session, viewer_stream, *addr));
                 break;
@@ -314,8 +336,9 @@ fn handshake_candidate(
     keys: &StaticKeys,
     pinned_key: &VerifyingKey,
     pinned_static: &[u8; 32],
+    dial: &dyn Fn(SocketAddr) -> std::io::Result<TcpStream>,
 ) -> Result<(Session<TcpStream>, TcpStream), CoreError> {
-    let mut stream = connect_bounded(addr, Duration::from_secs(CONNECT_TIMEOUT_SECS))?;
+    let mut stream = dial(addr)?;
     stream.set_read_timeout(Some(POLL))?;
     // A duplicate of the stream for the viewer's poll loop. The session keeps
     // the original; the duplicate's descriptor is only polled, never read.

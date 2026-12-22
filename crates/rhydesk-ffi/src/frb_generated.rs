@@ -39,7 +39,7 @@ flutter_rust_bridge::frb_generated_boilerplate!(
     default_rust_auto_opaque = RustAutoOpaqueMoi,
 );
 pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_VERSION: &str = "2.13.0";
-pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_CONTENT_HASH: i32 = -1371515312;
+pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_CONTENT_HASH: i32 = 1954700550;
 
 // Section: executor
 
@@ -493,6 +493,40 @@ fn wire__crate__api__forget_computer_impl(
                 let output_ok = crate::api::forget_computer(&api_device_id)?;
                 std::result::Result::Ok(output_ok)
             })())
+        },
+    )
+}
+fn wire__crate__wallet__forward_invitation_impl(
+    port_: flutter_rust_bridge::for_generated::MessagePort,
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_normal::<flutter_rust_bridge::for_generated::SseCodec, _, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "forward_invitation",
+            port: Some(port_),
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Normal,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_target = <String>::sse_decode(&mut deserializer);
+            let api_qr = <String>::sse_decode(&mut deserializer);
+            deserializer.end();
+            move |context| {
+                transform_result_sse::<_, crate::api::FfiError>((move || {
+                    let output_ok = crate::wallet::forward_invitation(api_target, api_qr)?;
+                    std::result::Result::Ok(output_ok)
+                })())
+            }
         },
     )
 }
@@ -2620,6 +2654,8 @@ impl SseDecode for crate::wallet::LinkState {
         let mut var_error = <Option<String>>::sse_decode(deserializer);
         let mut var_triedAddresses = <Vec<String>>::sse_decode(deserializer);
         let mut var_lastDelivery = <Option<crate::wallet::ImportInfo>>::sse_decode(deserializer);
+        let mut var_pendingInvitation = <Option<String>>::sse_decode(deserializer);
+        let mut var_pendingHost = <Option<String>>::sse_decode(deserializer);
         return crate::wallet::LinkState {
             phase: var_phase,
             code: var_code,
@@ -2631,6 +2667,8 @@ impl SseDecode for crate::wallet::LinkState {
             error: var_error,
             tried_addresses: var_triedAddresses,
             last_delivery: var_lastDelivery,
+            pending_invitation: var_pendingInvitation,
+            pending_host: var_pendingHost,
         };
     }
 }
@@ -3139,18 +3177,19 @@ fn pde_ffi_dispatcher_primary_impl(
     // Codec=Pde (Serialization + dispatch), see doc to use other codecs
     match func_id {
         5 => wire__crate__flows__clear_mesh_invite_impl(port, ptr, rust_vec_len, data_len),
-        16 => wire__crate__session__frame_slot_default_impl(port, ptr, rust_vec_len, data_len),
-        17 => wire__crate__wallet__import_info_default_impl(port, ptr, rust_vec_len, data_len),
-        18 => wire__crate__wallet__link_state_default_impl(port, ptr, rust_vec_len, data_len),
-        22 => {
+        16 => wire__crate__wallet__forward_invitation_impl(port, ptr, rust_vec_len, data_len),
+        17 => wire__crate__session__frame_slot_default_impl(port, ptr, rust_vec_len, data_len),
+        18 => wire__crate__wallet__import_info_default_impl(port, ptr, rust_vec_len, data_len),
+        19 => wire__crate__wallet__link_state_default_impl(port, ptr, rust_vec_len, data_len),
+        23 => {
             wire__crate__machine__machine_config_first_run_impl(port, ptr, rust_vec_len, data_len)
         }
-        26 => wire__crate__flows__pair_state_default_impl(port, ptr, rust_vec_len, data_len),
-        38 => wire__crate__session__session_state_default_impl(port, ptr, rust_vec_len, data_len),
-        49 => wire__crate__flows__share_state_default_impl(port, ptr, rust_vec_len, data_len),
-        57 => wire__crate__machine__theme_choice_as_str_impl(port, ptr, rust_vec_len, data_len),
-        58 => wire__crate__machine__theme_choice_parse_impl(port, ptr, rust_vec_len, data_len),
-        59 => wire__crate__flows__ui_state_default_impl(port, ptr, rust_vec_len, data_len),
+        27 => wire__crate__flows__pair_state_default_impl(port, ptr, rust_vec_len, data_len),
+        39 => wire__crate__session__session_state_default_impl(port, ptr, rust_vec_len, data_len),
+        50 => wire__crate__flows__share_state_default_impl(port, ptr, rust_vec_len, data_len),
+        58 => wire__crate__machine__theme_choice_as_str_impl(port, ptr, rust_vec_len, data_len),
+        59 => wire__crate__machine__theme_choice_parse_impl(port, ptr, rust_vec_len, data_len),
+        60 => wire__crate__flows__ui_state_default_impl(port, ptr, rust_vec_len, data_len),
         _ => unreachable!(),
     }
 }
@@ -3177,59 +3216,59 @@ fn pde_ffi_dispatcher_sync_impl(
         13 => wire__crate__session__disconnect_session_impl(ptr, rust_vec_len, data_len),
         14 => wire__crate__api__first_run_needed_impl(ptr, rust_vec_len, data_len),
         15 => wire__crate__api__forget_computer_impl(ptr, rust_vec_len, data_len),
-        19 => wire__crate__api__list_access_impl(ptr, rust_vec_len, data_len),
-        20 => wire__crate__api__list_computers_impl(ptr, rust_vec_len, data_len),
-        21 => wire__crate__api__list_mesh_phones_impl(ptr, rust_vec_len, data_len),
-        23 => wire__crate__api__machine_info_impl(ptr, rust_vec_len, data_len),
-        24 => wire__crate__api__mesh_status_impl(ptr, rust_vec_len, data_len),
-        25 => wire__crate__api__new_qr_code_impl(ptr, rust_vec_len, data_len),
-        27 => wire__crate__flows__pair_status_impl(ptr, rust_vec_len, data_len),
-        28 => wire__crate__api__rename_computer_impl(ptr, rust_vec_len, data_len),
-        29 => wire__crate__api__revoke_access_impl(ptr, rust_vec_len, data_len),
-        30 => wire__crate__api__revoke_all_access_impl(ptr, rust_vec_len, data_len),
-        31 => wire__crate__api__revoke_mesh_phone_impl(ptr, rust_vec_len, data_len),
-        32 => wire__crate__api__search_computers_impl(ptr, rust_vec_len, data_len),
-        33 => wire__crate__session__session_button_impl(ptr, rust_vec_len, data_len),
-        34 => wire__crate__session__session_frame_impl(ptr, rust_vec_len, data_len),
-        35 => wire__crate__session__session_key_impl(ptr, rust_vec_len, data_len),
-        36 => wire__crate__session__session_pointer_move_impl(ptr, rust_vec_len, data_len),
-        37 => wire__crate__session__session_scroll_impl(ptr, rust_vec_len, data_len),
-        39 => wire__crate__session__session_status_impl(ptr, rust_vec_len, data_len),
-        40 => wire__crate__session__session_text_impl(ptr, rust_vec_len, data_len),
-        41 => wire__crate__api__set_android_data_dir_impl(ptr, rust_vec_len, data_len),
-        42 => wire__crate__api__set_incoming_enabled_impl(ptr, rust_vec_len, data_len),
-        43 => wire__crate__api__set_notify_connected_impl(ptr, rust_vec_len, data_len),
-        44 => wire__crate__api__set_pinned_impl(ptr, rust_vec_len, data_len),
-        45 => wire__crate__startup__set_startup_enabled_impl(ptr, rust_vec_len, data_len),
-        46 => wire__crate__api__set_theme_impl(ptr, rust_vec_len, data_len),
-        47 => wire__crate__api__set_unattended_impl(ptr, rust_vec_len, data_len),
-        48 => wire__crate__api__share_computer_impl(ptr, rust_vec_len, data_len),
-        50 => wire__crate__flows__share_status_impl(ptr, rust_vec_len, data_len),
-        51 => wire__crate__api__start_daemon_impl(ptr, rust_vec_len, data_len),
-        52 => wire__crate__flows__start_pairing_impl(ptr, rust_vec_len, data_len),
-        53 => wire__crate__flows__start_sharing_impl(ptr, rust_vec_len, data_len),
-        54 => wire__crate__startup__startup_status_impl(ptr, rust_vec_len, data_len),
-        55 => wire__crate__api__stop_daemon_impl(ptr, rust_vec_len, data_len),
-        56 => wire__crate__flows__stop_sharing_impl(ptr, rust_vec_len, data_len),
-        60 => wire__crate__api__update_computer_route_impl(ptr, rust_vec_len, data_len),
-        61 => wire__crate__viewerlog__viewer_heartbeat_impl(ptr, rust_vec_len, data_len),
-        62 => wire__crate__viewerlog__viewer_init_impl(ptr, rust_vec_len, data_len),
-        63 => wire__crate__viewerlog__viewer_log_impl(ptr, rust_vec_len, data_len),
-        64 => wire__crate__viewerlog__viewer_log_path_impl(ptr, rust_vec_len, data_len),
-        65 => wire__crate__wallet__wallet_add_file_impl(ptr, rust_vec_len, data_len),
-        66 => wire__crate__wallet__wallet_add_qr_impl(ptr, rust_vec_len, data_len),
-        67 => wire__crate__wallet__wallet_import_file_impl(ptr, rust_vec_len, data_len),
-        68 => wire__crate__wallet__wallet_import_qr_impl(ptr, rust_vec_len, data_len),
-        69 => wire__crate__wallet__wallet_link_approve_impl(ptr, rust_vec_len, data_len),
-        70 => wire__crate__wallet__wallet_link_cancel_impl(ptr, rust_vec_len, data_len),
-        71 => wire__crate__wallet__wallet_link_join_impl(ptr, rust_vec_len, data_len),
-        72 => wire__crate__wallet__wallet_link_start_impl(ptr, rust_vec_len, data_len),
-        73 => wire__crate__wallet__wallet_link_status_impl(ptr, rust_vec_len, data_len),
-        74 => wire__crate__wallet__wallet_list_impl(ptr, rust_vec_len, data_len),
-        75 => wire__crate__wallet__wallet_remove_impl(ptr, rust_vec_len, data_len),
-        76 => wire__crate__wallet__wallet_rename_impl(ptr, rust_vec_len, data_len),
-        77 => wire__crate__wallet__wallet_send_impl(ptr, rust_vec_len, data_len),
-        78 => wire__crate__wallet__wallet_wipe_impl(ptr, rust_vec_len, data_len),
+        20 => wire__crate__api__list_access_impl(ptr, rust_vec_len, data_len),
+        21 => wire__crate__api__list_computers_impl(ptr, rust_vec_len, data_len),
+        22 => wire__crate__api__list_mesh_phones_impl(ptr, rust_vec_len, data_len),
+        24 => wire__crate__api__machine_info_impl(ptr, rust_vec_len, data_len),
+        25 => wire__crate__api__mesh_status_impl(ptr, rust_vec_len, data_len),
+        26 => wire__crate__api__new_qr_code_impl(ptr, rust_vec_len, data_len),
+        28 => wire__crate__flows__pair_status_impl(ptr, rust_vec_len, data_len),
+        29 => wire__crate__api__rename_computer_impl(ptr, rust_vec_len, data_len),
+        30 => wire__crate__api__revoke_access_impl(ptr, rust_vec_len, data_len),
+        31 => wire__crate__api__revoke_all_access_impl(ptr, rust_vec_len, data_len),
+        32 => wire__crate__api__revoke_mesh_phone_impl(ptr, rust_vec_len, data_len),
+        33 => wire__crate__api__search_computers_impl(ptr, rust_vec_len, data_len),
+        34 => wire__crate__session__session_button_impl(ptr, rust_vec_len, data_len),
+        35 => wire__crate__session__session_frame_impl(ptr, rust_vec_len, data_len),
+        36 => wire__crate__session__session_key_impl(ptr, rust_vec_len, data_len),
+        37 => wire__crate__session__session_pointer_move_impl(ptr, rust_vec_len, data_len),
+        38 => wire__crate__session__session_scroll_impl(ptr, rust_vec_len, data_len),
+        40 => wire__crate__session__session_status_impl(ptr, rust_vec_len, data_len),
+        41 => wire__crate__session__session_text_impl(ptr, rust_vec_len, data_len),
+        42 => wire__crate__api__set_android_data_dir_impl(ptr, rust_vec_len, data_len),
+        43 => wire__crate__api__set_incoming_enabled_impl(ptr, rust_vec_len, data_len),
+        44 => wire__crate__api__set_notify_connected_impl(ptr, rust_vec_len, data_len),
+        45 => wire__crate__api__set_pinned_impl(ptr, rust_vec_len, data_len),
+        46 => wire__crate__startup__set_startup_enabled_impl(ptr, rust_vec_len, data_len),
+        47 => wire__crate__api__set_theme_impl(ptr, rust_vec_len, data_len),
+        48 => wire__crate__api__set_unattended_impl(ptr, rust_vec_len, data_len),
+        49 => wire__crate__api__share_computer_impl(ptr, rust_vec_len, data_len),
+        51 => wire__crate__flows__share_status_impl(ptr, rust_vec_len, data_len),
+        52 => wire__crate__api__start_daemon_impl(ptr, rust_vec_len, data_len),
+        53 => wire__crate__flows__start_pairing_impl(ptr, rust_vec_len, data_len),
+        54 => wire__crate__flows__start_sharing_impl(ptr, rust_vec_len, data_len),
+        55 => wire__crate__startup__startup_status_impl(ptr, rust_vec_len, data_len),
+        56 => wire__crate__api__stop_daemon_impl(ptr, rust_vec_len, data_len),
+        57 => wire__crate__flows__stop_sharing_impl(ptr, rust_vec_len, data_len),
+        61 => wire__crate__api__update_computer_route_impl(ptr, rust_vec_len, data_len),
+        62 => wire__crate__viewerlog__viewer_heartbeat_impl(ptr, rust_vec_len, data_len),
+        63 => wire__crate__viewerlog__viewer_init_impl(ptr, rust_vec_len, data_len),
+        64 => wire__crate__viewerlog__viewer_log_impl(ptr, rust_vec_len, data_len),
+        65 => wire__crate__viewerlog__viewer_log_path_impl(ptr, rust_vec_len, data_len),
+        66 => wire__crate__wallet__wallet_add_file_impl(ptr, rust_vec_len, data_len),
+        67 => wire__crate__wallet__wallet_add_qr_impl(ptr, rust_vec_len, data_len),
+        68 => wire__crate__wallet__wallet_import_file_impl(ptr, rust_vec_len, data_len),
+        69 => wire__crate__wallet__wallet_import_qr_impl(ptr, rust_vec_len, data_len),
+        70 => wire__crate__wallet__wallet_link_approve_impl(ptr, rust_vec_len, data_len),
+        71 => wire__crate__wallet__wallet_link_cancel_impl(ptr, rust_vec_len, data_len),
+        72 => wire__crate__wallet__wallet_link_join_impl(ptr, rust_vec_len, data_len),
+        73 => wire__crate__wallet__wallet_link_start_impl(ptr, rust_vec_len, data_len),
+        74 => wire__crate__wallet__wallet_link_status_impl(ptr, rust_vec_len, data_len),
+        75 => wire__crate__wallet__wallet_list_impl(ptr, rust_vec_len, data_len),
+        76 => wire__crate__wallet__wallet_remove_impl(ptr, rust_vec_len, data_len),
+        77 => wire__crate__wallet__wallet_rename_impl(ptr, rust_vec_len, data_len),
+        78 => wire__crate__wallet__wallet_send_impl(ptr, rust_vec_len, data_len),
+        79 => wire__crate__wallet__wallet_wipe_impl(ptr, rust_vec_len, data_len),
         _ => unreachable!(),
     }
 }
@@ -3448,6 +3487,8 @@ impl flutter_rust_bridge::IntoDart for crate::wallet::LinkState {
             self.error.into_into_dart().into_dart(),
             self.tried_addresses.into_into_dart().into_dart(),
             self.last_delivery.into_into_dart().into_dart(),
+            self.pending_invitation.into_into_dart().into_dart(),
+            self.pending_host.into_into_dart().into_dart(),
         ]
         .into_dart()
     }
@@ -3897,6 +3938,8 @@ impl SseEncode for crate::wallet::LinkState {
         <Option<String>>::sse_encode(self.error, serializer);
         <Vec<String>>::sse_encode(self.tried_addresses, serializer);
         <Option<crate::wallet::ImportInfo>>::sse_encode(self.last_delivery, serializer);
+        <Option<String>>::sse_encode(self.pending_invitation, serializer);
+        <Option<String>>::sse_encode(self.pending_host, serializer);
     }
 }
 

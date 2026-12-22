@@ -109,7 +109,22 @@ fn run(args: &[String]) -> Result<(), CliError> {
             run_share(&data_dir, &options, &mut stdout)
         }
         "add" => {
-            let options = parse_add_args(&args[1..])?;
+            let options = if args.len() == 2 && args[1] == "--stdin" {
+                use std::io::Read;
+                let mut input = Vec::new();
+                io::stdin().take(8193).read_to_end(&mut input)?;
+                if input.len() > 8192 {
+                    return Err(CliError::Argument("invitation too long".into()));
+                }
+                let (qr, words): (String, Option<String>) = serde_json::from_slice(&input)
+                    .map_err(|_| CliError::Argument("invalid invitation input".into()))?;
+                let mut options = parse_add_args(&[])?;
+                options.qr = Some(qr);
+                options.words = words;
+                options
+            } else {
+                parse_add_args(&args[1..])?
+            };
             run_add(&data_dir, &options, &mut stdout)
         }
         "connect" => {

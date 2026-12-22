@@ -249,6 +249,31 @@ impl Computers {
         self.persist()
     }
 
+    /// Complete a pending wallet card only after an approved, authenticated
+    /// pairing. A previously pinned key or an identity alert must never be
+    /// overwritten by a new invitation.
+    pub fn complete_pending_pairing(
+        &mut self,
+        id: &DeviceId,
+        public_key: [u8; 32],
+        verified_static: [u8; 32],
+    ) -> Result<(), ComputersError> {
+        self.update_public_key(id, public_key)?;
+        let record = self.find_mut(id)?;
+        if record.identity_changed
+            || (record.static_key != [0; 32] && record.static_key != verified_static)
+        {
+            record.identity_changed = true;
+            self.persist()?;
+            return Err(ComputersError::IdentityChanged(*id));
+        }
+        if record.static_key == [0; 32] {
+            record.static_key = verified_static;
+            self.persist()?;
+        }
+        Ok(())
+    }
+
     /// Present the peer's public key. A key that differs from the stored one
     /// flags the record IdentityChanged and blocks it until explicitly
     /// replaced; an identical key changes nothing.
@@ -396,6 +421,26 @@ mod tests {
 
     fn open(dir: &Path) -> Computers {
         Computers::open_with(dir, Arc::new(FixedClock::new(1000))).unwrap()
+    }
+
+    #[test]
+    fn approved_pairing_completes_a_wallet_card_without_replacing_existing_pins() {
+        let dir = testutil::temp_dir("wallet-pin");
+        let mut computers = open(&dir);
+        let mut pending = record(2, "Office");
+        pending.static_key = [0; 32];
+        computers.add(pending).unwrap();
+        let id = device_id(2);
+        computers
+            .complete_pending_pairing(&id, [2; 32], [3; 32])
+            .unwrap();
+        assert_eq!(open(&dir).get(&id).unwrap().static_key(), &[3; 32]);
+        assert!(computers
+            .complete_pending_pairing(&id, [2; 32], [4; 32])
+            .is_err());
+        assert_eq!(open(&dir).get(&id).unwrap().static_key(), &[3; 32]);
+        assert!(open(&dir).get(&id).unwrap().is_identity_changed());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

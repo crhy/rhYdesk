@@ -1,5 +1,7 @@
 import 'package:material_ui/material_ui.dart';
 
+import 'package:qr_flutter/qr_flutter.dart';
+
 import 'controller.dart';
 import 'dialogs.dart';
 import 'native/wallet.dart';
@@ -247,11 +249,14 @@ class _WalletTabState extends State<WalletTab> {
     final link = controller.link!;
     return Row(
       children: [
-        const SizedBox(
-          width: 16,
-          height: 16,
-          child: CircularProgressIndicator(strokeWidth: 2),
-        ),
+        if (link.qrText != null)
+          QrImageView(
+            data: link.qrText!,
+            size: 236,
+            padding: const EdgeInsets.all(16),
+            backgroundColor: Colors.white,
+            errorCorrectionLevel: QrErrorCorrectLevel.M,
+          ),
         const SizedBox(width: 12),
         Expanded(
           child: Column(
@@ -324,6 +329,21 @@ class _WalletTabState extends State<WalletTab> {
   Widget _linked(Controller controller) {
     final link = controller.link!;
     final delivery = link.lastDelivery;
+    final invitation = link.pendingInvitation;
+    if (invitation != null) {
+      return Wrap(spacing: 12, runSpacing: 8, children: [
+        Text('${link.peerName ?? "Phone"} sent an invitation to ${link.pendingHost ?? "a computer"}.'),
+        FilledButton(
+          onPressed: () {
+            controller.cancelLink();
+            controller.startPairing(invitation: invitation);
+            showAddDialog(context, controller);
+          },
+          child: const Text('Review invitation'),
+        ),
+        OutlinedButton(onPressed: controller.cancelLink, child: const Text('Decline')),
+      ]);
+    }
     return Row(
       children: [
         Icon(

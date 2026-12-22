@@ -420,12 +420,31 @@ fn save_host(
     match computers.add(record) {
         Ok(()) => {}
         Err(ComputersError::Duplicate(_)) => {
-            computers
-                .update_public_key(&pairing.device_id, *invitation.host_public_key().as_bytes())?;
+            computers.complete_pending_pairing(
+                &pairing.device_id,
+                *invitation.host_public_key().as_bytes(),
+                pairing.static_key,
+            )?;
         }
         Err(error) => return Err(error.into()),
     }
-    computers.add_route(&pairing.device_id, &pairing.addr.to_string())?;
+    // Keep alternate signed routes so a LAN pairing survives a move to
+    // Headscale. The service port differs from the one-use share listener.
+    for hint in invitation.hints().iter().rev() {
+        if !hint.addr().is_unspecified()
+            && !hint.addr().is_loopback()
+            && !hint.addr().is_multicast()
+        {
+            computers.add_route(
+                &pairing.device_id,
+                &SocketAddr::new(hint.addr(), rhydesk_core::DEFAULT_PORT).to_string(),
+            )?;
+        }
+    }
+    computers.add_route(
+        &pairing.device_id,
+        &SocketAddr::new(pairing.addr.ip(), rhydesk_core::DEFAULT_PORT).to_string(),
+    )?;
     computers.note_authenticated(&pairing.device_id)?;
     Ok(alias)
 }

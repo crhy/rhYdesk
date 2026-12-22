@@ -20,10 +20,10 @@
 //!   back ordinary `std::net` types over socketpair fds, so the app needs no
 //!   permission the system VPN would demand.
 
-#[cfg(unix)]
+#[cfg(has_libtailscale)]
 use std::ffi::{c_int, CStr, CString};
 use std::net::{Ipv4Addr, TcpStream};
-#[cfg(unix)]
+#[cfg(has_libtailscale)]
 use std::os::fd::FromRawFd;
 use std::path::Path;
 
@@ -41,7 +41,7 @@ use thiserror::Error;
 /// four unix ABIs). On every other platform the crate compiles against
 /// honest stubs that report the gap plainly - the owner rule's home is the
 /// Android app, and a desktop build never phones a mesh it does not have.
-#[cfg(unix)]
+#[cfg(has_libtailscale)]
 mod ffi {
     use std::ffi::{c_char, c_int};
 
@@ -75,7 +75,7 @@ mod ffi {
 
 /// The one network dialect this crate speaks: tsnet's dial and listen take
 /// the network name as a C string.
-#[cfg(unix)]
+#[cfg(has_libtailscale)]
 const TCP: &CStr = c"tcp";
 
 /// A libtailscale failure. The message comes from libtailscale's own error
@@ -85,7 +85,7 @@ const TCP: &CStr = c"tcp";
 pub struct TsnetError(pub String);
 
 /// libtailscale's last error for `sd`, NUL-terminated into a fixed buffer.
-#[cfg(unix)]
+#[cfg(has_libtailscale)]
 fn errmsg(sd: c_int) -> String {
     let mut buf = [0u8; 1024];
     // SAFETY: buf outlives the call and buflen is its length; libtailscale
@@ -100,13 +100,13 @@ fn errmsg(sd: c_int) -> String {
 
 /// A NUL-containing argument is rejected before any FFI call: CString would
 /// truncate silently, and a truncated control URL is worse than an error.
-#[cfg(unix)]
+#[cfg(has_libtailscale)]
 fn cstring(value: &str, what: &str) -> Result<CString, TsnetError> {
     CString::new(value).map_err(|_| TsnetError(format!("the {what} contains a NUL byte")))
 }
 
 /// A joined tsnet node: the handle libtailscale's C API works on.
-#[cfg(unix)]
+#[cfg(has_libtailscale)]
 pub struct Node {
     sd: c_int,
     closed: bool,
@@ -115,7 +115,7 @@ pub struct Node {
 /// A joined tsnet node (task rd58b): on a platform without a unix socket
 /// hand-off [`start`] never succeeds, so the stub carries no handle - it only
 /// exists so the app's embedded-mesh client compiles everywhere.
-#[cfg(not(unix))]
+#[cfg(not(has_libtailscale))]
 pub struct Node;
 
 /// Start an embedded tailnet node and wait until it is connected.
@@ -126,7 +126,7 @@ pub struct Node;
 /// `auth_key` is the owner's single-use preauth key for this member. The key
 /// is never logged: libtailscale's logger is pointed at fd -1 (discard)
 /// before the node starts.
-#[cfg(unix)]
+#[cfg(has_libtailscale)]
 pub fn start(
     state_dir: &Path,
     hostname: &str,
@@ -167,7 +167,7 @@ pub fn start(
 /// a `std::os::fd` concept - so this reports the gap plainly rather than
 /// faking a node. The owner rule's home is the Android app; a desktop build
 /// still compiles, it just has no mesh here.
-#[cfg(not(unix))]
+#[cfg(not(has_libtailscale))]
 pub fn start(
     _state_dir: &Path,
     _hostname: &str,
@@ -179,7 +179,7 @@ pub fn start(
     ))
 }
 
-#[cfg(unix)]
+#[cfg(has_libtailscale)]
 impl Node {
     /// Point the handle at its state directory, the owner's control plane and
     /// the member's key, and silence libtailscale's logger (the no-keys-in-
@@ -276,7 +276,7 @@ impl Node {
     }
 }
 
-#[cfg(not(unix))]
+#[cfg(not(has_libtailscale))]
 impl Node {
     /// The node's tailnet IPv4 address: never, on a platform with no embedded
     /// mesh ([`start`] fails before a node exists).
@@ -301,7 +301,7 @@ impl Node {
     }
 }
 
-#[cfg(unix)]
+#[cfg(has_libtailscale)]
 impl Drop for Node {
     fn drop(&mut self) {
         if !self.closed {
@@ -314,7 +314,7 @@ impl Drop for Node {
 
 /// A tailnet listener: one side of libtailscale's socketpair, closed by
 /// closing the fd (which tells libtailscale to tear the listener down).
-#[cfg(unix)]
+#[cfg(has_libtailscale)]
 pub struct Listener {
     fd: c_int,
 }
@@ -323,10 +323,10 @@ pub struct Listener {
 /// concept, so on every other platform the listener never comes up
 /// ([`Node::listen_tcp`] fails) and the stub only exists so the app's
 /// embedded-mesh client compiles everywhere.
-#[cfg(not(unix))]
+#[cfg(not(has_libtailscale))]
 pub struct Listener;
 
-#[cfg(unix)]
+#[cfg(has_libtailscale)]
 impl Listener {
     /// Accept the next tailnet connection as an ordinary `TcpStream`. The
     /// call blocks until one arrives.
@@ -346,7 +346,7 @@ impl Listener {
     }
 }
 
-#[cfg(unix)]
+#[cfg(has_libtailscale)]
 impl Drop for Listener {
     fn drop(&mut self) {
         // SAFETY: self.fd is this listener's socketpair fd, owned by the
@@ -362,7 +362,7 @@ impl Drop for Listener {
 /// Unix-only with [`Node::ip4`], the one caller: on a platform without an
 /// embedded mesh there is no address list to parse, and the parser is not
 /// dead code kept alive by its tests alone.
-#[cfg(unix)]
+#[cfg(any(has_libtailscale, test))]
 fn parse_ipv4(list: &[u8]) -> Option<Ipv4Addr> {
     let text = std::str::from_utf8(list).ok()?;
     let first = text.split(',').next()?;
@@ -374,7 +374,7 @@ fn parse_ipv4(list: &[u8]) -> Option<Ipv4Addr> {
 
 // The parser's tests live with the parser: unix-only, where the code that
 // uses it is (task rd58b).
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use super::*;
 

@@ -46,10 +46,10 @@ pub use session::{
 pub use startup::{set_startup_enabled, startup_status, StartupStatus};
 pub use viewerlog::{viewer_heartbeat, viewer_init, viewer_log, viewer_log_path};
 pub use wallet::{
-    wallet_add_file, wallet_add_qr, wallet_import_file, wallet_import_qr, wallet_link_approve,
-    wallet_link_cancel, wallet_link_join, wallet_link_start, wallet_link_status, wallet_list,
-    wallet_remove, wallet_rename, wallet_send, wallet_wipe, ImportInfo, LinkState, SendInfo,
-    WalletAdded, WalletRow, WalletSendRequest,
+    forward_invitation, wallet_add_file, wallet_add_qr, wallet_import_file, wallet_import_qr,
+    wallet_link_approve, wallet_link_cancel, wallet_link_join, wallet_link_start,
+    wallet_link_status, wallet_list, wallet_remove, wallet_rename, wallet_send, wallet_wipe,
+    ImportInfo, LinkState, SendInfo, WalletAdded, WalletRow, WalletSendRequest,
 };
 
 /// Tests only: point every data-directory call at a throwaway directory.

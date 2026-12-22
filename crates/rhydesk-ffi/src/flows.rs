@@ -427,12 +427,23 @@ pub fn stop_sharing() -> Result<(), FfiError> {
 pub fn start_pairing(invitation: &str, words: Option<String>) -> Result<PairState, FfiError> {
     cancel_pairing()?;
     let program = spawn::resolve_binary("rhydesk")?;
-    let mut args = vec!["add".to_string(), invitation.to_string()];
-    if let Some(words) = words {
-        args.push("--words".to_string());
-        args.push(words);
+    // Never put a one-use invitation or protected words in the process list.
+    if invitation.len() > rhydesk_invite::MAX_ENVELOPE_QR_TEXT
+        || words.as_ref().is_some_and(|w| w.len() > 512)
+    {
+        return Err(FfiError::new("Invitation too long"));
     }
-    let run = spawn::spawn_piped(program, args)?;
+    let mut run = spawn::spawn_piped(program, vec!["add".into(), "--stdin".into()])?;
+    let payload = zeroize::Zeroizing::new(
+        serde_json::to_vec(&(invitation, words.as_deref())).map_err(FfiError::new)?,
+    );
+    let result = run.stdin.write_all(&payload);
+    drop(run.stdin);
+    if let Err(error) = result {
+        let _ = run.child.kill();
+        let _ = run.child.wait();
+        return Err(FfiError::new(error));
+    }
     let state = Arc::new(Mutex::new(PairState {
         phase: PAIR_PHASE_STARTING.to_string(),
         ..Default::default()

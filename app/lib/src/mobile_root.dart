@@ -29,6 +29,40 @@ class _MobileRootState extends State<MobileRoot> {
   // the manual dialog can be opened from either place.
   BuildContext? _context;
   bool _scanning = false;
+  String? _handoffTarget;
+  bool _sending = false;
+
+  void _handoff() {
+    final target = widget.controller.link?.hostDeviceId;
+    if (target == null || _sending) return;
+    setState(() {
+      _handoffTarget = target;
+      _scanning = true;
+    });
+  }
+
+  Future<void> _deliver(String target, String raw) async {
+    if (_sending) return;
+    final link = widget.controller.link;
+    _closeScanner();
+    if (link?.phase != LinkPhase.linked || link?.hostDeviceId != target) {
+      widget.controller.notice('Link the receiving computer again.');
+      return;
+    }
+    setState(() => _sending = true);
+    try {
+      await widget.controller.backend.forwardInvitation(target: target, qr: raw);
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(
+          'On ${link?.hostName ?? "the receiving computer"}, choose Review invitation. Compare the phrase on both computers before allowing control.',
+        )));
+      }
+    } on FfiError catch (error) {
+      if (mounted) widget.controller.notice(error.message);
+    } finally {
+      if (mounted) setState(() => _sending = false);
+    }
+  }
 
   // The phone's bottom nav (rd45, the site sidebar's phone counterpart):
   // Wallet (scan, pair, the link flow) and Computers (the remembered
@@ -60,9 +94,18 @@ class _MobileRootState extends State<MobileRoot> {
 
   void _openScanner() => setState(() => _scanning = true);
 
-  void _closeScanner() => setState(() => _scanning = false);
+  void _closeScanner() => setState(() {
+    _scanning = false;
+    _handoffTarget = null;
+  });
 
   void _onScanned(String raw) {
+    if (!_scanning) return;
+    final target = _handoffTarget;
+    if (target != null) {
+      _deliver(target, raw);
+      return;
+    }
     // Hand the decoded text to the bridge; the bounded, versioned parse and
     // the secret proof happen in Rust. The payload is never logged or stored.
     widget.controller.joinLink(qrText: raw);
@@ -139,13 +182,15 @@ class _MobileRootState extends State<MobileRoot> {
               ? MobileFirstRun(controller: controller)
               : _scanning
                   ? QrScanner(
+                      recipient: _handoffTarget == null ? null : (controller.link?.hostName ?? 'the linked computer'),
                       onScan: _onScanned,
-                      onManual: _manual,
+                      onManual: _handoffTarget == null ? _manual : _closeScanner,
                       onOpenSettings: _openSettings,
                       onClose: _closeScanner,
                     )
                   : _phoneTab == 0
                       ? MobileHome(
+                          onHandoff: _sending ? null : _handoff,
                           controller: controller,
                           onScan: _openScanner,
                           onManual: _manual,
@@ -250,6 +295,7 @@ class _MobileFirstRunState extends State<MobileFirstRun> {
 /// computers have their own tab (see [MobileComputers]).
 class MobileHome extends StatelessWidget {
   const MobileHome({
+    this.onHandoff,
     super.key,
     required this.controller,
     required this.onScan,
@@ -257,6 +303,7 @@ class MobileHome extends StatelessWidget {
   });
 
   final Controller controller;
+  final VoidCallback? onHandoff;
   final VoidCallback onScan;
   final VoidCallback onManual;
 
@@ -288,11 +335,13 @@ class MobileHome extends StatelessWidget {
             ),
             const SizedBox(height: 24),
             if (linkLive && link != null)
-              LinkFlowPanel(controller: controller, link: link)
+              LinkFlowPanel(controller: controller, link: link, onHandoff: onHandoff)
             else if (linkFailed && link != null)
               LinkFailedPanel(
                   controller: controller, link: link, onManual: onManual, onScan: onScan)
             else ...[
+              const Text('To connect two computers, open Wallet → Link this computer on the one that will take control. Scan its QR first.'),
+              const SizedBox(height: 12),
               FilledButton.icon(
                 onPressed: onScan,
                 icon: const Icon(Icons.qr_code_scanner),
@@ -341,7 +390,8 @@ class MobileComputers extends StatelessWidget {
 /// compare, and the linked confirmation with the way into the session. The
 /// computer approves on its own screen; the phone only compares and waits.
 class LinkFlowPanel extends StatelessWidget {
-  const LinkFlowPanel({super.key, required this.controller, required this.link});
+  final VoidCallback? onHandoff;
+  const LinkFlowPanel({super.key, this.onHandoff, required this.controller, required this.link});
 
   final Controller controller;
   final LinkState link;
@@ -379,10 +429,19 @@ class LinkFlowPanel extends StatelessWidget {
       case LinkPhase.linked:
         return _Panel(
           title: '$host is connected',
-          body: 'You can view and control it now.',
+          body: link.hostDeviceId == null ? 'You can view and control it now.' :
+            'To let $host control another computer, open Share on that computer and scan its Quick QR here. The host must approve.',
           busy: false,
           actions: [
-            FilledButton(
+            if (link.hostDeviceId != null) ...[
+              FilledButton.icon(
+                onPressed: onHandoff,
+                icon: const Icon(Icons.qr_code_scanner),
+                label: Text('Send a desktop to $host'),
+              ),
+              const SizedBox(height: 8),
+            ],
+            OutlinedButton(
               onPressed: () => controller.connectComputer(host),
               style: FilledButton.styleFrom(minimumSize: const Size.fromHeight(48)),
               child: Text('View and control $host'),

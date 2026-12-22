@@ -1,3 +1,4 @@
+import 'package:qr_flutter/qr_flutter.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:rhydesk/src/app.dart';
@@ -50,6 +51,19 @@ Finder selectable(String text) => find.byWidgetPredicate(
     (widget) => widget is SelectableText && widget.data == text);
 
 void main() {
+  testWidgets('a phone handoff waits for a click before pairing', (tester) async {
+    final backend = FakeBackend(machine: machine(), link: const LinkState(
+      phase: 'linked', peerName: 'Pixel', pendingHost: 'Studio',
+      pendingInvitation: 'test-qr', triedAddresses: [],
+    ));
+    await openWallet(tester, backend);
+    expect(find.textContaining('Pixel sent an invitation to Studio'), findsOneWidget);
+    expect(backend.spawned, isEmpty);
+    await tester.tap(find.text('Review invitation'));
+    await tester.pump();
+    expect(backend.spawned.last, ['pair', 'test-qr']);
+  });
+
   testWidgets('Add desktop keeps the public card the QR carried',
       (tester) async {
     final backend = FakeBackend(machine: machine());
@@ -124,6 +138,7 @@ void main() {
       ['wallet-link-start'],
     ]);
     expect(selectable('FAKE01'), findsOneWidget);
+    expect(find.byType(QrImageView), findsOneWidget);
     expect(find.text('Waiting for the phone to scan the link code.'),
         findsOneWidget);
 

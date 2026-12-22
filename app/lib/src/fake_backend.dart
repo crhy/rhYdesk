@@ -545,6 +545,11 @@ class FakeBackend implements Backend {
   }
 
   @override
+  Future<void> forwardInvitation({required String target, required String qr}) async {
+    spawned.add(['forward-invitation', target]);
+  }
+
+  @override
   SendInfo walletSend({required WalletSendRequest request}) {
     spawned.add([
       'wallet-send',

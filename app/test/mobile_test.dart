@@ -34,6 +34,23 @@ Controller phone({FakeBackend? backend}) {
 }
 
 void main() {
+  testWidgets('a second scan goes only to the linked controller', (tester) async {
+    final backend = FakeBackend(machine: phoneMachine(), link: const LinkState(
+      phase: 'linked', hostName: 'Road', hostDeviceId: 'road-id', triedAddresses: [],
+    ));
+    final controller = phone(backend: backend);
+    await tester.pumpWidget(RhYdeskApp(controller: controller, mobile: true));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Send a desktop to Road'));
+    await tester.pump();
+    final scan = tester.widget<QrScanner>(find.byType(QrScanner)).onScan;
+    scan('test-host-qr');
+    scan('test-host-qr');
+    await tester.pump();
+    expect(backend.spawned, [['forward-invitation', 'road-id']]);
+    expect(find.byType(QrScanner), findsNothing);
+  });
+
   testWidgets('first run names the phone and creates the identity',
       (tester) async {
     final controller = phone(backend: FakeBackend());

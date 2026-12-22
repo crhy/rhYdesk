@@ -8,9 +8,9 @@ import 'frb_generated.dart';
 
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
-// These functions are ignored because they are not marked as `pub`: `attempt_join`, `cancel_join_run`, `cancel_link_run`, `default_join_dial`, `deliver_to_computer`, `deliver_to_file`, `fail_join`, `fail`, `handle_claim`, `hex_decode`, `hex_encode`, `hex_to_array`, `import_delivery`, `import_info`, `join_link_in_with_mesh`, `join_over_stream`, `link_code`, `link_payload_fits`, `load_links`, `load_vault_identity`, `machine_name`, `parse_device_id`, `race_join_connects`, `read_bounded_file`, `redeem_reason`, `refuse`, `remove_wallet_in`, `rename_wallet_in`, `resolve_invitation`, `run_join`, `run_link`, `save_link_card`, `save_linked_computer`, `save_links`, `selection_from`, `send_outcome`, `service_route`, `set_owner_only`, `start_link_in`, `start_link_with_invitation_in`, `wait_for_answer`, `wallet_add_file_in`, `wallet_add_qr_in`, `wallet_added_from`, `wallet_import_file_in`, `wallet_import_qr_in`, `wallet_list_in`, `wallet_row`, `wallet_send_in`, `wipe_wallet_in`
+// These functions are ignored because they are not marked as `pub`: `attempt_join`, `cancel_join_run`, `cancel_link_run`, `default_join_dial`, `deliver_to_computer`, `deliver_to_file`, `fail_join`, `fail`, `forward_in`, `handle_claim`, `handoff_host`, `hex_decode`, `hex_encode`, `hex_to_array`, `import_delivery`, `import_info`, `join_link_in_with_mesh`, `join_over_stream`, `link_code`, `link_payload_fits`, `load_links`, `load_vault_identity`, `machine_name`, `parse_device_id`, `race_join_connects`, `read_bounded_file`, `receive_handoff`, `redeem_reason`, `refuse`, `remove_wallet_in`, `rename_wallet_in`, `resolve_invitation`, `run_join`, `run_link`, `save_link_card`, `save_linked_computer`, `save_links`, `selection_from`, `send_link_payload`, `send_outcome`, `service_route`, `set_owner_only`, `start_link_in`, `start_link_with_invitation_in`, `wait_for_answer`, `wallet_add_file_in`, `wallet_add_qr_in`, `wallet_added_from`, `wallet_import_file_in`, `wallet_import_qr_in`, `wallet_list_in`, `wallet_row`, `wallet_send_in`, `wipe_wallet_in`
 // These types are ignored because they are neither used by any `pub` functions nor (for structs and enums) marked `#[frb(unignore)]`: `ApprovalSlot`, `ClaimResult`, `DeliveryOutcome`, `JoinResult`, `JoinRun`, `LinkAnswer`, `LinkCard`, `LinkRun`, `LinksFile`, `WaitResult`
-// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `eq`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`
+// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `eq`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`
 
 /// The desktops in the wallet (design section 08).
 List<WalletRow> walletList() => RustLib.instance.api.crateWalletWalletList();
@@ -41,6 +41,11 @@ void walletWipe() => RustLib.instance.api.crateWalletWalletWipe();
 /// host's approval on first connect; nothing here grants access.
 SendInfo walletSend({required WalletSendRequest request}) =>
     RustLib.instance.api.crateWalletWalletSend(request: request);
+
+/// Send a fresh invitation to the computer that just approved this phone.
+/// Runs on the bridge worker pool so network delays cannot freeze the camera.
+Future<void> forwardInvitation({required String target, required String qr}) =>
+    RustLib.instance.api.crateWalletForwardInvitation(target: target, qr: qr);
 
 /// Import a bundle QR on this machine (design section 08): every desktop is
 /// added as Pending - never approved, no grant.
@@ -146,6 +151,10 @@ class LinkState {
   /// The last delivery's result (computer side), once linked.
   final ImportInfo? lastDelivery;
 
+  /// One pending Quick invitation. Never persisted or dialled on receipt.
+  final String? pendingInvitation;
+  final String? pendingHost;
+
   const LinkState({
     required this.phase,
     this.code,
@@ -157,6 +166,8 @@ class LinkState {
     this.error,
     required this.triedAddresses,
     this.lastDelivery,
+    this.pendingInvitation,
+    this.pendingHost,
   });
 
   static Future<LinkState> default_() =>
@@ -173,7 +184,9 @@ class LinkState {
       peerName.hashCode ^
       error.hashCode ^
       triedAddresses.hashCode ^
-      lastDelivery.hashCode;
+      lastDelivery.hashCode ^
+      pendingInvitation.hashCode ^
+      pendingHost.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -189,7 +202,9 @@ class LinkState {
           peerName == other.peerName &&
           error == other.error &&
           triedAddresses == other.triedAddresses &&
-          lastDelivery == other.lastDelivery;
+          lastDelivery == other.lastDelivery &&
+          pendingInvitation == other.pendingInvitation &&
+          pendingHost == other.pendingHost;
 }
 
 /// What one send produced (design section 08).

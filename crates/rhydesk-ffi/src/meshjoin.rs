@@ -307,6 +307,31 @@ pub(crate) fn no_mesh_client() -> crate::FfiError {
     crate::FfiError::new("this app build has no embedded mesh client")
 }
 
+/// Use the same mesh for a later phone link, delivery, or desktop session
+/// as for the initial QR. Desktop peers use their OS Headscale route.
+pub(crate) fn dial_saved(addr: SocketAddr) -> io::Result<TcpStream> {
+    if rhydesk_cli::is_mesh_address(addr.ip()) {
+        if let Ok(dir) = crate::machine::data_dir() {
+            if let Some(record) = load_mesh_record(&dir) {
+                let mesh = TsnetMeshClient::new(&dir);
+                let name = crate::machine::load_config(&dir)
+                    .ok()
+                    .flatten()
+                    .map(|m| m.display_name)
+                    .unwrap_or_else(|| "rhydesk".into());
+                // Resume only from the private state. Never save or reuse an invite key.
+                mesh.ensure_joined(&record.login_server, "", &name)
+                    .map_err(|e| io::Error::other(e.message()))?;
+                return mesh.dial_tcp(addr);
+            }
+        }
+    }
+    rhydesk_cli::connect_bounded(
+        addr,
+        std::time::Duration::from_secs(rhydesk_cli::CONNECT_TIMEOUT_SECS),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

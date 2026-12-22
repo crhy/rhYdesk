@@ -206,6 +206,8 @@ abstract class Backend {
   void walletWipe();
 
   /// Send one, a selection or all desktops to any rhYdesk client (design 08).
+  Future<void> forwardInvitation({required String target, required String qr});
+
   SendInfo walletSend({required WalletSendRequest request});
 
   /// Import a bundle QR on this machine: Pending, never approved (design 08).

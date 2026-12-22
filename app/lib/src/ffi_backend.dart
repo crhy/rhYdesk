@@ -256,6 +256,10 @@ class FfiBackend implements Backend {
   void walletWipe() => wallet.walletWipe();
 
   @override
+  Future<void> forwardInvitation({required String target, required String qr}) =>
+      wallet.forwardInvitation(target: target, qr: qr);
+
+  @override
   SendInfo walletSend({required WalletSendRequest request}) =>
       wallet.walletSend(request: request);
 

@@ -13,6 +13,7 @@
 use std::path::Path;
 
 fn main() {
+    println!("cargo:rustc-check-cfg=cfg(has_libtailscale)");
     println!("cargo:rerun-if-changed=libtailscale.pin");
 
     let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
@@ -35,13 +36,17 @@ fn main() {
     let manifest_dir = std::env::var("CARGO_MANIFEST_DIR").unwrap_or_default();
     let dir = Path::new(&manifest_dir).join("../../build/tsnet").join(abi);
     let so = dir.join("libtailscale.so");
-    if !so.is_file() {
+    println!("cargo:rerun-if-changed={}", so.display());
+    // Desktop builds can use the OS mesh interface without the Go library.
+    // Android must always link the real backend, even on a cold build.
+    if !so.is_file() && target_os != "android" {
         println!(
             "cargo:warning=rhydesk-tsnet: {} is missing; run scripts/build-tsnet.sh first",
             dir.display()
         );
         return;
     }
+    println!("cargo:rustc-cfg=has_libtailscale");
     println!("cargo:rustc-link-search=native={}", dir.display());
     println!("cargo:rustc-link-lib=dylib=tailscale");
     // The host test binary loads the .so from where the build script put it;

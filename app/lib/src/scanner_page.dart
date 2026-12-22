@@ -28,6 +28,7 @@ class QrScanner extends StatefulWidget {
     super.key,
     required this.onScan,
     required this.onManual,
+    this.recipient,
     required this.onOpenSettings,
     required this.onClose,
   });
@@ -37,6 +38,7 @@ class QrScanner extends StatefulWidget {
 
   /// Skip the camera and enter the invitation by hand.
   final VoidCallback onManual;
+  final String? recipient;
 
   /// Open this app's system settings page.
   final VoidCallback onOpenSettings;
@@ -270,9 +272,11 @@ class _QrScannerState extends State<QrScanner> with WidgetsBindingObserver {
                   padding: const EdgeInsets.all(16),
                   child: Row(
                     children: [
-                      const Expanded(
+                      Expanded(
                         child: Text(
-                          'Point the camera at the computer’s QR code',
+                          widget.recipient == null ? 'Point the camera at the computer’s QR code'
+                              : 'Scan the host’s Quick Share QR to send it to ${widget.recipient}',
+
                           style: TextStyle(
                             color: Colors.white,
                             fontSize: 16,
@@ -298,13 +302,14 @@ class _QrScannerState extends State<QrScanner> with WidgetsBindingObserver {
           denied: _phase == _ScannerPhase.denied,
           onRetry: _retry,
           onManual: widget.onManual,
+          recipient: widget.recipient,
           onOpenSettings: _openSettings,
           onClose: widget.onClose,
         );
       case _ScannerPhase.starting:
         // While the camera comes up — and behind the system permission
         // prompt — the plain explanation is what the user reads.
-        return const ColoredBox(
+        return ColoredBox(
           color: Colors.black,
           child: SafeArea(
             child: Center(
@@ -324,8 +329,9 @@ class _QrScannerState extends State<QrScanner> with WidgetsBindingObserver {
                     ),
                     SizedBox(height: 8),
                     Text(
-                      'rhYdesk uses the camera only to scan the computer’s '
-                      'QR code. Nothing is recorded, stored or sent.',
+                      widget.recipient == null ? 'rhYdesk uses the camera only to scan the computer’s '
+                      'QR code. Nothing is recorded, stored or sent.'
+                      : 'Only the Quick Share invitation will be sent to ${widget.recipient}. The host still has to approve.',
                       style: TextStyle(color: Colors.white70, fontSize: 14),
                       textAlign: TextAlign.center,
                     ),
@@ -348,6 +354,7 @@ class ScannerDeniedCard extends StatelessWidget {
     super.key,
     required this.onRetry,
     required this.onManual,
+    this.recipient,
     required this.onOpenSettings,
     required this.onClose,
     this.denied = true,
@@ -358,6 +365,7 @@ class ScannerDeniedCard extends StatelessWidget {
 
   /// Skip the camera and enter the invitation by hand.
   final VoidCallback onManual;
+  final String? recipient;
 
   /// Open this app's system settings page.
   final VoidCallback onOpenSettings;
@@ -394,14 +402,15 @@ class ScannerDeniedCard extends StatelessWidget {
                       ),
                       const SizedBox(height: 8),
                       Text(
-                        'rhYdesk uses the camera only to scan the computer’s '
-                        'QR code. Nothing is recorded, stored or sent.',
+                        recipient == null ? 'rhYdesk uses the camera only to scan the computer’s '
+                        'QR code. Nothing is recorded, stored or sent.'
+                        : 'Enable the camera to send a Quick Share invitation to $recipient.',
                         style: Theme.of(context).textTheme.bodyMedium,
                       ),
                       if (denied) ...[
                         const SizedBox(height: 8),
                         Text(
-                          'Turn the camera on for rhYdesk in Settings, then '
+                          recipient != null ? 'Turn the camera on in Settings and try again.' : 'Turn the camera on for rhYdesk in Settings, then '
                           'try again. Or skip the camera and enter the '
                           'invitation by hand.',
                           style: Theme.of(context).textTheme.bodySmall,
@@ -416,7 +425,7 @@ class ScannerDeniedCard extends StatelessWidget {
                             onPressed: onRetry,
                             child: const Text('Try again'),
                           ),
-                          OutlinedButton(
+                          if (recipient == null) OutlinedButton(
                             onPressed: onManual,
                             child: const Text('Enter 12 words'),
                           ),
