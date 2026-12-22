@@ -1,0 +1,12 @@
+# The pinned libtailscale source of the embedded mesh client (task rd58a).
+#
+# scripts/build-tsnet.sh downloads exactly this commit's source tarball and
+# refuses any tarball whose sha256 differs before it compiles a single object.
+# The crate links the .so files this produces; nothing here is fetched at test
+# time. Bumping the pin means editing this file and re-running the gate.
+commit = 6e39932dde8ba75d13a79281cb0792d78e74e79f
+sha256 = ee54d7092a359d473e4b325a3fb1a58e426e0cde636d8daa6644b1afcd957ae9
+asset = libtailscale-6e39932dde8ba75d13a79281cb0792d78e74e79f.tar.gz
+url = https://github.com/tailscale/libtailscale/archive/6e39932dde8ba75d13a79281cb0792d78e74e79f.tar.gz
+license = BSD-3-Clause (Tailscale Inc & AUTHORS; the tarball ships the LICENSE)
+tailscale = v1.106.3

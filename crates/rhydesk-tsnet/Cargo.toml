@@ -1,0 +1,30 @@
+[package]
+name = "rhydesk-tsnet"
+description = "The embedded mesh client: Tailscale's tsnet (libtailscale) as a Rust-callable library, so the app joins the owner's Headscale in-process with no TUN and no VPN permission"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lib]
+name = "rhydesk_tsnet"
+path = "src/lib.rs"
+
+[features]
+# The loopback-Headscale integration test (tests/embedded_mesh.rs) is the only
+# thing behind it: the ordinary gate stays fast and offline, and the test runs
+# only where the pinned headscale binary has been fetched
+# (scripts/fetch-headscale.sh). See docs/design/embedded-mesh.md.
+integration = []
+
+[dependencies]
+thiserror = "2"
+
+[dev-dependencies]
+rhydesk-mesh = { path = "../rhydesk-mesh" }
+serde_json = "1"
+
+[[test]]
+name = "embedded_mesh"
+path = "tests/embedded_mesh.rs"
+required-features = ["integration"]
