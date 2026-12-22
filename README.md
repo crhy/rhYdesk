@@ -8,6 +8,8 @@ Use your Android phone to introduce two computers. Once the invitation arrives, 
 
 [Install and troubleshoot test2](docs/TEST2.md) · [Verified builds, checksums and open tests](docs/TEST2-VALIDATION.md)
 
+[Performance plan and TailRemote benchmark protocol](docs/PERFORMANCE.md)
+
 **Start on the same trusted LAN.** The refreshed installers use the original filenames. Download fresh copies. The default Headscale policy can block first pairing even when enrollment succeeds ([#29](https://github.com/crhy/rhYdesk/issues/29)).
 
 ## Connect two computers
