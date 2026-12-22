@@ -130,6 +130,17 @@ pub struct MeshPhoneRow {
     pub hostname: String,
 }
 
+/// This device's mesh state for the phone's Settings screen (task rd58b):
+/// the join flow's progress and, once joined, this phone's own 100.64
+/// address. Public values only - the record behind it never holds a key.
+#[derive(Clone, Debug)]
+pub struct MeshStatus {
+    /// One of "not joined", "connecting" or "joined".
+    pub phase: String,
+    /// This phone's own 100.64 mesh address, `None` until it is joined.
+    pub address: Option<String>,
+}
+
 /// A fresh invitation for "Share this computer" (design 03).
 #[derive(Clone, Debug)]
 pub struct InvitationInfo {
@@ -172,6 +183,23 @@ pub fn device_on_mesh() -> bool {
     rhydesk_cli::interface_addresses()
         .iter()
         .any(|addr| rhydesk_cli::is_mesh_address(*addr))
+}
+
+/// Task rd58b (issue #26): this phone's mesh state for the Settings screen -
+/// "not joined" until a version-3 share QR has joined the owner's mesh,
+/// "connecting" while the join runs, then "joined" with the phone's own
+/// 100.64 address. The membership record lives in the app's private data
+/// directory, so the state survives restarts.
+#[frb(sync)]
+pub fn mesh_status() -> MeshStatus {
+    match machine::data_dir() {
+        Ok(dir) => crate::meshjoin::status(&dir),
+        // Without a data directory there is no membership record either.
+        Err(_) => MeshStatus {
+            phase: crate::meshjoin::MESH_PHASE_NOT_JOINED.to_string(),
+            address: None,
+        },
+    }
 }
 
 /// The mesh owner - the pinned headscale binary and its configuration - that the

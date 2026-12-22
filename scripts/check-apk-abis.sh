@@ -6,6 +6,11 @@
 #   libflutter.so      the Flutter engine
 #   libapp.so          the Dart application
 #   librhydesk_ffi.so  the Rust bridge, staged by app/scripts/build-android-libs.sh
+#   libtailscale.so    the embedded tsnet mesh client (task rd58b), also staged
+#                      by app/scripts/build-android-libs.sh from the pinned
+#                      libtailscale build: without it the app has no mesh to
+#                      join, and the whole point of the phone app is that it
+#                      joins the owner's Headscale itself (no Tailscale app).
 # The ABIs are arm64-v8a, armeabi-v7a and x86_64 - the set
 # app/scripts/build-android-libs.sh stages the bridge into. The failure
 # names each missing lib/<abi>/<lib> entry so a partial build is never
@@ -33,7 +38,7 @@ if [ ! -f "$apk" ]; then
 fi
 
 name="$(basename -- "$apk")"
-libs=(libflutter.so libapp.so librhydesk_ffi.so)
+libs=(libflutter.so libapp.so librhydesk_ffi.so libtailscale.so)
 if [[ "$name" == *-emulator-x64.apk ]]; then
     # Emulator-only build: x86_64 alone, by the naming rule above.
     abis=(x86_64)
@@ -61,4 +66,4 @@ if [ "$missing" -ne 0 ]; then
     exit 1
 fi
 
-echo "ok: $name carries libflutter.so, libapp.so and librhydesk_ffi.so for ${abis[*]}"
+echo "ok: $name carries libflutter.so, libapp.so, librhydesk_ffi.so and the tsnet mesh client libtailscale.so for ${abis[*]}"

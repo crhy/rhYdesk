@@ -134,6 +134,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   MeshPhoneRow dco_decode_mesh_phone_row(dynamic raw);
 
   @protected
+  MeshStatus dco_decode_mesh_status(dynamic raw);
+
+  @protected
   String? dco_decode_opt_String(dynamic raw);
 
   @protected
@@ -329,6 +332,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   MeshPhoneRow sse_decode_mesh_phone_row(SseDeserializer deserializer);
+
+  @protected
+  MeshStatus sse_decode_mesh_status(SseDeserializer deserializer);
 
   @protected
   String? sse_decode_opt_String(SseDeserializer deserializer);
@@ -576,6 +582,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   void sse_encode_mesh_phone_row(MeshPhoneRow self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_mesh_status(MeshStatus self, SseSerializer serializer);
 
   @protected
   void sse_encode_opt_String(String? self, SseSerializer serializer);

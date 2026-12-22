@@ -20,6 +20,13 @@ abstract class Backend {
   /// simply an unreachable host.
   bool deviceOnMesh();
 
+  /// This phone's embedded mesh client state (task rd58b): "not joined" until
+  /// a version-3 share QR has joined the owner's mesh, "connecting" while the
+  /// join runs, then "joined" with the phone's own 100.64 address. The
+  /// membership record lives in the app's private files dir, so the state
+  /// survives restarts; the phone's home screen names it.
+  MeshStatus meshStatus();
+
   /// This machine's record, null before first run.
   MachineInfo? machineInfo();
 

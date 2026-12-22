@@ -11,7 +11,7 @@ import 'session.dart';
 
 // These functions are ignored because they are not marked as `pub`: `access_row_from`, `cancel_mesh_invite_in`, `complete_first_run_in`, `computer_row_from`, `forget_computer_in`, `is_local_address`, `issue_invitation_in`, `list_access_in`, `list_computers_in`, `list_mesh_phones_in`, `machine_info_for`, `machine_info_in`, `mesh_owner_for_phone`, `now_unix_secs`, `parse_device_id`, `rename_computer_in`, `require_config`, `revoke_access_in`, `revoke_all_access_in`, `revoke_mesh_phone_in`, `route_path`, `scope_word`, `search_computers_in`, `set_incoming_enabled_in`, `set_notify_connected_in`, `set_pinned_in`, `set_theme_in`, `set_unattended_in`, `status_for`, `update_computer_route_in`
 // These functions are ignored because they have generic arguments: `new`
-// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`
+// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`
 
 /// True until first run has created the identity vault.
 bool firstRunNeeded() => RustLib.instance.api.crateApiFirstRunNeeded();
@@ -22,6 +22,13 @@ bool firstRunNeeded() => RustLib.instance.api.crateApiFirstRunNeeded();
 /// Share screen warns when it has no mesh address to offer.
 bool deviceOnMesh() => RustLib.instance.api.crateApiDeviceOnMesh();
 
+/// Task rd58b (issue #26): this phone's mesh state for the Settings screen -
+/// "not joined" until a version-3 share QR has joined the owner's mesh,
+/// "connecting" while the join runs, then "joined" with the phone's own
+/// 100.64 address. The membership record lives in the app's private data
+/// directory, so the state survives restarts.
+MeshStatus meshStatus() => RustLib.instance.api.crateApiMeshStatus();
+
 /// The phones that joined the owner's mesh (task rd58c): the host UI lists them
 /// with a Revoke. Only the pinned headscale CLI is asked, never the database.
 List<MeshPhoneRow> listMeshPhones() =>
@@ -29,7 +36,9 @@ List<MeshPhoneRow> listMeshPhones() =>
 
 /// Cancel the pending phone invite now (task rd58c): the host UI's Cancel
 /// expires the single-use preauth key by its id, closing the fifteen-minute
-/// window early so a key the owner abandoned can never be spent.
+/// window early so a key the owner abandoned can never be spent. The spent
+/// invite is also cleared from the share state, so the app's share polling
+/// does not bring the cancelled pending row back.
 void cancelMeshInvite({required BigInt keyId}) =>
     RustLib.instance.api.crateApiCancelMeshInvite(keyId: keyId);
 
@@ -453,4 +462,28 @@ class MeshPhoneRow {
           username == other.username &&
           nodeId == other.nodeId &&
           hostname == other.hostname;
+}
+
+/// This device's mesh state for the phone's Settings screen (task rd58b):
+/// the join flow's progress and, once joined, this phone's own 100.64
+/// address. Public values only - the record behind it never holds a key.
+class MeshStatus {
+  /// One of "not joined", "connecting" or "joined".
+  final String phase;
+
+  /// This phone's own 100.64 mesh address, `None` until it is joined.
+  final String? address;
+
+  const MeshStatus({required this.phase, this.address});
+
+  @override
+  int get hashCode => phase.hashCode ^ address.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is MeshStatus &&
+          runtimeType == other.runtimeType &&
+          phase == other.phase &&
+          address == other.address;
 }

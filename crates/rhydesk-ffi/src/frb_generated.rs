@@ -39,7 +39,7 @@ flutter_rust_bridge::frb_generated_boilerplate!(
     default_rust_auto_opaque = RustAutoOpaqueMoi,
 );
 pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_VERSION: &str = "2.13.0";
-pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_CONTENT_HASH: i32 = 277319485;
+pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_CONTENT_HASH: i32 = -1371515312;
 
 // Section: executor
 
@@ -164,6 +164,40 @@ fn wire__crate__flows__cancel_pairing_impl(
                 let output_ok = crate::flows::cancel_pairing()?;
                 std::result::Result::Ok(output_ok)
             })())
+        },
+    )
+}
+fn wire__crate__flows__clear_mesh_invite_impl(
+    port_: flutter_rust_bridge::for_generated::MessagePort,
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_normal::<flutter_rust_bridge::for_generated::SseCodec, _, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "clear_mesh_invite",
+            port: Some(port_),
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Normal,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            deserializer.end();
+            move |context| {
+                transform_result_sse::<_, ()>((move || {
+                    let output_ok = Ok::<_, ()>({
+                        crate::flows::clear_mesh_invite();
+                    })?;
+                    std::result::Result::Ok(output_ok)
+                })())
+            }
         },
     )
 }
@@ -703,6 +737,35 @@ fn wire__crate__api__machine_info_impl(
             deserializer.end();
             transform_result_sse::<_, crate::api::FfiError>((move || {
                 let output_ok = crate::api::machine_info()?;
+                std::result::Result::Ok(output_ok)
+            })())
+        },
+    )
+}
+fn wire__crate__api__mesh_status_impl(
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) -> flutter_rust_bridge::for_generated::WireSyncRust2DartSse {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_sync::<flutter_rust_bridge::for_generated::SseCodec, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "mesh_status",
+            port: None,
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Sync,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            deserializer.end();
+            transform_result_sse::<_, ()>((move || {
+                let output_ok = Ok::<_, ()>(crate::api::mesh_status())?;
                 std::result::Result::Ok(output_ok)
             })())
         },
@@ -2698,6 +2761,18 @@ impl SseDecode for crate::api::MeshPhoneRow {
     }
 }
 
+impl SseDecode for crate::api::MeshStatus {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut var_phase = <String>::sse_decode(deserializer);
+        let mut var_address = <Option<String>>::sse_decode(deserializer);
+        return crate::api::MeshStatus {
+            phase: var_phase,
+            address: var_address,
+        };
+    }
+}
+
 impl SseDecode for Option<String> {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
@@ -3063,18 +3138,19 @@ fn pde_ffi_dispatcher_primary_impl(
 ) {
     // Codec=Pde (Serialization + dispatch), see doc to use other codecs
     match func_id {
-        15 => wire__crate__session__frame_slot_default_impl(port, ptr, rust_vec_len, data_len),
-        16 => wire__crate__wallet__import_info_default_impl(port, ptr, rust_vec_len, data_len),
-        17 => wire__crate__wallet__link_state_default_impl(port, ptr, rust_vec_len, data_len),
-        21 => {
+        5 => wire__crate__flows__clear_mesh_invite_impl(port, ptr, rust_vec_len, data_len),
+        16 => wire__crate__session__frame_slot_default_impl(port, ptr, rust_vec_len, data_len),
+        17 => wire__crate__wallet__import_info_default_impl(port, ptr, rust_vec_len, data_len),
+        18 => wire__crate__wallet__link_state_default_impl(port, ptr, rust_vec_len, data_len),
+        22 => {
             wire__crate__machine__machine_config_first_run_impl(port, ptr, rust_vec_len, data_len)
         }
-        24 => wire__crate__flows__pair_state_default_impl(port, ptr, rust_vec_len, data_len),
-        36 => wire__crate__session__session_state_default_impl(port, ptr, rust_vec_len, data_len),
-        47 => wire__crate__flows__share_state_default_impl(port, ptr, rust_vec_len, data_len),
-        55 => wire__crate__machine__theme_choice_as_str_impl(port, ptr, rust_vec_len, data_len),
-        56 => wire__crate__machine__theme_choice_parse_impl(port, ptr, rust_vec_len, data_len),
-        57 => wire__crate__flows__ui_state_default_impl(port, ptr, rust_vec_len, data_len),
+        26 => wire__crate__flows__pair_state_default_impl(port, ptr, rust_vec_len, data_len),
+        38 => wire__crate__session__session_state_default_impl(port, ptr, rust_vec_len, data_len),
+        49 => wire__crate__flows__share_state_default_impl(port, ptr, rust_vec_len, data_len),
+        57 => wire__crate__machine__theme_choice_as_str_impl(port, ptr, rust_vec_len, data_len),
+        58 => wire__crate__machine__theme_choice_parse_impl(port, ptr, rust_vec_len, data_len),
+        59 => wire__crate__flows__ui_state_default_impl(port, ptr, rust_vec_len, data_len),
         _ => unreachable!(),
     }
 }
@@ -3091,68 +3167,69 @@ fn pde_ffi_dispatcher_sync_impl(
         2 => wire__crate__flows__answer_sharing_impl(ptr, rust_vec_len, data_len),
         3 => wire__crate__api__cancel_mesh_invite_impl(ptr, rust_vec_len, data_len),
         4 => wire__crate__flows__cancel_pairing_impl(ptr, rust_vec_len, data_len),
-        5 => wire__crate__api__complete_first_run_impl(ptr, rust_vec_len, data_len),
-        6 => wire__crate__api__connect_computer_impl(ptr, rust_vec_len, data_len),
-        7 => wire__crate__api__daemon_status_impl(ptr, rust_vec_len, data_len),
-        8 => wire__crate__flows__daemon_ui_answer_impl(ptr, rust_vec_len, data_len),
-        9 => wire__crate__flows__daemon_ui_state_impl(ptr, rust_vec_len, data_len),
-        10 => wire__crate__flows__daemon_ui_stop_sharing_impl(ptr, rust_vec_len, data_len),
-        11 => wire__crate__api__device_on_mesh_impl(ptr, rust_vec_len, data_len),
-        12 => wire__crate__session__disconnect_session_impl(ptr, rust_vec_len, data_len),
-        13 => wire__crate__api__first_run_needed_impl(ptr, rust_vec_len, data_len),
-        14 => wire__crate__api__forget_computer_impl(ptr, rust_vec_len, data_len),
-        18 => wire__crate__api__list_access_impl(ptr, rust_vec_len, data_len),
-        19 => wire__crate__api__list_computers_impl(ptr, rust_vec_len, data_len),
-        20 => wire__crate__api__list_mesh_phones_impl(ptr, rust_vec_len, data_len),
-        22 => wire__crate__api__machine_info_impl(ptr, rust_vec_len, data_len),
-        23 => wire__crate__api__new_qr_code_impl(ptr, rust_vec_len, data_len),
-        25 => wire__crate__flows__pair_status_impl(ptr, rust_vec_len, data_len),
-        26 => wire__crate__api__rename_computer_impl(ptr, rust_vec_len, data_len),
-        27 => wire__crate__api__revoke_access_impl(ptr, rust_vec_len, data_len),
-        28 => wire__crate__api__revoke_all_access_impl(ptr, rust_vec_len, data_len),
-        29 => wire__crate__api__revoke_mesh_phone_impl(ptr, rust_vec_len, data_len),
-        30 => wire__crate__api__search_computers_impl(ptr, rust_vec_len, data_len),
-        31 => wire__crate__session__session_button_impl(ptr, rust_vec_len, data_len),
-        32 => wire__crate__session__session_frame_impl(ptr, rust_vec_len, data_len),
-        33 => wire__crate__session__session_key_impl(ptr, rust_vec_len, data_len),
-        34 => wire__crate__session__session_pointer_move_impl(ptr, rust_vec_len, data_len),
-        35 => wire__crate__session__session_scroll_impl(ptr, rust_vec_len, data_len),
-        37 => wire__crate__session__session_status_impl(ptr, rust_vec_len, data_len),
-        38 => wire__crate__session__session_text_impl(ptr, rust_vec_len, data_len),
-        39 => wire__crate__api__set_android_data_dir_impl(ptr, rust_vec_len, data_len),
-        40 => wire__crate__api__set_incoming_enabled_impl(ptr, rust_vec_len, data_len),
-        41 => wire__crate__api__set_notify_connected_impl(ptr, rust_vec_len, data_len),
-        42 => wire__crate__api__set_pinned_impl(ptr, rust_vec_len, data_len),
-        43 => wire__crate__startup__set_startup_enabled_impl(ptr, rust_vec_len, data_len),
-        44 => wire__crate__api__set_theme_impl(ptr, rust_vec_len, data_len),
-        45 => wire__crate__api__set_unattended_impl(ptr, rust_vec_len, data_len),
-        46 => wire__crate__api__share_computer_impl(ptr, rust_vec_len, data_len),
-        48 => wire__crate__flows__share_status_impl(ptr, rust_vec_len, data_len),
-        49 => wire__crate__api__start_daemon_impl(ptr, rust_vec_len, data_len),
-        50 => wire__crate__flows__start_pairing_impl(ptr, rust_vec_len, data_len),
-        51 => wire__crate__flows__start_sharing_impl(ptr, rust_vec_len, data_len),
-        52 => wire__crate__startup__startup_status_impl(ptr, rust_vec_len, data_len),
-        53 => wire__crate__api__stop_daemon_impl(ptr, rust_vec_len, data_len),
-        54 => wire__crate__flows__stop_sharing_impl(ptr, rust_vec_len, data_len),
-        58 => wire__crate__api__update_computer_route_impl(ptr, rust_vec_len, data_len),
-        59 => wire__crate__viewerlog__viewer_heartbeat_impl(ptr, rust_vec_len, data_len),
-        60 => wire__crate__viewerlog__viewer_init_impl(ptr, rust_vec_len, data_len),
-        61 => wire__crate__viewerlog__viewer_log_impl(ptr, rust_vec_len, data_len),
-        62 => wire__crate__viewerlog__viewer_log_path_impl(ptr, rust_vec_len, data_len),
-        63 => wire__crate__wallet__wallet_add_file_impl(ptr, rust_vec_len, data_len),
-        64 => wire__crate__wallet__wallet_add_qr_impl(ptr, rust_vec_len, data_len),
-        65 => wire__crate__wallet__wallet_import_file_impl(ptr, rust_vec_len, data_len),
-        66 => wire__crate__wallet__wallet_import_qr_impl(ptr, rust_vec_len, data_len),
-        67 => wire__crate__wallet__wallet_link_approve_impl(ptr, rust_vec_len, data_len),
-        68 => wire__crate__wallet__wallet_link_cancel_impl(ptr, rust_vec_len, data_len),
-        69 => wire__crate__wallet__wallet_link_join_impl(ptr, rust_vec_len, data_len),
-        70 => wire__crate__wallet__wallet_link_start_impl(ptr, rust_vec_len, data_len),
-        71 => wire__crate__wallet__wallet_link_status_impl(ptr, rust_vec_len, data_len),
-        72 => wire__crate__wallet__wallet_list_impl(ptr, rust_vec_len, data_len),
-        73 => wire__crate__wallet__wallet_remove_impl(ptr, rust_vec_len, data_len),
-        74 => wire__crate__wallet__wallet_rename_impl(ptr, rust_vec_len, data_len),
-        75 => wire__crate__wallet__wallet_send_impl(ptr, rust_vec_len, data_len),
-        76 => wire__crate__wallet__wallet_wipe_impl(ptr, rust_vec_len, data_len),
+        6 => wire__crate__api__complete_first_run_impl(ptr, rust_vec_len, data_len),
+        7 => wire__crate__api__connect_computer_impl(ptr, rust_vec_len, data_len),
+        8 => wire__crate__api__daemon_status_impl(ptr, rust_vec_len, data_len),
+        9 => wire__crate__flows__daemon_ui_answer_impl(ptr, rust_vec_len, data_len),
+        10 => wire__crate__flows__daemon_ui_state_impl(ptr, rust_vec_len, data_len),
+        11 => wire__crate__flows__daemon_ui_stop_sharing_impl(ptr, rust_vec_len, data_len),
+        12 => wire__crate__api__device_on_mesh_impl(ptr, rust_vec_len, data_len),
+        13 => wire__crate__session__disconnect_session_impl(ptr, rust_vec_len, data_len),
+        14 => wire__crate__api__first_run_needed_impl(ptr, rust_vec_len, data_len),
+        15 => wire__crate__api__forget_computer_impl(ptr, rust_vec_len, data_len),
+        19 => wire__crate__api__list_access_impl(ptr, rust_vec_len, data_len),
+        20 => wire__crate__api__list_computers_impl(ptr, rust_vec_len, data_len),
+        21 => wire__crate__api__list_mesh_phones_impl(ptr, rust_vec_len, data_len),
+        23 => wire__crate__api__machine_info_impl(ptr, rust_vec_len, data_len),
+        24 => wire__crate__api__mesh_status_impl(ptr, rust_vec_len, data_len),
+        25 => wire__crate__api__new_qr_code_impl(ptr, rust_vec_len, data_len),
+        27 => wire__crate__flows__pair_status_impl(ptr, rust_vec_len, data_len),
+        28 => wire__crate__api__rename_computer_impl(ptr, rust_vec_len, data_len),
+        29 => wire__crate__api__revoke_access_impl(ptr, rust_vec_len, data_len),
+        30 => wire__crate__api__revoke_all_access_impl(ptr, rust_vec_len, data_len),
+        31 => wire__crate__api__revoke_mesh_phone_impl(ptr, rust_vec_len, data_len),
+        32 => wire__crate__api__search_computers_impl(ptr, rust_vec_len, data_len),
+        33 => wire__crate__session__session_button_impl(ptr, rust_vec_len, data_len),
+        34 => wire__crate__session__session_frame_impl(ptr, rust_vec_len, data_len),
+        35 => wire__crate__session__session_key_impl(ptr, rust_vec_len, data_len),
+        36 => wire__crate__session__session_pointer_move_impl(ptr, rust_vec_len, data_len),
+        37 => wire__crate__session__session_scroll_impl(ptr, rust_vec_len, data_len),
+        39 => wire__crate__session__session_status_impl(ptr, rust_vec_len, data_len),
+        40 => wire__crate__session__session_text_impl(ptr, rust_vec_len, data_len),
+        41 => wire__crate__api__set_android_data_dir_impl(ptr, rust_vec_len, data_len),
+        42 => wire__crate__api__set_incoming_enabled_impl(ptr, rust_vec_len, data_len),
+        43 => wire__crate__api__set_notify_connected_impl(ptr, rust_vec_len, data_len),
+        44 => wire__crate__api__set_pinned_impl(ptr, rust_vec_len, data_len),
+        45 => wire__crate__startup__set_startup_enabled_impl(ptr, rust_vec_len, data_len),
+        46 => wire__crate__api__set_theme_impl(ptr, rust_vec_len, data_len),
+        47 => wire__crate__api__set_unattended_impl(ptr, rust_vec_len, data_len),
+        48 => wire__crate__api__share_computer_impl(ptr, rust_vec_len, data_len),
+        50 => wire__crate__flows__share_status_impl(ptr, rust_vec_len, data_len),
+        51 => wire__crate__api__start_daemon_impl(ptr, rust_vec_len, data_len),
+        52 => wire__crate__flows__start_pairing_impl(ptr, rust_vec_len, data_len),
+        53 => wire__crate__flows__start_sharing_impl(ptr, rust_vec_len, data_len),
+        54 => wire__crate__startup__startup_status_impl(ptr, rust_vec_len, data_len),
+        55 => wire__crate__api__stop_daemon_impl(ptr, rust_vec_len, data_len),
+        56 => wire__crate__flows__stop_sharing_impl(ptr, rust_vec_len, data_len),
+        60 => wire__crate__api__update_computer_route_impl(ptr, rust_vec_len, data_len),
+        61 => wire__crate__viewerlog__viewer_heartbeat_impl(ptr, rust_vec_len, data_len),
+        62 => wire__crate__viewerlog__viewer_init_impl(ptr, rust_vec_len, data_len),
+        63 => wire__crate__viewerlog__viewer_log_impl(ptr, rust_vec_len, data_len),
+        64 => wire__crate__viewerlog__viewer_log_path_impl(ptr, rust_vec_len, data_len),
+        65 => wire__crate__wallet__wallet_add_file_impl(ptr, rust_vec_len, data_len),
+        66 => wire__crate__wallet__wallet_add_qr_impl(ptr, rust_vec_len, data_len),
+        67 => wire__crate__wallet__wallet_import_file_impl(ptr, rust_vec_len, data_len),
+        68 => wire__crate__wallet__wallet_import_qr_impl(ptr, rust_vec_len, data_len),
+        69 => wire__crate__wallet__wallet_link_approve_impl(ptr, rust_vec_len, data_len),
+        70 => wire__crate__wallet__wallet_link_cancel_impl(ptr, rust_vec_len, data_len),
+        71 => wire__crate__wallet__wallet_link_join_impl(ptr, rust_vec_len, data_len),
+        72 => wire__crate__wallet__wallet_link_start_impl(ptr, rust_vec_len, data_len),
+        73 => wire__crate__wallet__wallet_link_status_impl(ptr, rust_vec_len, data_len),
+        74 => wire__crate__wallet__wallet_list_impl(ptr, rust_vec_len, data_len),
+        75 => wire__crate__wallet__wallet_remove_impl(ptr, rust_vec_len, data_len),
+        76 => wire__crate__wallet__wallet_rename_impl(ptr, rust_vec_len, data_len),
+        77 => wire__crate__wallet__wallet_send_impl(ptr, rust_vec_len, data_len),
+        78 => wire__crate__wallet__wallet_wipe_impl(ptr, rust_vec_len, data_len),
         _ => unreachable!(),
     }
 }
@@ -3437,6 +3514,22 @@ impl flutter_rust_bridge::IntoDart for crate::api::MeshPhoneRow {
 impl flutter_rust_bridge::for_generated::IntoDartExceptPrimitive for crate::api::MeshPhoneRow {}
 impl flutter_rust_bridge::IntoIntoDart<crate::api::MeshPhoneRow> for crate::api::MeshPhoneRow {
     fn into_into_dart(self) -> crate::api::MeshPhoneRow {
+        self
+    }
+}
+// Codec=Dco (DartCObject based), see doc to use other codecs
+impl flutter_rust_bridge::IntoDart for crate::api::MeshStatus {
+    fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
+        [
+            self.phase.into_into_dart().into_dart(),
+            self.address.into_into_dart().into_dart(),
+        ]
+        .into_dart()
+    }
+}
+impl flutter_rust_bridge::for_generated::IntoDartExceptPrimitive for crate::api::MeshStatus {}
+impl flutter_rust_bridge::IntoIntoDart<crate::api::MeshStatus> for crate::api::MeshStatus {
+    fn into_into_dart(self) -> crate::api::MeshStatus {
         self
     }
 }
@@ -3897,6 +3990,14 @@ impl SseEncode for crate::api::MeshPhoneRow {
         <String>::sse_encode(self.username, serializer);
         <u64>::sse_encode(self.node_id, serializer);
         <String>::sse_encode(self.hostname, serializer);
+    }
+}
+
+impl SseEncode for crate::api::MeshStatus {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <String>::sse_encode(self.phase, serializer);
+        <Option<String>>::sse_encode(self.address, serializer);
     }
 }
 

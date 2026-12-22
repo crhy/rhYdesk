@@ -2146,6 +2146,7 @@ dependencies = [
  "rhydesk-session",
  "rhydesk-status",
  "rhydesk-transport",
+ "rhydesk-tsnet",
  "rhydesk-wallet",
  "serde",
  "serde_json",

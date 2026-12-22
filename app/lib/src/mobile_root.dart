@@ -281,6 +281,11 @@ class MobileHome extends StatelessWidget {
               controller.machine?.displayName ?? 'This phone',
               style: Theme.of(context).textTheme.bodySmall,
             ),
+            const SizedBox(height: 4),
+            Text(
+              meshStatusLabel(controller.backend.meshStatus()),
+              style: Theme.of(context).textTheme.bodySmall,
+            ),
             const SizedBox(height: 24),
             if (linkLive && link != null)
               LinkFlowPanel(controller: controller, link: link)
@@ -395,13 +400,24 @@ class LinkFlowPanel extends StatelessWidget {
   }
 }
 
-/// rd57's mesh advice: when every join candidate failed and this phone has
-/// no 100.64.x.x address of its own, the missing piece is the phone's own
-/// mesh membership, not the host. rd58b builds the mesh client into the app
-/// and replaces this with the real join flow, so the wording lives in this
-/// one function and nowhere else (the gate greps app/lib for it).
+/// rd57's mesh advice, reworded by rd58b: the app now carries the mesh client
+/// itself, so scanning the computer's QR is a real join - the phone joins the
+/// owner's Headscale in-process, with no Tailscale app and no VPN permission.
+/// The wording lives in this one function and nowhere else.
 String meshJoinAdvice() => 'This phone is not on your rhYdesk mesh yet. '
-    "Scan the computer's QR code again to join it.";
+    "Scan the computer's QR code again - the app joins your mesh itself.";
+
+/// The phone's mesh row (task rd58b): the embedded mesh client's own state -
+/// "joined" with this phone's 100.64 address, "connecting" while the join
+/// runs, "not joined" otherwise. The wording lives here and in the test that
+/// names it, nowhere else.
+String meshStatusLabel(MeshStatus mesh) => switch (mesh.phase) {
+      'joined' => mesh.address == null
+          ? 'Mesh: joined'
+          : 'Mesh: joined (${mesh.address})',
+      'connecting' => 'Mesh: connecting',
+      _ => 'Mesh: not joined',
+    };
 
 /// The failed link (task rd27): the bridge's plain-language reason and the
 /// ways forward — scan again, or enter the invitation by hand. When every

@@ -1,0 +1,939 @@
+//! The phone's embedded mesh membership (task rd58b, issue #26): scanning a
+//! version-3 share QR makes the phone join the owner's own Headscale
+//! in-process - through [`rhydesk_tsnet`], no Tailscale app, no VPN
+//! permission, no third-party server (the owner rule, rhY 2026-12-21) - and
+//! the join race's 100.64.x.x candidates are dialled through that node.
+//!
+//! Two rules shape this module, both from AGENTS.md:
+//!
+//! - **No keys on disk.** The persisted membership record (`mesh-join.json`)
+//!   holds the owner's login server URL and the phone's own 100.64 address -
+//!   public values. The single-use preauth key dies with the join and the
+//!   node key lives in tsnet's private state directory; neither is ever
+//!   written here, logged or shown in [`crate::api::MeshStatus`].
+//! - **Tests before fixes.** Every behaviour below has a test named after the
+//!   design rule it proves; the join-flow tests drive a fake [`MeshClient`],
+//!   so they need no mesh server, and the error classifier is a pure function
+//!   pinned against representative libtailscale strings.
+
+use std::io;
+use std::net::{Ipv4Addr, SocketAddr, TcpStream};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+
+use serde::{Deserialize, Serialize};
+
+/// The persisted membership record file, beside the vault in the data
+/// directory (on Android the app's private files dir, task rd27).
+const MESH_JOIN_FILE: &str = "mesh-join.json";
+
+/// The record format version; a different version refuses to load, exactly
+/// like `machine.json`.
+const MESH_JOIN_VERSION: u32 = 1;
+
+/// The phase words [`crate::api::mesh_status`] reports.
+pub(crate) const MESH_PHASE_NOT_JOINED: &str = "not joined";
+pub(crate) const MESH_PHASE_CONNECTING: &str = "connecting";
+pub(crate) const MESH_PHASE_JOINED: &str = "joined";
+
+/// While a join thread runs [`MeshClient::ensure_joined`], so the phone's
+/// Settings screen can show "connecting" without a mesh server in sight.
+static MESH_JOINING: AtomicBool = AtomicBool::new(false);
+
+/// The embedded node of this app run, once it is up: the same node every
+/// later join and every mesh dial reuses, until the app exits. Its node key
+/// lives in the tsnet state directory and survives restarts, so a restart
+/// resumes the membership from there (task rd58b: the state survives
+/// restarts).
+static LIVE_NODE: Mutex<Option<rhydesk_tsnet::Node>> = Mutex::new(None);
+
+/// What went wrong joining the mesh. Every variant maps to one plain message
+/// the phone shows as-is - the task's "clear message" rule for an expired or
+/// used invite, an unreachable control server and a revoked node.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum MeshJoinError {
+    /// The invite's single-use preauth key outlived its fifteen-minute
+    /// window.
+    InviteExpired,
+    /// The invite's preauth key was already spent.
+    InviteUsed,
+    /// The owner's Headscale could not be reached.
+    ControlUnreachable,
+    /// The owner removed this phone's node from the mesh.
+    Revoked,
+    /// Anything else libtailscale reported; the detail rides along.
+    Other(String),
+}
+
+impl MeshJoinError {
+    /// The plain-language reason the phone shows. No key, and no server
+    /// detail beyond what helps the owner act on it.
+    pub(crate) fn message(&self) -> String {
+        match self {
+            MeshJoinError::InviteExpired => {
+                "the mesh invite has expired; ask the owner for a new QR".to_string()
+            }
+            MeshJoinError::InviteUsed => {
+                "this mesh invite was already used; ask the owner for a new QR".to_string()
+            }
+            MeshJoinError::ControlUnreachable => {
+                "the owner's mesh server could not be reached".to_string()
+            }
+            MeshJoinError::Revoked => {
+                "this phone was removed from the mesh; scan a fresh QR to join again".to_string()
+            }
+            MeshJoinError::Other(detail) => format!("the mesh join failed: {detail}"),
+        }
+    }
+}
+
+/// Classify a libtailscale error string. Best-effort against the vocabulary
+/// libtailscale and Headscale produce (pinned by the tests below): the exact
+/// strings are not a contract, so anything unrecognised stays `Other` and
+/// keeps its detail - the message is never silently prettier than the truth.
+fn classify_tsnet_error(detail: &str) -> MeshJoinError {
+    let lower = detail.to_lowercase();
+    if lower.contains("expired") {
+        MeshJoinError::InviteExpired
+    } else if lower.contains("refused")
+        || lower.contains("unreachable")
+        || lower.contains("no route")
+        || lower.contains("timed out")
+        || lower.contains("timeout")
+        || lower.contains("deadline")
+        || lower.contains("dns")
+        || lower.contains("lookup")
+        || lower.contains("no such host")
+        || lower.contains("resolve")
+        || lower.contains("connection")
+        || lower.contains("network")
+    {
+        // The connection family is checked before the key family: "refused"
+        // contains "used", and a dial failure is never a spent key.
+        MeshJoinError::ControlUnreachable
+    } else if lower.contains("used") || lower.contains("consumed") {
+        MeshJoinError::InviteUsed
+    } else if lower.contains("revoked")
+        || lower.contains("unauthorized")
+        || lower.contains("forbidden")
+        || lower.contains("node key")
+        || lower.contains("machine key")
+    {
+        MeshJoinError::Revoked
+    } else {
+        MeshJoinError::Other(detail.to_string())
+    }
+}
+
+/// The persisted membership record: the owner's login server and this
+/// phone's own mesh address. Public values only - never a key.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct MeshJoinRecord {
+    version: u32,
+    login_server: String,
+    address: String,
+}
+
+impl MeshJoinRecord {
+    fn new(login_server: &str, address: Ipv4Addr) -> Self {
+        Self {
+            version: MESH_JOIN_VERSION,
+            login_server: login_server.to_string(),
+            address: address.to_string(),
+        }
+    }
+}
+
+fn mesh_record_path(dir: &Path) -> PathBuf {
+    dir.join(MESH_JOIN_FILE)
+}
+
+/// Read the membership record; `None` when the phone has never joined (or
+/// the record is from a different version - a stale format never loads).
+fn load_mesh_record(dir: &Path) -> Option<MeshJoinRecord> {
+    let contents = std::fs::read(mesh_record_path(dir)).ok()?;
+    let record: MeshJoinRecord = serde_json::from_slice(&contents).ok()?;
+    (record.version == MESH_JOIN_VERSION).then_some(record)
+}
+
+/// Write the membership record, replacing any previous one.
+fn save_mesh_record(dir: &Path, record: &MeshJoinRecord) -> Result<(), MeshJoinError> {
+    let contents = serde_json::to_vec_pretty(record)
+        .map_err(|error| MeshJoinError::Other(error.to_string()))?;
+    std::fs::write(mesh_record_path(dir), contents)
+        .map_err(|error| MeshJoinError::Other(error.to_string()))
+}
+
+/// Delete the membership record and the tsnet state directory: the phone is
+/// off the mesh and a fresh invite has to re-enrol it from scratch (a
+/// reinstall, or an owner revoke).
+fn wipe_mesh_state(dir: &Path) {
+    let _ = std::fs::remove_file(mesh_record_path(dir));
+    let _ = std::fs::remove_dir_all(dir.join("mesh"));
+}
+
+/// The embedded mesh the join flow needs: bring this phone's node up on the
+/// owner's mesh and dial tailnet addresses through it. The app injects the
+/// tsnet-backed [`TsnetMeshClient`]; the tests inject a fake, so every join
+/// rule is proven without a mesh server (task rd58b: tests before fixes).
+pub(crate) trait MeshClient: Send + Sync {
+    /// Bring the phone's embedded node up on the owner's mesh and return its
+    /// 100.64 address. `login_server` and `auth_key` come from the scanned
+    /// invitation, `hostname` is the phone's own name. The auth key is
+    /// secret: an implementation never logs it, records it or persists it.
+    fn ensure_joined(
+        &self,
+        login_server: &str,
+        auth_key: &str,
+        hostname: &str,
+    ) -> Result<Ipv4Addr, MeshJoinError>;
+
+    /// Dial a tailnet address through the embedded node.
+    fn dial_tcp(&self, addr: SocketAddr) -> io::Result<TcpStream>;
+}
+
+/// Join the owner's mesh for one link join: flag the join as running (the
+/// Settings screen shows "connecting" while it runs), bring the node up
+/// through `mesh`, then persist the membership record beside the vault. The
+/// record is what survives a restart and what [`status`] reports.
+pub(crate) fn ensure_mesh_joined(
+    dir: &Path,
+    mesh: &Arc<dyn MeshClient>,
+    login_server: &str,
+    auth_key: &str,
+    hostname: &str,
+) -> Result<Ipv4Addr, MeshJoinError> {
+    MESH_JOINING.store(true, Ordering::SeqCst);
+    let result = mesh.ensure_joined(login_server, auth_key, hostname);
+    MESH_JOINING.store(false, Ordering::SeqCst);
+    let address = result?;
+    save_mesh_record(dir, &MeshJoinRecord::new(login_server, address))?;
+    Ok(address)
+}
+
+/// The phone's mesh state for the Settings screen: "connecting" while a join
+/// runs, "joined" with the phone's own 100.64 address once the record exists,
+/// "not joined" otherwise. The record lives in the app's private directory,
+/// so the state survives restarts (task rd58b).
+pub(crate) fn status(dir: &Path) -> crate::api::MeshStatus {
+    if MESH_JOINING.load(Ordering::SeqCst) {
+        return crate::api::MeshStatus {
+            phase: MESH_PHASE_CONNECTING.to_string(),
+            address: None,
+        };
+    }
+    match load_mesh_record(dir) {
+        Some(record) => crate::api::MeshStatus {
+            phase: MESH_PHASE_JOINED.to_string(),
+            address: Some(record.address),
+        },
+        None => crate::api::MeshStatus {
+            phase: MESH_PHASE_NOT_JOINED.to_string(),
+            address: None,
+        },
+    }
+}
+
+/// The real embedded mesh client: one tsnet node per app run, its state in
+/// the app's private directory (`<data dir>/mesh`), resumed from the node
+/// key that lives there. On a platform libtailscale has no backend for,
+/// [`rhydesk_tsnet::start`] fails with a plain reason and the join reports
+/// it - the phone never falls back to a third-party server.
+pub(crate) struct TsnetMeshClient {
+    dir: PathBuf,
+}
+
+impl TsnetMeshClient {
+    pub(crate) fn new(dir: &Path) -> Self {
+        Self {
+            dir: dir.to_path_buf(),
+        }
+    }
+}
+
+impl MeshClient for TsnetMeshClient {
+    fn ensure_joined(
+        &self,
+        login_server: &str,
+        auth_key: &str,
+        hostname: &str,
+    ) -> Result<Ipv4Addr, MeshJoinError> {
+        // Already up in this app run: the membership is live, nothing to do.
+        if let Some(node) = LIVE_NODE.lock().unwrap().as_ref() {
+            return node.ip4().map_err(|error| classify_tsnet_error(&error.0));
+        }
+        // A record means this phone joined before: the node key in the state
+        // directory resumes the membership, and the invite's key only matters
+        // if that key is gone (a revoke or a wiped state directory).
+        let had_record = load_mesh_record(&self.dir).is_some();
+        let node = rhydesk_tsnet::start(&self.dir.join("mesh"), hostname, login_server, auth_key)
+            .map_err(|error| {
+            let classified = classify_tsnet_error(&error.0);
+            if had_record
+                && matches!(
+                    classified,
+                    MeshJoinError::InviteExpired
+                        | MeshJoinError::InviteUsed
+                        | MeshJoinError::Revoked
+                )
+            {
+                // The membership is dead: drop the record and the state
+                // so the next fresh invite re-enrols this phone cleanly.
+                wipe_mesh_state(&self.dir);
+                return MeshJoinError::Revoked;
+            }
+            classified
+        })?;
+        let address = node.ip4().map_err(|error| classify_tsnet_error(&error.0))?;
+        *LIVE_NODE.lock().unwrap() = Some(node);
+        Ok(address)
+    }
+
+    fn dial_tcp(&self, addr: SocketAddr) -> io::Result<TcpStream> {
+        let live = LIVE_NODE.lock().unwrap();
+        let node = live.as_ref().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotConnected,
+                "the phone is not on the mesh yet",
+            )
+        })?;
+        node.dial_tcp(&addr.to_string()).map_err(io::Error::other)
+    }
+}
+
+/// The error a join reports when this build has no embedded mesh client.
+pub(crate) fn no_mesh_client() -> crate::FfiError {
+    crate::FfiError::new("this app build has no embedded mesh client")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::wallet::{
+        join_link_in_with_mesh, join_status, link_status, start_link_in,
+        start_link_with_invitation_in, wallet_link_approve, wallet_link_cancel, LINK_PHASE_FAILED,
+        LINK_PHASE_LINKED, LINK_PHASE_PHRASE, LINK_PHASE_WAITING,
+    };
+    use rhydesk_cli::{connect_bounded, CONNECT_TIMEOUT_SECS};
+    use rhydesk_identity::{Identity, Vault};
+    use rhydesk_invite::{
+        encode_qr, EndpointHint, Invitation, InvitationBook, IssueSpec, MeshInvite, Mode,
+        MonotonicClock, Permissions, MAX_EXPIRY_SECS,
+    };
+    use rhydesk_transport::StaticKeys;
+    use std::net::{IpAddr, TcpListener};
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+    use zeroize::Zeroize;
+
+    /// The owner's mesh the fake tests join: a URL and a single-use key the
+    /// test owns. The key is a secret: only its length is ever recorded,
+    /// never its content (AGENTS.md: never log or store the key).
+    const MESH_LOGIN_SERVER: &str = "https://mesh.example.test:443";
+    const MESH_AUTH_KEY: &str = "tskey-auth-strata-test-single-use-key";
+
+    /// How long the tests wait for a join thread, bounded; never sleeps.
+    const TEST_DEADLINE: Duration = Duration::from_secs(10);
+
+    static COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+    /// Hold the run lock across the mesh-join tests: they drive the same link
+    /// and join run slots the wallet tests share.
+    fn run_lock() -> std::sync::MutexGuard<'static, ()> {
+        crate::wallet::RUN_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "rhydesk-ffi-meshjoin-{name}-{}-{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn cleanup(dir: &Path) {
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Spin until `check` holds, bounded by [`TEST_DEADLINE`]; never sleeps.
+    fn spin_until(label: &str, mut check: impl FnMut() -> bool) {
+        let deadline = Instant::now() + TEST_DEADLINE;
+        while !check() {
+            assert!(Instant::now() < deadline, "timed out waiting for {label}");
+            std::thread::yield_now();
+        }
+    }
+
+    /// The LAN dialer the join race uses when the QR candidate is not a mesh
+    /// address: the same bounded connect the real path uses.
+    fn lan_dial(addr: SocketAddr) -> io::Result<TcpStream> {
+        connect_bounded(addr, Duration::from_secs(CONNECT_TIMEOUT_SECS))
+    }
+
+    /// The fake mesh: stands in for tsnet in the join-flow tests, so every
+    /// join rule is proven without a mesh server (task rd58b: tests before
+    /// fixes). It records the calls it was given - the login server, the
+    /// hostname and the auth key's length, never the key itself - and the
+    /// mesh addresses it was asked to dial, so the tests can prove what rode
+    /// where.
+    struct FakeMesh {
+        outcome: Mutex<Result<Ipv4Addr, MeshJoinError>>,
+        calls: Mutex<Vec<(String, String, usize)>>,
+        dialed: Mutex<Vec<SocketAddr>>,
+        /// Where `dial_tcp` really connects: the tests point it at the host's
+        /// loopback listener, so the pairing flow runs over a real socket.
+        dial_to: Mutex<Option<SocketAddr>>,
+        /// While set, `ensure_joined` blocks here: the test watches the
+        /// "connecting" phase, then releases the join.
+        gate: Mutex<Option<mpsc::Receiver<()>>>,
+    }
+
+    impl FakeMesh {
+        fn joined(address: Ipv4Addr) -> Self {
+            Self {
+                outcome: Mutex::new(Ok(address)),
+                calls: Mutex::new(Vec::new()),
+                dialed: Mutex::new(Vec::new()),
+                dial_to: Mutex::new(None),
+                gate: Mutex::new(None),
+            }
+        }
+
+        fn failing(error: MeshJoinError) -> Self {
+            let fake = Self::joined(Ipv4Addr::LOCALHOST);
+            *fake.outcome.lock().unwrap() = Err(error);
+            fake
+        }
+    }
+
+    impl MeshClient for FakeMesh {
+        fn ensure_joined(
+            &self,
+            login_server: &str,
+            auth_key: &str,
+            hostname: &str,
+        ) -> Result<Ipv4Addr, MeshJoinError> {
+            // The auth key is a secret: only its length is recorded, never
+            // its content - that proves it was passed without storing it.
+            self.calls.lock().unwrap().push((
+                login_server.to_string(),
+                hostname.to_string(),
+                auth_key.len(),
+            ));
+            if let Some(gate) = self.gate.lock().unwrap().as_mut() {
+                let _ = gate.recv_timeout(TEST_DEADLINE);
+            }
+            self.outcome.lock().unwrap().clone()
+        }
+
+        fn dial_tcp(&self, addr: SocketAddr) -> io::Result<TcpStream> {
+            self.dialed.lock().unwrap().push(addr);
+            let target = (*self.dial_to.lock().unwrap()).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::NotConnected, "no dial target is set")
+            })?;
+            TcpStream::connect(target)
+        }
+    }
+
+    /// First-run the host directory and issue a version-3 Quick invitation
+    /// carrying the owner's mesh invite: the QR the phone scans in the
+    /// mesh-join tests. The book rides back so the host side consumes the
+    /// claim from the book that issued it.
+    fn issue_mesh_invitation(
+        dir: &Path,
+        hints: Vec<EndpointHint>,
+    ) -> (Arc<Identity>, Arc<StaticKeys>, InvitationBook, Invitation) {
+        crate::api::complete_first_run_in(dir, "Office PC").unwrap();
+        let (identity, mut static_secret) = Vault::new(dir).load().unwrap();
+        let keys = StaticKeys::from_secret_bytes(static_secret);
+        static_secret.zeroize();
+        let book = InvitationBook::new();
+        let invitation = book
+            .issue(
+                &identity,
+                keys.public(),
+                &MonotonicClock::new(),
+                &IssueSpec {
+                    mode: Mode::Quick,
+                    display_name: "Office PC".to_string(),
+                    hints,
+                    expires_in_secs: MAX_EXPIRY_SECS,
+                    permissions: Permissions::VIEW | Permissions::CONTROL,
+                    mesh_invite: Some(MeshInvite::new(
+                        MESH_LOGIN_SERVER.to_string(),
+                        MESH_AUTH_KEY.to_string(),
+                    )),
+                },
+            )
+            .unwrap();
+        (Arc::new(identity), Arc::new(keys), book, invitation)
+    }
+
+    /// A version-3 share QR from a freshly first-run host directory: what the
+    /// phone scans in the mesh-join tests.
+    fn mesh_invite_qr(dir: &Path) -> String {
+        let (identity, _keys, _book, invitation) = issue_mesh_invitation(dir, vec![]);
+        encode_qr(&invitation, &identity)
+    }
+
+    /// Task rd58b, issue #26: scanning a version-3 share QR makes the phone
+    /// join the owner's own Headscale in-process - no Tailscale app, no VPN
+    /// permission, no third-party server - and the membership record holds
+    /// the public values only: the single-use auth key never rides in it.
+    #[test]
+    fn a_mesh_invite_qr_joins_the_owner_mesh() {
+        let _lock = run_lock();
+        let computer_dir = temp_dir("mesh-join-computer");
+        let phone_dir = temp_dir("mesh-join-phone");
+        crate::api::complete_first_run_in(&phone_dir, "Pixel").unwrap();
+
+        // The owner's mesh invite rides in a version-3 invitation (rd58c);
+        // the host listens on loopback and the QR points at it.
+        let mesh = Arc::new(FakeMesh::joined(Ipv4Addr::new(100, 64, 0, 9)));
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (identity, keys, book, invitation) = issue_mesh_invitation(
+            &computer_dir,
+            vec![EndpointHint::new(
+                IpAddr::from(Ipv4Addr::LOCALHOST),
+                addr.port(),
+            )],
+        );
+        *mesh.dial_to.lock().unwrap() = Some(addr);
+        let host = start_link_with_invitation_in(
+            &computer_dir,
+            listener,
+            Arc::clone(&identity),
+            Arc::clone(&keys),
+            book,
+            invitation,
+        )
+        .unwrap();
+        assert_eq!(host.phase, LINK_PHASE_WAITING);
+
+        // The phone scans the QR: the join runs the mesh join first, then the
+        // link race over the LAN candidate.
+        let mesh_client: Arc<dyn MeshClient> = mesh.clone();
+        let join = join_link_in_with_mesh(
+            &phone_dir,
+            host.qr_text.as_deref().unwrap(),
+            None,
+            lan_dial,
+            Some(mesh_client),
+        )
+        .unwrap();
+        assert_eq!(join.phase, LINK_PHASE_WAITING);
+
+        spin_until("both devices show the phrase", || {
+            link_status().phase == LINK_PHASE_PHRASE && join_status().phase == LINK_PHASE_PHRASE
+        });
+        wallet_link_approve("yes").unwrap();
+        spin_until("the link completes", || {
+            link_status().phase == LINK_PHASE_LINKED && join_status().phase == LINK_PHASE_LINKED
+        });
+
+        // The phone joined the owner's mesh through the invite: the fake was
+        // given the login server and the phone's own name, and the auth key
+        // was passed (its length only is recorded - never its content).
+        let calls = mesh.calls.lock().unwrap().clone();
+        assert_eq!(calls.len(), 1, "the mesh join ran exactly once");
+        assert_eq!(calls[0].0, MESH_LOGIN_SERVER);
+        assert_eq!(calls[0].1, "Pixel");
+        assert_eq!(calls[0].2, MESH_AUTH_KEY.len());
+
+        // The membership record survives in the phone's private directory and
+        // reports the phone's own 100.64 address - public values only.
+        let status = crate::meshjoin::status(&phone_dir);
+        assert_eq!(status.phase, MESH_PHASE_JOINED);
+        assert_eq!(status.address.as_deref(), Some("100.64.0.9"));
+        let record = std::fs::read_to_string(phone_dir.join("mesh-join.json")).unwrap();
+        assert!(record.contains("100.64.0.9"));
+        assert!(record.contains(MESH_LOGIN_SERVER));
+        assert!(
+            !record.contains(MESH_AUTH_KEY),
+            "the auth key rode in the record"
+        );
+
+        wallet_link_cancel().unwrap();
+        cleanup(&computer_dir);
+        cleanup(&phone_dir);
+    }
+
+    /// Task rd58b: the membership survives a restart - the record lives in
+    /// the app's private directory, so a new app run reports "joined" with
+    /// the phone's own 100.64 address without joining again.
+    #[test]
+    fn the_mesh_membership_survives_a_restart() {
+        let _lock = run_lock();
+        let phone_dir = temp_dir("mesh-restart-phone");
+        crate::api::complete_first_run_in(&phone_dir, "Pixel").unwrap();
+        assert_eq!(
+            crate::meshjoin::status(&phone_dir).phase,
+            MESH_PHASE_NOT_JOINED
+        );
+
+        // One app run joins the owner's mesh...
+        let mesh: Arc<dyn MeshClient> = Arc::new(FakeMesh::joined(Ipv4Addr::new(100, 64, 0, 9)));
+        ensure_mesh_joined(&phone_dir, &mesh, MESH_LOGIN_SERVER, MESH_AUTH_KEY, "Pixel").unwrap();
+
+        // ...and the next app run reads the record from disk: joined, with
+        // the phone's own address, no mesh server in sight. The record holds
+        // the public values only.
+        let status = crate::meshjoin::status(&phone_dir);
+        assert_eq!(status.phase, MESH_PHASE_JOINED);
+        assert_eq!(status.address.as_deref(), Some("100.64.0.9"));
+        let record = std::fs::read_to_string(phone_dir.join("mesh-join.json")).unwrap();
+        assert!(!record.contains(MESH_AUTH_KEY));
+
+        cleanup(&phone_dir);
+    }
+
+    /// Task rd58b: a reinstall wipes the app's private directory - the
+    /// membership record and the tsnet state with it - so the next scan of a
+    /// fresh invite re-enrols the phone from scratch.
+    #[test]
+    fn a_reinstall_rejoins_with_a_fresh_invite() {
+        let _lock = run_lock();
+        let phone_dir = temp_dir("mesh-reinstall-phone");
+        crate::api::complete_first_run_in(&phone_dir, "Pixel").unwrap();
+
+        // The first install joins...
+        let mesh: Arc<dyn MeshClient> = Arc::new(FakeMesh::joined(Ipv4Addr::new(100, 64, 0, 9)));
+        ensure_mesh_joined(&phone_dir, &mesh, MESH_LOGIN_SERVER, MESH_AUTH_KEY, "Pixel").unwrap();
+        assert_eq!(crate::meshjoin::status(&phone_dir).phase, MESH_PHASE_JOINED);
+        assert!(phone_dir.join("mesh-join.json").is_file());
+
+        // ...the reinstall wipes the private directory...
+        std::fs::remove_dir_all(&phone_dir).unwrap();
+        std::fs::create_dir_all(&phone_dir).unwrap();
+        crate::api::complete_first_run_in(&phone_dir, "Pixel").unwrap();
+        assert_eq!(
+            crate::meshjoin::status(&phone_dir).phase,
+            MESH_PHASE_NOT_JOINED
+        );
+
+        // ...and a fresh invite re-enrols the phone.
+        let fresh = Arc::new(FakeMesh::joined(Ipv4Addr::new(100, 64, 0, 10)));
+        let fresh_mesh: Arc<dyn MeshClient> = fresh.clone();
+        ensure_mesh_joined(
+            &phone_dir,
+            &fresh_mesh,
+            MESH_LOGIN_SERVER,
+            "tskey-auth-fresh-key",
+            "Pixel",
+        )
+        .unwrap();
+        let status = crate::meshjoin::status(&phone_dir);
+        assert_eq!(status.phase, MESH_PHASE_JOINED);
+        assert_eq!(status.address.as_deref(), Some("100.64.0.10"));
+        assert_eq!(fresh.calls.lock().unwrap().len(), 1);
+
+        cleanup(&phone_dir);
+    }
+
+    /// Task rd58b: the join race's 100.64.x.x candidates are dialled through
+    /// the embedded node - [`MeshClient::dial_tcp`] - and never through the
+    /// plain LAN dialer.
+    #[test]
+    fn mesh_candidates_are_dialled_through_the_embedded_node() {
+        let _lock = run_lock();
+        let computer_dir = temp_dir("mesh-dial-computer");
+        let phone_dir = temp_dir("mesh-dial-phone");
+        crate::api::complete_first_run_in(&phone_dir, "Pixel").unwrap();
+
+        // The host listens on loopback; the QR carries only a mesh hint, so
+        // the race's one candidate is a 100.64 address the embedded node must
+        // dial. 100.64.0.5 is the host's mesh address as the QR sees it.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mesh_host = SocketAddr::from((Ipv4Addr::new(100, 64, 0, 5), addr.port()));
+        let (identity, keys, book, invitation) = issue_mesh_invitation(
+            &computer_dir,
+            vec![EndpointHint::new(
+                IpAddr::from(Ipv4Addr::new(100, 64, 0, 5)),
+                addr.port(),
+            )],
+        );
+        let mesh = Arc::new(FakeMesh::joined(Ipv4Addr::new(100, 64, 0, 9)));
+        *mesh.dial_to.lock().unwrap() = Some(addr);
+        let host = start_link_with_invitation_in(
+            &computer_dir,
+            listener,
+            Arc::clone(&identity),
+            Arc::clone(&keys),
+            book,
+            invitation,
+        )
+        .unwrap();
+
+        // The injected LAN dialer refuses everything: if the mesh candidate
+        // ever reached it, the join would fail - proving the mesh dial is the
+        // one that carried the pairing.
+        let mesh_client: Arc<dyn MeshClient> = mesh.clone();
+        let join = join_link_in_with_mesh(
+            &phone_dir,
+            host.qr_text.as_deref().unwrap(),
+            None,
+            |_addr| {
+                Err(io::Error::new(
+                    io::ErrorKind::AddrNotAvailable,
+                    "the LAN dialer is refused here",
+                ))
+            },
+            Some(mesh_client),
+        )
+        .unwrap();
+        assert_eq!(join.phase, LINK_PHASE_WAITING);
+        spin_until("both devices show the phrase", || {
+            link_status().phase == LINK_PHASE_PHRASE && join_status().phase == LINK_PHASE_PHRASE
+        });
+        wallet_link_approve("yes").unwrap();
+        spin_until("the link completes over the mesh", || {
+            link_status().phase == LINK_PHASE_LINKED && join_status().phase == LINK_PHASE_LINKED
+        });
+
+        assert!(
+            mesh.dialed.lock().unwrap().contains(&mesh_host),
+            "the mesh address {mesh_host} was never dialled through the embedded node"
+        );
+        wallet_link_cancel().unwrap();
+        cleanup(&computer_dir);
+        cleanup(&phone_dir);
+    }
+
+    /// Task rd58b: a plain (version-2) invitation never touches the mesh -
+    /// the join race runs exactly as before, and an embedded mesh client that
+    /// is present stays completely untouched.
+    #[test]
+    fn a_plain_invitation_never_touches_the_mesh() {
+        let _lock = run_lock();
+        let computer_dir = temp_dir("mesh-plain-computer");
+        let phone_dir = temp_dir("mesh-plain-phone");
+        crate::api::complete_first_run_in(&computer_dir, "Office PC").unwrap();
+        crate::api::complete_first_run_in(&phone_dir, "Pixel").unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = start_link_in(
+            &computer_dir,
+            listener,
+            vec![EndpointHint::new(
+                IpAddr::from(Ipv4Addr::LOCALHOST),
+                addr.port(),
+            )],
+        )
+        .unwrap();
+
+        // Even with an embedded mesh client injected, a plain invitation joins
+        // without ever calling it.
+        let mesh = Arc::new(FakeMesh::joined(Ipv4Addr::new(100, 64, 0, 9)));
+        let mesh_client: Arc<dyn MeshClient> = mesh.clone();
+        let join = join_link_in_with_mesh(
+            &phone_dir,
+            state.qr_text.as_deref().unwrap(),
+            None,
+            lan_dial,
+            Some(mesh_client),
+        )
+        .unwrap();
+        assert_eq!(join.phase, LINK_PHASE_WAITING);
+        spin_until("both devices show the phrase", || {
+            link_status().phase == LINK_PHASE_PHRASE && join_status().phase == LINK_PHASE_PHRASE
+        });
+        wallet_link_approve("yes").unwrap();
+        spin_until("the link completes", || {
+            link_status().phase == LINK_PHASE_LINKED && join_status().phase == LINK_PHASE_LINKED
+        });
+
+        assert!(
+            mesh.calls.lock().unwrap().is_empty(),
+            "a plain invitation touched the mesh"
+        );
+        assert!(mesh.dialed.lock().unwrap().is_empty());
+        assert_eq!(
+            crate::meshjoin::status(&phone_dir).phase,
+            MESH_PHASE_NOT_JOINED
+        );
+
+        wallet_link_cancel().unwrap();
+        cleanup(&computer_dir);
+        cleanup(&phone_dir);
+    }
+
+    /// The shared body of the clear-message tests: a version-3 QR whose mesh
+    /// join fails with `error` reports `expected` as the plain reason, and no
+    /// membership record is written.
+    fn assert_mesh_join_fails_with(error: MeshJoinError, expected: &str) {
+        let _lock = run_lock();
+        let computer_dir = temp_dir("mesh-fail-computer");
+        let phone_dir = temp_dir("mesh-fail-phone");
+        crate::api::complete_first_run_in(&phone_dir, "Pixel").unwrap();
+        let qr = mesh_invite_qr(&computer_dir);
+        let mesh = Arc::new(FakeMesh::failing(error));
+        let mesh_client: Arc<dyn MeshClient> = mesh.clone();
+        let join =
+            join_link_in_with_mesh(&phone_dir, &qr, None, lan_dial, Some(mesh_client)).unwrap();
+        assert_eq!(join.phase, LINK_PHASE_WAITING);
+        spin_until("the join reports the failure", || {
+            join_status().phase == LINK_PHASE_FAILED
+        });
+        let failed = join_status();
+        assert_eq!(failed.error.as_deref(), Some(expected));
+        assert_eq!(
+            crate::meshjoin::status(&phone_dir).phase,
+            MESH_PHASE_NOT_JOINED
+        );
+        cleanup(&computer_dir);
+        cleanup(&phone_dir);
+    }
+
+    /// Task rd58b: an expired mesh invite gives a clear message - the invite's
+    /// single-use preauth key outlived its window - and no membership record
+    /// is written.
+    #[test]
+    fn an_expired_mesh_invite_gives_a_clear_message() {
+        assert_mesh_join_fails_with(
+            MeshJoinError::InviteExpired,
+            &MeshJoinError::InviteExpired.message(),
+        );
+    }
+
+    /// Task rd58b: a used mesh invite gives a clear message - the preauth key
+    /// was already spent - and no membership record is written.
+    #[test]
+    fn a_used_mesh_invite_gives_a_clear_message() {
+        assert_mesh_join_fails_with(
+            MeshJoinError::InviteUsed,
+            &MeshJoinError::InviteUsed.message(),
+        );
+    }
+
+    /// Task rd58b: an unreachable mesh server gives a clear message - the
+    /// owner's Headscale could not be reached - and no membership record is
+    /// written.
+    #[test]
+    fn an_unreachable_mesh_server_gives_a_clear_message() {
+        assert_mesh_join_fails_with(
+            MeshJoinError::ControlUnreachable,
+            &MeshJoinError::ControlUnreachable.message(),
+        );
+    }
+
+    /// Task rd58b: a revoked phone gets a clear message - the owner removed
+    /// this phone's node from the mesh - and no membership record is written.
+    #[test]
+    fn a_revoked_phone_gets_a_clear_message() {
+        assert_mesh_join_fails_with(MeshJoinError::Revoked, &MeshJoinError::Revoked.message());
+    }
+
+    /// The classifier is a pure function against representative libtailscale
+    /// strings: the exact vocabulary is not a contract, so anything
+    /// unrecognised stays `Other` and keeps its detail - the message is never
+    /// silently prettier than the truth.
+    #[test]
+    fn the_classifier_keeps_unrecognised_failures_honest() {
+        assert_eq!(
+            classify_tsnet_error("preauth key expired"),
+            MeshJoinError::InviteExpired
+        );
+        assert_eq!(
+            classify_tsnet_error("auth key already used"),
+            MeshJoinError::InviteUsed
+        );
+        assert_eq!(
+            classify_tsnet_error("node key is unauthorized"),
+            MeshJoinError::Revoked
+        );
+        assert_eq!(
+            classify_tsnet_error("connection refused"),
+            MeshJoinError::ControlUnreachable
+        );
+        assert_eq!(
+            classify_tsnet_error("dns lookup failed for mesh.example.test"),
+            MeshJoinError::ControlUnreachable
+        );
+        assert_eq!(
+            classify_tsnet_error("lookup mesh.example.test: no such host"),
+            MeshJoinError::ControlUnreachable
+        );
+        assert_eq!(
+            classify_tsnet_error("context deadline exceeded"),
+            MeshJoinError::ControlUnreachable
+        );
+        assert_eq!(
+            classify_tsnet_error("something completely new"),
+            MeshJoinError::Other("something completely new".to_string())
+        );
+    }
+
+    /// Task rd58b: while the join runs, the phone's mesh state is
+    /// "connecting" - the Settings screen shows it without a mesh server in
+    /// sight - and once the record exists it is "joined" with the phone's own
+    /// address.
+    #[test]
+    fn the_mesh_status_shows_connecting_then_joined() {
+        let _lock = run_lock();
+        let phone_dir = temp_dir("mesh-status-phone");
+        crate::api::complete_first_run_in(&phone_dir, "Pixel").unwrap();
+        assert_eq!(
+            crate::meshjoin::status(&phone_dir).phase,
+            MESH_PHASE_NOT_JOINED
+        );
+
+        // The fake's gate holds the join mid-flight: the state reads
+        // "connecting" while it runs.
+        let (tx, rx) = mpsc::channel();
+        let mesh = Arc::new(FakeMesh::joined(Ipv4Addr::new(100, 64, 0, 9)));
+        *mesh.gate.lock().unwrap() = Some(rx);
+        let mesh_client: Arc<dyn MeshClient> = mesh.clone();
+        let join_dir = phone_dir.clone();
+        let handle = std::thread::spawn(move || {
+            ensure_mesh_joined(
+                &join_dir,
+                &mesh_client,
+                MESH_LOGIN_SERVER,
+                MESH_AUTH_KEY,
+                "Pixel",
+            )
+        });
+        spin_until("the join shows connecting", || {
+            crate::meshjoin::status(&phone_dir).phase == MESH_PHASE_CONNECTING
+        });
+        tx.send(()).unwrap();
+        let address = handle.join().unwrap().unwrap();
+        assert_eq!(address, Ipv4Addr::new(100, 64, 0, 9));
+
+        // Once the record exists the state is "joined" with the phone's own
+        // address - the join thread is done, nothing is connecting.
+        let status = crate::meshjoin::status(&phone_dir);
+        assert_eq!(status.phase, MESH_PHASE_JOINED);
+        assert_eq!(status.address.as_deref(), Some("100.64.0.9"));
+
+        cleanup(&phone_dir);
+    }
+
+    /// A record from a different version never loads: a stale format reads as
+    /// "not joined" rather than guessing at a future shape.
+    #[test]
+    fn a_stale_mesh_record_version_never_loads() {
+        let _lock = run_lock();
+        let phone_dir = temp_dir("mesh-stale-phone");
+        crate::api::complete_first_run_in(&phone_dir, "Pixel").unwrap();
+        std::fs::write(
+            phone_dir.join("mesh-join.json"),
+            br#"{"version":99,"login_server":"https://mesh.example.test:443","address":"100.64.0.9"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            crate::meshjoin::status(&phone_dir).phase,
+            MESH_PHASE_NOT_JOINED
+        );
+        cleanup(&phone_dir);
+    }
+}

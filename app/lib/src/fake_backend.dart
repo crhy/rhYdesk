@@ -50,6 +50,11 @@ class FakeBackend implements Backend {
   /// and link tests see no mesh complaint.
   bool onMesh = true;
 
+  /// This phone's embedded mesh client state (task rd58b); tests set it to
+  /// drive the home screen's mesh row. The default is a joined phone with a
+  /// fake 100.64 address, so the ordinary phone tests see no mesh complaint.
+  MeshStatus mesh = const MeshStatus(phase: 'joined', address: '100.64.0.2');
+
   /// Every program call the UI asked for, in order: connect, add, share,
   /// pair, answer, stop.
   final List<List<String>> spawned = [];
@@ -86,6 +91,9 @@ class FakeBackend implements Backend {
 
   @override
   bool deviceOnMesh() => onMesh;
+
+  @override
+  MeshStatus meshStatus() => mesh;
 
   @override
   MachineInfo? machineInfo() => machine;

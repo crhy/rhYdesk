@@ -96,7 +96,7 @@ jobs:
           path: build/release/
 
   android:
-    name: Android APK (bridge + libvpx for arm64-v8a, armeabi-v7a and x86_64)
+    name: Android APK (bridge + libvpx + mesh client for arm64-v8a, armeabi-v7a and x86_64)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -127,6 +127,27 @@ jobs:
         run: |
           ver="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)"
           echo "RHYDESK_VERSION=$ver" >> "$GITHUB_ENV"
+      # The phone's embedded mesh client (task rd58b): the APK must carry
+      # libtailscale.so - the tsnet backend scripts/build-tsnet.sh builds from
+      # the pinned libtailscale source (crates/rhydesk-tsnet/libtailscale.pin) -
+      # or the app has no mesh to join, and joining the owner's own Headscale
+      # is the whole point. Go is the pinned go1.27.5 whose tarball sha256 is
+      # recorded in docs/design/embedded-mesh.md; the NDK is the runner image's,
+      # the same one build-android-libs.sh picks under ANDROID_HOME.
+      - name: Install the pinned Go toolchain (go1.27.5, sha256 verified)
+        run: |
+          curl -fL --retry 3 -o "$RUNNER_TEMP/go.tar.gz" \
+            "https://dl.google.com/go/go1.27.5.linux-amd64.tar.gz"
+          echo "174b28eaedab04ef98bf14ee72d24122d14f66fcde618c76028b61d9f88fff91  $RUNNER_TEMP/go.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/go.tar.gz" -C "$RUNNER_TEMP"
+          echo "RHYDESK_GO=$RUNNER_TEMP/go/bin/go" >> "$GITHUB_ENV"
+      - name: Build the embedded mesh client (libtailscale) for the three phone ABIs
+        run: |
+          export NDK_ROOT="$(ls -d "$ANDROID_HOME"/ndk/* | sort -V | tail -1)"
+          export RHYDESK_TSNET_CACHE="$RUNNER_TEMP/rhYdesk-tsnet"
+          for abi in aarch64-linux-android armv7-linux-androideabi x86_64-linux-android; do
+            bash scripts/build-tsnet.sh --only "$abi"
+          done
       - name: Build the Android bridge and static libvpx into jniLibs
         run: bash app/scripts/build-android-libs.sh
       # The CI build is DEBUG-SIGNED: the release keystore is not a CI secret, so

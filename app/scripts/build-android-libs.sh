@@ -7,6 +7,12 @@
 # it is not already cached, cargo-builds the bridge for each target, and copies
 # the stripped .so into app/android/app/src/main/jniLibs/<abi>/.
 #
+# It also stages the embedded mesh client's libtailscale.so (task rd58b) into
+# the same jniLibs directories: scripts/build-tsnet.sh builds it from the
+# pinned libtailscale source first, and the phone's tsnet node loads it from
+# the APK's own native lib directory - the app joins the owner's Headscale
+# itself, with no Tailscale app and no VPN permission.
+#
 # Requirements: an Android SDK with an NDK (ANDROID_HOME or NDK_HOME), a rustup
 # toolchain with aarch64-linux-android, armv7-linux-androideabi and
 # x86_64-linux-android installed (RUSTUP_HOME and CARGO_HOME, or rustup on
@@ -87,6 +93,18 @@ for t in aarch64-linux-android armv7-linux-androideabi x86_64-linux-android; do
     echo "  ok: $t"
 done
 
+# The embedded mesh client must be built before the bridge is staged: the APK
+# carries libtailscale.so beside librhydesk_ffi.so (task rd58b), and a missing
+# .so fails here with the fix, not minutes later at the APK ABI check.
+echo "== checking the embedded mesh client is built =="
+for t in aarch64-linux-android armv7-linux-androideabi x86_64-linux-android; do
+    if [ ! -f "$repo_root/build/tsnet/$t/libtailscale.so" ]; then
+        echo "error: build/tsnet/$t/libtailscale.so is missing; run bash scripts/build-tsnet.sh first" >&2
+        exit 1
+    fi
+    echo "  ok: $t"
+done
+
 if ! command -v nasm >/dev/null 2>&1 && ! command -v yasm >/dev/null 2>&1; then
     echo "== fetching nasm into $scratch/tools =="
     mkdir -p "$scratch/tools"
@@ -159,11 +177,28 @@ build_bridge() {
     sha256sum "$jni/$jni_abi/librhydesk_ffi.so"
 }
 
+# Stage the embedded mesh client's libtailscale.so (built by
+# scripts/build-tsnet.sh from the pinned libtailscale source, task rd58b) into
+# jniLibs beside the bridge: the phone's tsnet node loads it from the APK's
+# own native lib directory at runtime, so the app joins the owner's Headscale
+# itself - no Tailscale app, no VPN permission (the owner's rule, 2026-12-21).
+stage_tsnet() {
+    rust_target="$1"
+    jni_abi="$2"
+    src="$repo_root/build/tsnet/$rust_target/libtailscale.so"
+    mkdir -p "$jni/$jni_abi"
+    cp -f "$src" "$jni/$jni_abi/libtailscale.so"
+    sha256sum "$jni/$jni_abi/libtailscale.so"
+}
+
 build_libvpx arm64 arm64-android-gcc aarch64-linux-android24
 build_bridge arm64 arm64-v8a aarch64-linux-android aarch64-linux-android24 "$scratch/vpx-arm64"
+stage_tsnet aarch64-linux-android arm64-v8a
 build_libvpx armv7 armv7-android-gcc armv7a-linux-androideabi24
 build_bridge armv7 armeabi-v7a armv7-linux-androideabi armv7a-linux-androideabi24 "$scratch/vpx-armv7"
+stage_tsnet armv7-linux-androideabi armeabi-v7a
 build_libvpx x86_64 x86_64-android-gcc x86_64-linux-android24
 build_bridge x86_64 x86_64 x86_64-linux-android x86_64-linux-android24 "$scratch/vpx-x86_64"
+stage_tsnet x86_64-linux-android x86_64
 
-echo "done: $jni/arm64-v8a/librhydesk_ffi.so, $jni/armeabi-v7a/librhydesk_ffi.so and $jni/x86_64/librhydesk_ffi.so are staged"
+echo "done: $jni/{arm64-v8a,armeabi-v7a,x86_64}/librhydesk_ffi.so and libtailscale.so are staged"

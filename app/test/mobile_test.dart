@@ -217,7 +217,8 @@ void main() {
       (tester) async {
     // rd57 (issue #26): every candidate failed, so the panel lists the routes
     // it dialled and — because this phone holds no 100.64.x.x address — says
-    // plainly what is missing. The wording is the gate's grep target.
+    // plainly what is missing. rd58b reworded the advice: the app carries the
+    // mesh client itself, so scanning the computer's QR is a real join.
     final backend = FakeBackend(machine: phoneMachine())..onMesh = false;
     backend.link = const LinkState(
         phase: 'failed',
@@ -232,7 +233,7 @@ void main() {
         findsOneWidget);
     expect(
         find.textContaining("This phone is not on your rhYdesk mesh yet. "
-            "Scan the computer's QR code again to join it."),
+            "Scan the computer's QR code again - the app joins your mesh itself."),
         findsOneWidget);
   });
 
@@ -249,6 +250,28 @@ void main() {
 
     expect(find.textContaining('Tried: 100.64.0.2:53317'), findsOneWidget);
     expect(find.textContaining('not on your rhYdesk mesh'), findsNothing);
+  });
+
+  testWidgets('the phone home shows its mesh status', (tester) async {
+    // rd58b (issue #26): the app carries the mesh client itself, so its home
+    // screen names the membership state - joined with this phone's 100.64
+    // address, connecting while the join runs, not joined otherwise.
+    final backend = FakeBackend(machine: phoneMachine());
+    final controller = phone(backend: backend);
+    backend.mesh = const MeshStatus(phase: 'joined', address: '100.64.0.7');
+    await tester.pumpWidget(RhYdeskApp(controller: controller, mobile: true));
+    await tester.pumpAndSettle();
+    expect(find.text('Mesh: joined (100.64.0.7)'), findsOneWidget);
+
+    backend.mesh = const MeshStatus(phase: 'connecting');
+    await tester.pumpWidget(RhYdeskApp(controller: controller, mobile: true));
+    await tester.pumpAndSettle();
+    expect(find.text('Mesh: connecting'), findsOneWidget);
+
+    backend.mesh = const MeshStatus(phase: 'not joined');
+    await tester.pumpWidget(RhYdeskApp(controller: controller, mobile: true));
+    await tester.pumpAndSettle();
+    expect(find.text('Mesh: not joined'), findsOneWidget);
   });
 
   testWidgets('the camera denial explains how to enable it and offers manual',

@@ -27,6 +27,14 @@ ShareState startSharing({required bool protected, required bool meshInvite}) =>
 /// The share window's current state (the app polls this).
 ShareState shareStatus() => RustLib.instance.api.crateFlowsShareStatus();
 
+/// Forget a pending phone invite (task rd58c): the host UI's Cancel expired
+/// its single-use preauth key, so the share state must not keep carrying the
+/// invite - the app polls `share_status` every second and a cancelled invite
+/// would otherwise come back as a dead pending row. Called by the bridge's
+/// cancel once the key is expired; a no-op when no share window is open.
+Future<void> clearMeshInvite() =>
+    RustLib.instance.api.crateFlowsClearMeshInvite();
+
 /// Answer the open pairing prompt: "control", "view" or anything else denies.
 void answerSharing({required String answer}) =>
     RustLib.instance.api.crateFlowsAnswerSharing(answer: answer);

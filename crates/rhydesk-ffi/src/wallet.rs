@@ -853,12 +853,35 @@ pub(crate) fn start_link_in(
             },
         )
         .map_err(FfiError::new)?;
+    start_link_with_invitation_in(
+        dir,
+        listener,
+        Arc::new(identity),
+        Arc::new(keys),
+        book,
+        invitation,
+    )
+}
+
+/// Start a link from an invitation the test issued itself (task rd58b): the
+/// mesh-join tests drive the host side of the join race against a version-3
+/// invitation carrying the owner's mesh invite, so the book that issued it -
+/// and consumes the claim - rides along.
+pub(crate) fn start_link_with_invitation_in(
+    dir: &Path,
+    listener: TcpListener,
+    identity: Arc<Identity>,
+    keys: Arc<StaticKeys>,
+    book: InvitationBook,
+    invitation: Invitation,
+) -> Result<LinkState, FfiError> {
+    cancel_link_run()?;
     let state = Arc::new(Mutex::new(LinkState {
         phase: LINK_PHASE_WAITING.to_string(),
         code: Some(link_code(&invitation)),
         qr_text: Some(encode_qr(&invitation, &identity)),
         host_device_id: Some(identity.device_id().to_string()),
-        host_name: Some(name),
+        host_name: Some(machine_name(dir)),
         ..Default::default()
     }));
     let approval = Arc::new(ApprovalSlot {
@@ -876,10 +899,10 @@ pub(crate) fn start_link_in(
         run_link(
             dir_owned,
             listener,
-            Arc::new(identity),
-            Arc::new(keys),
+            identity,
+            keys,
             book,
-            clock,
+            MonotonicClock::new(),
             thread_state,
             thread_approval,
             thread_cancel,
@@ -900,7 +923,18 @@ pub(crate) fn start_link_in(
 #[frb(sync)]
 pub fn wallet_link_join(qr_text: &str, words: Option<String>) -> Result<LinkState, FfiError> {
     let dir = machine::data_dir()?;
-    join_link_in(&dir, qr_text, words.as_deref())
+    // Task rd58b: a version-3 share QR joins the owner's mesh in-process, so
+    // the join carries the phone's embedded mesh client. A plain invitation
+    // never touches it.
+    let mesh: Arc<dyn crate::meshjoin::MeshClient> =
+        Arc::new(crate::meshjoin::TsnetMeshClient::new(&dir));
+    join_link_in_with_mesh(
+        &dir,
+        qr_text,
+        words.as_deref(),
+        default_join_dial,
+        Some(mesh),
+    )
 }
 
 /// The dialer the join race uses for one candidate: a bounded connect. The
@@ -914,6 +948,7 @@ fn default_join_dial(addr: SocketAddr) -> std::io::Result<TcpStream> {
 }
 
 /// Join a link against an explicit directory (tests).
+#[cfg(test)]
 pub(crate) fn join_link_in(
     dir: &Path,
     qr_text: &str,
@@ -924,11 +959,32 @@ pub(crate) fn join_link_in(
 
 /// Join a link with an injected dialer (tests): the join race and its
 /// fallback dial every candidate through `dial` (task rd57).
+#[cfg(test)]
 pub(crate) fn join_link_in_with<F>(
     dir: &Path,
     qr_text: &str,
     words: Option<&str>,
     dial: F,
+) -> Result<LinkState, FfiError>
+where
+    F: Fn(SocketAddr) -> std::io::Result<TcpStream> + Send + Sync + 'static,
+{
+    join_link_in_with_mesh(dir, qr_text, words, dial, None)
+}
+
+/// Join a link with an injected dialer and the phone's embedded mesh client
+/// (task rd58b): a version-3 invitation carrying the owner's mesh invite
+/// joins the owner's Headscale first - through `mesh`, the phone's own
+/// node - and then races the candidates: the 100.64.x.x ones are dialled
+/// through that node, the LAN ones through `dial`. A plain invitation never
+/// touches the mesh, and the tests inject a fake, so no mesh server is
+/// needed to prove it.
+pub(crate) fn join_link_in_with_mesh<F>(
+    dir: &Path,
+    qr_text: &str,
+    words: Option<&str>,
+    dial: F,
+    mesh: Option<Arc<dyn crate::meshjoin::MeshClient>>,
 ) -> Result<LinkState, FfiError>
 where
     F: Fn(SocketAddr) -> std::io::Result<TcpStream> + Send + Sync + 'static,
@@ -959,6 +1015,7 @@ where
             thread_state,
             thread_cancel,
             thread_dial,
+            mesh,
         )
     });
     let current = state.lock().unwrap().clone();
@@ -1329,7 +1386,49 @@ fn run_join(
     state: Arc<Mutex<LinkState>>,
     cancel: Arc<AtomicBool>,
     dial: Arc<JoinDial>,
+    mesh: Option<Arc<dyn crate::meshjoin::MeshClient>>,
 ) {
+    // Task rd58b: a version-3 invitation carries the owner's mesh invite
+    // (task rd58c) - the phone joins the owner's own Headscale in-process
+    // first, and the 100.64.x.x candidates below are dialled through that
+    // embedded node. A plain invitation never touches the mesh.
+    let dial = match invitation.mesh_invite() {
+        None => dial,
+        Some(mesh_invite) => {
+            let mesh = match mesh {
+                Some(mesh) => mesh,
+                None => {
+                    fail(&state, &crate::meshjoin::no_mesh_client().message);
+                    return;
+                }
+            };
+            let login_server = mesh_invite.login_server().to_string();
+            let auth_key = mesh_invite.auth_key().to_string();
+            let hostname = name.clone();
+            match crate::meshjoin::ensure_mesh_joined(
+                &dir,
+                &mesh,
+                &login_server,
+                &auth_key,
+                &hostname,
+            ) {
+                Ok(_) => {
+                    let base_dial = Arc::clone(&dial);
+                    Arc::new(move |addr: SocketAddr| -> std::io::Result<TcpStream> {
+                        if rhydesk_cli::is_mesh_address(addr.ip()) {
+                            mesh.dial_tcp(addr)
+                        } else {
+                            base_dial(addr)
+                        }
+                    }) as Arc<JoinDial>
+                }
+                Err(error) => {
+                    fail(&state, &error.message());
+                    return;
+                }
+            }
+        }
+    };
     let candidates = {
         let mut resolver = RouteResolver::new();
         resolver.hints(invitation.hints());

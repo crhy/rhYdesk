@@ -13,7 +13,8 @@ import 'native/api.dart'
         FfiError,
         InvitationInfo,
         MachineInfo,
-        MeshPhoneRow;
+        MeshPhoneRow,
+        MeshStatus;
 import 'native/flows.dart' as flows;
 import 'native/flows.dart'
     show PairState, ShareState, UiState;
@@ -56,6 +57,9 @@ class FfiBackend implements Backend {
 
   @override
   bool deviceOnMesh() => api.deviceOnMesh();
+
+  @override
+  MeshStatus meshStatus() => api.meshStatus();
 
   @override
   MachineInfo? machineInfo() => api.machineInfo();
