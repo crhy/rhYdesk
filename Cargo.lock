@@ -2186,6 +2186,7 @@ dependencies = [
 name = "rhydesk-mesh"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "rand_core 0.6.4",
  "rhydesk-directory",
  "rhydesk-identity",
@@ -2226,6 +2227,8 @@ dependencies = [
 name = "rhydesk-tsnet"
 version = "0.1.0"
 dependencies = [
+ "rhydesk-directory",
+ "rhydesk-identity",
  "rhydesk-mesh",
  "serde_json",
  "thiserror 2.0.21",

@@ -12,8 +12,9 @@
 //!
 //! `owner` verifies the pinned binary, writes the configuration, the
 //! default-deny policy from the rhYdesk directory and the settings record,
-//! then replaces itself with `headscale serve` so signals (SIGHUP reloads the
-//! policy) reach the server directly.
+//! then runs `headscale serve` and stays beside it: grants, revocations and
+//! pairing windows reach the policy within a second (issue #29), and signals
+//! are passed on to the server.
 //!
 //! With `--public-host <name>` (task rd38) the owner serves from anywhere
 //! under that name: Let's Encrypt TLS-ALPN-01 on 0.0.0.0:443, STUN on
@@ -23,8 +24,6 @@
 //! through the headscale CLI on the owner's unix socket and prints the exact
 //! command the member runs to enroll.
 
-#[cfg(unix)]
-use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -157,17 +156,25 @@ fn run_owner(args: &[String]) -> Result<(), String> {
     println!("owner setup written: {}", setup.config_path.display());
     println!("policy: {}", setup.policy_path.display());
 
-    // On Unix the owner replaces this process with `headscale serve` so SIGHUP
-    // reloads the policy directly; elsewhere it runs as a child and reports its
-    // exit.
+    // On Unix the owner keeps the policy current while the server runs;
+    // elsewhere it runs as a child and reports its exit.
     #[cfg(unix)]
     {
-        let error = std::process::Command::new(&binary)
-            .arg("serve")
-            .arg("-c")
-            .arg(&setup.config_path)
-            .exec();
-        Err(format!("could not run the owner: {error}"))
+        let mut follower = rhydesk_mesh::owner::PolicyFollower::new(
+            &directory,
+            &setup.policy_path,
+            std::sync::Arc::new(rhydesk_directory::SystemClock),
+        );
+        match rhydesk_mesh::owner::run(
+            &binary,
+            &setup.config_path,
+            rhydesk_mesh::HEADSCALE_SHA256,
+            &mut follower,
+        ) {
+            Ok(status) if status.success() => Ok(()),
+            Ok(status) => Err(format!("the owner exited with {status}")),
+            Err(error) => Err(format!("could not run the owner: {error}")),
+        }
     }
     #[cfg(not(unix))]
     {

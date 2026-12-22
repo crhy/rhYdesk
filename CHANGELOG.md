@@ -4,6 +4,12 @@ All notable changes to rhYdesk. The format follows [Keep a Changelog](https://ke
 versions follow semantic versioning. The first release runs on Spaced Linux and Windows and ships an
 Android controller ([docs/RELEASE.md](docs/RELEASE.md) lists what works and what does not yet).
 
+## Unreleased
+
+- A phone that joined the mesh can now reach the pairing it was invited to: the mesh owner opens that one listener
+  to that one phone while the pairing runs, and keeps the route only while the phone's grant lives (#29).
+- The mesh owner applies new grants, revocations and expiries within about a second, without a manual reload.
+
 ## test2 refresh - 2026-12-22
 
 - Start the host when Incoming is enabled and recognize a running sign-in host.

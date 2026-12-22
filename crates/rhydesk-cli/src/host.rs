@@ -13,12 +13,12 @@
 
 use std::io::{BufRead, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use rhydesk_directory::{
     validate_name, Access, Computers, ComputersError, GrantStore, PeerRecord, Platform, ScopeFlag,
-    ScopeFlags,
+    ScopeFlags, SystemClock,
 };
 use rhydesk_discovery::Announcer;
 use rhydesk_identity::{DeviceId, Identity, VerifyingKey};
@@ -26,7 +26,10 @@ use rhydesk_invite::{
     encode_qr, open_proof, seal, EndpointHint, InvitationBook, InvitationWords, IssueSpec,
     MeshInvite, Mode, MonotonicClock, Permissions, RedeemError, MAX_EXPIRY_SECS,
 };
-use rhydesk_mesh::{invite_phone, mesh_owner_for_invite, HEADSCALE_SHA256};
+use rhydesk_mesh::{
+    bind_phone, invite_phone, mesh_owner_for_invite, phone_has_address, PairingWindow,
+    HEADSCALE_SHA256,
+};
 use rhydesk_transport::{accept, SessionConfig, StaticKeys};
 use zeroize::Zeroize;
 
@@ -71,7 +74,11 @@ pub struct ShareOptions {
 #[derive(Debug)]
 pub enum ClaimOutcome {
     /// The host approved; the granted scope names.
-    Approved { name: String, scope: Vec<String> },
+    Approved {
+        name: String,
+        scope: Vec<String>,
+        device_id: DeviceId,
+    },
     /// The host refused; the reason.
     Denied { reason: String },
 }
@@ -94,6 +101,7 @@ pub fn run_share(
     // only when the host asked with --mesh-invite. The login server URL and
     // the single-use key ride in the share QR; the app's consent and the
     // Cancel/Revoke are the phone side of the same flow.
+    let mut mesh_phone = None;
     let mesh_invite = if options.mesh_invite {
         let Some((binary, config_path)) = mesh_owner_for_invite(data_dir)
             .map_err(|error| CliError::Argument(error.to_string()))?
@@ -106,10 +114,28 @@ pub fn run_share(
             .map_err(|error| CliError::Argument(error.to_string()))?;
         writeln!(out, "mesh-invite: {}", invite.username())?;
         writeln!(out, "mesh-key-id: {}", invite.key_id())?;
-        Some(MeshInvite::new(
+        let mesh_invite = MeshInvite::new(
             invite.login_server().to_string(),
             invite.auth_key().to_string(),
-        ))
+        );
+        // Enrolling lets the phone reach nothing. This window opens this one
+        // listener to this one phone, and closes when the share ends, however
+        // it ends (issue #29).
+        let window = PairingWindow::open(
+            data_dir,
+            &SystemClock,
+            &[invite.username().to_string()],
+            identity.device_id(),
+            addr.port(),
+        )
+        .map_err(|error| CliError::Argument(error.to_string()))?;
+        mesh_phone = Some(MeshPhone {
+            binary,
+            config_path,
+            username: invite.username().to_string(),
+            window,
+        });
+        Some(mesh_invite)
     } else {
         None
     };
@@ -177,6 +203,9 @@ pub fn run_share(
         if Instant::now() >= deadline {
             break;
         }
+        if let Some(phone) = &mut mesh_phone {
+            phone.keep_open()?;
+        }
         let (stream, peer_addr) = match listener.accept() {
             Ok(pair) => pair,
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
@@ -189,11 +218,28 @@ pub fn run_share(
         stream.set_nodelay(true)?;
         writeln!(out, "claim from {peer_addr}")?;
         out.flush()?;
-        if let Err(error) = handle_claim(
+        match handle_claim(
             stream, peer_addr, &identity, &keys, &book, &clock, data_dir, out,
         ) {
-            writeln!(out, "claim failed: {error}")?;
-            out.flush()?;
+            Err(error) => {
+                writeln!(out, "claim failed: {error}")?;
+                out.flush()?;
+            }
+            Ok(ClaimOutcome::Approved { device_id, .. }) => {
+                let remembered = mesh_phone
+                    .as_ref()
+                    .map(|phone| phone.remember(data_dir, peer_addr, &device_id));
+                match remembered {
+                    // The invited phone is paired: its window has done its work.
+                    Some(Ok(true)) => mesh_phone = None,
+                    Some(Err(error)) => {
+                        writeln!(out, "the phone keeps no mesh route: {error}")?;
+                        out.flush()?;
+                    }
+                    Some(Ok(false)) | None => {}
+                }
+            }
+            Ok(ClaimOutcome::Denied { .. }) => {}
         }
     }
     if let Some(mut announcer) = announcer.take() {
@@ -202,6 +248,48 @@ pub fn run_share(
     writeln!(out, "share window closed")?;
     out.flush()?;
     Ok(())
+}
+
+/// The phone a share invited to the mesh, and its way in while the share runs.
+struct MeshPhone {
+    binary: PathBuf,
+    config_path: PathBuf,
+    username: String,
+    window: PairingWindow,
+}
+
+impl MeshPhone {
+    /// Tie the mesh user to the device that was just approved, so its grant
+    /// opens the desk port to it. Only when the claim came from the phone's own
+    /// mesh address: anyone else approved in this window is another device.
+    /// Returns whether it was the phone.
+    fn remember(
+        &self,
+        data_dir: &Path,
+        peer: SocketAddr,
+        device_id: &DeviceId,
+    ) -> Result<bool, rhydesk_mesh::MeshError> {
+        let from_phone = phone_has_address(
+            &self.binary,
+            &self.config_path,
+            &self.username,
+            peer.ip(),
+            HEADSCALE_SHA256,
+        )?;
+        if from_phone {
+            bind_phone(data_dir, &self.username, device_id)?;
+        }
+        Ok(from_phone)
+    }
+
+    fn keep_open(&mut self) -> Result<(), CliError> {
+        if self.window.needs_renewal(&SystemClock) {
+            self.window
+                .renew(&SystemClock)
+                .map_err(|error| CliError::Argument(error.to_string()))?;
+        }
+        Ok(())
+    }
 }
 
 /// The share QR's endpoint hints: every usable non-loopback interface address
@@ -402,6 +490,7 @@ fn handle_claim(
     Ok(ClaimOutcome::Approved {
         name,
         scope: scope_names,
+        device_id,
     })
 }
 
@@ -460,6 +549,7 @@ fn handle_receipt(
     Ok(ClaimOutcome::Approved {
         name: device_id.to_string(),
         scope,
+        device_id,
     })
 }
 

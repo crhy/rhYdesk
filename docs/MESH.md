@@ -42,20 +42,17 @@ until the owner is started). To reach the owner from anywhere, see
 
 `owner` verifies the binary, writes `config.yaml` (loopback listen, SQLite,
 policy and TLS paths inside the data directory, embedded DERP on the owner only
-with loopback STUN), `policy.hujson` (below) and `mesh.json`, then replaces
-itself with `headscale serve`, so signals reach the server directly. The owner
-needs TLS
+with loopback STUN), `policy.hujson` (below) and `mesh.json`, then runs
+`headscale serve` and stays beside it. The owner needs TLS
 material in the data directory (`cert.pem`, `key.pem`, `noise.key`) — a
 certificate whose names cover the `server_url` — and members must trust its
 CA.
 
-When a grant changes, regenerate and reload:
-
-    rhydesk-meshd policy --directory ~/.local/share/rhydesk \
-        --out /var/lib/rhydesk-mesh/policy.hujson
-    kill -HUP "$(pgrep -x headscale)"
-
-Headscale reloads the policy on SIGHUP; no restart needed.
+The owner process works the policy out again every second and has Headscale
+reload it when it changed, so grants, revocations and pairing windows need no
+command. SIGTERM, SIGINT and SIGHUP are passed on to the server, and on Linux
+the server stops when the owner process dies. On Windows the policy is written
+only when the owner starts.
 
 ## The policy: default-deny, generated from the directory
 
@@ -73,6 +70,25 @@ policy can never fall back to allow-all through a missing section
 (`policy.rs`: default-deny by construction). Mesh usernames are
 `dev-` plus the device ID in lower-case base32, which always passes
 Headscale's username rules.
+
+Two records beside the grants add rules (`pairing.rs`, issue #29):
+
+- **A pairing window** (`mesh-pairing/<random>.json`). A first pairing happens
+  before any grant exists and on a temporary port, so joining the mesh alone
+  would only lead to a timeout. While a share with a phone invite runs, that
+  one phone may reach that one listener; while a phone link runs, the phones
+  already on the mesh may. A window ends when it is closed or used, when its
+  process ends (on Linux) and at the latest 15 minutes after its last renewal.
+  It authorizes no control: the invitation, the phrase and the approval on the
+  host still decide.
+- **A phone binding** (`mesh-phones/<phone user>.json`). A phone joins as
+  `phone-<random>`, not under its device ID. When the approved claim came from
+  that phone's own mesh address, the binding gives it the rule its grant earns,
+  for as long as the grant lives.
+
+`crates/rhydesk-tsnet/tests/pairing_policy.rs` proves this with the pinned
+Headscale, three mesh nodes and the policy above, without a test rule. It does
+not cover a real phone on another network.
 
 ## Enrollment
 

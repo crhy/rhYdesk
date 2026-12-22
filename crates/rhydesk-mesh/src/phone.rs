@@ -313,6 +313,35 @@ pub fn phone_nodes(
     Ok(phones)
 }
 
+/// Whether the mesh address `address` belongs to the phone user `username`:
+/// only then is a claim from that address the phone the invite was made for.
+pub fn phone_has_address(
+    binary: &Path,
+    config_path: &Path,
+    username: &str,
+    address: std::net::IpAddr,
+    expected_sha256: &str,
+) -> Result<bool, MeshError> {
+    verify_binary(binary, expected_sha256)?;
+    let listing = headscale_cli(binary, config_path, &["nodes", "list", "-u", username])?;
+    Ok(listing_array(&listing)
+        .iter()
+        .any(|node| holds_address(node, address)))
+}
+
+/// Headscale's field names have drifted across versions, so any string in the
+/// node that parses to the same address counts.
+fn holds_address(value: &serde_json::Value, address: std::net::IpAddr) -> bool {
+    match value {
+        serde_json::Value::String(text) => text.parse() == Ok(address),
+        serde_json::Value::Array(items) => items.iter().any(|item| holds_address(item, address)),
+        serde_json::Value::Object(fields) => {
+            fields.values().any(|field| holds_address(field, address))
+        }
+        _ => false,
+    }
+}
+
 /// Expire (log out) a phone node now (task rd58c): the host UI's Revoke on a
 /// joined phone. Expiring forces the phone to reauthenticate; with the
 /// single-use invite key already spent, the phone is off the mesh.

@@ -21,10 +21,17 @@ integration = []
 thiserror = "2"
 
 [dev-dependencies]
+rhydesk-directory = { path = "../rhydesk-directory" }
+rhydesk-identity = { path = "../rhydesk-identity" }
 rhydesk-mesh = { path = "../rhydesk-mesh" }
 serde_json = "1"
 
 [[test]]
 name = "embedded_mesh"
 path = "tests/embedded_mesh.rs"
+required-features = ["integration"]
+
+[[test]]
+name = "pairing_policy"
+path = "tests/pairing_policy.rs"
 required-features = ["integration"]

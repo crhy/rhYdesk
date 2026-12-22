@@ -1221,6 +1221,35 @@ fn link_code(invitation: &Invitation) -> String {
     hex[..8].to_uppercase()
 }
 
+/// On the mesh owner's computer, let the phones that already joined the mesh
+/// reach this link's listener while it runs (issue #29). Without it a phone
+/// away from home joins the mesh and then times out here. Anything that goes
+/// wrong leaves the link working on the local network, as before.
+fn mesh_window(
+    dir: &Path,
+    identity: &Identity,
+    listener: &TcpListener,
+) -> Option<rhydesk_mesh::PairingWindow> {
+    let (binary, config) = rhydesk_mesh::mesh_owner_for_invite(dir).ok()??;
+    let mut phones = rhydesk_mesh::phone_nodes(&binary, &config, rhydesk_mesh::HEADSCALE_SHA256)
+        .ok()?
+        .into_iter()
+        .map(|phone| phone.username)
+        .collect::<Vec<_>>();
+    phones.dedup();
+    let port = listener.local_addr().ok()?.port();
+    rhydesk_mesh::PairingWindow::open(dir, &SystemClock, &phones, identity.device_id(), port).ok()
+}
+
+fn keep_open(window: &mut Option<rhydesk_mesh::PairingWindow>) {
+    if let Some(window) = window {
+        if window.needs_renewal(&SystemClock) {
+            // Failing to renew ends the window, which is the safe side.
+            let _ = window.renew(&SystemClock);
+        }
+    }
+}
+
 /// The computer's link thread: phase one claims the invitation, phase two
 /// delivers bundles over pinned sessions until cancelled.
 #[allow(clippy::too_many_arguments)]
@@ -1240,6 +1269,7 @@ fn run_link(
         fail(&state, "the listener cannot accept");
         return;
     }
+    let mut mesh_window = mesh_window(&dir, &identity, &listener);
     let phone: (VerifyingKey, [u8; 32]);
     loop {
         if cancel.load(Ordering::Relaxed) {
@@ -1250,6 +1280,7 @@ fn run_link(
             fail(&state, "the link window expired");
             return;
         }
+        keep_open(&mut mesh_window);
         match listener.accept() {
             Ok((stream, peer_addr)) => {
                 stream.set_nonblocking(false).ok();
@@ -1282,6 +1313,7 @@ fn run_link(
     }
     let (phone_key, phone_static) = phone;
     while !cancel.load(Ordering::Relaxed) {
+        keep_open(&mut mesh_window);
         match listener.accept() {
             Ok((stream, _peer)) => {
                 stream.set_nonblocking(false).ok();

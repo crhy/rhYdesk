@@ -7,6 +7,10 @@
 //! reads as deny-all - the policy is default-deny by construction, never by
 //! a missing section.
 //!
+//! Two records beside the grants add rules ([`crate::pairing`]): an open
+//! pairing window admits its phone to one temporary listener port, and a phone
+//! bound to a granted device gets that grant's rule under its own mesh name.
+//!
 //! The rule is transport permission only: joining the mesh and passing this
 //! policy authorizes no rhYdesk control. The session still needs the grant
 //! the host daemon checks at hello, and revoking the grant ends the session
@@ -18,18 +22,20 @@ use std::sync::Arc;
 use rhydesk_directory::{Access, Clock, Grant, SystemClock};
 use rhydesk_identity::DeviceId;
 
+use crate::pairing::{phone_bindings, window_rules, PhoneBinding};
 use crate::MeshError;
 
-/// The daemon's desk port: the only port a mesh rule may open. Mirrors
+/// The daemon's desk port: the only port a grant opens. Mirrors
 /// `rhydesk_daemon::DEFAULT_PORT` (sessions dial 21001).
 pub const DESK_PORT: u16 = 21001;
 
 /// One allow rule: the mesh user `src_user` may reach `dst_user` on
-/// [`DESK_PORT`], TCP only. Usernames are headscale usernames (no "@").
+/// `port`, TCP only. Usernames are headscale usernames (no "@").
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct MeshRule {
     pub src_user: String,
     pub dst_user: String,
+    pub port: u16,
 }
 
 /// The mesh username of a device: `dev-` plus the device ID in lower-case
@@ -54,22 +60,34 @@ pub fn policy_for_directory_with_clock(
     directory: &Path,
     clock: Arc<dyn Clock>,
 ) -> Result<String, MeshError> {
-    let access = Access::open_with(directory, clock)?;
-    let rules = access
+    let access = Access::open_with(directory, clock.clone())?;
+    let phones = phone_bindings(directory)?;
+    let mut rules = access
         .list()
         .iter()
         .filter(|grant| access.authorize(&grant.subject()).is_ok())
-        .map(rule_for_grant)
+        .flat_map(|grant| rules_for_grant(grant, &phones))
         .collect::<Vec<_>>();
+    rules.extend(window_rules(directory, clock.now_unix_secs())?);
     Ok(render_policy(&rules))
 }
 
-/// The single rule one grant grants: subject reaches issuer on the desk port.
-fn rule_for_grant(grant: &Grant) -> MeshRule {
-    MeshRule {
-        src_user: mesh_username(&grant.subject()),
-        dst_user: mesh_username(&grant.issuer()),
-    }
+/// What one grant opens: its subject reaches the issuer on the desk port,
+/// under its device name and under every phone name bound to that device.
+fn rules_for_grant(grant: &Grant, phones: &[PhoneBinding]) -> Vec<MeshRule> {
+    let subject = mesh_username(&grant.subject());
+    let bound = phones
+        .iter()
+        .filter(|binding| binding.device == subject)
+        .map(|binding| binding.phone.clone());
+    std::iter::once(subject.clone())
+        .chain(bound)
+        .map(|src_user| MeshRule {
+            src_user,
+            dst_user: mesh_username(&grant.issuer()),
+            port: DESK_PORT,
+        })
+        .collect()
 }
 
 /// Render the policy file. The `"acls"` section is always present - an empty
@@ -81,7 +99,7 @@ pub fn render_policy(rules: &[MeshRule]) -> String {
         .map(|rule| {
             format!(
                 "    {{\n      \"action\": \"accept\",\n      \"proto\": \"tcp\",\n      \"src\": [\"{}@\"],\n      \"dst\": [\"{}@:{}\"]\n    }}",
-                rule.src_user, rule.dst_user, DESK_PORT
+                rule.src_user, rule.dst_user, rule.port
             )
         })
         .collect::<Vec<_>>();
@@ -214,6 +232,7 @@ mod tests {
         let policy = render_policy(&[MeshRule {
             src_user: mesh_username(&device(1)),
             dst_user: mesh_username(&device(2)),
+            port: DESK_PORT,
         }]);
         assert!(serde_json::from_str::<serde_json::Value>(&policy).is_ok());
     }
