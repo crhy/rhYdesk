@@ -32,6 +32,7 @@ android {
         // The Android app is "rhYdesk Wallet" (task rd43, rhY 2026-12-17).
         // The id is fixed at first F-Droid listing and can never change.
         applicationId = "dev.rhydesk.wallet"
+        applicationIdSuffix = ".test2"
         // You can update the following values to match your application needs.
         // For more information, see: https://flutter.dev/to/review-gradle-config.
         minSdk = flutter.minSdkVersion
