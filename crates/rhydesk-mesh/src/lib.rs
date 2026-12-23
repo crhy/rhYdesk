@@ -28,6 +28,7 @@ pub mod pairing;
 pub mod phone;
 pub mod pin;
 pub mod policy;
+pub mod prereq;
 pub mod service;
 
 pub use config::{MeshSettings, OwnerConfig};
