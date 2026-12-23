@@ -81,6 +81,18 @@ impl ClipboardWorker {
     }
 }
 
+/// Where a session's peer came from, for the log line (task rk3n step 7): a
+/// mesh visitor arrives on a tsnet socketpair with no local address, so the hub
+/// hands it the loopback sentinel (127.0.0.1:0); the log says "over the mesh"
+/// rather than showing the sentinel. A LAN peer shows its real address.
+fn peer_label(peer_addr: SocketAddr) -> String {
+    if peer_addr.ip().is_loopback() && peer_addr.port() == 0 {
+        "over the mesh".to_string()
+    } else {
+        peer_addr.to_string()
+    }
+}
+
 /// Run one controller session to completion over `stream`.
 pub fn handle_connection(
     mut stream: TcpStream,
@@ -213,7 +225,8 @@ pub fn handle_connection(
         );
     }
     println!(
-        "approved {name} ({device}) from {peer_addr} scope: {}",
+        "approved {name} ({device}) from {} scope: {}",
+        peer_label(peer_addr),
         granted_names.join(", ")
     );
 
@@ -708,5 +721,21 @@ fn grant_reason(error: &AccessError) -> String {
         AccessError::Revoked(_) => "access revoked".to_string(),
         AccessError::Expired(_) => "access grant expired".to_string(),
         AccessError::Directory(error) => format!("access list unreadable: {error}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::peer_label;
+    use std::net::SocketAddr;
+
+    /// Task rk3n step 7: a mesh visitor (the loopback sentinel the hub hands a
+    /// tsnet socketpair) logs as "over the mesh", a LAN peer as its address.
+    #[test]
+    fn a_mesh_visitor_logs_over_the_mesh_and_a_lan_peer_as_its_address() {
+        let mesh: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        assert_eq!(peer_label(mesh), "over the mesh");
+        let lan: SocketAddr = "192.168.1.40:51234".parse().unwrap();
+        assert_eq!(peer_label(lan), "192.168.1.40:51234");
     }
 }
