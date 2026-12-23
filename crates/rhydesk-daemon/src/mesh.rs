@@ -290,10 +290,14 @@ pub fn listen(dir: &Path, port: u16) -> Result<Option<MeshRun>, MeshError> {
     run_with(dir, &member, "", port).map(Some)
 }
 
+/// The dial the control channel uses (task rk3o step 4): the running node's
+/// dial in production, an injected function in tests.
+type Dial = Arc<dyn Fn(&str) -> Result<TcpStream, MeshError> + Send + Sync>;
+
 /// The handle to a running mesh supervisor: hand it to whoever drives the mesh
 /// (the control channel, task rk3n step 4) to ask for a (re)join or a leave,
 /// and to read how many attempts have failed. It also carries the running
-/// node (task rk3o step 4) so the control channel can dial with it.
+/// node's dial (task rk3o step 4) so the control channel can dial with it.
 #[derive(Clone)]
 pub struct MeshControl {
     pending: Arc<Mutex<Option<PendingJoin>>>,
@@ -301,8 +305,7 @@ pub struct MeshControl {
     wake: mpsc::Sender<()>,
     attempts: Arc<AtomicUsize>,
     leave: Arc<AtomicBool>,
-    node: Arc<Mutex<Option<Arc<Node>>>>,
-    dial: Arc<dyn Fn(&str) -> Result<TcpStream, MeshError> + Send + Sync>,
+    dial: Dial,
     inert: bool,
 }
 
@@ -384,7 +387,6 @@ impl MeshControl {
             wake: wake_tx,
             attempts: Arc::new(AtomicUsize::new(0)),
             leave: Arc::new(AtomicBool::new(false)),
-            node: Arc::new(Mutex::new(None)),
             dial: Arc::new(|_| Err(MeshError::Other("the mesh is not up yet".to_string()))),
             inert: true,
         }
@@ -403,7 +405,6 @@ impl MeshControl {
             wake: wake_tx,
             attempts: Arc::new(AtomicUsize::new(0)),
             leave: Arc::new(AtomicBool::new(false)),
-            node: Arc::new(Mutex::new(None)),
             dial: Arc::new(dial),
             inert: true,
         }
@@ -440,7 +441,6 @@ pub fn spawn(
         wake: wake_tx,
         attempts: Arc::clone(&attempts),
         leave: Arc::clone(&leave),
-        node: Arc::clone(&node_slot),
         dial: Arc::new(move |addr: &str| {
             let node = dial_slot
                 .lock()

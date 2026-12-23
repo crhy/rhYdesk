@@ -20,7 +20,7 @@
 //! and goes without pushing the consent prompts off the app. A connection with
 //! the wrong or missing token is closed and changes nothing.
 
-use std::io::{BufReader, Read, Write};
+use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
@@ -673,6 +673,7 @@ mod tests {
     use rhydesk_identity::Identity;
     use rhydesk_transport::StaticKeys;
     use std::io::BufRead;
+    use std::io::BufReader;
     use std::sync::atomic::AtomicUsize;
     use std::time::Instant;
 
