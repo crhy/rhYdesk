@@ -214,14 +214,19 @@ impl Node {
         control_url: &CStr,
         auth_key: &CStr,
     ) -> Result<(), TsnetError> {
-        // SAFETY: sd is this node's live handle and each CStr outlives its
-        // call; the setters only copy the strings into the server.
-        for rc in [
-            unsafe { ffi::TsnetSetDir(self.sd, dir.as_ptr()) },
-            unsafe { ffi::TsnetSetHostname(self.sd, hostname.as_ptr()) },
-            unsafe { ffi::TsnetSetControlURL(self.sd, control_url.as_ptr()) },
-            unsafe { ffi::TsnetSetAuthKey(self.sd, auth_key.as_ptr()) },
-        ] {
+        // SAFETY: self.sd is this node's live handle and dir outlives the call;
+        // TsnetSetDir only copies the string into the server.
+        let dir_rc = unsafe { ffi::TsnetSetDir(self.sd, dir.as_ptr()) };
+        // SAFETY: self.sd is live and hostname outlives the call; the setter only
+        // copies the string into the server.
+        let hostname_rc = unsafe { ffi::TsnetSetHostname(self.sd, hostname.as_ptr()) };
+        // SAFETY: self.sd is live and control_url outlives the call; the setter
+        // only copies the string into the server.
+        let control_rc = unsafe { ffi::TsnetSetControlURL(self.sd, control_url.as_ptr()) };
+        // SAFETY: self.sd is live and auth_key outlives the call; the setter only
+        // copies the string into the server and no log carries it (fd -1 above).
+        let auth_rc = unsafe { ffi::TsnetSetAuthKey(self.sd, auth_key.as_ptr()) };
+        for rc in [dir_rc, hostname_rc, control_rc, auth_rc] {
             if rc != 0 {
                 return Err(TsnetError(errmsg(self.sd)));
             }
@@ -273,6 +278,9 @@ impl Node {
         }
         #[cfg(windows)]
         {
+            // SAFETY: self.sd is this node's live handle and TCP and addr outlive
+            // the call; the Go side returns a Winsock SOCKET the tailnet end of the
+            // connection owns, and negatives are errors.
             let fd = unsafe { ffi::RhydeskTsnetDialSocket(self.sd, TCP.as_ptr(), addr.as_ptr()) };
             if fd < 0 {
                 return Err(TsnetError(errmsg(self.sd)));
@@ -302,6 +310,9 @@ impl Node {
         }
         #[cfg(windows)]
         {
+            // SAFETY: self.sd is this node's live handle and the port is a u16 that
+            // i32::from cannot overflow; the Go side returns a Winsock SOCKET this
+            // Listener owns until accept or close, and negatives are errors.
             let fd = unsafe { ffi::RhydeskTsnetListenSocket(self.sd, i32::from(port)) };
             if fd < 0 {
                 return Err(TsnetError(errmsg(self.sd)));
