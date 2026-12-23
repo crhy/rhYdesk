@@ -34,11 +34,28 @@ until the owner is started). To reach the owner from anywhere, see
 
     bash scripts/fetch-headscale.sh            # download + verify the pinned binary
     rhydesk-meshd verify target/headscale/headscale_0.29.8_linux_amd64
+    rhydesk-meshd check --binary target/headscale/headscale_0.29.8_linux_amd64 \
+        --data-dir /var/lib/rhydesk-mesh \
+        --server-url https://owner.example:8443 \
+        --directory ~/.local/share/rhydesk
     rhydesk-meshd owner \
         --binary target/headscale/headscale_0.29.8_linux_amd64 \
         --data-dir /var/lib/rhydesk-mesh \
         --server-url https://owner.example:8443 \
         --directory ~/.local/share/rhydesk
+
+`check` lists every missing prerequisite with its fix - the pinned binary, the
+data directory and its TLS material, the enroll URL, the rhYdesk directory -
+and `owner` runs the same checks before it writes anything, so a fresh install
+fails with the command that resolves it instead of a raw headscale error
+(issue #30). The Linux package ships `rhydesk-meshd` and the
+`/etc/init.d/headscale` service script; the owner stays off until you run it.
+
+**Creating a new mesh** is the owner setup above on your own PC. **Joining an
+existing mesh** needs no setup on the joining machine: take the owner's server
+URL and a single-use preauth key (`rhydesk-meshd invite-member` on the owner, or
+the phone share QR) and run `tailscale up --login-server <url> --auth-key <key>`
+on it, then add the desk-port route ([Enrollment](#enrollment) below).
 
 `owner` verifies the binary, writes `config.yaml` (loopback listen, SQLite,
 policy and TLS paths inside the data directory, embedded DERP on the owner only

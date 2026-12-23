@@ -13,6 +13,7 @@ The Linux package and a simulated phone handoff were tested in isolation. Physic
 | Controller | Sit here to use the other computer. Open Wallet. | The host during pairing and the desktop session |
 | Host | This screen will be shared. Enable Incoming here. | A signed-in desktop where someone can approve the request |
 | Android phone | Scan the controller first and the host second. | The controller during linking and delivery |
+| Mesh owner (optional) | One PC runs the pinned Headscale so machines off the LAN reach each other. | The pinned headscale binary and its TLS material; `rhydesk-meshd check` lists what is missing |
 
 Use the refreshed test2 downloads on all three devices. The filenames were reused. A copy saved before the refresh may contain the previous build. Compare the file with [SHA256SUMS](https://github.com/crhy/rhYdesk/releases/download/test2/SHA256SUMS) or the [recorded hashes](TEST2-VALIDATION.md#published-files).
 
@@ -35,7 +36,7 @@ Expect **0.1.0-2**. The original test2 identified itself as 0.1.0, the same vers
 
 Open **rhYdesk** from the desktop applications menu. To see launch errors, run `/usr/lib/rhydesk/rhydesk` as the signed-in user. The command `rhydesk` runs the CLI. If an older daemon survived an upgrade, sign out and back in.
 
-The [Linux archive](https://github.com/crhy/rhYdesk/releases/download/test2/rhydesk-test2-linux-x86_64.tar.gz) includes installation instructions. Both Linux downloads target x86-64 and require libvpx12. The archive has the same library constraint. Check `apt policy libvpx12` if installation fails. Do not substitute a different library by renaming it. See [#30](https://github.com/crhy/rhYdesk/issues/30).
+The [Linux archive](https://github.com/crhy/rhYdesk/releases/download/test2/rhydesk-test2-linux-x86_64.tar.gz) includes installation instructions. Both Linux downloads target x86-64 and bundle their own libvpx, so the system's libvpx SONAME is no longer a constraint. GTK3 and the X11 libraries still come from the system: on Spaced/Devuan `apt install libgtk-3-0t64 libx11-6 libxext6 libxtst6`, on Mint/Ubuntu the GTK3 package is `libgtk-3-0`. Do not substitute a different library by renaming it. See [#30](https://github.com/crhy/rhYdesk/issues/30).
 
 ## Install on Windows
 
@@ -69,10 +70,11 @@ The earlier Wallet and test2 can coexist. Test2 has its own identity. To retain 
 | Review succeeds but Connect fails | Check Incoming and Access on the host. Linux users can run `ss -lnt` and look for TCP 21001. Windows users can run `Get-NetTCPConnection -LocalPort 21001 -State Listen`. |
 | Connected but cannot move the pointer | Check whether the host chose View only. Ask the host to approve a new control session. |
 | Mesh says joined but pairing times out | Membership and listener reachability are separate. See [#29](https://github.com/crhy/rhYdesk/issues/29). Try a LAN handoff to isolate the problem. |
+| Mesh owner unreachable, or a member cannot enroll | `rhydesk-meshd check` names the missing piece and its fix; is the owner service running (`/etc/init.d/headscale status`)? Does the data directory hold the TLS material ([MESH.md](MESH.md))? |
 
 ## Across networks
 
-Use an existing reachable route or an [owner-operated Headscale mesh](REMOTE.md). The desktop packages do not set up a public mesh owner automatically. For phone enrollment, use **Show QR code** on the configured owner and explicitly enable **Let a phone join my mesh**. Scan that fresh code on Android. The embedded client can join without an Android system VPN interface. A saved membership does not guarantee a live route. Return to the separate controller-link and host-handoff steps above.
+Use an existing reachable route or an [owner-operated Headscale mesh](REMOTE.md). The desktop packages do not set up a public mesh owner automatically, but the Linux package ships the owner tool: `rhydesk-meshd check` lists the missing prerequisites (pinned binary, TLS material, directories) with their fixes before the owner setup ([MESH.md](MESH.md)). Creating a new mesh is the owner setup on your own PC; joining an existing mesh needs only the owner's URL and a single-use preauth key on the joining machine. For phone enrollment, use **Show QR code** on the configured owner and explicitly enable **Let a phone join my mesh**. Scan that fresh code on Android. The embedded client can join without an Android system VPN interface. A saved membership does not guarantee a live route. Return to the separate controller-link and host-handoff steps above.
 
 The app has no hosted pairing broker. An owner's mesh may carry traffic through DERP when a direct route fails. A successful connection alone does not establish a direct path. Never expose the local control channel or disable the firewall to work around pairing.
 

@@ -14,6 +14,10 @@
 #                                           goes through the autostart entry;
 #                                           the init script is for a headless
 #                                           boot and is enabled by hand)
+# Both payloads bundle their own libvpx (usr/lib/rhydesk/lib/) and ship
+# /usr/bin/rhydesk-meshd plus the headscale and tailscaled init scripts, so a
+# fresh install carries the mesh owner setup (issue #30); the owner is off by
+# default and nothing starts it automatically.
 #   SHA256SUMS                              one line per artefact
 #
 # Why .deb + tar.gz and not Flatpak/AppImage: Spaced Linux is sysvinit-only and
@@ -69,9 +73,14 @@ rm -rf "$out"
 mkdir -p "$out"
 
 echo "== building the Rust release binaries =="
-cargo build --release --bin rhydesk --bin rhydeskd
-cargo build --release -p rhydesk-ffi
-for f in target/release/rhydesk target/release/rhydeskd target/release/librhydesk_ffi.so; do
+# The payload bundles its own libvpx (below) and every binary carries an
+# $ORIGIN rpath, so neither the archive nor the .deb depends on the builder's
+# libvpx SONAME (issue #30): the payload's lib/ is searched before the system's.
+rpath='-C link-arg=-Wl,-rpath,$ORIGIN -C link-arg=-Wl,-rpath,$ORIGIN/lib -C link-arg=-Wl,-rpath,$ORIGIN/../lib/rhydesk/lib'
+RUSTFLAGS="$rpath" cargo build --release --bin rhydesk --bin rhydeskd --bin rhydesk-meshd
+RUSTFLAGS="$rpath" cargo build --release -p rhydesk-ffi
+for f in target/release/rhydesk target/release/rhydeskd target/release/rhydesk-meshd \
+    target/release/librhydesk_ffi.so; do
     if [ ! -f "$f" ]; then
         echo "error: $f missing after cargo build" >&2
         exit 1
@@ -96,7 +105,21 @@ mkdir -p "$stage/usr/bin" "$stage/usr/lib/rhydesk" "$stage/usr/share/application
     "$stage/etc/init.d" "$stage/etc/xdg/autostart"
 install -m 0755 target/release/rhydesk "$stage/usr/bin/rhydesk"
 install -m 0755 target/release/rhydeskd "$stage/usr/bin/rhydeskd"
+install -m 0755 target/release/rhydesk-meshd "$stage/usr/bin/rhydesk-meshd"
+# The mesh owner service scripts (issue #30): the owner PC runs the pinned
+# Headscale through rhydesk-meshd, and its own client stays enrolled across
+# reboots. Both are opt-in; nothing starts them automatically.
+install -m 0755 packaging/sysvinit/headscale "$stage/etc/init.d/headscale"
+install -m 0755 packaging/sysvinit/tailscaled "$stage/etc/init.d/tailscaled"
 install -m 0755 "$bundle/rhydesk" "$stage/usr/lib/rhydesk/rhydesk"
+# The payload carries the libvpx the binaries actually link, beside them in
+# lib/ (issue #30): the builder's SONAME is no longer a hard dependency.
+vpx_lib="$(ldd target/release/rhydeskd | awk '/libvpx\.so/ {print $3; exit}')"
+if [ -z "$vpx_lib" ] || [ ! -f "$vpx_lib" ]; then
+    echo "error: cannot resolve the libvpx the daemon links" >&2
+    exit 1
+fi
+install -m 0644 "$vpx_lib" "$bundle/lib/"
 cp -r "$bundle/lib" "$stage/usr/lib/rhydesk/lib"
 if [ -d "$bundle/data" ]; then
     cp -r "$bundle/data" "$stage/usr/lib/rhydesk/data"
@@ -115,19 +138,11 @@ done
 
 echo "== building the .deb =="
 mkdir -p "$stage/DEBIAN"
-# The libvpx package is whichever one provides the soname the daemon actually
-# links: libvpx12 on Spaced/Devuan, libvpx9 on Linux Mint 22 / Ubuntu 24.04.
-# A hard-coded name made the .deb uninstallable on one of them.
-vpx_so="$(ldd target/release/rhydeskd | awk '/libvpx\.so/ {print $3; exit}')"
-if [ -z "$vpx_so" ]; then
-    echo "error: target/release/rhydeskd does not link libvpx" >&2
-    exit 1
-fi
-vpx_pkg="$(dpkg-query -S "$(readlink -f "$vpx_so")" | head -1 | cut -d: -f1)"
-if [ -z "$vpx_pkg" ]; then
-    echo "error: no installed package provides $vpx_so" >&2
-    exit 1
-fi
+# libvpx is bundled in the payload (above), so the .deb does not depend on the
+# builder's libvpx package: libvpx12 on Spaced/Devuan, libvpx9 on Mint/Ubuntu.
+# GTK3 and the X11 libraries still come from the system; their package names
+# differ per distribution (libgtk-3-0t64 on Spaced, libgtk-3-0 on Mint 22 /
+# Ubuntu 22.04), which the per-distribution builds (issue #30) address.
 cat > "$stage/DEBIAN/control" <<EOF
 Package: rhydesk
 Version: $deb_version
@@ -135,7 +150,7 @@ Architecture: amd64
 Maintainer: rhYdesk <crhy@users.noreply.github.com>
 Section: utils
 Priority: optional
-Depends: libc6, libgcc-s1, libstdc++6, libgtk-3-0t64, $vpx_pkg, libx11-6, libxext6, libxtst6
+Depends: libc6, libgcc-s1, libstdc++6, libgtk-3-0t64, libx11-6, libxext6, libxtst6
 Recommends: zenity
 Description: Remote desktop between your own computers, with no servers
  rhYdesk pairs your own machines with a single-use QR code or twelve words,
@@ -155,6 +170,8 @@ echo "rhydesk installed."
 echo "  Desktop session: the host daemon starts from the XDG autostart entry."
 echo "  Headless boot (not enabled automatically):"
 echo "    update-rc.d rhydeskd defaults && /etc/init.d/rhydeskd start"
+echo "  Mesh owner (optional, off by default): rhydesk-meshd check lists the"
+echo "    prerequisites; /etc/init.d/headscale runs the owner at boot."
 exit 0
 EOF
 chmod 0755 "$stage/DEBIAN/postinst"
@@ -180,6 +197,14 @@ cat > "$out/INSTALL" <<EOF
 rhYdesk $version - Linux x86_64
 
 This tree is exactly what rhydesk_${deb_version}_amd64.deb installs.
+It bundles its own libvpx (usr/lib/rhydesk/lib/), so it does not depend on
+the system's libvpx SONAME; GTK3 and the X11 libraries still come from the
+system. If a library is missing, install it: on Spaced/Devuan
+
+    apt install libgtk-3-0t64 libx11-6 libxext6 libxtst6
+
+on Mint/Ubuntu the GTK3 package is libgtk-3-0. The package and this tree are
+x86-64 only; on another architecture dpkg reports the architecture mismatch.
 
 Prefer the .deb:
 
@@ -190,19 +215,24 @@ Or install this tree by hand:
     cp -a usr /
     install -m 0644 etc/xdg/autostart/rhydeskd.desktop /etc/xdg/autostart/
     install -m 0755 etc/init.d/rhydeskd /etc/init.d/rhydeskd   # headless only
+    install -m 0755 etc/init.d/headscale /etc/init.d/headscale   # mesh owner only
 
 Then:
   - the app: /usr/lib/rhydesk/rhydesk (menu entry "rhYdesk"),
   - the CLI: rhydesk (on PATH; the app finds it there or via RHYDESK_BIN_DIR),
   - the daemon: rhydeskd (on PATH; starts from the autostart entry, or
     /etc/init.d/rhydeskd start for a headless boot).
+  - the mesh owner (optional, off by default): rhydesk-meshd (on PATH).
+    rhydesk-meshd check lists its prerequisites with their fixes; the owner
+    setup and the create-vs-join distinction are in docs/MESH.md.
 
 Running straight from the unpacked tree (no install):
 
     RHYDESK_BIN_DIR=\$PWD/usr/bin usr/lib/rhydesk/rhydesk
 
-The bridge librhydesk_ffi.so sits beside the app in lib/, which the
-executable's RUNPATH (\$ORIGIN/lib) searches.
+The bridge librhydesk_ffi.so and the bundled libvpx sit beside the app in
+lib/, which the executable's RUNPATH (\$ORIGIN/lib) searches; the CLI and the
+daemon find them through their \$ORIGIN rpaths.
 EOF
 tarball_dir="$out/rhydesk-${version}-linux-x86_64"
 rm -rf "$tarball_dir"
