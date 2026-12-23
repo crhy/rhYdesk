@@ -67,13 +67,8 @@ impl DecodedFrame {
     /// Convert to packed BGRA (alpha 0xFF), the inverse of the encoder's
     /// input format, BT.601 limited range.
     pub fn to_bgra(&self) -> Vec<u8> {
-        let mut out = vec![0u8; self.width as usize * self.height as usize * 4];
-        i420_to_bgra(
-            &self.yuv,
-            self.width as usize,
-            self.height as usize,
-            &mut out,
-        );
+        let mut out = Vec::with_capacity(self.width as usize * self.height as usize * 4);
+        i420_to_bgra_into(&self.yuv, self.width, self.height, &mut out);
         out
     }
 }
@@ -626,6 +621,21 @@ fn bgra_to_i420(bgra: &[u8], width: usize, height: usize, layout: &I420Layout, o
             out[v_row + cx] = (128 + ((112 * r - 94 * g - 18 * b + 128) >> 8)) as u8;
         }
     }
+}
+
+/// Convert packed I420 into `out` as packed BGRA, reusing `out`'s buffer: it
+/// is cleared and resized to the frame size without zeroing, because the
+/// conversion below writes every byte (issue #36: the viewer converts every
+/// changed frame into the buffer a previous lend freed, not a fresh
+/// allocation).
+pub fn i420_to_bgra_into(yuv: &[u8], width: u32, height: u32, out: &mut Vec<u8>) {
+    let len = width as usize * height as usize * 4;
+    out.clear();
+    out.reserve(len);
+    // SAFETY: i420_to_bgra writes every byte of the buffer - one RGBA per
+    // pixel, alpha included - so the uninitialized tail is never read.
+    unsafe { out.set_len(len) };
+    i420_to_bgra(yuv, width as usize, height as usize, out);
 }
 
 /// The inverse of [`bgra_to_i420`], for packed I420 (strides equal the

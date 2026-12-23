@@ -2595,9 +2595,11 @@ impl SseDecode for crate::session::FrameSlot {
     fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
         let mut var_latest = <Option<crate::session::FrameDelivery>>::sse_decode(deserializer);
         let mut var_lent = <Vec<u8>>::sse_decode(deserializer);
+        let mut var_spare = <Vec<u8>>::sse_decode(deserializer);
         return crate::session::FrameSlot {
             latest: var_latest,
             lent: var_lent,
+            spare: var_spare,
         };
     }
 }
