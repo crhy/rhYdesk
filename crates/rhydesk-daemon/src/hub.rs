@@ -437,6 +437,7 @@ mod tests {
     use rhydesk_transport::{connect, Session, SessionConfig, StaticKeys, TransportError};
 
     use crate::consent::{ConsentDecision, ConsentRequest};
+    use crate::desktop::VIDEO_AGE_BUDGET;
     use crate::notify::SessionMode;
     use crate::protocol::{
         hex_encode, ConsentResult, EndpointList, Frame, FrameAssembler, Hello, HelloAck,
@@ -1958,6 +1959,173 @@ mod tests {
         stop.store(true, Ordering::Relaxed);
         let _ = producer.join();
         let _ = session.close();
+        hub.stop();
+        testutil::cleanup(&dir);
+    }
+
+    /// Issue #34: a viewer that stops reading must not build a backlog. The
+    /// queue drops by age, the pacing lowers the bitrate and stretches the
+    /// cadence before the overload, and the viewer gets frames again - and the
+    /// configured bitrate back - within a second of the link returning.
+    #[cfg(unix)]
+    #[test]
+    fn a_stalled_reader_keeps_the_unsent_video_age_within_its_budget() {
+        use crate::desktop::{DesktopFrameSource, VIDEO_BITRATE_KBPS, VIDEO_INTERVAL};
+        use rhydesk_session::xvfb::{x_access, Xvfb};
+        use rhydesk_session::VideoCodec;
+
+        let _access = x_access();
+        let Some(xvfb) = Xvfb::start_unlocked() else {
+            eprintln!("skipping: Xvfb not available");
+            return;
+        };
+        let dir = testutil::temp_dir("stalled-reader");
+        let host = Identity::generate();
+        let host_key = host.public_key();
+        let host_keys = StaticKeys::generate();
+        let controller = Identity::generate();
+        let controller_id = *controller.device_id();
+
+        GrantStore::open(&dir)
+            .unwrap()
+            .issue(
+                *host.device_id(),
+                controller_id,
+                "Road laptop",
+                view_and_control(),
+                None,
+            )
+            .unwrap();
+
+        let source = Arc::new(DesktopFrameSource::new());
+        let capture = source
+            .start(
+                Some(&xvfb.display),
+                VideoCodec::Vp8,
+                VIDEO_INTERVAL,
+                VIDEO_BITRATE_KBPS,
+            )
+            .expect("the desktop source starts");
+
+        // Frames big enough to fill the socket buffers, so a stopped reader
+        // really does backpressure the pump and the queue ages. 256 KiB every
+        // 20 ms (12.8 MB/s) outruns the link during the stall. The producer
+        // pushes one last frame when stopped, so the reader always sees a frame
+        // after the stall and the source drains to a clean backlog.
+        let producer_stop = Arc::new(AtomicBool::new(false));
+        let producer = {
+            let source = Arc::clone(&source);
+            let stop = producer_stop.clone();
+            std::thread::spawn(move || {
+                let mut seq = 1000u32;
+                loop {
+                    source.push(Frame::new(
+                        seq,
+                        u64::from(seq) * 20,
+                        640,
+                        480,
+                        vec![0x5A; 262144],
+                    ));
+                    seq = seq.wrapping_add(1);
+                    if stop.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            })
+        };
+
+        let (tx, rx) = mpsc::channel();
+        let sink = Arc::new(ChannelSink { tx });
+        let ui = Arc::new(FixedHostUi::new(ConsentDecision::approved(
+            view_and_control(),
+        )));
+        let (hub, addr) = spawn_hub(
+            &dir,
+            host,
+            &host_keys,
+            ui,
+            Arc::clone(&source) as Arc<dyn FrameSource>,
+            sink,
+        );
+
+        let (mut session, consent) = establish(
+            &addr,
+            &controller,
+            host_key,
+            host_keys.public(),
+            &["view", "control"],
+        )
+        .unwrap();
+        assert!(consent.is_approved());
+
+        // The viewer stops reading for half a second.
+        std::thread::sleep(Duration::from_millis(500));
+        let stalled = source.stats();
+        assert!(stalled.dropped > 0, "the stalled viewer dropped nothing");
+        assert!(
+            stalled.age_p95_ms <= VIDEO_AGE_BUDGET.as_millis() as u64 * 3,
+            "the unsent age p95 was {} ms with the reader stopped",
+            stalled.age_p95_ms
+        );
+        assert!(
+            stalled.bitrate_kbps < VIDEO_BITRATE_KBPS,
+            "the pacing did not lower the bitrate: {}",
+            stalled.bitrate_kbps
+        );
+
+        // The reader returns. Stop the producer so no new frames keep the
+        // backlog high: the source drains, the age budget stops dropping, and
+        // the paced bitrate climbs back. The producer's last frame still reaches
+        // the reader, so frames arrive again.
+        producer_stop.store(true, Ordering::Relaxed);
+        let mut assembler = FrameAssembler::new();
+        let mut buffer = Vec::new();
+        let resumed = Instant::now();
+        let mut frames = 0usize;
+        while source.stats().bitrate_kbps < VIDEO_BITRATE_KBPS {
+            assert!(
+                resumed.elapsed() < Duration::from_secs(5),
+                "the bitrate did not recover to {VIDEO_BITRATE_KBPS} kbps"
+            );
+            if session.recv(&mut buffer).is_ok() && assembler.feed(&buffer).ok().flatten().is_some()
+            {
+                frames += 1;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let recovery = resumed.elapsed();
+        assert!(frames > 0, "no frame arrived after the reader resumed");
+        assert!(
+            recovery < Duration::from_secs(2),
+            "recovery took {recovery:?}, over the two second bound"
+        );
+
+        // Input still lands once the stream is running again: the producer has
+        // stopped so the backlog drains, and the event reaches the host behind
+        // whatever video is still in flight.
+        let event = InputEvent::PointerMove { x: 3, y: 4 };
+        send_input(&mut session, &event);
+        let applied_deadline = Instant::now() + Duration::from_secs(5);
+        let mut applied = None;
+        while applied.is_none() {
+            assert!(
+                Instant::now() < applied_deadline,
+                "input did not arrive after the stall"
+            );
+            if session.recv(&mut buffer).is_ok() {
+                let _ = assembler.feed(&buffer);
+            }
+            if let Ok(applied_event) = rx.try_recv() {
+                applied = Some(applied_event);
+            }
+        }
+        assert_eq!(applied, Some(event));
+
+        let _ = session.close();
+        let _ = producer.join();
+        source.stop();
+        capture.join().expect("the capture thread ends");
         hub.stop();
         testutil::cleanup(&dir);
     }

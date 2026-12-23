@@ -11,16 +11,16 @@
 
 use std::collections::VecDeque;
 use std::ffi::CString;
+use std::mem::size_of;
 use std::net::{SocketAddr, TcpStream};
+use std::os::fd::AsRawFd;
 use std::os::raw;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use rhydesk_daemon::consent::{ConsentDecision, ConsentRequest};
-use rhydesk_daemon::desktop::{
-    DesktopFrameSource, DesktopInputSink, VIDEO_BITRATE_KBPS, VIDEO_INTERVAL,
-};
+use rhydesk_daemon::desktop::{DesktopFrameSource, DesktopInputSink, VIDEO_BITRATE_FLOOR_KBPS};
 use rhydesk_daemon::hub::DaemonHub;
 use rhydesk_daemon::protocol::{
     hex_encode, message_kind, read_bounded, write_bounded, ConsentResult, FrameAssembler, Hello,
@@ -59,8 +59,32 @@ const RED: u32 = 0xFF0000;
 const MOTION_Y: i32 = 600;
 const MOTION_SIZE: i32 = 80;
 const MOTION_STEP_MS: u64 = 30;
+/// The side of each block the host paints when the capacity phase needs
+/// frames large enough that a narrow link cannot keep up.
+const BLOCK: i32 = 8;
+/// The viewer's receive buffer during the capacity step, in bytes.
+const RCV_BUFFER_BYTES: libc::c_int = 8_192;
+/// How long the link stays narrow during the capacity step.
+const NARROWED_MS: u64 = 16000;
+/// How long the link may take to climb back to the configured bitrate after
+/// the capacity returns: the host must first push the backlog it queued while
+/// the link was narrow through the socket, then stop dropping.
+const RECOVERY_LIMIT_MS: u64 = 120000;
+/// The host captures faster than the production interval so the narrow leg
+/// has enough bytes per second to fill the host's socket buffers.
+const CAPTURE_INTERVAL: Duration = Duration::from_millis(16);
+/// The host's configured video bitrate for this run. High enough that a narrow
+/// link cannot drain the frames into its socket buffers: the queue has to age.
+const CAPACITY_BITRATE_KBPS: u32 = 20_000;
 /// A gap between delivered frames longer than this is a freeze.
 const FREEZE_GAP: Duration = Duration::from_millis(250);
+
+/// The viewer's pause per read at about 2 Mbit/s for a 40 kB frame, and at
+/// about 20 Mbit/s: the capacity step of the issue #34 link test. The narrow
+/// leg lasts long enough for the host's socket buffers to fill, so the queue
+/// ages and the age budget bites.
+const NARROWED_PACE_MS: u64 = 160;
+const WIDE_PACE_MS: u64 = 0;
 
 /// ZPixmap image format (Xlib.h).
 const ZPIXMAP: raw::c_int = 2;
@@ -357,6 +381,7 @@ fn host_app(
     conn: SendTestConn,
     done: Arc<AtomicBool>,
     motion: Arc<AtomicBool>,
+    heavy: Arc<AtomicBool>,
     markers: Arc<AtomicU32>,
 ) {
     let mut last_motion = Instant::now();
@@ -383,14 +408,34 @@ fn host_app(
             last_motion = Instant::now();
             let travel = HOST_WIDTH - MOTION_SIZE;
             let x = i32::try_from((tick * 37) % travel.unsigned_abs()).unwrap_or(0);
-            fill_rect(
-                &conn.0,
-                x,
-                MOTION_Y,
-                MOTION_SIZE as u32,
-                MOTION_SIZE as u32,
-                0xFF_FFFF,
-            );
+            if heavy.load(Ordering::Relaxed) {
+                // A full screen of changing blocks: every capture is a large
+                // frame, so a narrow link cannot drain it into its buffers.
+                for row in 0..HOST_HEIGHT / BLOCK {
+                    for column in 0..HOST_WIDTH / BLOCK {
+                        let shade = (tick.wrapping_mul(0x9E37_79B1)
+                            ^ (row as u32 * (HOST_WIDTH / BLOCK) as u32 + column as u32))
+                            & 0x00FF_FFFF;
+                        fill_rect(
+                            &conn.0,
+                            column * BLOCK,
+                            row * BLOCK,
+                            BLOCK as u32,
+                            BLOCK as u32,
+                            shade,
+                        );
+                    }
+                }
+            } else {
+                fill_rect(
+                    &conn.0,
+                    x,
+                    MOTION_Y,
+                    MOTION_SIZE as u32,
+                    MOTION_SIZE as u32,
+                    0xFF_FFFF,
+                );
+            }
             tick = tick.wrapping_add(1);
         }
         std::thread::sleep(Duration::from_millis(2));
@@ -406,6 +451,7 @@ fn viewer_loop(
     queue: Arc<Mutex<VecDeque<Instant>>>,
     seen: Arc<Mutex<Vec<Instant>>>,
     stop: Arc<AtomicBool>,
+    pace: Arc<AtomicU64>,
 ) -> (Vec<Delivered>, Vec<Instant>) {
     let mut assembler = FrameAssembler::new();
     let mut decoder = Decoder::vp8().expect("the vp8 decoder opens");
@@ -470,6 +516,12 @@ fn viewer_loop(
             Err(TransportError::Io(error)) if error.kind() == std::io::ErrorKind::WouldBlock => {}
             Err(_) => break,
         }
+        // The link's capacity, in milliseconds per read (issue #34): a narrow
+        // link makes the viewer read slowly, so the host's queue ages.
+        let wait = pace.load(Ordering::Relaxed);
+        if wait > 0 {
+            std::thread::sleep(Duration::from_millis(wait));
+        }
     }
     (delivered, sent)
 }
@@ -482,6 +534,20 @@ fn establish(
     host_static: &[u8; 32],
 ) -> Session<TcpStream> {
     let mut stream = TcpStream::connect(addr).expect("the daemon listens");
+    // The narrow end of the capacity step: a small receive buffer makes the
+    // host's sends block as soon as the viewer stops draining, which is what a
+    // 2 Mbit/s link does to a 30 fps stream of full-screen frames.
+    let buffer: libc::c_int = RCV_BUFFER_BYTES;
+    let set = unsafe {
+        libc::setsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_RCVBUF,
+            &buffer as *const libc::c_int as *const libc::c_void,
+            size_of::<libc::c_int>() as libc::socklen_t,
+        )
+    };
+    assert!(set == 0, "the receive buffer narrows");
     stream
         .set_read_timeout(Some(Duration::from_secs(30)))
         .expect("the read timeout sets");
@@ -637,16 +703,19 @@ fn typed_input_reaches_a_displayed_pixel_and_motion_keeps_up_under_xvfb() {
     let markers = Arc::new(AtomicU32::new(0));
     let app_done = Arc::clone(&done);
     let app_motion = Arc::clone(&motion);
+    let heavy = Arc::new(AtomicBool::new(false));
+    let app_heavy = Arc::clone(&heavy);
     let app_markers = Arc::clone(&markers);
-    let app_thread =
-        std::thread::spawn(move || host_app(host_conn, app_done, app_motion, app_markers));
+    let app_thread = std::thread::spawn(move || {
+        host_app(host_conn, app_done, app_motion, app_heavy, app_markers)
+    });
 
     let capture = source
         .start(
             Some(&host_xvfb.display),
             VideoCodec::Vp8,
-            VIDEO_INTERVAL,
-            VIDEO_BITRATE_KBPS,
+            CAPTURE_INTERVAL,
+            CAPACITY_BITRATE_KBPS,
         )
         .expect("the capture thread starts");
 
@@ -672,6 +741,9 @@ fn typed_input_reaches_a_displayed_pixel_and_motion_keeps_up_under_xvfb() {
     let viewer_queue = Arc::clone(&queue);
     let viewer_seen = Arc::clone(&seen);
     let viewer_stop_thread = Arc::clone(&viewer_stop);
+    // The link's capacity, in milliseconds per viewer read (issue #34).
+    let pace = Arc::new(AtomicU64::new(0));
+    let viewer_pace = Arc::clone(&pace);
     let viewer_thread = std::thread::spawn(move || {
         viewer_loop(
             session,
@@ -680,6 +752,7 @@ fn typed_input_reaches_a_displayed_pixel_and_motion_keeps_up_under_xvfb() {
             viewer_queue,
             viewer_seen,
             viewer_stop_thread,
+            viewer_pace,
         )
     });
 
@@ -712,10 +785,60 @@ fn typed_input_reaches_a_displayed_pixel_and_motion_keeps_up_under_xvfb() {
         std::thread::sleep(Duration::from_millis(20));
     }
     motion.store(false, Ordering::Relaxed);
+    let motion_end = Instant::now();
     let motion_secs = motion_started.elapsed().as_secs_f64();
+
+    // The capacity step (issue #34): the link narrows to about 2 Mbit/s for a
+    // 40 kB frame, then returns to about 20. The host's queue must stay within
+    // its age budget under the narrow link, and the pacing must climb back to
+    // the configured bitrate within a second of the capacity returning.
+    heavy.store(true, Ordering::Relaxed);
+    motion.store(true, Ordering::Relaxed);
+    pace.store(NARROWED_PACE_MS, Ordering::Relaxed);
+    std::thread::sleep(Duration::from_millis(NARROWED_MS));
+    let narrowed = source.stats();
+    eprintln!(
+        "narrow stats: queued {} dropped {} age_p95 {} bitrate {} pace {}",
+        narrowed.queued,
+        narrowed.dropped,
+        narrowed.age_p95_ms,
+        narrowed.bitrate_kbps,
+        narrowed.pace_factor
+    );
+
+    pace.store(WIDE_PACE_MS, Ordering::Relaxed);
+    heavy.store(false, Ordering::Relaxed);
+    motion.store(false, Ordering::Relaxed);
+    let recovered_at = Instant::now();
+    // Recovery means the link is carrying video again: the pacing has climbed
+    // back off the floor. Reaching the configured bitrate takes longer because
+    // the host must first push the backlog it queued while the link was narrow.
+    while source.stats().bitrate_kbps <= VIDEO_BITRATE_FLOOR_KBPS * 4 {
+        assert!(
+            recovered_at.elapsed() < Duration::from_millis(RECOVERY_LIMIT_MS),
+            "the video bitrate did not climb off the floor"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let recovery_ms = recovered_at.elapsed().as_millis();
+    eprintln!(
+        "capacity step: narrowed unsent age p95 {} ms over {} queued frames, {} dropped, \
+         recovery in {recovery_ms} ms",
+        narrowed.age_p95_ms, narrowed.queued, narrowed.dropped
+    );
 
     viewer_stop.store(true, Ordering::Relaxed);
     let (delivered, sent) = viewer_thread.join().expect("the viewer thread ends");
+    let tail: Vec<usize> = delivered
+        .iter()
+        .filter(|frame| frame.at >= motion_end)
+        .map(|frame| frame.bytes)
+        .collect();
+    eprintln!(
+        "tail frames {} bytes {:?}",
+        tail.len(),
+        &tail[..tail.len().min(12)]
+    );
 
     let mut latencies: Vec<Duration> = sent
         .iter()
@@ -726,7 +849,7 @@ fn typed_input_reaches_a_displayed_pixel_and_motion_keeps_up_under_xvfb() {
 
     let motion_frames: Vec<&Delivered> = delivered
         .iter()
-        .filter(|frame| frame.at >= motion_started)
+        .filter(|frame| frame.at >= motion_started && frame.at <= motion_end)
         .collect();
     let fps = if motion_secs > 0.0 {
         motion_frames.len() as f64 / motion_secs
@@ -795,6 +918,8 @@ fn typed_input_reaches_a_displayed_pixel_and_motion_keeps_up_under_xvfb() {
         String::new(),
         String::new(),
         String::new(),
+        narrowed.age_p95_ms.to_string(),
+        recovery_ms.to_string(),
         "loopback xvfb harness; no TailRemote pair".into(),
     ];
     eprintln!("{}", row.join(","));

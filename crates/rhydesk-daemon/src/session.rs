@@ -21,7 +21,7 @@
 use std::net::{Shutdown, SocketAddr, TcpStream};
 use std::sync::mpsc;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rhydesk_directory::{AccessError, ScopeFlag, ScopeFlags};
 use rhydesk_identity::{DeviceId, VerifyingKey};
@@ -192,8 +192,7 @@ pub fn handle_connection(
     source.set_wake(Some(wake_tx.clone()));
     let watcher = std::thread::spawn(move || watch_stream(watch, wake_tx));
 
-    let mut dropped_input = 0u64;
-    let mut frames_streamed = 0u64;
+    let mut tally = SessionTally::default();
     let outcome = pump(
         &mut session,
         &rights,
@@ -203,8 +202,7 @@ pub fn handle_connection(
         sink.as_ref(),
         &stop_rx,
         &wake_rx,
-        &mut dropped_input,
-        &mut frames_streamed,
+        &mut tally,
     );
     hub.unregister(&device);
 
@@ -224,10 +222,12 @@ pub fn handle_connection(
     let _ = watcher.join();
     match outcome {
         Ok(()) => println!(
-            "session with {name} ({device}) ended: {frames_streamed} frames streamed, {dropped_input} input events dropped"
+            "session with {name} ({device}) ended: {} frames streamed, {} input events dropped, {} ms blocked sending",
+            tally.frames_streamed, tally.dropped_input, tally.sender_block_ms
         ),
         Err(error) => println!(
-            "session with {name} ({device}) failed: {error}, {frames_streamed} frames streamed, {dropped_input} input events dropped"
+            "session with {name} ({device}) failed: {error}, {} frames streamed, {} input events dropped, {} ms blocked sending",
+            tally.frames_streamed, tally.dropped_input, tally.sender_block_ms
         ),
     }
     let _ = session.close();
@@ -251,6 +251,16 @@ fn offer_endpoint_hints(session: &mut Session<TcpStream>, service_port: u16) {
     let mut message = vec![KIND_ENDPOINTS];
     message.extend_from_slice(&encoded);
     let _ = session.send(&message);
+}
+
+/// What one session did, for its closing line (issue #34): frames streamed,
+/// input dropped for want of Control, and the milliseconds the pump spent
+/// blocked in the socket write - the sender's side of the queue's age.
+#[derive(Default)]
+struct SessionTally {
+    frames_streamed: u64,
+    dropped_input: u64,
+    sender_block_ms: u64,
 }
 
 /// What one session may do, re-evaluated against the live grant on every
@@ -403,8 +413,7 @@ fn pump(
     sink: &dyn InputSink,
     stop_rx: &mpsc::Receiver<()>,
     wake_rx: &mpsc::Receiver<PumpWake>,
-    dropped_input: &mut u64,
-    frames_streamed: &mut u64,
+    tally: &mut SessionTally,
 ) -> Result<(), DaemonError> {
     let mut message = Vec::new();
     let mut first_pass = true;
@@ -426,10 +435,10 @@ fn pump(
         if scope.has(ScopeFlag::View) {
             if first_pass {
                 while let Some(frame) = source.try_frame() {
-                    send_frame(session, frame, stop_rx, frames_streamed)?;
+                    send_frame(session, frame, stop_rx, tally)?;
                 }
             } else if let Some(frame) = source.try_frame() {
-                send_frame(session, frame, stop_rx, frames_streamed)?;
+                send_frame(session, frame, stop_rx, tally)?;
             }
         }
         first_pass = false;
@@ -454,7 +463,7 @@ fn pump(
                             } else {
                                 // View only drops input: never accept input from
                                 // a remote session that was not granted Control.
-                                *dropped_input += 1;
+                                tally.dropped_input += 1;
                             }
                         }
                         KIND_REQUEST => {
@@ -494,17 +503,21 @@ fn send_frame(
     session: &mut Session<TcpStream>,
     frame: Frame,
     stop_rx: &mpsc::Receiver<()>,
-    frames_streamed: &mut u64,
+    tally: &mut SessionTally,
 ) -> Result<(), DaemonError> {
     for chunk in frame.chunks() {
+        let started = Instant::now();
         if let Err(error) = session.send(&chunk) {
             return transport_fault(stop_rx, error);
         }
+        // How long the write blocked on the link (issue #34): the socket is
+        // where a slow WAN shows up, apart from the queue's own age.
+        tally.sender_block_ms += u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
         if stop_rx.try_recv().is_ok() {
             return Ok(());
         }
     }
-    *frames_streamed += 1;
+    tally.frames_streamed += 1;
     Ok(())
 }
 

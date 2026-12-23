@@ -482,6 +482,40 @@ impl NvencEncoder {
         Ok(())
     }
 
+    /// Re-open the NVENC session at a new target bitrate (issue #34): the
+    /// encoder and its buffers are destroyed and a fresh session is opened, so
+    /// the next frame is an IDR the viewer can decode from.
+    pub fn set_bitrate(&mut self, bitrate_kbps: u32) -> Result<()> {
+        if bitrate_kbps == 0 {
+            return Ok(());
+        }
+        let _ctx = CtxGuard::push(&self.cuda, self.cu_ctx)?;
+        // SAFETY: each handle belongs to this session and is destroyed once;
+        // null handles (a session that never opened) are skipped.
+        unsafe {
+            if !self.encoder.is_null() {
+                if !self.input.is_null() {
+                    if let Some(f) = self.api.nvEncDestroyInputBuffer {
+                        f(self.encoder, self.input);
+                    }
+                }
+                if !self.output.is_null() {
+                    if let Some(f) = self.api.nvEncDestroyBitstreamBuffer {
+                        f(self.encoder, self.output);
+                    }
+                }
+                if let Some(f) = self.api.nvEncDestroyEncoder {
+                    f(self.encoder);
+                }
+            }
+        }
+        self.encoder = ptr::null_mut();
+        self.input = ptr::null_mut();
+        self.output = ptr::null_mut();
+        drop(_ctx);
+        self.open_session(bitrate_kbps)
+    }
+
     /// Make the next frame an IDR (for a viewer that joins or lost a frame).
     pub fn request_keyframe(&mut self) {
         self.force_keyframe = true;

@@ -99,6 +99,18 @@ impl VideoEncoder {
         }
     }
 
+    /// Re-open the encoder at a new target bitrate (issue #34): the producer
+    /// lowers it when the viewer's queue grows and raises it again when the
+    /// link recovers. Both backends reopen their session, so the next frame
+    /// starts a fresh GOP the viewer can decode from.
+    pub fn set_bitrate(&mut self, bitrate_kbps: u32) -> Result<()> {
+        match self {
+            VideoEncoder::Vpx { encoder, .. } => encoder.set_bitrate(bitrate_kbps),
+            #[cfg(target_os = "linux")]
+            VideoEncoder::Nvenc(encoder) => encoder.set_bitrate(bitrate_kbps),
+        }
+    }
+
     /// Make the next frame a keyframe (libvpx's force-keyframe flag, or an
     /// NVENC forced IDR).
     pub fn request_keyframe(&mut self) {
