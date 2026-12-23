@@ -35,8 +35,25 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
       # RHYDESK_REQUIRE_XVFB=1 turns the Xvfb skip into a failure, so CI can
       # never go green by silently skipping the X11 tests (docs/BUILDING.md).
+      # The log is kept so the next step can name the display tests that ran.
       - name: cargo test
-        run: RHYDESK_REQUIRE_XVFB=1 cargo test --workspace
+        run: |
+          set -o pipefail
+          RHYDESK_REQUIRE_XVFB=1 cargo test --workspace 2>&1 | tee target/cargo-test.log
+      # Issue #21: report which native display tests really exercised X11.
+      # They live in rhydesk-session (capture, X11 input, X11 clipboard, the
+      # Xvfb harness), rhydesk-daemon (desktop, hub) and the CLI viewer; the
+      # Xvfb integration tests (clipboard both ways, typed input to a
+      # displayed pixel, the viewer keyframe and refresh-rate probes, the
+      # zenity consent chain) run without a module prefix. With
+      # RHYDESK_REQUIRE_XVFB=1 none of them can skip silently, and this
+      # prints each test name with its result. The real two-machine
+      # bidirectional acceptance run stays separate (no harness exists).
+      - name: X11 display tests exercised (named)
+        run: |
+          echo "Native display tests that exercised X11:"
+          grep -E '^test (capture|input::x11|clipboard_x11|desktop|hub|viewer|xvfb)::.* ok$' target/cargo-test.log
+          grep -E '^test (clipboard_text_pastes|typed_input_reaches|a_viewer_|the_desktop_session_without_gtk4).* ok$' target/cargo-test.log
 
   # The phone app is built by hand; this catches code that only compiles on a
   # computer (issue #20: the clipboard worker broke the Android build unseen).
