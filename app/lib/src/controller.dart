@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:ui' as ui;
 
 import 'package:flutter/foundation.dart';
+import 'package:flutter/scheduler.dart';
 
 import 'backend.dart';
 import 'native/api.dart';
@@ -98,12 +99,21 @@ abstract final class SessionPhase {
 /// once and clears. The clock is injectable so time labels are deterministic
 /// in tests (never sleep there).
 class Controller extends ChangeNotifier {
-  Controller({required this.backend, DateTime Function()? clock})
-      : _clock = clock ?? DateTime.now;
+  Controller({
+    required this.backend,
+    DateTime Function()? clock,
+    double Function()? refreshRate,
+  }) : _clock = clock ?? DateTime.now {
+    _refreshRate = refreshRate;
+  }
 
   /// The bridge every operation goes through.
   final Backend backend;
   final DateTime Function() _clock;
+
+  /// The display's refresh rate, injected for tests (issue #32); null reads it
+  /// from the scheduler's platform dispatcher at each pace change.
+  double Function()? _refreshRate;
 
   MachineInfo? _machine;
   StartupStatus? _startup;
@@ -149,8 +159,6 @@ class Controller extends ChangeNotifier {
   int _shownTicket = 0;
   bool _disposed = false;
   String? _sessionTarget;
-  Duration? _pollPeriod;
-  Timer? _pollTimer;
   DateTime? _shareDeadline;
   DateTime? _consentShownAt;
   BigInt? _lastConsentId;
@@ -778,32 +786,77 @@ class Controller extends ChangeNotifier {
 
   // Poll once a second while a flow is live: the share window, the pairing
   // flow, an open consent prompt, a running daemon (which may push one), or
-  // a live session. While the session is Viewing the period drops to one
-  // display frame (16 ms), so every frame the host sends (30 fps) is shown
-  // and none waits up to a tenth of a second to be picked up; it stops the
-  // moment nothing is live, so tests leave no pending timer behind.
+  // a live session. While the session is Viewing a second timer takes one
+  // frame per display refresh (issue #32), so a 60, 90 or 120 Hz screen is
+  // matched exactly; the slow states keep their one-second cadence even when
+  // video is idle. Both stop the moment nothing is live, so tests leave no
+  // pending timer behind.
   static const Duration _slowPoll = Duration(seconds: 1);
-  static const Duration _fastPoll = Duration(milliseconds: 16);
-  static final int _fastTicksPerFullPoll =
-      _slowPoll.inMicroseconds ~/ _fastPoll.inMicroseconds;
-  int _fastTicks = 0;
+  Timer? _statusTimer;
+  Timer? _viewTimer;
+  Duration? _viewPeriod;
+
+  // The viewer's pacing record (issue #32): what the display-paced fetch did
+  // with the frames the engine offered, counted by sequence number.
+  int _refreshes = 0;
+  int _fetched = 0;
+  int _uploadsStarted = 0;
+  int _presented = 0;
+  int _staleCallbacks = 0;
+  int _idleRefreshes = 0;
+  int _presentedSeq = -1;
+  bool _uploadInFlight = false;
+
+  /// What the display-paced viewer did with the frames it was given.
+  ViewerPacing get viewerPacing => ViewerPacing(
+        refreshes: _refreshes,
+        fetched: _fetched,
+        uploadsStarted: _uploadsStarted,
+        presented: _presented,
+        staleCallbacks: _staleCallbacks,
+        idleRefreshes: _idleRefreshes,
+      );
 
   void _syncPolling() {
     if (!_flowActive()) {
-      _pollTimer?.cancel();
-      _pollTimer = null;
-      _pollPeriod = null;
+      _statusTimer?.cancel();
+      _statusTimer = null;
+      _viewTimer?.cancel();
+      _viewTimer = null;
+      _viewPeriod = null;
       return;
     }
-    final period =
-        _session?.phase == SessionPhase.viewing ? _fastPoll : _slowPoll;
-    if (_pollPeriod == period) {
-      _pollTimer ??= Timer.periodic(period, (_) => _poll());
+    _statusTimer ??= Timer.periodic(_slowPoll, (_) => _poll());
+    if (_session?.phase != SessionPhase.viewing) {
+      _viewTimer?.cancel();
+      _viewTimer = null;
+      _viewPeriod = null;
       return;
     }
-    _pollTimer?.cancel();
-    _pollPeriod = period;
-    _pollTimer = Timer.periodic(period, (_) => _poll());
+    // The viewing fetch runs once per display refresh, not on a fixed 16 ms
+    // wall clock: a 16 ms poll drifts against a 60 Hz screen and fetches at
+    // half rate on 120 Hz, so a refresh can be missed and frames pile up.
+    final period = _viewPeriodFor();
+    if (_viewPeriod != period) {
+      _viewTimer?.cancel();
+      _viewPeriod = period;
+    }
+    _viewTimer ??= Timer.periodic(period, (_) => _pollView());
+  }
+
+  double _displayRefreshRate() {
+    final injected = _refreshRate;
+    if (injected != null) return injected();
+    return SchedulerBinding.instance.platformDispatcher.views.first.display
+        .refreshRate;
+  }
+
+  Duration _viewPeriodFor() {
+    final rate = _displayRefreshRate();
+    if (rate <= 0) return const Duration(milliseconds: 16);
+    return Duration(
+      microseconds: (Duration.microsecondsPerSecond / rate).round(),
+    );
   }
 
   bool _flowActive() {
@@ -833,19 +886,9 @@ class Controller extends ChangeNotifier {
   }
 
   void _poll() {
-    // While Viewing the timer ticks every display frame for the session and
-    // its frames; the share, pairing, daemon and link states keep their
-    // one-second cadence, so a still screen costs a few bridge calls a tick.
-    if (_pollPeriod == _fastPoll && ++_fastTicks % _fastTicksPerFullPoll != 0) {
-      final session = backend.sessionStatus();
-      final frame = _takeFrame(session);
-      final changed = _session != session || _frame != frame;
-      _session = session;
-      _frame = frame;
-      if (changed) notifyListeners();
-      _syncPolling();
-      return;
-    }
+    // The once-a-second poll reads the share, pairing, daemon and link states
+    // and the session; while Viewing the display-paced timer takes the frames
+    // between these ticks, so a still screen costs a few bridge calls a second.
     final share = backend.shareStatus();
     final pair = backend.pairStatus();
     final ui = backend.daemonUiState();
@@ -891,6 +934,20 @@ class Controller extends ChangeNotifier {
     _lastShareRemaining = shareRemaining;
     _lastConsentRemaining = consentRemaining;
     if (changed || countdownChanged) notifyListeners();
+    _syncPolling();
+  }
+
+  /// One display refresh of the viewer (issue #32): read the session state and
+  /// take its newest frame. The UI is signalled once, and only when the state
+  /// or the frame size changed, so a still desktop rebuilds nothing.
+  void _pollView() {
+    _refreshes++;
+    final session = backend.sessionStatus();
+    final frame = _takeFrame(session);
+    final changed = _session != session || _frame != frame;
+    _session = session;
+    _frame = frame;
+    if (changed) notifyListeners();
     _syncPolling();
   }
 
@@ -945,18 +1002,42 @@ class Controller extends ChangeNotifier {
 
   /// Take the newest frame while Viewing and start its upload at once: the
   /// session lends its pixels only until the next take, and `ui` copies them
-  /// into the engine synchronously, before any await. Leaving Viewing drops
-  /// the picture and any upload still in flight.
+  /// into the engine synchronously, before any await. Frames are counted by
+  /// their sequence number (issue #32): one that is not newer than the last
+  /// presented one is a stale callback and is released without being shown,
+  /// and only one upload is in flight at a time, so a slow engine drops the
+  /// frames it cannot keep up with instead of queueing them. Leaving Viewing
+  /// drops the picture and any upload still in flight.
   FrameInfo? _takeFrame(SessionState session) {
     if (session.phase != SessionPhase.viewing) {
       _uploadTicket++;
       _shownTicket = _uploadTicket;
+      _uploadInFlight = false;
+      _presentedSeq = -1;
       _picture?.dispose();
       _picture = null;
       return null;
     }
     final fresh = backend.sessionFrame();
-    if (fresh == null) return _frame;
+    if (fresh == null) {
+      _idleRefreshes++;
+      return _frame;
+    }
+    _fetched++;
+    if (fresh.seq <= _presentedSeq) {
+      // The engine delivered an older frame after a newer one: the screen
+      // already shows the newer, so this upload would go backwards.
+      _staleCallbacks++;
+      return _frame;
+    }
+    if (_uploadInFlight) {
+      // One upload at a time: the engine keeps the newest frame for the next
+      // refresh, so the pixels of a frame that cannot be uploaded yet are
+      // dropped rather than piled up behind the one in flight.
+      return _frame;
+    }
+    _uploadInFlight = true;
+    _uploadsStarted++;
     final ticket = ++_uploadTicket;
     ui.decodeImageFromPixels(
       fresh.bgra,
@@ -964,11 +1045,14 @@ class Controller extends ChangeNotifier {
       fresh.height,
       ui.PixelFormat.bgra8888,
       (image) {
-        if (_disposed || ticket <= _shownTicket) {
+        _uploadInFlight = false;
+        if (_disposed || ticket <= _shownTicket || fresh.seq <= _presentedSeq) {
           image.dispose();
           return;
         }
         _shownTicket = ticket;
+        _presentedSeq = fresh.seq;
+        _presented++;
         final previous = _picture;
         _picture = image;
         previous?.dispose();
@@ -987,11 +1071,56 @@ class Controller extends ChangeNotifier {
   @override
   void dispose() {
     _disposed = true;
-    _pollTimer?.cancel();
+    _statusTimer?.cancel();
+    _viewTimer?.cancel();
     _picture?.dispose();
     _picture = null;
     super.dispose();
   }
+}
+
+/// What the display-paced viewer did with the frames it was given (issue
+/// #32). [refreshes] are display refreshes while Viewing, [fetched] the frames
+/// the engine offered, [uploadsStarted] the decodes begun (at most one at a
+/// time), [presented] the pictures that reached the screen, [staleCallbacks]
+/// the frames that arrived after a newer one and [idleRefreshes] the refreshes
+/// that found nothing new.
+class ViewerPacing {
+  const ViewerPacing({
+    required this.refreshes,
+    required this.fetched,
+    required this.uploadsStarted,
+    required this.presented,
+    required this.staleCallbacks,
+    required this.idleRefreshes,
+  });
+
+  final int refreshes;
+  final int fetched;
+  final int uploadsStarted;
+  final int presented;
+  final int staleCallbacks;
+  final int idleRefreshes;
+
+  @override
+  bool operator ==(Object other) =>
+      other is ViewerPacing &&
+      other.refreshes == refreshes &&
+      other.fetched == fetched &&
+      other.uploadsStarted == uploadsStarted &&
+      other.presented == presented &&
+      other.staleCallbacks == staleCallbacks &&
+      other.idleRefreshes == idleRefreshes;
+
+  @override
+  int get hashCode => Object.hash(
+        refreshes,
+        fetched,
+        uploadsStarted,
+        presented,
+        staleCallbacks,
+        idleRefreshes,
+      );
 }
 
 /// The reason the ended-session card shows (task rd28): the bridge's
