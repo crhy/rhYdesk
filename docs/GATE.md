@@ -183,3 +183,35 @@ their pcap-check output, the default-deny probe logs, and the PASS marker.
 ## Run 2026-12-18: release/0.1.0 (b46ac22)
 
 The two-VM gate above re-run on the 0.1.0 release tree, Spaced Linux 12.26.2 live guests: ALL CHECKS PASSED (rounds 1 and 2, frame SSIM 0.994, view-only 24 frames and input dropped, manual route, revoke, no stuck modifier, revoke during consent, 5525 captured packets all A<->B). Evidence: build/two-vm-gate/2026-12-18/.
+
+
+
+
+
+
+# GATE: Windows host
+
+Task rd47b (issue crhy/rhYdesk#4): the rhYdesk Windows host proven
+in a real Windows 11 Enterprise Evaluation VM on bigboy. Run:
+`bash scripts/vm/windows/windows-host-gate.sh` (evidence lands in
+build/windows-host-gate/<date>/).
+
+## Clean install
+
+WINDOWS CLEAN-INSTALL: FAIL - see build/windows-host-gate/2026-12-22/checks.log
+  PASS clean-install-ssh answer file brought OpenSSH up hands-off on RD47WIN
+  PASS clean-install-novcredist no VC++ redistributable at HKLM:\SOFTWARE\Microsoft\VisualStudio\14.0\VC\Runtimes\x64 on the clean guest
+  PASS app-installed silent installer placed rhYdesk under C:\Program Files\rhydesk
+  FAIL qr-installer the installer click script never reached the share button (failed: 22:07:53.180 FAIL create identity did not switch the view; log: /home/rhy/strata-fleet/repos/rhYdesk/build/windows-host-gate/2026-12-22/click_installer.log)
+  PASS startmenu-shortcut the installer ships no Start menu shortcut (.iss has no [Icons]); the gate created one pointing at C:\Program Files\rhydesk\rhydesk.exe
+  PASS qr-startmenu startmenu showed a QR within 10 s of the share click (launch-to-QR: 11 s; text in /home/rhy/strata-fleet/repos/rhYdesk/build/windows-host-gate/2026-12-22/qr-startmenu.txt)
+  PASS qr-zip zip showed a QR within 10 s of the share click (launch-to-QR: 8 s; text in /home/rhy/strata-fleet/repos/rhYdesk/build/windows-host-gate/2026-12-22/qr-zip.txt)
+  FAIL clean-install-qr one or more QR routes failed (see checks.log)
+
+## Host gate
+
+WINDOWS HOST GATE: FAIL - see build/windows-host-gate/2026-12-22/checks.log
+  PASS startmenu-shortcut the installer ships no Start menu shortcut (.iss has no [Icons]); the gate created one pointing at C:\Program Files\rhydesk\rhydesk.exe
+  PASS host-gate-lan S (192.168.77.10) and the Windows guest (192.168.77.20, Ethernet 2) reach each other; both isolated (no default route, 8.8.8.8 unreachable)
+  PASS host-gate-pair S paired with the Windows host by the protected invitation (QR + 12 words); the host approved it
+  FAIL host-gate the consent could not be answered on the console
