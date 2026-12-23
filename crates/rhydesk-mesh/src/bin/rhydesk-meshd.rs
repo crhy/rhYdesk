@@ -3,6 +3,8 @@
 //! Off by default and explicit only: running a subcommand is the opt-in.
 //!
 //!     rhydesk-meshd verify <binary>
+//!     rhydesk-meshd check --binary <path> --data-dir <dir> \
+//!         [--server-url <url> | --public-host <name>] [--directory <dir>]
 //!     rhydesk-meshd policy --directory <dir> --out <file>
 //!     rhydesk-meshd owner --binary <path> --data-dir <dir> \
 //!         --server-url <url> --directory <dir> [--listen <addr>]
@@ -10,11 +12,12 @@
 //!         --public-host <name> --directory <dir>
 //!     rhydesk-meshd invite-member --name <n> --binary <path> --data-dir <dir>
 //!
-//! `owner` verifies the pinned binary, writes the configuration, the
-//! default-deny policy from the rhYdesk directory and the settings record,
-//! then runs `headscale serve` and stays beside it: grants, revocations and
-//! pairing windows reach the policy within a second (issue #29), and signals
-//! are passed on to the server.
+//! `owner` verifies the pinned binary, runs the `check` prerequisite checks
+//! before writing anything, writes the configuration, the default-deny policy
+//! from the rhYdesk directory and the settings record, then runs `headscale
+//! serve` and stays beside it: grants, revocations and pairing windows reach
+//! the policy within a second (issue #29), and signals are passed on to the
+//! server.
 //!
 //! With `--public-host <name>` (task rd38) the owner serves from anywhere
 //! under that name: Let's Encrypt TLS-ALPN-01 on 0.0.0.0:443, STUN on
@@ -30,6 +33,7 @@ use std::process::ExitCode;
 use rhydesk_mesh::config::OwnerConfig;
 use rhydesk_mesh::pin::{verify_binary, HEADSCALE_VERSION};
 use rhydesk_mesh::policy::policy_for_directory;
+use rhydesk_mesh::prereq::{check_owner_inputs, format_problems};
 use rhydesk_mesh::service::write_owner_files;
 
 fn main() -> ExitCode {
@@ -47,6 +51,7 @@ fn run(args: &[String]) -> Result<(), String> {
     let (command, rest) = args.split_first().ok_or_else(|| usage().to_string())?;
     match command.as_str() {
         "verify" => run_verify(rest),
+        "check" => run_check(rest),
         "policy" => run_policy(rest),
         "owner" => run_owner(rest),
         "invite-member" => run_invite_member(rest),
@@ -59,7 +64,30 @@ fn run(args: &[String]) -> Result<(), String> {
 }
 
 fn usage() -> &'static str {
-    "usage:\n  rhydesk-meshd verify <binary>\n  rhydesk-meshd policy --directory <dir> --out <file>\n  rhydesk-meshd owner --binary <path> --data-dir <dir> --server-url <url> --directory <dir> [--listen <addr>]\n  rhydesk-meshd owner --binary <path> --data-dir <dir> --public-host <name> --directory <dir>\n  rhydesk-meshd invite-member --name <n> --binary <path> --data-dir <dir>\n"
+    "usage:\n  rhydesk-meshd verify <binary>\n  rhydesk-meshd check --binary <path> --data-dir <dir> [--server-url <url> | --public-host <name>] [--directory <dir>]\n  rhydesk-meshd policy --directory <dir> --out <file>\n  rhydesk-meshd owner --binary <path> --data-dir <dir> --server-url <url> --directory <dir> [--listen <addr>]\n  rhydesk-meshd owner --binary <path> --data-dir <dir> --public-host <name> --directory <dir>\n  rhydesk-meshd invite-member --name <n> --binary <path> --data-dir <dir>\n"
+}
+
+/// The prerequisite checks of the owner setup (issue #30): every missing
+/// piece with its fix, so a fresh install knows what to do before `owner`
+/// starts. Exit 1 lists the problems; exit 0 means the owner can run.
+fn run_check(args: &[String]) -> Result<(), String> {
+    let (binary, data_dir, server_url, public_host, directory, _listen) = parse_owner_inputs(args)?;
+    let problems = check_owner_inputs(
+        &binary,
+        &data_dir,
+        server_url.as_deref(),
+        public_host.as_deref(),
+        directory.as_deref(),
+        rhydesk_mesh::HEADSCALE_SHA256,
+    );
+    if problems.is_empty() {
+        println!("owner setup prerequisites are met");
+        return Ok(());
+    }
+    Err(format!(
+        "owner setup is not ready:\n{}",
+        format_problems(&problems)
+    ))
 }
 
 fn flag_value(args: &[String], index: &mut usize, flag: &str) -> Result<String, String> {
@@ -102,7 +130,23 @@ fn run_policy(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-fn run_owner(args: &[String]) -> Result<(), String> {
+/// The owner inputs both `check` and `owner` parse: the pinned binary, the
+/// data directory, the enroll URL or the public name, the rhYdesk directory
+/// and the optional listen override. The mode rules live here too, so `check`
+/// and `owner` never disagree about what the inputs mean.
+fn parse_owner_inputs(
+    args: &[String],
+) -> Result<
+    (
+        PathBuf,
+        PathBuf,
+        Option<String>,
+        Option<String>,
+        Option<PathBuf>,
+        Option<String>,
+    ),
+    String,
+> {
     let mut index = 0;
     let mut binary: Option<PathBuf> = None;
     let mut data_dir: Option<PathBuf> = None;
@@ -127,7 +171,6 @@ fn run_owner(args: &[String]) -> Result<(), String> {
     }
     let binary = binary.ok_or_else(|| "--binary is required".to_string())?;
     let data_dir = data_dir.ok_or_else(|| "--data-dir is required".to_string())?;
-    let directory = directory.ok_or_else(|| "--directory is required".to_string())?;
     // Public mode derives the enroll URL and the listener from the owner's
     // own name (task rd38); mixing it with the loopback inputs is a mistake,
     // never a silent override.
@@ -140,7 +183,29 @@ fn run_owner(args: &[String]) -> Result<(), String> {
     if public_host.is_none() && server_url.is_none() {
         return Err("--server-url or --public-host is required".to_string());
     }
+    Ok((binary, data_dir, server_url, public_host, directory, listen))
+}
 
+fn run_owner(args: &[String]) -> Result<(), String> {
+    let (binary, data_dir, server_url, public_host, directory, listen) = parse_owner_inputs(args)?;
+    let directory = directory.ok_or_else(|| "--directory is required".to_string())?;
+    // The prerequisite checks run before anything is written (issue #30): a
+    // fresh install fails here with the fix for each missing piece instead of
+    // a raw headscale error after the configuration is already on disk.
+    let problems = check_owner_inputs(
+        &binary,
+        &data_dir,
+        server_url.as_deref(),
+        public_host.as_deref(),
+        Some(&directory),
+        rhydesk_mesh::HEADSCALE_SHA256,
+    );
+    if !problems.is_empty() {
+        return Err(format!(
+            "owner setup is not ready:\n{}",
+            format_problems(&problems)
+        ));
+    }
     verify_binary(&binary, rhydesk_mesh::HEADSCALE_SHA256).map_err(|error| error.to_string())?;
     let mut config = if let Some(host) = public_host {
         OwnerConfig::public(host, data_dir)
