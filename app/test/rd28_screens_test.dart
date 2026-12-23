@@ -16,6 +16,8 @@ import 'package:rhydesk/src/native/api.dart';
 import 'package:rhydesk/src/native/session.dart';
 import 'package:rhydesk/src/session_overlay.dart';
 
+import 'golden_fonts.dart';
+
 /// The session bar's peer name, scoped to the overlay: the page behind it
 /// carries the same name in its own computer card.
 Finder barName(String name) => find.descendant(
@@ -65,6 +67,9 @@ SessionFrame solidFrame(int width, int height, int r, int g, int b) {
 }
 
 void main() {
+  // The real fonts the goldens must show (task rd45b); without this every
+  // glyph is an Ahem box.
+  setUpAll(loadGoldenFonts);
   testWidgets('rd28 linux viewing screen', (tester) async {
     tester.view.physicalSize = const Size(1080, 720);
     tester.view.devicePixelRatio = 1.0;
