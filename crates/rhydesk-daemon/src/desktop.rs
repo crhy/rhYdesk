@@ -184,6 +184,9 @@ struct Queue {
     last_keyframe: Option<Instant>,
     /// When the pacing last changed, so the encoder is not reopened every frame.
     last_pacing: Option<Instant>,
+    /// Frames dropped since the pacing last looked, the clearest sign that
+    /// production outruns the link.
+    unpaced_drops: u64,
 }
 
 impl Default for Queue {
@@ -196,6 +199,7 @@ impl Default for Queue {
             pace_factor: 1000,
             last_keyframe: None,
             last_pacing: None,
+            unpaced_drops: 0,
         }
     }
 }
@@ -243,6 +247,7 @@ impl Queue {
                 resync = true;
             }
         }
+        self.unpaced_drops += dropped;
         self.pace(backlog, now);
         (dropped, resync)
     }
@@ -257,12 +262,11 @@ impl Queue {
             }
         }
         self.last_pacing = Some(now);
-        if backlog > VIDEO_AGE_BUDGET {
+        let dropping = std::mem::take(&mut self.unpaced_drops) > 0;
+        if dropping || backlog > VIDEO_AGE_BUDGET {
             self.bitrate_kbps = (self.bitrate_kbps / 2).max(VIDEO_BITRATE_FLOOR_KBPS);
             self.pace_factor = (self.pace_factor * 3 / 2).min(2000);
-        } else if backlog < VIDEO_AGE_BUDGET / 4
-            && (self.bitrate_kbps < self.base_bitrate_kbps || self.pace_factor > 1000)
-        {
+        } else if self.bitrate_kbps < self.base_bitrate_kbps || self.pace_factor > 1000 {
             self.bitrate_kbps = (self.bitrate_kbps * 2).min(self.base_bitrate_kbps);
             self.pace_factor = (self.pace_factor / 2).max(1000);
         }
