@@ -247,9 +247,11 @@ rem boot, where FirstLogonCommands do not run - gets a listener. The service is
 rem still created auto-start as a redundancy.
 reg add "HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Run" /v rd47sshd /d "\"C:\Program Files\OpenSSH\sshd.exe\"" /f >nul
 sc.exe delete sshd >nul 2>&1
-sc.exe create sshd binPath= "C:\Program Files\OpenSSH\sshd.exe" start= auto >nul
+rem Run the service as the logon user, not LocalSystem: the LocalSystem service
+rem terminated with 1067, while sshd.exe as rd47 listens fine.
+sc.exe create sshd binPath= "C:\Program Files\OpenSSH\sshd.exe" start= auto obj= ".\rd47" password= "Rd47-gate-Passw0rd" >nul
 sc.exe start sshd >nul 2>&1
-start "" /b "C:\Program Files\OpenSSH\sshd.exe"
+start "" /min "C:\Program Files\OpenSSH\sshd.exe"
 >COM1 echo RD47_STEP_SSHD_START
 set TRY=0
 :poll
@@ -263,6 +265,13 @@ goto poll
 >COM1 echo RD47_STEP_NETSTAT
 netstat -ano | findstr ":22" >C:\rd47\net.log 2>&1
 for /f "usebackq delims=" %%l in (C:\rd47\net.log) do >COM1 echo RD47_NET %%l
+rem Confirm sshd survives past the first-logon script ending: a /b instance dies
+rem with its console, the service and the /min instance should not.
+ping -n 90 127.0.0.1 >nul
+>COM1 echo RD47_STEP_SURVIVAL
+tasklist | findstr /I sshd >>C:\rd47\net.log 2>&1
+netstat -ano | findstr ":22" >>C:\rd47\net.log 2>&1
+for /f "usebackq delims=" %%l in (C:\rd47\net.log) do >COM1 echo RD47_SURV %%l
 exit /b 0
 :down
 >COM1 echo RD47_STEP_SSHD_DIAG
