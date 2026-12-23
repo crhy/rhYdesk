@@ -214,4 +214,3 @@ Start menu shortcut, and on the unpacked zip build.
 
 WINDOWS HOST GATE: FAIL - see build/windows-host-gate/2026-12-18/checks.log
   PASS startmenu-shortcut the installer ships no Start menu shortcut (.iss has no [Icons]); the gate created one pointing at C:\Program Files\rhydesk\rhydesk.exe
->>>>>>> origin/parked/rd47b-rhydesk-windows-vm-gate-224528
