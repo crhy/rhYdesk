@@ -16,6 +16,11 @@ use rhydesk_daemon::hub::DaemonHub;
 use rhydesk_daemon::protocol::Frame;
 use rhydesk_daemon::source::{FrameQueue, FrameSource};
 use rhydesk_daemon::ui::HostUi;
+// The zenity strip test below is the only user of this import, and it is
+// Unix-only (the strip is a desktop-Unix UI), so the import is gated with it:
+// on Windows it would be an unused import under -D warnings (issue #4's
+// Windows CI, run 51247384761).
+#[cfg(unix)]
 use rhydesk_daemon::zenity_ui::ZenityHostUi;
 use rhydesk_directory::ScopeFlag;
 use rhydesk_identity::Identity;
