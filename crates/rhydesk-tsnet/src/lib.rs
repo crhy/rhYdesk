@@ -130,11 +130,26 @@ fn cstring(value: &str, what: &str) -> Result<CString, TsnetError> {
     CString::new(value).map_err(|_| TsnetError(format!("the {what} contains a NUL byte")))
 }
 
-/// A joined tsnet node: the handle libtailscale's C API works on.
+/// A joined tsnet node: the handle libtailscale's C API works on. `closed` is
+/// atomic so [`Node::shutdown`] and [`Drop`] agree on who closes the handle
+/// (task rk3o step 2): the handle exists before the blocking [`up`], and a
+/// timeout closes it exactly once.
 #[cfg(has_libtailscale)]
 pub struct Node {
     sd: c_int,
-    closed: bool,
+    closed: std::sync::atomic::AtomicBool,
+}
+
+/// How many tsnet handles are open right now (task rk3o step 2): the counter
+/// proves the supervisor never holds two handles on one state directory at
+/// once. Incremented by [`node`], decremented by [`Node::shutdown`].
+#[cfg(has_libtailscale)]
+static OPEN_HANDLES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// The number of open tsnet handles, for the one-node-per-state test.
+#[cfg(has_libtailscale)]
+pub fn open_handles() -> usize {
+    OPEN_HANDLES.load(std::sync::atomic::Ordering::SeqCst)
 }
 
 /// A joined tsnet node (task rd58b): on a platform without libtailscale built
@@ -158,6 +173,22 @@ pub fn start(
     control_url: &str,
     auth_key: &str,
 ) -> Result<Node, TsnetError> {
+    let node = node(state_dir, hostname, control_url, auth_key)?;
+    up(&node)?;
+    Ok(node)
+}
+
+/// Create the node handle and point it at its state directory, the owner's
+/// control plane and the member's key - without the blocking [`up`] (task
+/// rk3o step 2). The handle exists before Up, so a caller that gives up on a
+/// hung bring-up can close it (cancelling Up) and retry with one handle.
+#[cfg(has_libtailscale)]
+pub fn node(
+    state_dir: &Path,
+    hostname: &str,
+    control_url: &str,
+    auth_key: &str,
+) -> Result<Node, TsnetError> {
     let dir = cstring(&state_dir.to_string_lossy(), "state directory")?;
     let hostname = cstring(hostname, "hostname")?;
     let control_url = cstring(control_url, "control URL")?;
@@ -169,22 +200,31 @@ pub fn start(
     if sd <= 0 {
         return Err(TsnetError(format!("tsnet_new_server returned {sd}")));
     }
-    let node = Node { sd, closed: false };
+    OPEN_HANDLES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let node = Node {
+        sd,
+        closed: std::sync::atomic::AtomicBool::new(false),
+    };
     if let Err(error) = node.configure(&dir, &hostname, &control_url, &auth_key) {
-        let _ = node.close();
-        return Err(error);
-    }
-    // Up blocks until the node is registered and has its tailnet address;
-    // cancellation is via close (libtailscale's TODO in TsnetUp).
-    // SAFETY: sd is this node's live handle; Up does not borrow anything the
-    // caller holds.
-    let rc = unsafe { ffi::TsnetUp(sd) };
-    if rc != 0 {
-        let error = TsnetError(errmsg(sd));
-        let _ = node.close();
+        node.shutdown();
         return Err(error);
     }
     Ok(node)
+}
+
+/// Bring the node up: blocks until it is registered and has its tailnet
+/// address (task rk3o step 2). Cancellation is via [`Node::shutdown`] (which
+/// closes the handle, cancelling Up); a caller that gives up on a hung bring-up
+/// shuts the node down and retries.
+#[cfg(has_libtailscale)]
+pub fn up(node: &Node) -> Result<(), TsnetError> {
+    // SAFETY: node.sd is this node's live handle; Up does not borrow anything
+    // the caller holds.
+    let rc = unsafe { ffi::TsnetUp(node.sd) };
+    if rc != 0 {
+        return Err(TsnetError(errmsg(node.sd)));
+    }
+    Ok(())
 }
 
 /// Start an embedded tailnet node (task rd58b, Windows in task rk3m): on a
@@ -321,19 +361,25 @@ impl Node {
         }
     }
 
-    /// Shut the node down. Closing twice is harmless: the second close sees
-    /// an invalid handle and reports it as an error, and [`Drop`] only closes
-    /// when this has not run.
-    pub fn close(mut self) -> Result<(), TsnetError> {
-        self.closed = true;
-        // SAFETY: sd is this node's handle; TsnetClose removes it from
-        // libtailscale's table and shuts the node down.
-        let rc = unsafe { ffi::TsnetClose(self.sd) };
-        if rc == 0 {
-            Ok(())
-        } else {
-            Err(TsnetError(format!("tsnet_close returned {rc}")))
+    /// Shut the node down through a shared reference (task rk3o step 2): closes
+    /// the handle exactly once (the atomic `closed` flag guards it, so [`Drop`]
+    /// does not close it again) and decrements the open-handle counter. Closing
+    /// a hung node cancels its blocking [`up`].
+    pub fn shutdown(&self) {
+        if !self.closed.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            // SAFETY: sd is this node's handle; TsnetClose removes it from
+            // libtailscale's table and shuts the node down, cancelling a hung Up.
+            let _ = unsafe { ffi::TsnetClose(self.sd) };
+            OPEN_HANDLES.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
         }
+    }
+
+    /// Shut the node down, consuming it. Closing twice is harmless: the second
+    /// close sees the closed flag and does nothing, and [`Drop`] only closes
+    /// when [`shutdown`] has not run.
+    pub fn close(self) -> Result<(), TsnetError> {
+        self.shutdown();
+        Ok(())
     }
 }
 
@@ -363,6 +409,9 @@ impl Node {
     }
 
     /// Shut the node down: there is nothing to shut on this platform.
+    pub fn shutdown(&self) {}
+
+    /// Shut the node down: as above, nothing to shut here.
     pub fn close(self) -> Result<(), TsnetError> {
         Ok(())
     }
@@ -371,11 +420,9 @@ impl Node {
 #[cfg(has_libtailscale)]
 impl Drop for Node {
     fn drop(&mut self) {
-        if !self.closed {
-            // SAFETY: sd is still this node's handle; closing an already-
-            // removed handle is a no-op error, never a double free.
-            let _ = unsafe { ffi::TsnetClose(self.sd) };
-        }
+        // shutdown() guards the atomic flag, so a node already closed by
+        // shutdown() or close() is not closed twice here.
+        self.shutdown();
     }
 }
 

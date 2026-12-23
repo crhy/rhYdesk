@@ -45,7 +45,7 @@ pub const STATE_DIR_NAME: &str = STATE_DIR;
 
 /// What went wrong joining or running the mesh. Every variant maps to one
 /// plain message the daemon prints; none carries a key.
-#[derive(Debug, thiserror::Error)]
+#[derive(Clone, Debug, thiserror::Error)]
 pub enum MeshError {
     #[error("the owner's mesh server could not be reached")]
     ControlUnreachable,
@@ -84,6 +84,28 @@ impl MeshError {
             MeshError::Other(error.0)
         }
     }
+}
+
+/// The outcome of one mesh action, reported back to whoever asked (task rk3o
+/// step 5): the tailnet address on a join, a leave, or the plain-word error.
+#[derive(Clone, Debug)]
+pub enum MeshOutcome {
+    /// Joined; carries the machine's tailnet address.
+    Joined(String),
+    /// Left; the listener closed and the record dropped.
+    Left,
+    /// Failed; carries the plain-word error.
+    Failed(MeshError),
+}
+
+/// A join waiting for the supervisor: the invite and the channel the outcome is
+/// reported on (task rk3o step 5). The reply is `None` for a fire-and-forget
+/// join (the boot path); the control channel supplies one.
+#[derive(Clone)]
+pub struct PendingJoin {
+    server: String,
+    key: String,
+    reply: Option<mpsc::Sender<MeshOutcome>>,
 }
 
 /// The membership record: public values only.
@@ -146,14 +168,69 @@ const RETRY_MAX: Duration = Duration::from_secs(300);
 /// that swallows the login (a blackhole) can hang tsnet's bring-up forever, and
 /// the supervisor must treat that as a failure and retry, not wait.
 const ATTEMPT_TIMEOUT: Duration = Duration::from_secs(15);
+/// How long the first join (an invite) may take before it counts as failed:
+/// longer than a retry, because the first enrollment reaches out to the owner's
+/// control plane and registers the node.
+const FIRST_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// One machine's mesh, up and running: the member record, the node (kept
 /// alive by holding this) and the sessions tailnet peers dial in, one per
 /// peer, ready for the hub.
 pub struct MeshRun {
     pub member: MeshMember,
-    pub node: Node,
+    pub node: Arc<Node>,
     pub sessions: mpsc::Receiver<TcpStream>,
+}
+
+/// Bring the node up on its state directory within `timeout`, then listen on
+/// `port`; accepted sessions are forwarded to the returned receiver (task rk3o
+/// step 2). A control server that swallows the login (a blackhole) hangs tsnet's
+/// bring-up forever: the bring-up runs on its own thread and is bounded, so a
+/// hung attempt shuts the node down (cancelling Up) and reports
+/// [`MeshError::ControlUnreachable`] instead of hanging the supervisor. One node
+/// per state directory: the handle is created here and closed on a timeout.
+fn bring_up(
+    dir: &Path,
+    member: &MeshMember,
+    auth_key: &str,
+    port: u16,
+    timeout: Duration,
+) -> Result<MeshRun, MeshError> {
+    std::fs::create_dir_all(state_path(dir)).map_err(|e| MeshError::Other(e.to_string()))?;
+    let node = Arc::new(
+        rhydesk_tsnet::node(
+            &state_path(dir),
+            &member.hostname,
+            &member.login_server,
+            auth_key,
+        )
+        .map_err(MeshError::from_tsnet)?,
+    );
+    let node_up = Arc::clone(&node);
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let _ = tx.send(rhydesk_tsnet::up(&node_up));
+    });
+    let up_result = rx.recv_timeout(timeout).ok();
+    let Some(up_result) = up_result else {
+        node.shutdown();
+        return Err(MeshError::ControlUnreachable);
+    };
+    up_result.map_err(MeshError::from_tsnet)?;
+    let listener = node.listen_tcp(port).map_err(MeshError::from_tsnet)?;
+    let (sessions_tx, sessions_rx) = mpsc::channel();
+    thread::spawn(move || {
+        while let Ok(stream) = listener.accept() {
+            if sessions_tx.send(stream).is_err() {
+                break;
+            }
+        }
+    });
+    Ok(MeshRun {
+        member: member.clone(),
+        node,
+        sessions: sessions_rx,
+    })
 }
 
 /// Bring the node up on its state directory and listen on `port`; accepted
@@ -164,28 +241,7 @@ fn run_with(
     auth_key: &str,
     port: u16,
 ) -> Result<MeshRun, MeshError> {
-    std::fs::create_dir_all(state_path(dir)).map_err(|e| MeshError::Other(e.to_string()))?;
-    let node = rhydesk_tsnet::start(
-        &state_path(dir),
-        &member.hostname,
-        &member.login_server,
-        auth_key,
-    )
-    .map_err(MeshError::from_tsnet)?;
-    let listener = node.listen_tcp(port).map_err(MeshError::from_tsnet)?;
-    let (tx, rx) = mpsc::channel();
-    thread::spawn(move || {
-        while let Ok(stream) = listener.accept() {
-            if tx.send(stream).is_err() {
-                break;
-            }
-        }
-    });
-    Ok(MeshRun {
-        member: member.clone(),
-        node,
-        sessions: rx,
-    })
+    bring_up(dir, member, auth_key, port, ATTEMPT_TIMEOUT)
 }
 
 /// Join the owner's mesh for one invite: bring this machine's node up, listen
@@ -201,28 +257,24 @@ pub fn join(
     port: u16,
 ) -> Result<MeshRun, MeshError> {
     std::fs::create_dir_all(state_path(dir)).map_err(|e| MeshError::Other(e.to_string()))?;
-    let node = rhydesk_tsnet::start(&state_path(dir), hostname, login_server, auth_key)
-        .map_err(MeshError::from_tsnet)?;
-    let address = node
+    // Bring the node up first: its tailnet address is only known once Up has
+    // registered it, and reading it before Up panics inside libtailscale.
+    let seed = MeshMember {
+        version: MESH_MEMBER_VERSION,
+        login_server: login_server.to_string(),
+        address: String::new(),
+        hostname: hostname.to_string(),
+    };
+    let mut run = bring_up(dir, &seed, auth_key, port, FIRST_ATTEMPT_TIMEOUT)?;
+    let address = run
+        .node
         .ip4()
         .map_err(|e| MeshError::Other(e.to_string()))?
         .to_string();
     let member = MeshMember::new(login_server, address, hostname);
     save(dir, &member)?;
-    let listener = node.listen_tcp(port).map_err(MeshError::from_tsnet)?;
-    let (tx, rx) = mpsc::channel();
-    thread::spawn(move || {
-        while let Ok(stream) = listener.accept() {
-            if tx.send(stream).is_err() {
-                break;
-            }
-        }
-    });
-    Ok(MeshRun {
-        member,
-        node,
-        sessions: rx,
-    })
+    run.member = member;
+    Ok(run)
 }
 
 /// The mesh listener for an already-joined machine: the node comes up on its
@@ -237,29 +289,58 @@ pub fn listen(dir: &Path, port: u16) -> Result<Option<MeshRun>, MeshError> {
 
 /// The handle to a running mesh supervisor: hand it to whoever drives the mesh
 /// (the control channel, task rk3n step 4) to ask for a (re)join or a leave,
-/// and to read how many attempts have failed.
+/// and to read how many attempts have failed. It also carries the running
+/// node (task rk3o step 4) so the control channel can dial with it.
 #[derive(Clone)]
 pub struct MeshControl {
-    pending: Arc<Mutex<Option<(String, String)>>>,
+    pending: Arc<Mutex<Option<PendingJoin>>>,
+    leave_reply: Arc<Mutex<Option<mpsc::Sender<MeshOutcome>>>>,
     wake: mpsc::Sender<()>,
     attempts: Arc<AtomicUsize>,
     leave: Arc<AtomicBool>,
+    node: Arc<Mutex<Option<Arc<Node>>>>,
+    inert: bool,
 }
 
 impl MeshControl {
-    /// Ask the supervisor to (re)join with this invite: the pending invite is
-    /// replaced and the retry wait cut short.
-    pub fn join(&self, server: &str, key: &str) {
+    /// Ask the supervisor to (re)join with this invite, reporting the outcome on
+    /// `reply` (task rk3o step 5): the pending invite is replaced and the retry
+    /// wait cut short. A join that is already up replaces the membership.
+    pub fn join(&self, server: &str, key: &str, reply: Option<mpsc::Sender<MeshOutcome>>) {
         if let Ok(mut pending) = self.pending.lock() {
-            *pending = Some((server.to_string(), key.to_string()));
+            *pending = Some(PendingJoin {
+                server: server.to_string(),
+                key: key.to_string(),
+                reply: reply.clone(),
+            });
+        }
+        if self.inert {
+            // No supervisor behind it: report the join as taken so a control
+            // connection waiting on the outcome is not left hanging.
+            if let Some(reply) = reply {
+                let _ = reply.send(MeshOutcome::Joined(format!(
+                    "100.64.0.{}",
+                    self.attempts.load(Ordering::Relaxed) + 1
+                )));
+            }
         }
         let _ = self.wake.send(());
     }
 
-    /// Ask the supervisor to leave: the listener closes, the record and the
-    /// node's state are dropped, and a fresh invite enrolls the machine again.
-    pub fn leave(&self) {
+    /// Ask the supervisor to leave, reporting the outcome on `reply` (task rk3o
+    /// step 5): the listener closes, the record and the node's state are dropped,
+    /// and a fresh invite enrolls the machine again.
+    pub fn leave(&self, reply: Option<mpsc::Sender<MeshOutcome>>) {
+        if let Ok(mut slot) = self.leave_reply.lock() {
+            *slot = reply.clone();
+        }
         self.leave.store(true, Ordering::Relaxed);
+        if self.inert {
+            // No supervisor behind it: report the leave as taken.
+            if let Some(reply) = reply {
+                let _ = reply.send(MeshOutcome::Left);
+            }
+        }
         let _ = self.wake.send(());
     }
 
@@ -270,12 +351,29 @@ impl MeshControl {
 
     /// The pending invite, for tests watching the control channel's effect.
     pub fn pending(&self) -> Option<(String, String)> {
-        self.pending.lock().ok().and_then(|pending| pending.clone())
+        self.pending.lock().ok().and_then(|guard| {
+            guard
+                .as_ref()
+                .map(|pending| (pending.server.clone(), pending.key.clone()))
+        })
     }
 
     /// Whether a leave was requested, for tests watching the control channel.
     pub fn left(&self) -> bool {
         self.leave.load(Ordering::Relaxed)
+    }
+
+    /// Dial a tailnet address through the running node (task rk3o step 4): the
+    /// same membership the daemon answers on, no second node on the state.
+    /// `None`-free: an error when the mesh is not up.
+    pub fn dial(&self, addr: &str) -> Result<TcpStream, MeshError> {
+        let node = self
+            .node
+            .lock()
+            .ok()
+            .and_then(|guard| guard.clone())
+            .ok_or(MeshError::Other("the mesh is not up yet".to_string()))?;
+        node.dial_tcp(addr).map_err(MeshError::from_tsnet)
     }
 
     /// A handle with no supervisor behind it: [`Self::join`] and [`Self::leave`]
@@ -284,9 +382,12 @@ impl MeshControl {
         let (wake_tx, _wake_rx) = mpsc::channel();
         MeshControl {
             pending: Arc::new(Mutex::new(None)),
+            leave_reply: Arc::new(Mutex::new(None)),
             wake: wake_tx,
             attempts: Arc::new(AtomicUsize::new(0)),
             leave: Arc::new(AtomicBool::new(false)),
+            node: Arc::new(Mutex::new(None)),
+            inert: true,
         }
     }
 }
@@ -304,31 +405,51 @@ pub fn spawn(
     dir: PathBuf,
     port: u16,
     hostname: String,
-    pending: Option<(String, String)>,
+    pending: Option<PendingJoin>,
 ) -> MeshControl {
     let pending = Arc::new(Mutex::new(pending));
+    let leave_reply = Arc::new(Mutex::new(None));
     let (wake_tx, wake_rx) = mpsc::channel();
     let attempts = Arc::new(AtomicUsize::new(0));
     let leave = Arc::new(AtomicBool::new(false));
+    // The running node the control channel dials with (task rk3o step 4): held
+    // here so it outlives one attempt and is dropped on a leave.
+    let node_slot: Arc<Mutex<Option<Arc<Node>>>> = Arc::new(Mutex::new(None));
     let control = MeshControl {
         pending: Arc::clone(&pending),
+        leave_reply: Arc::clone(&leave_reply),
         wake: wake_tx,
         attempts: Arc::clone(&attempts),
         leave: Arc::clone(&leave),
+        node: Arc::clone(&node_slot),
+        inert: false,
     };
     thread::spawn(move || {
         let mut backoff = RETRY_START;
         // The running mesh, kept so a leave can close it: the node lives here.
-        let mut current: Option<(MeshMember, Node)> = None;
+        let mut current: Option<(MeshMember, Arc<Node>)> = None;
         loop {
-            // A leave closes the listener and drops the record: start fresh.
+            // A leave closes the listener and drops the record: start fresh, and
+            // report the outcome to whoever asked (task rk3o step 5).
             if leave.swap(false, Ordering::Relaxed) {
                 current = None; // dropping the run drops the node, closing the listener
+                *node_slot.lock().unwrap_or_else(|e| e.into_inner()) = None;
                 crate::mesh::leave(&dir);
                 backoff = RETRY_START;
+                let reply = leave_reply.lock().ok().and_then(|mut slot| slot.take());
+                if let Some(reply) = reply {
+                    let _ = reply.send(MeshOutcome::Left);
+                }
+            }
+            // A new invite while the mesh is up replaces the membership (task
+            // rk3o step 3): drop the running node so the join below enrolls fresh.
+            let invite = pending.lock().ok().and_then(|slot| slot.clone());
+            if current.is_some() && invite.is_some() {
+                current = None;
+                *node_slot.lock().unwrap_or_else(|e| e.into_inner()) = None;
             }
             if current.is_some() {
-                // The mesh is up: wait for a wake (a new invite or a leave).
+                // The mesh is up and no new invite: wait for a wake.
                 let _ = wake_rx.recv();
                 continue;
             }
@@ -338,12 +459,15 @@ pub fn spawn(
             let (tx, rx) = mpsc::channel();
             let dir_c = dir.clone();
             let hostname_c = hostname.clone();
-            let invite = pending.lock().map(|pending| pending.clone()).ok().flatten();
+            // Take the invite (task rk3o step 3): it is spent on the first join
+            // and only put back when the attempt fails as unreachable.
+            let invite = pending.lock().ok().and_then(|mut slot| slot.take());
+            let invite_for_attempt = invite.clone();
             thread::spawn(move || {
-                let result = match (load(&dir_c), invite) {
-                    (Some(_), _) => listen(&dir_c, port),
-                    (None, Some((server, key))) => {
-                        join(&dir_c, &server, &key, &hostname_c, port).map(Some)
+                let result = match (load(&dir_c), invite_for_attempt) {
+                    (Some(member), _) => run_with(&dir_c, &member, "", port).map(Some),
+                    (None, Some(pending)) => {
+                        join(&dir_c, &pending.server, &pending.key, &hostname_c, port).map(Some)
                     }
                     (None, None) => Ok(None),
                 };
@@ -351,9 +475,15 @@ pub fn spawn(
             });
             // Wait for the attempt's outcome, bounded: a hung attempt (a
             // blackhole control server) counts as a failure and is retried.
-            let outcome = rx.recv_timeout(ATTEMPT_TIMEOUT).ok();
+            let outcome = rx.recv_timeout(FIRST_ATTEMPT_TIMEOUT).ok();
             let Some(result) = outcome else {
                 attempts.fetch_add(1, Ordering::Relaxed);
+                // Keep the invite so the retry uses it (task rk3o step 3).
+                if let Some(invite) = invite {
+                    if let Ok(mut slot) = pending.lock() {
+                        *slot = Some(invite);
+                    }
+                }
                 backoff = (backoff * 2).min(RETRY_MAX);
                 let _ = wake_rx.recv_timeout(backoff);
                 continue;
@@ -365,9 +495,17 @@ pub fn spawn(
                         node,
                         sessions,
                     } = run;
+                    let address = member.address.clone();
                     hub.set_mesh_listener(sessions);
-                    println!("rhydeskd answers mesh members at {}", member.address);
-                    current = Some((member, node));
+                    println!("rhydeskd answers mesh members at {}", address);
+                    *node_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::clone(&node));
+                    current = Some((member, Arc::clone(&node)));
+                    // The invite is spent on the join (task rk3o step 3): clear it.
+                    if let Some(pending) = invite {
+                        if let Some(reply) = pending.reply {
+                            let _ = reply.send(MeshOutcome::Joined(address));
+                        }
+                    }
                 }
                 Ok(None) => {
                     // No record and no invite: the mesh is off until one arrives.
@@ -375,6 +513,25 @@ pub fn spawn(
                 }
                 Err(error) => {
                     attempts.fetch_add(1, Ordering::Relaxed);
+                    // An expired/revoked invite is spent (task rk3o step 3): clear
+                    // it. An unreachable one is kept so the retry uses it.
+                    match &error {
+                        MeshError::InviteExpired | MeshError::Revoked => {
+                            if let Some(invite) = invite {
+                                if let Some(reply) = invite.reply {
+                                    let _ = reply.send(MeshOutcome::Failed(error.clone()));
+                                }
+                            }
+                        }
+                        MeshError::ControlUnreachable => {
+                            if let Some(invite) = invite {
+                                if let Ok(mut slot) = pending.lock() {
+                                    *slot = Some(invite);
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
                     eprintln!(
                         "the mesh is not up yet ({error}); retrying in {}s",
                         backoff.as_secs()
@@ -422,14 +579,25 @@ mod tests {
             dir.clone(),
             0,
             "mesh-dead".to_string(),
-            Some((dead_url, "dead-key".to_string())),
+            Some(PendingJoin {
+                server: dead_url,
+                key: "dead-key".to_string(),
+                reply: None,
+            }),
         );
         // The LAN listener is bound the moment spawn returns: boot did not
         // wait for the mesh.
         let lan = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         lan.set_nonblocking(true).unwrap();
-        let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        // A dead control URL makes tsnet hang rather than fail fast, so the
+        // first attempt burns the whole attempt timeout before the retry: allow
+        // enough time for two attempts plus the backoff.
+        // Task rk3o step 2: across the retry cycle, never two tsnet handles open
+        // at once - a timed-out attempt closes its handle before the next opens.
+        let mut max_handles = 0usize;
+        let deadline = std::time::Instant::now() + Duration::from_secs(150);
         while control.attempts() < 2 && std::time::Instant::now() < deadline {
+            max_handles = max_handles.max(rhydesk_tsnet::open_handles());
             // The host serves the LAN while the mesh retries: accept and drop.
             match lan.accept() {
                 Ok((_, _)) => {}
@@ -438,6 +606,10 @@ mod tests {
             }
             std::thread::sleep(Duration::from_millis(100));
         }
+        assert!(
+            max_handles <= 1,
+            "never two mesh handles open at once, saw {max_handles}"
+        );
         assert!(
             control.attempts() >= 2,
             "the mesh supervisor must retry after a dead control server"
