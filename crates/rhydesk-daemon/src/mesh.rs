@@ -216,7 +216,10 @@ fn bring_up(
         node.shutdown();
         return Err(MeshError::ControlUnreachable);
     };
-    up_result.map_err(MeshError::from_tsnet)?;
+    if let Err(error) = up_result {
+        node.shutdown();
+        return Err(MeshError::from_tsnet(error));
+    }
     let listener = node.listen_tcp(port).map_err(MeshError::from_tsnet)?;
     let (sessions_tx, sessions_rx) = mpsc::channel();
     thread::spawn(move || {
@@ -473,9 +476,14 @@ pub fn spawn(
                 };
                 let _ = tx.send(result);
             });
-            // Wait for the attempt's outcome, bounded: a hung attempt (a
-            // blackhole control server) counts as a failure and is retried.
-            let outcome = rx.recv_timeout(FIRST_ATTEMPT_TIMEOUT).ok();
+            // Wait for the attempt's outcome, bounded. The wait is longer than
+            // the attempt's own bring-up timeout so a timed-out attempt shuts its
+            // node down (closing its handle) before the supervisor gives up and
+            // starts the next one: never two handles open at once (task rk3o
+            // step 2).
+            let outcome = rx
+                .recv_timeout(FIRST_ATTEMPT_TIMEOUT + Duration::from_secs(10))
+                .ok();
             let Some(result) = outcome else {
                 attempts.fetch_add(1, Ordering::Relaxed);
                 // Keep the invite so the retry uses it (task rk3o step 3).
@@ -553,6 +561,12 @@ pub fn node_for(dir: &Path, member: &MeshMember) -> Result<Node, MeshError> {
         .map_err(MeshError::from_tsnet)
 }
 
+/// Serializes the tsnet-opening tests (the dead-server retry cycle and the
+/// loopback-Headscale gate) so their nodes do not overlap in the process-global
+/// open-handle counter (task rk3o step 2).
+#[cfg(test)]
+pub(crate) static TSNET_SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -574,6 +588,9 @@ mod tests {
         let identity = rhydesk_identity::Identity::generate();
         let keys = rhydesk_transport::StaticKeys::generate();
         let hub = DaemonHub::new(identity, keys, dir.clone());
+        // Serialize against the loopback-Headscale gate so the two heavy tsnet
+        // tests do not run concurrently and pollute the open-handle counter.
+        let _serial = TSNET_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let control = spawn(
             hub,
             dir.clone(),
@@ -592,12 +609,15 @@ mod tests {
         // A dead control URL makes tsnet hang rather than fail fast, so the
         // first attempt burns the whole attempt timeout before the retry: allow
         // enough time for two attempts plus the backoff.
-        // Task rk3o step 2: across the retry cycle, never two tsnet handles open
-        // at once - a timed-out attempt closes its handle before the next opens.
-        let mut max_handles = 0usize;
+        // Task rk3o step 2: across the retry cycle this supervisor never has two
+        // tsnet handles open at once - a timed-out attempt closes its handle
+        // before the next opens. Measured against the baseline so other tests'
+        // nodes running concurrently do not pollute the count.
+        let baseline = rhydesk_tsnet::open_handles();
+        let mut peak = 0usize;
         let deadline = std::time::Instant::now() + Duration::from_secs(150);
         while control.attempts() < 2 && std::time::Instant::now() < deadline {
-            max_handles = max_handles.max(rhydesk_tsnet::open_handles());
+            peak = peak.max(rhydesk_tsnet::open_handles().saturating_sub(baseline));
             // The host serves the LAN while the mesh retries: accept and drop.
             match lan.accept() {
                 Ok((_, _)) => {}
@@ -607,8 +627,9 @@ mod tests {
             std::thread::sleep(Duration::from_millis(100));
         }
         assert!(
-            max_handles <= 1,
-            "never two mesh handles open at once, saw {max_handles}"
+            peak <= 1,
+            "never two mesh handles open at once, saw {} above baseline",
+            peak
         );
         assert!(
             control.attempts() >= 2,

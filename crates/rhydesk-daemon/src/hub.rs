@@ -2897,6 +2897,12 @@ mod tests {
     /// prepared (TLS material included).
     #[cfg(feature = "integration")]
     fn run_mesh_gate(work: PathBuf) {
+        // Serialize against the dead-server retry test (task rk3o step 2) so the
+        // loopback-Headscale nodes and the retry nodes do not overlap in the
+        // process-global open-handle counter.
+        let _serial = crate::mesh::TSNET_SERIAL
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let mut guard = MeshGuard {
             child: None,
             work: work.clone(),
