@@ -199,6 +199,8 @@ unsafe extern "C" fn record_x_error(
 /// test kills at teardown, a host's session ending under it - must not take
 /// the daemon down. Xlib runs this, then the display's exit handler, which by
 /// default calls `exit(1)`; [`open_display`] replaces that too.
+///
+/// SAFETY: it reads neither its argument nor any other memory.
 #[cfg(all(unix, not(target_os = "android")))]
 unsafe extern "C" fn record_x_io_error(_dpy: *mut ffi::Display) -> std::os::raw::c_int {
     0
@@ -207,6 +209,8 @@ unsafe extern "C" fn record_x_io_error(_dpy: *mut ffi::Display) -> std::os::raw:
 /// The per-display handler Xlib runs after the connection-loss handler; the
 /// default exits the process. Returning keeps the daemon alive on a dead
 /// display; the failing X call still reports its failure through its return.
+///
+/// SAFETY: it reads neither argument nor any other memory.
 #[cfg(all(unix, not(target_os = "android")))]
 unsafe extern "C" fn survive_x_io_error(
     _dpy: *mut ffi::Display,

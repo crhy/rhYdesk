@@ -263,23 +263,29 @@ mod tests {
             let Some(conn) = TestConn::open(&display) else {
                 return;
             };
+            // SAFETY: conn.dpy is this thread's own live connection.
             let root = unsafe { ffi::XDefaultRootWindow(conn.dpy) };
+            // SAFETY: conn.dpy is live and root is its own root window.
             let window = unsafe { ffi::XCreateSimpleWindow(conn.dpy, root, 0, 0, 1, 1, 0, 0, 0) };
             let clipboard = intern_atom(conn.dpy, "CLIPBOARD");
             let utf8_atom = intern_atom(conn.dpy, "UTF8_STRING");
             let hint_atom = intern_atom(conn.dpy, "x-kde-passwordManagerHint");
+            // SAFETY: conn.dpy is live and window was created on it above.
             unsafe {
                 ffi::XSetSelectionOwner(conn.dpy, clipboard, window, ffi::CURRENT_TIME);
                 ffi::XFlush(conn.dpy);
             }
             seen.store(true, Ordering::Relaxed);
             while !flag.load(Ordering::Relaxed) {
+                // SAFETY: conn.dpy is live; the call only reads its socket
+                // number.
                 let fd = unsafe { ffi::XConnectionNumber(conn.dpy) };
                 let mut pf = ffi::PollFd {
                     fd,
                     events: ffi::POLLIN,
                     revents: 0,
                 };
+                // SAFETY: pf is one local PollFd, matching the count of 1.
                 let ready_now = unsafe { ffi::poll(&mut pf, 1, 25) };
                 if ready_now < 0 {
                     break;
@@ -287,6 +293,7 @@ mod tests {
                 if ready_now == 0 {
                     continue;
                 }
+                // SAFETY: conn.dpy is live and used by this thread only.
                 while unsafe { ffi::XPending(conn.dpy) } > 0 {
                     let mut buf = [0u64; 24];
                     // SAFETY: conn.dpy is the owner thread's live connection
@@ -295,6 +302,8 @@ mod tests {
                     unsafe {
                         ffi::XNextEvent(conn.dpy, buf.as_mut_ptr() as *mut raw::c_void);
                     }
+                    // SAFETY: XNextEvent filled buf, every XEvent starts with
+                    // its int type, and a [u64; 24] is aligned for it.
                     let event_type = unsafe { *(buf.as_ptr() as *const raw::c_int) };
                     if event_type != ffi::SELECTION_REQUEST {
                         continue;
@@ -317,6 +326,8 @@ mod tests {
                         req.target
                     };
                     if let Some(bytes) = value {
+                        // SAFETY: conn.dpy is live and bytes is a slice of
+                        // exactly the length passed, which Xlib copies.
                         unsafe {
                             ffi::XChangeProperty(
                                 conn.dpy,
@@ -339,6 +350,8 @@ mod tests {
                         notify_property,
                         ffi::CURRENT_TIME,
                     );
+                    // SAFETY: conn.dpy is live and notify is a local event
+                    // that outlives the call; Xlib copies it.
                     unsafe {
                         ffi::XSendEvent(
                             conn.dpy,

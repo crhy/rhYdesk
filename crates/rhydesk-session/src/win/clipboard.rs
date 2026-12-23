@@ -287,7 +287,10 @@ mod tests {
                 if handle.is_null() {
                     return Err(backend_error("GlobalAlloc"));
                 }
+                // SAFETY: the clipboard is open and handle is the block just
+                // allocated; on success the clipboard owns it.
                 if unsafe { ffi::SetClipboardData(format, handle).is_null() } {
+                    // SAFETY: the call failed, so handle is still ours to free.
                     unsafe {
                         ffi::GlobalFree(handle);
                     }
