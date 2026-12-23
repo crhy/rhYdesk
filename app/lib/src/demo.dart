@@ -147,25 +147,14 @@ class DemoBackend extends FakeBackend {
   }
 }
 
-/// A 1280x800 24-bit bottom-up BMP test pattern (task rd45b): seven colour
-/// bars over a moving white block over a grey ramp. The block moves with
-/// [seq], so a screenshot shows the pattern is a live video feed, not a
-/// still. The wire carries BMP and `Image.memory` decodes it, exactly like
-/// the real capture path.
-FrameImage testPatternFrame(int seq) {
+/// The demo's test pattern as a 1280x800 24-bit bottom-up BMP (task rd45b):
+/// seven colour bars over a moving white block over a grey ramp. The block
+/// moves with [seq], so a screenshot shows the pattern is a live video feed,
+/// not a still. [testPatternFrame] hands the same pattern to the session as
+/// raw top-down BGRA, the shape [Backend.sessionFrame] delivers.
+Uint8List testPatternBmp(int seq) {
   const width = 1280;
   const height = 800;
-  // Seven SMPTE-style bars over the top 600 px.
-  const bars = <List<int>>[
-    [192, 192, 192],
-    [192, 192, 0],
-    [0, 192, 192],
-    [0, 192, 0],
-    [192, 0, 192],
-    [192, 0, 0],
-    [0, 0, 192],
-  ];
-  final barWidth = width / bars.length;
   final rowBytes = ((width * 3 + 3) ~/ 4) * 4;
   final size = 54 + rowBytes * height;
   final bytes = Uint8List(size);
@@ -193,29 +182,60 @@ FrameImage testPatternFrame(int seq) {
     final imageY = height - 1 - y;
     var rowStart = 54 + y * rowBytes;
     for (var x = 0; x < width; x++) {
-      int r;
-      int g;
-      int b;
-      if (imageY < 600) {
-        final bar = bars[(x / barWidth).floor().clamp(0, bars.length - 1)];
-        r = bar[0];
-        g = bar[1];
-        b = bar[2];
-      } else if (imageY < 700) {
-        // The motion strip: black with the white block.
-        final inBlock = x >= blockX && x < blockX + 160;
-        r = inBlock ? 255 : 12;
-        g = inBlock ? 255 : 22;
-        b = inBlock ? 255 : 38;
-      } else {
-        // The grey ramp: 16 steps across the width.
-        final step = (x * 16 ~/ width).clamp(0, 15) * 17;
-        r = g = b = step;
-      }
+      final (r, g, b) = patternPixel(x, imageY, blockX, width);
       bytes[rowStart++] = b; // bottom-up, BGR order
       bytes[rowStart++] = g;
       bytes[rowStart++] = r;
     }
   }
-  return FrameImage(seq: BigInt.from(seq), width: width, height: height, bmp: bytes);
+  return bytes;
+}
+
+/// One pixel of the test pattern at image coordinates (x, y), y from the top:
+/// seven SMPTE-style bars over the top 600 px, a moving white block over a
+/// black strip at 600-700, and a 16-step grey ramp below.
+final List<(int, int, int)> _patternBars = [
+  (192, 192, 192),
+  (192, 192, 0),
+  (0, 192, 192),
+  (0, 192, 0),
+  (192, 0, 192),
+  (192, 0, 0),
+  (0, 0, 192),
+];
+
+(int, int, int) patternPixel(int x, int imageY, int blockX, int width) {
+  if (imageY < 600) {
+    final bars = _patternBars;
+    final bar = bars[(x / (width / bars.length)).floor().clamp(0, bars.length - 1)];
+    return (bar.$1, bar.$2, bar.$3);
+  } else if (imageY < 700) {
+    // The motion strip: black with the white block.
+    final inBlock = x >= blockX && x < blockX + 160;
+    return inBlock ? (255, 255, 255) : (12, 22, 38);
+  }
+  // The grey ramp: 16 steps across the width.
+  final step = (x * 16 ~/ width).clamp(0, 15) * 17;
+  return (step, step, step);
+}
+
+/// The live demo feed: the test pattern as the raw top-down BGRA frame
+/// [Backend.sessionFrame] delivers (width * 4 bytes a row, alpha 0xFF), so the
+/// viewing screen shows the pattern moving without a second machine.
+SessionFrame testPatternFrame(int seq) {
+  const width = 1280;
+  const height = 800;
+  final blockX = (seq * 53) % (width - 160);
+  final bgra = Uint8List(width * height * 4);
+  var i = 0;
+  for (var y = 0; y < height; y++) {
+    for (var x = 0; x < width; x++) {
+      final (r, g, b) = patternPixel(x, y, blockX, width);
+      bgra[i++] = b;
+      bgra[i++] = g;
+      bgra[i++] = r;
+      bgra[i++] = 0xFF;
+    }
+  }
+  return SessionFrame(seq: seq, width: width, height: height, bgra: bgra);
 }
