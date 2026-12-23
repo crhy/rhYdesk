@@ -495,13 +495,9 @@ fn pump(
 
         // Re-evaluate the rights against the current grant: revoked, expired
         // or gone ends the session; a narrowed grant narrows the rights.
-        let scope = match hub.current_grant(device) {
-            Ok(grant) => rights.effective(grant.scope()),
-            Err(_) => return Ok(()),
-        };
-        if scope.is_empty() {
+        let Some(scope) = live_scope(hub, rights, device) else {
             return Ok(());
-        }
+        };
 
         // Issue #37: Control taken away while the session runs (the host
         // switched to view only) ends the input the session holds. Everything
@@ -553,6 +549,13 @@ fn pump(
         // desktop is noticed even when nothing else wakes the pump, and the
         // pass re-checks the rights either way.
         let wake = wake_rx.recv_timeout(PUMP_INTERVAL);
+
+        // A still screen sends few frames, so the wait can be long: judge what
+        // arrived by the rights of now, not by those from before the wait.
+        let Some(scope) = live_scope(hub, rights, device) else {
+            return Ok(());
+        };
+
         match wake {
             Ok(PumpWake::Frame) => {
                 source.serve_wake();
@@ -670,6 +673,13 @@ fn watch_stream(mut watch: TcpStream, wake_tx: FrameWakeSender) {
             }
         }
     }
+}
+
+/// The rights against the current grant: a narrowed grant narrows them; `None`
+/// (revoked, expired, gone, or nothing left) ends the session.
+fn live_scope(hub: &DaemonHub, rights: &SessionRights, device: &DeviceId) -> Option<ScopeFlags> {
+    let scope = rights.effective(hub.current_grant(device).ok()?.scope());
+    (!scope.is_empty()).then_some(scope)
 }
 
 /// A transport fault ends the session. When the hub cut the stream (stop,

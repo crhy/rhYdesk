@@ -160,7 +160,7 @@ Architecture: amd64
 Maintainer: rhYdesk <crhy@users.noreply.github.com>
 Section: utils
 Priority: optional
-Depends: libc6, libgcc-s1, libstdc++6, libgtk-3-0t64, libx11-6, libxext6, libxtst6
+Depends: libc6, libgcc-s1, libstdc++6, libgtk-3-0t64, libx11-6, libxext6, libxtst6, libxdamage1
 Recommends: zenity
 Description: Remote desktop between your own computers, with no servers
  rhYdesk pairs your own machines with a single-use QR code or twelve words,
@@ -212,7 +212,7 @@ It bundles its own libvpx and the embedded mesh client libtailscale.so
 nor a separate Tailscale install; GTK3 and the X11 libraries still come from
 the system. If a library is missing, install it: on Spaced/Devuan
 
-    apt install libgtk-3-0t64 libx11-6 libxext6 libxtst6
+    apt install libgtk-3-0t64 libx11-6 libxext6 libxtst6 libxdamage1
 
 on Mint/Ubuntu the GTK3 package is libgtk-3-0. The package and this tree are
 x86-64 only; on another architecture dpkg reports the architecture mismatch.

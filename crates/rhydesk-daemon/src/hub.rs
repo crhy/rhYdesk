@@ -3863,4 +3863,68 @@ mod tests {
             let _ = std::fs::remove_dir_all(&self.work);
         }
     }
+    #[test]
+    fn control_taken_away_on_a_silent_screen_drops_the_very_next_input() {
+        // Nothing wakes the pump between the change and the input: it must not
+        // judge the input by the rights it read before it went to sleep.
+        let dir = testutil::temp_dir("narrowed-while-idle");
+        let host = Identity::generate();
+        let host_id = *host.device_id();
+        let host_key = host.public_key();
+        let host_keys = StaticKeys::generate();
+        let controller = Identity::generate();
+        let controller_id = *controller.device_id();
+        let issue = |scope| {
+            GrantStore::open(&dir)
+                .unwrap()
+                .issue(host_id, controller_id, "Road laptop", scope, None)
+                .unwrap();
+        };
+        issue(view_and_control());
+
+        let (tx, rx) = mpsc::channel();
+        let ui = Arc::new(FixedHostUi::new(ConsentDecision::approved(
+            view_and_control(),
+        )));
+        let (hub, addr) = spawn_hub(
+            &dir,
+            host,
+            &host_keys,
+            ui,
+            Arc::new(NullFrameSource),
+            Arc::new(ChannelSink { tx }),
+        );
+        let (mut session, consent) = establish(
+            &addr,
+            &controller,
+            host_key,
+            host_keys.public(),
+            &["view", "control"],
+        )
+        .unwrap();
+        assert!(consent.is_approved());
+        let event = InputEvent::PointerMove { x: 1, y: 2 };
+        send_input(&mut session, &event);
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), event);
+
+        issue(ScopeFlags::from_flags([ScopeFlag::View]));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while hub
+            .current_grant(&controller_id)
+            .unwrap()
+            .scope()
+            .has(ScopeFlag::Control)
+        {
+            assert!(Instant::now() < deadline, "the hub never saw the new grant");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        send_input(&mut session, &event);
+        assert!(
+            rx.recv_timeout(Duration::from_millis(500)).is_err(),
+            "input was applied after control was taken away"
+        );
+        hub.stop();
+        testutil::cleanup(&dir);
+    }
 }

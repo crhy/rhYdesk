@@ -33,6 +33,11 @@ pub struct Capturer {
     width: u32,
     height: u32,
     timestamps: Box<dyn TimestampSource>,
+    /// The DAMAGE extension's tracker resource on the root window; `None`
+    /// when the server has no change tracking, and [`Capturer::screen_changed`]
+    /// then always answers true so the caller falls back to comparing pixels
+    /// (issue #35).
+    damage: Option<raw::c_ulong>,
 }
 
 impl Capturer {
@@ -177,6 +182,56 @@ impl Capturer {
             return Err(SessionError::Backend("XShmCreateImage failed".into()));
         }
 
+        // Change tracking (issue #35): a DAMAGE tracker on the root window
+        // reports every draw there and in its children, so the capture thread
+        // can skip the grab while the screen is still. A server without the
+        // extension leaves this None and the caller compares pixels instead.
+        let damage = {
+            let mut major_opcode = 0;
+            let mut first_event = 0;
+            let mut first_error = 0;
+            let name = std::ffi::CString::new("DAMAGE").expect("a constant name");
+            // SAFETY: dpy is live; the query is a read-only probe against the
+            // connection and all three output pointers are valid locals.
+            let has_damage = unsafe {
+                ffi::XQueryExtension(
+                    dpy,
+                    name.as_ptr(),
+                    &mut major_opcode,
+                    &mut first_event,
+                    &mut first_error,
+                )
+            } != 0;
+            if has_damage {
+                // SAFETY: dpy is live and root is its root window; the tracker
+                // is created on it and destroyed on drop.
+                let resource = unsafe { ffi::XDamageCreate(dpy, root, ffi::RAW_DAMAGE_EVENT) };
+                if resource != 0 {
+                    Some(resource)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
+
+        // The server may already have queued damage for the tracker (Xvfb
+        // paints its root screen at startup); drain it once so the first
+        // screen_changed() reflects draws made after the tracker was created.
+        if damage.is_some() {
+            let mut event = [0u8; 192];
+            // SAFETY: dpy is the live connection opened above; XSync and
+            // XPending/XNextEvent read its queue, and the buffer is the
+            // XEvent union XNextEvent fills.
+            unsafe {
+                ffi::XSync(dpy, 0);
+                while ffi::XPending(dpy) > 0 {
+                    ffi::XNextEvent(dpy, event.as_mut_ptr().cast());
+                }
+            }
+        }
+
         Ok(Capturer {
             dpy,
             root,
@@ -185,6 +240,7 @@ impl Capturer {
             width,
             height,
             timestamps,
+            damage,
         })
     }
 
@@ -220,6 +276,46 @@ impl Capturer {
             return Err(SessionError::Backend("XGetGeometry failed".into()));
         }
         Ok((width, height))
+    }
+
+    /// Whether anything was drawn on the screen since the last call: drains
+    /// the DAMAGE reports of the root window. A server without the extension
+    /// has nothing to ask, so the answer is always true and the caller falls
+    /// back to comparing pixels (issue #35).
+    pub fn screen_changed(&mut self) -> bool {
+        if self.damage.is_none() {
+            return true;
+        }
+        // Xvfb queues a client's damage reports and flushes them only when
+        // that connection round-trips, so sync before draining (verified
+        // against Xvfb and Xorg). This connection selects no events, so
+        // anything in its queue is a damage report: something was drawn.
+        // SAFETY: self.dpy is the live connection this capturer opened.
+        unsafe {
+            ffi::XSync(self.dpy, 0);
+        }
+        // The XEvent union is 192 bytes; zeroed so it is well-formed.
+        let mut event = [0u8; 192];
+        let mut changed = false;
+        loop {
+            // SAFETY: self.dpy is the live connection this capturer opened;
+            // XPending and XNextEvent read its queue, and the buffer is the
+            // XEvent union XNextEvent fills.
+            if unsafe { ffi::XPending(self.dpy) } == 0 {
+                break;
+            }
+            // SAFETY: the same live connection and queue; the zeroed 192-byte
+            // buffer is the XEvent union XNextEvent fills.
+            unsafe { ffi::XNextEvent(self.dpy, event.as_mut_ptr().cast()) };
+            changed = true;
+        }
+        changed
+    }
+
+    /// The current frame timestamp in milliseconds, for a frame encoded
+    /// without a grab (issue #35's liveness frame).
+    pub fn timestamp_ms(&mut self) -> u64 {
+        self.timestamps.timestamp_ms()
     }
 
     /// The screen's refresh rate in Hz through XRandr, best effort (issue
@@ -269,6 +365,10 @@ impl Drop for Capturer {
         // owned by this capturer; drop runs exactly once, so each resource
         // is released exactly once.
         unsafe {
+            // The DAMAGE tracker goes before the connection closes.
+            if let Some(damage) = self.damage {
+                ffi::XDamageDestroy(self.dpy, damage);
+            }
             // XDestroyImage frees the XImage but leaves the mapping to the
             // client (verified), so detach, unmap and remove it here.
             ffi::XDestroyImage(self.image);
@@ -531,6 +631,51 @@ mod tests {
             worst > 30.0,
             "round-trip PSNR {worst:.1} dB is at or below 30 dB"
         );
+    }
+
+    /// Poll `screen_changed` until it answers true, bounded: the DAMAGE
+    /// report is delivered asynchronously, so a draw may not have reached the
+    /// capturer's queue yet (the same bounded-poll shape the daemon tests use).
+    #[cfg(unix)]
+    fn wait_for_change(capturer: &mut Capturer) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !capturer.screen_changed() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the draw never reported damage"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn the_damage_extension_reports_a_change_once_then_quiescence_under_xvfb() {
+        // Issue #35: the capturer must be able to say "nothing was drawn"
+        // without reading a pixel, so a still screen costs no grab.
+        let Some(xvfb) = Xvfb::start() else { return };
+        let conn = crate::xvfb::TestConn::open(&xvfb.display).expect("open");
+        let mut capturer = Capturer::new(Some(&xvfb.display)).expect("capture");
+        assert!(capturer.damage.is_some(), "Xvfb has the DAMAGE extension");
+
+        // Nothing drawn since the tracker was created: the screen is still.
+        assert!(
+            !capturer.screen_changed(),
+            "a fresh screen reports no change"
+        );
+        assert!(!capturer.screen_changed());
+
+        fill_rect(&conn, 10, 10, 50, 50, 0xFF0000);
+        wait_for_change(&mut capturer);
+        // The change is reported once; after draining, the screen is still.
+        assert!(
+            !capturer.screen_changed(),
+            "draining reports the change once"
+        );
+        assert!(!capturer.screen_changed());
+
+        fill_rect(&conn, 100, 100, 50, 50, 0xFFFFFF);
+        wait_for_change(&mut capturer);
+        assert!(!capturer.screen_changed());
     }
 
     #[test]
