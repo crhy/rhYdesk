@@ -415,9 +415,12 @@ impl ZbusNotifyBackend {
                 .and_then(|builder| builder.build().ok())?,
             None => zbus::blocking::Connection::session().ok()?,
         };
-        let on_action = self.on_action.clone();
-        let listener_conn = conn.clone();
-        std::thread::spawn(move || listen_for_actions(listener_conn, on_action));
+        // Subscribed before the first notification goes out: a press right
+        // after it appears must not be lost.
+        if let Some(presses) = subscribe_to_actions(&conn) {
+            let on_action = self.on_action.clone();
+            std::thread::spawn(move || listen_for_actions(presses, on_action));
+        }
         *held = Some(conn.clone());
         Some(conn)
     }
@@ -469,24 +472,29 @@ impl NotifyBackend for ZbusNotifyBackend {
     }
 }
 
-/// The ActionInvoked listener: it blocks on the connection's signal stream
-/// and forwards the "Stop sharing" press to the notifier's command channel.
-/// It ends when the connection closes or the channel is gone.
+/// The connection's ActionInvoked signals; the bus has the subscription when
+/// this returns.
 #[cfg(all(unix, not(target_os = "android")))]
-fn listen_for_actions(conn: zbus::blocking::Connection, on_action: mpsc::Sender<NoticeCommand>) {
+fn subscribe_to_actions(
+    conn: &zbus::blocking::Connection,
+) -> Option<zbus::blocking::MessageIterator> {
     let rule = zbus::MatchRule::builder()
         .msg_type(zbus::message::Type::Signal)
         .interface(NOTIFICATIONS_INTERFACE)
         .and_then(|builder| builder.member(ACTION_INVOKED))
-        .map(|builder| builder.build());
-    let Ok(rule) = rule else {
-        return;
-    };
-    let Ok(messages) =
-        zbus::blocking::MessageIterator::for_match_rule(rule, &conn, Some(ACTION_QUEUE))
-    else {
-        return;
-    };
+        .map(|builder| builder.build())
+        .ok()?;
+    zbus::blocking::MessageIterator::for_match_rule(rule, conn, Some(ACTION_QUEUE)).ok()
+}
+
+/// The ActionInvoked listener: it blocks on the connection's signal stream
+/// and forwards the "Stop sharing" press to the notifier's command channel.
+/// It ends when the connection closes or the channel is gone.
+#[cfg(all(unix, not(target_os = "android")))]
+fn listen_for_actions(
+    messages: zbus::blocking::MessageIterator,
+    on_action: mpsc::Sender<NoticeCommand>,
+) {
     for message in messages {
         let Ok(message) = message else {
             continue;
