@@ -157,6 +157,7 @@ pub struct vpx_codec_dec_cfg_t {
 pub const VPX_ENCODER_ABI_VERSION: raw::c_int = 39;
 pub const VPX_DECODER_ABI_VERSION: raw::c_int = 12;
 pub const VPX_IMG_FMT_I420: raw::c_int = 258;
+pub const VPX_IMG_FMT_I444: raw::c_int = 262;
 pub const VPX_CBR: raw::c_uint = 1;
 pub const VPX_KF_AUTO: raw::c_uint = 1;
 pub const VPX_KF_DISABLED: raw::c_uint = 0;
@@ -169,6 +170,7 @@ pub const VPX_CODEC_CX_FRAME_PKT: raw::c_int = 0;
 pub const VP8E_SET_CPUUSED: raw::c_int = 13;
 pub const VP9E_SET_ROW_MT: raw::c_int = 55;
 pub const VP9E_SET_TILE_COLUMNS: raw::c_int = 33;
+pub const VP9E_SET_LOSSLESS: raw::c_int = 32;
 
 // The codec interfaces are data symbols in libvpx (vp8cx.h, vp8dx.h), not
 // functions; RustDesk's `vpx_codec_vp8_cx()` helpers return their address.

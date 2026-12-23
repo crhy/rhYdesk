@@ -59,6 +59,14 @@ impl VideoEncoder {
         })
     }
 
+    /// A VP9 software encoder with full-resolution chroma (I444, issue #38).
+    pub fn software_full(width: u32, height: u32, bitrate_kbps: u32) -> Result<VideoEncoder> {
+        Ok(VideoEncoder::Vpx {
+            encoder: Box::new(Encoder::vp9_full(width, height, bitrate_kbps)?),
+            codec: VideoCodec::Vp9,
+        })
+    }
+
     /// An NVENC H.264 encoder; errors when the host has no usable NVIDIA GPU.
     #[cfg(target_os = "linux")]
     pub fn h264_nvenc(width: u32, height: u32, bitrate_kbps: u32) -> Result<VideoEncoder> {
@@ -88,6 +96,16 @@ impl VideoEncoder {
             } => StreamCodec::Vp9,
             #[cfg(target_os = "linux")]
             VideoEncoder::Nvenc(_) => StreamCodec::H264,
+        }
+    }
+
+    /// Whether the encoder carries full-resolution chroma (issue #38): the
+    /// VP9 software encoder does when opened with I444; NVENC never does.
+    pub fn i444(&self) -> bool {
+        match self {
+            VideoEncoder::Vpx { encoder, .. } => encoder.i444(),
+            #[cfg(target_os = "linux")]
+            VideoEncoder::Nvenc(_) => false,
         }
     }
 
@@ -138,6 +156,17 @@ impl VideoEncoder {
             VideoEncoder::Vpx { encoder, .. } => encoder.request_keyframe(),
             #[cfg(target_os = "linux")]
             VideoEncoder::Nvenc(encoder) => encoder.request_keyframe(),
+        }
+    }
+
+    /// Switch the encoder between lossy and still-screen refinement coding
+    /// (issue #38): VP9 goes lossless, NVENC has no lossless mode and the
+    /// daemon raises its bitrate instead. The next frame is a keyframe.
+    pub fn set_still(&mut self, still: bool) -> Result<()> {
+        match self {
+            VideoEncoder::Vpx { encoder, .. } => encoder.set_still(still),
+            #[cfg(target_os = "linux")]
+            VideoEncoder::Nvenc(_) => Ok(()),
         }
     }
 

@@ -320,6 +320,10 @@ fn run_session(
         rate_hz: display.map(|(rate, _, _)| rate),
         width: display.map(|(_, width, _)| width),
         height: display.map(|(_, _, height)| height),
+        // Issue #38: every viewer in this codebase decodes through libvpx,
+        // whose VP9 decoder reads I444 streams on Linux, Windows and Android;
+        // an older host ignores the flag and sends I420.
+        i444: true,
     };
     let mut progress = |phase: ConnectPhase| {
         let mut current = state.lock().unwrap();
@@ -928,6 +932,7 @@ mod tests {
         let frame = |level: u8| DecodedFrame {
             width: 4,
             height: 2,
+            i444: false,
             yuv: vec![level; 4 * 2 + 2 + 2],
         };
         let mut shown = ShownFrame::default();
@@ -937,6 +942,7 @@ mod tests {
         let resized = DecodedFrame {
             width: 2,
             height: 4,
+            i444: false,
             yuv: vec![200; 4 * 2 + 2 + 2],
         };
         assert!(shown.replace_if_changed(resized), "a new size shows");
@@ -951,6 +957,7 @@ mod tests {
         let first = DecodedFrame {
             width: 4,
             height: 2,
+            i444: false,
             yuv: vec![16; 12],
         };
         let first_yuv = first.yuv.as_ptr() as u64;
@@ -963,6 +970,7 @@ mod tests {
         let second = DecodedFrame {
             width: 4,
             height: 2,
+            i444: false,
             yuv: vec![200; 12],
         };
         let second_yuv = second.yuv.as_ptr() as u64;
@@ -985,6 +993,7 @@ mod tests {
         let frame = |level: u8| DecodedFrame {
             width: 4,
             height: 2,
+            i444: false,
             yuv: [vec![level; 8], vec![128; 4]].concat(),
         };
         let mut addresses = Vec::new();
@@ -1036,7 +1045,12 @@ mod tests {
                 128u8,
                 (width * height / 4) as usize * 2,
             ));
-            assert!(shown.replace_if_changed(DecodedFrame { width, height, yuv }));
+            assert!(shown.replace_if_changed(DecodedFrame {
+                width,
+                height,
+                i444: false,
+                yuv
+            }));
             store_frame(&shown, seq, &frames);
             let image = frames.lock().unwrap().lend().expect("the frame was stored");
             assert_eq!(image.len, (width * height * 4) as u64);

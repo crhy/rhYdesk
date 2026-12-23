@@ -73,6 +73,7 @@ pub fn run_connect(
                 rate_hz: display.map(|(rate, _, _)| rate),
                 width: display.map(|(_, width, _)| width),
                 height: display.map(|(_, _, height)| height),
+                i444: true,
             }
         },
         // The CLI prints nothing while connecting; the phases are for the

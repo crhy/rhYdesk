@@ -81,6 +81,7 @@ void main() {
       // centre and the frame's top-left corner on the host origin.
       final centre = hostPoint(
         actualSize: false,
+        devicePixelRatio: 1.0,
         frameWidth: 1920,
         frameHeight: 1080,
         boxWidth: 1080,
@@ -94,6 +95,7 @@ void main() {
       // is the frame's top edge.
       final corner = hostPoint(
         actualSize: false,
+        devicePixelRatio: 1.0,
         frameWidth: 1920,
         frameHeight: 1080,
         boxWidth: 1080,
@@ -107,6 +109,7 @@ void main() {
     test('fit maps a same-shape box one to one', () {
       final point = hostPoint(
         actualSize: false,
+        devicePixelRatio: 1.0,
         frameWidth: 800,
         frameHeight: 600,
         boxWidth: 800,
@@ -121,6 +124,7 @@ void main() {
       // Centred in the box: the frame's top-left corner sits at (112, 84).
       final corner = hostPoint(
         actualSize: true,
+        devicePixelRatio: 1.0,
         frameWidth: 800,
         frameHeight: 600,
         boxWidth: 1024,
@@ -132,6 +136,7 @@ void main() {
 
       final middle = hostPoint(
         actualSize: true,
+        devicePixelRatio: 1.0,
         frameWidth: 800,
         frameHeight: 600,
         boxWidth: 1024,
@@ -142,9 +147,42 @@ void main() {
       expect(middle.dy, 300);
     });
 
+    test('actual size on a 2x screen is one host pixel per physical pixel', () {
+      // Issue #38: a 800x600 frame on a devicePixelRatio 2 screen is painted
+      // at 400x300 logical pixels, centred in the 1024x768 box, so its
+      // top-left corner sits at (312, 234) logical.
+      final corner = hostPoint(
+        actualSize: true,
+        devicePixelRatio: 2.0,
+        frameWidth: 800,
+        frameHeight: 600,
+        boxWidth: 1024,
+        boxHeight: 768,
+        local: const Offset(312, 234),
+      );
+      expect(corner.dx, 0);
+      expect(corner.dy, 0);
+
+      // Two logical pixels are two physical pixels, so a point 200 logical
+      // right and 100 logical below the corner is host pixel (400, 200): the
+      // frame is not upscaled by the ratio.
+      final middle = hostPoint(
+        actualSize: true,
+        devicePixelRatio: 2.0,
+        frameWidth: 800,
+        frameHeight: 600,
+        boxWidth: 1024,
+        boxHeight: 768,
+        local: const Offset(512, 334),
+      );
+      expect(middle.dx, 400);
+      expect(middle.dy, 200);
+    });
+
     test('points outside the frame clamp to its edges', () {
       final point = hostPoint(
         actualSize: false,
+        devicePixelRatio: 1.0,
         frameWidth: 800,
         frameHeight: 600,
         boxWidth: 800,
@@ -312,11 +350,13 @@ void main() {
       expect(find.byTooltip('Disconnect'), findsOneWidget);
 
       // Actual size is a control of the pill: it changes how the frame paints.
+      // Actual size fills the frame's devicePixelRatio-scaled box, so one host
+      // pixel lands on one physical screen pixel (issue #38).
       final frameFinder = find.byKey(const Key('session-frame'));
       expect(tester.widget<RawImage>(frameFinder).fit, BoxFit.contain);
       await tester.tap(find.byIcon(Icons.aspect_ratio));
       await tester.pump();
-      expect(tester.widget<RawImage>(frameFinder).fit, BoxFit.none);
+      expect(tester.widget<RawImage>(frameFinder).fit, BoxFit.fill);
 
       // Full screen keeps the bar — it slides down with the intro — and the
       // pill's own exit control gives the window back.

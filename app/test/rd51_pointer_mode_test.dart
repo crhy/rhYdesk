@@ -222,6 +222,42 @@ void main() {
     );
 
     testWidgets(
+      'actual size on a 2x screen maps a click to one host pixel per '
+      'physical pixel (issue #38)',
+      (tester) async {
+        final backend = seededBackend();
+        final controller = await mountSession(
+          tester,
+          backend,
+          const Size(1366, 768),
+        );
+
+        // A 2x screen: the same 1366x768 logical window at devicePixelRatio 2,
+        // so the frame area is still 1366x720 logical. Actual size paints the
+        // 1280x800 frame at 640x400 logical (1280x800 physical) pixels,
+        // centred: its top-left corner is at (363, 160) logical.
+        tester.view.physicalSize = const Size(2732, 1536);
+        tester.view.devicePixelRatio = 2.0;
+        await tester.pump();
+
+        await tester.tap(find.byIcon(Icons.aspect_ratio));
+        await tester.pump();
+
+        // The click at logical (463, 258) is (463, 210) in the frame area, so
+        // it is host pixel ((463-363)*2, (210-160)*2) = (200, 100) — one host
+        // pixel per physical pixel, not upscaled by the ratio.
+        backend.spawned.clear();
+        await mouseClick(tester, const Offset(463, 258));
+        expect(backend.spawned, <List<String>>[
+          ['pointer-move', '200', '100'],
+          ['button', 'left', 'true'],
+          ['button', 'left', 'false'],
+        ]);
+        await endSession(tester, controller);
+      },
+    );
+
+    testWidgets(
       'a click after a resize maps to the resized view',
       (tester) async {
         final backend = seededBackend();

@@ -69,8 +69,9 @@ fn frame(seq: u32, pts_ms: u64, bytes: usize) -> Frame {
 
 /// Issue #2 (Tailremote assessment): a congested link falls the bitrate to the
 /// floor and stretches the cadence step by step, and recovers to the configured
-/// settings within one second of the link returning. Every step is on an
-/// injected clock, so the numbers are exact.
+/// settings within one second of the link returning (issue #38: the recovery
+/// climb goes past the configured value towards the ceiling). Every step is on
+/// an injected clock, so the numbers are exact.
 #[test]
 fn a_congested_link_falls_to_the_bitrate_floor_and_recovers_within_one_second() {
     let (clock, source) = stepped(VIDEO_BITRATE_KBPS);
@@ -79,9 +80,9 @@ fn a_congested_link_falls_to_the_bitrate_floor_and_recovers_within_one_second() 
         source.pacing(),
         Pacing {
             factor: 1000,
-            bitrate_kbps: VIDEO_BITRATE_KBPS
+            bitrate_kbps: VIDEO_BITRATE_KBPS * 2
         },
-        "an empty queue asks for the configured settings"
+        "a young queue climbs past the configured settings"
     );
 
     // The viewer stops reading: each new frame ages the previous one out, and
@@ -92,7 +93,7 @@ fn a_congested_link_falls_to_the_bitrate_floor_and_recovers_within_one_second() 
         source.pacing(),
         Pacing {
             factor: 1500,
-            bitrate_kbps: 1000
+            bitrate_kbps: VIDEO_BITRATE_KBPS
         }
     );
     clock.advance(250);
@@ -101,7 +102,7 @@ fn a_congested_link_falls_to_the_bitrate_floor_and_recovers_within_one_second() 
         source.pacing(),
         Pacing {
             factor: 2250,
-            bitrate_kbps: 500
+            bitrate_kbps: 1000
         }
     );
     clock.advance(250);
@@ -110,13 +111,22 @@ fn a_congested_link_falls_to_the_bitrate_floor_and_recovers_within_one_second() 
         source.pacing(),
         Pacing {
             factor: 3375,
+            bitrate_kbps: 500
+        }
+    );
+    clock.advance(250);
+    source.push(frame(4, 1000, 64));
+    assert_eq!(
+        source.pacing(),
+        Pacing {
+            factor: 5062,
             bitrate_kbps: VIDEO_BITRATE_FLOOR_KBPS
         },
         "the floor holds"
     );
     assert_eq!(
         source.dropped(),
-        3,
+        4,
         "the aged backlog was dropped, not queued"
     );
     assert_eq!(
@@ -131,31 +141,32 @@ fn a_congested_link_falls_to_the_bitrate_floor_and_recovers_within_one_second() 
          per drop"
     );
 
-    // The viewer returns and drains. Two pacing steps (400 ms) after the floor
-    // bring the configured settings back, inside the issue's one-second target.
-    assert_eq!(source.try_frame().expect("the backlog drains").seq, 3);
+    // The viewer returns and drains. Three pacing steps (650 ms) after the
+    // floor bring the configured settings back, inside the issue's one-second
+    // target.
+    assert_eq!(source.try_frame().expect("the backlog drains").seq, 4);
     clock.advance(250);
-    source.push(frame(4, 1000, 64));
+    source.push(frame(5, 1250, 64));
     assert_eq!(
         source.pacing(),
         Pacing {
-            factor: 1687,
+            factor: 2531,
             bitrate_kbps: 500
-        }
-    );
-    assert_eq!(source.try_frame().expect("drains").seq, 4);
-    clock.advance(200);
-    source.push(frame(5, 1200, 64));
-    assert_eq!(
-        source.pacing(),
-        Pacing {
-            factor: 1000,
-            bitrate_kbps: 1000
         }
     );
     assert_eq!(source.try_frame().expect("drains").seq, 5);
     clock.advance(200);
-    source.push(frame(6, 1400, 64));
+    source.push(frame(6, 1450, 64));
+    assert_eq!(
+        source.pacing(),
+        Pacing {
+            factor: 1265,
+            bitrate_kbps: 1000
+        }
+    );
+    assert_eq!(source.try_frame().expect("drains").seq, 6);
+    clock.advance(200);
+    source.push(frame(7, 1650, 64));
     assert_eq!(
         source.pacing(),
         Pacing {
@@ -168,8 +179,8 @@ fn a_congested_link_falls_to_the_bitrate_floor_and_recovers_within_one_second() 
 
 /// Issue #2 (Tailremote assessment): a viewer that reads in bursts with gaps
 /// between them (jitter) keeps the queue bounded, gets the newest frame after
-/// every gap, and the pacing settles back to the configured settings once the
-/// jitter stops.
+/// every gap, and once the jitter stops the pacing climbs past the configured
+/// settings towards the ceiling (issue #38).
 #[test]
 fn a_jittery_viewer_keeps_the_queue_bounded_and_gets_the_newest_frame() {
     let (clock, source) = stepped(VIDEO_BITRATE_KBPS);
@@ -208,16 +219,17 @@ fn a_jittery_viewer_keeps_the_queue_bounded_and_gets_the_newest_frame() {
         "a drop asked for a paced keyframe"
     );
 
-    // The jitter stops: one pacing step restores the configured settings.
+    // The jitter stops: one pacing step climbs past the configured settings
+    // towards the ceiling (issue #38).
     clock.advance(200);
     source.push(frame(7, 410, 64));
     assert_eq!(
         source.pacing(),
         Pacing {
             factor: 1000,
-            bitrate_kbps: VIDEO_BITRATE_KBPS
+            bitrate_kbps: VIDEO_BITRATE_KBPS * 2
         },
-        "the settings are back once the jitter stops"
+        "the pacing climbs past the configured settings once the jitter stops"
     );
 }
 

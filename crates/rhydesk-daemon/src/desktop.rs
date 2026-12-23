@@ -102,6 +102,21 @@ const KEYFRAME_GAP: Duration = Duration::from_millis(1000);
 /// desktop, small enough that a 2 Mbit/s link can still carry it.
 pub const VIDEO_BITRATE_FLOOR_KBPS: u32 = 250;
 
+/// The highest bitrate the pacing rises to on a fast link, in kbps (issue
+/// #38): the configured bitrate is a floor for recovery, not a ceiling. The
+/// drop path is unchanged and still halves every [`PACING_STEP`].
+pub const VIDEO_BITRATE_CEILING_KBPS: u32 = 8000;
+
+/// How long a screen must stay byte-identical before the producer refines it
+/// to visually lossless (issue #38): about half a second, per the issue.
+pub const STILL_REFINE_AFTER: Duration = Duration::from_millis(400);
+
+/// The bitrate the encoder carries while a still screen is refined (issue
+/// #38): VP9 refines losslessly (the bitrate is then irrelevant), NVENC takes
+/// it as its CBR target so a still desktop lands near-lossless within one
+/// keyframe.
+pub const STILL_REFINE_BITRATE_KBPS: u32 = 20_000;
+
 /// How often the pacing may change its bitrate and cadence. Changing the
 /// bitrate reopens the encoder, so it must not happen on every frame; at 200 ms
 /// a fall to the floor and a climb back to the configured bitrate both finish
@@ -185,6 +200,8 @@ struct Queue {
     frames: VecDeque<(Frame, Instant)>,
     /// The configured capture bitrate, in kbps.
     base_bitrate_kbps: u32,
+    /// The highest bitrate the pacing rises to on a young queue (issue #38).
+    ceiling_bitrate_kbps: u32,
     /// What the pacing asks for now.
     bitrate_kbps: u32,
     /// The capture interval as a per-mille of the codec's base interval.
@@ -208,6 +225,7 @@ impl Default for Queue {
         Self {
             frames: VecDeque::new(),
             base_bitrate_kbps: 0,
+            ceiling_bitrate_kbps: VIDEO_BITRATE_CEILING_KBPS,
             bitrate_kbps: 0,
             // A queue that never started captures at its base interval.
             pace_factor: 1000,
@@ -285,8 +303,10 @@ impl Queue {
         if dropping || backlog > VIDEO_AGE_BUDGET {
             self.bitrate_kbps = (self.bitrate_kbps / 2).max(VIDEO_BITRATE_FLOOR_KBPS);
             self.pace_factor = (self.pace_factor * 3 / 2).min(PACE_FACTOR_MAX);
-        } else if self.bitrate_kbps < self.base_bitrate_kbps || self.pace_factor > 1000 {
-            self.bitrate_kbps = (self.bitrate_kbps * 2).min(self.base_bitrate_kbps);
+        } else if self.bitrate_kbps < self.ceiling_bitrate_kbps || self.pace_factor > 1000 {
+            // Issue #38: a young queue climbs past the configured bitrate
+            // towards the ceiling; the drop path above is unchanged.
+            self.bitrate_kbps = (self.bitrate_kbps * 2).min(self.ceiling_bitrate_kbps);
             self.pace_factor = (self.pace_factor / 2).max(1000);
         }
     }
@@ -337,6 +357,9 @@ pub struct DesktopFrameSource {
     resync: AtomicBool,
     /// The attached viewer decodes H.264, so NVENC is worth trying.
     h264_wanted: AtomicBool,
+    /// The attached viewer decodes VP9 I444 (issue #38), so the software
+    /// encoder carries full-resolution chroma when it streams VP9.
+    i444_wanted: AtomicBool,
     /// NVENC failed to open on this host once; do not retry every session.
     nvenc_failed: AtomicBool,
     /// The capture rate the attached viewer negotiated, in Hz (issue #33);
@@ -381,6 +404,7 @@ impl Default for DesktopFrameSource {
             viewing: AtomicBool::new(false),
             resync: AtomicBool::new(false),
             h264_wanted: AtomicBool::new(false),
+            i444_wanted: AtomicBool::new(false),
             nvenc_failed: AtomicBool::new(false),
             wanted_rate_hz: AtomicU16::new(0),
             viewer_width: AtomicU32::new(0),
@@ -414,6 +438,7 @@ impl DesktopFrameSource {
         let mut queue = lock_state(&self.queue, "frame queue");
         queue.base_bitrate_kbps = bitrate_kbps;
         queue.bitrate_kbps = bitrate_kbps;
+        queue.ceiling_bitrate_kbps = bitrate_kbps.max(VIDEO_BITRATE_CEILING_KBPS);
     }
 
     /// Queue one encoded frame, dropping and counting the oldest when the
@@ -459,6 +484,37 @@ impl DesktopFrameSource {
             factor: queue.pace_factor,
             bitrate_kbps: queue.bitrate_kbps,
         }
+    }
+
+    /// Raise the pacing bitrate towards `kbps`, capped at the ceiling (issue
+    /// #38): the still-screen refinement carries its own bitrate, and the
+    /// queue's state should say so while the producer sends nothing.
+    fn raise_bitrate(&self, kbps: u32) {
+        let mut queue = lock_state(&self.queue, "frame queue");
+        queue.bitrate_kbps = queue.bitrate_kbps.max(kbps).min(queue.ceiling_bitrate_kbps);
+    }
+
+    /// Whether the queue still holds frames the viewer has not taken (issue
+    /// #38): the still refinement goes quiet only once the backlog is drained,
+    /// so a backed-up link keeps its pacing feedback.
+    fn queue_backlog(&self) -> bool {
+        !lock_state(&self.queue, "frame queue").frames.is_empty()
+    }
+
+    /// Whether the pacing has climbed back to the ceiling (issue #38): the
+    /// still refinement goes quiet only on a healthy link, so a recovering
+    /// session keeps sending frames the viewer can see.
+    fn link_recovered(&self) -> bool {
+        let queue = lock_state(&self.queue, "frame queue");
+        queue.bitrate_kbps >= queue.ceiling_bitrate_kbps
+    }
+
+    /// Step the queue's pacing without admitting a frame (issue #38): a
+    /// refined still screen sends nothing, but the link's state still climbs
+    /// towards the ceiling while the queue stays empty.
+    fn step_pacing(&self) {
+        let mut queue = lock_state(&self.queue, "frame queue");
+        queue.pace(Duration::ZERO, self.clock.now());
     }
 
     /// How many frames were dropped because the queue was full.
@@ -554,8 +610,12 @@ impl DesktopFrameSource {
         self.seed(bitrate_kbps);
         // Open the screen now so a daemon with no display fails at start; the
         // encoder it opens is software until a viewer asks for H.264.
-        let mut worker =
-            CaptureWorker::open(display.as_deref(), settings.software_stream(), &settings)?;
+        let mut worker = CaptureWorker::open(
+            display.as_deref(),
+            settings.software_stream(),
+            &settings,
+            false,
+        )?;
         let source = Arc::clone(self);
         Ok(std::thread::spawn(move || {
             let mut seq: u32 = 0;
@@ -574,11 +634,16 @@ impl DesktopFrameSource {
                 }
                 if source.resync.swap(false, Ordering::Relaxed) {
                     let want = source.wanted_codec(&settings);
-                    if worker.encoder.codec() == want {
+                    // Issue #38: the software VP9 encoder carries full-resolution
+                    // chroma when the viewer negotiated it; NVENC and old viewers
+                    // keep I420.
+                    let want_full =
+                        want == StreamCodec::Vp9 && source.i444_wanted.load(Ordering::Relaxed);
+                    if worker.encoder.codec() == want && worker.encoder.i444() == want_full {
                         worker.encoder.request_keyframe();
                     } else {
                         // A new encoder starts on a keyframe by itself.
-                        match source.open_worker(display.as_deref(), want, &settings) {
+                        match source.open_worker(display.as_deref(), want, &settings, want_full) {
                             Ok(reopened) => worker = reopened,
                             Err(error) => {
                                 eprintln!("cannot switch codec: {error}");
@@ -613,10 +678,29 @@ impl DesktopFrameSource {
                         _ => interval,
                     });
                 }
-                match worker.next_packets() {
-                    Ok((packets, timings)) => {
+                match worker.next_packets(source.queue_backlog(), source.link_recovered()) {
+                    Ok((packets, timings, event)) => {
                         retry = CAPTURE_RETRY_MIN;
-                        source.record_stages(&timings);
+                        if packets.is_empty() {
+                            // A refined still screen sends nothing, so the
+                            // queue's pacing has no frame to ride on: step it
+                            // towards the ceiling on its own (issue #38). The
+                            // quiet frame ran no pipeline, so the last real
+                            // stage times stay.
+                            source.step_pacing();
+                        } else {
+                            source.record_stages(&timings);
+                        }
+                        // Issue #38: the still-screen refinement carries its own
+                        // bitrate until movement ends it; the pacing check above
+                        // then restores the configured one.
+                        if matches!(event, RefineEvent::Entered) {
+                            applied_bitrate = STILL_REFINE_BITRATE_KBPS;
+                            // The producer now sends nothing while the screen
+                            // stays still, so the queue's pacing state has to
+                            // carry the refinement bitrate itself.
+                            source.raise_bitrate(STILL_REFINE_BITRATE_KBPS);
+                        }
                         // Issue #33: the pipeline's work for this frame, and
                         // whether the queue's age says the producer outran the
                         // link.
@@ -641,7 +725,9 @@ impl DesktopFrameSource {
                         // every frame names its own size, so the viewer follows.
                         eprintln!("capture failed: {error}; reopening the screen");
                         let want = source.wanted_codec(&settings);
-                        match source.open_worker(display.as_deref(), want, &settings) {
+                        let want_full =
+                            want == StreamCodec::Vp9 && source.i444_wanted.load(Ordering::Relaxed);
+                        match source.open_worker(display.as_deref(), want, &settings, want_full) {
                             Ok(reopened) => {
                                 eprintln!(
                                     "capturing {}x{} ({:?})",
@@ -712,12 +798,13 @@ impl DesktopFrameSource {
         display: Option<&str>,
         want: StreamCodec,
         settings: &EncoderSettings,
+        i444: bool,
     ) -> Result<CaptureWorker, DaemonError> {
-        match CaptureWorker::open(display, want, settings) {
+        match CaptureWorker::open(display, want, settings, i444) {
             Err(error) if want == StreamCodec::H264 => {
                 eprintln!("NVENC unavailable ({error}); streaming software video");
                 self.nvenc_failed.store(true, Ordering::Relaxed);
-                CaptureWorker::open(display, settings.software_stream(), settings)
+                CaptureWorker::open(display, settings.software_stream(), settings, false)
             }
             other => other,
         }
@@ -794,6 +881,9 @@ impl FrameSource for DesktopFrameSource {
     fn set_viewer_request(&self, request: &SessionRequest) {
         self.h264_wanted
             .store(request.accepts(CODEC_H264), Ordering::Relaxed);
+        // Issue #38: the viewer negotiates full-resolution chroma; an older
+        // viewer sends nothing and keeps I420.
+        self.i444_wanted.store(request.i444, Ordering::Relaxed);
         // Issue #33: the viewer advertises its display's rate and size; the
         // capture thread caps its rate on them (0 means it advertised nothing).
         self.wanted_rate_hz
@@ -817,6 +907,24 @@ struct CaptureWorker {
     /// The screen's refresh rate in Hz (issue #33), best effort: `None` when
     /// the display does not say. The capture rate is capped on it.
     source_refresh_hz: Option<u16>,
+    /// The last captured frame, for the still-screen refinement (issue #38).
+    last_frame: Vec<u8>,
+    /// When the screen last changed: `None` while it has been identical.
+    still_since: Option<Instant>,
+    /// True between entering and leaving the still-screen refinement.
+    refined: bool,
+}
+
+/// What [`CaptureWorker::next_packets`] did with the still-screen refinement
+/// (issue #38) on this frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RefineEvent {
+    /// Nothing changed about the refinement state.
+    None,
+    /// The screen went still long enough: the encoder is now refining.
+    Entered,
+    /// Movement ended the refinement: normal coding resumes.
+    Exited,
 }
 
 /// The first and the longest wait between attempts to reopen a screen that
@@ -838,6 +946,7 @@ impl CaptureWorker {
         display: Option<&str>,
         want: StreamCodec,
         settings: &EncoderSettings,
+        i444: bool,
     ) -> Result<Self, DaemonError> {
         let capturer = open_capturer(display)?;
         let width = capturer.width();
@@ -846,6 +955,9 @@ impl CaptureWorker {
             StreamCodec::H264 => VideoEncoder::h264_nvenc(width, height, settings.h264_kbps)?,
             StreamCodec::Vp8 => {
                 VideoEncoder::software(VideoCodec::Vp8, width, height, settings.software_kbps)?
+            }
+            StreamCodec::Vp9 if i444 => {
+                VideoEncoder::software_full(width, height, settings.software_kbps)?
             }
             StreamCodec::Vp9 => {
                 VideoEncoder::software(VideoCodec::Vp9, width, height, settings.software_kbps)?
@@ -867,15 +979,77 @@ impl CaptureWorker {
             width,
             height,
             source_refresh_hz,
+            last_frame: Vec::new(),
+            still_since: None,
+            refined: false,
         })
     }
 
     /// Grab one screen frame and encode it into video packets, timing the
-    /// grab, the conversion and the codec pass separately (issue #33).
-    fn next_packets(&mut self) -> Result<(Vec<Packet>, CaptureTimings), DaemonError> {
+    /// grab, the conversion and the codec pass separately (issue #33). The
+    /// still-screen refinement (issue #38) lives here: a screen that has been
+    /// byte-identical for [`STILL_REFINE_AFTER`] is refined to visually
+    /// lossless with one keyframe, then nothing is sent while it stays still
+    /// and the queue is drained on a healthy link; any movement ends the
+    /// refinement at once. `backlog` says whether the queue still holds frames
+    /// the viewer has not taken, and `recovered` whether the pacing has climbed
+    /// back to the ceiling, so a backed-up or recovering link keeps its frames.
+    fn next_packets(
+        &mut self,
+        backlog: bool,
+        recovered: bool,
+    ) -> Result<(Vec<Packet>, CaptureTimings, RefineEvent), DaemonError> {
         let capture_started = Instant::now();
         let frame = self.capturer.frame()?;
         let capture = capture_started.elapsed();
+        let changed = frame.data != self.last_frame;
+        self.last_frame.clear();
+        self.last_frame.extend_from_slice(frame.data);
+        let mut event = RefineEvent::None;
+        let still = !changed;
+        if changed {
+            self.still_since = None;
+            if self.refined {
+                // Movement ends the refinement at once: normal coding resumes,
+                // and the loop's pacing check restores the configured bitrate.
+                self.refined = false;
+                if let Err(error) = self.encoder.set_still(false) {
+                    eprintln!("cannot leave the still refinement: {error}");
+                }
+                event = RefineEvent::Exited;
+            }
+        } else {
+            let since = *self.still_since.get_or_insert(capture_started);
+            if !self.refined
+                && capture_started.saturating_duration_since(since) >= STILL_REFINE_AFTER
+            {
+                self.refined = true;
+                if let Err(error) = self.encoder.set_still(true) {
+                    eprintln!("cannot refine the still screen: {error}");
+                    self.refined = false;
+                } else {
+                    self.encoder.request_keyframe();
+                    if let Err(error) = self.encoder.set_bitrate(STILL_REFINE_BITRATE_KBPS) {
+                        eprintln!("cannot raise the refinement bitrate: {error}");
+                    }
+                    event = RefineEvent::Entered;
+                }
+            }
+        }
+        if still && self.refined && event == RefineEvent::None && !backlog && recovered {
+            // Refined, unchanged, everything queued has been taken and the
+            // link is healthy: the viewer already has the sharp picture, so
+            // send nothing.
+            return Ok((
+                Vec::new(),
+                CaptureTimings {
+                    capture,
+                    convert: std::time::Duration::ZERO,
+                    encode: std::time::Duration::ZERO,
+                },
+                event,
+            ));
+        }
         let (packets, convert, encode) =
             self.encoder.encode_timed(frame.pts_ms as i64, frame.data)?;
         Ok((
@@ -885,6 +1059,7 @@ impl CaptureWorker {
                 convert,
                 encode,
             },
+            event,
         ))
     }
 }
@@ -1260,6 +1435,97 @@ mod tests {
         assert_eq!(pacer.rate, 90);
     }
 
+    /// Issue #38: a young queue raises the bitrate above the configured value
+    /// towards the ceiling, and falls back at the same speed it always did.
+    #[test]
+    fn a_young_queue_raises_the_bitrate_above_the_configured_value() {
+        let (clock, source) = stepped(VIDEO_BITRATE_KBPS);
+        source.push(Frame::new(0, 0, 1, 1, vec![0]));
+        let mut seen = Vec::new();
+        for step in 0..6 {
+            clock.advance(PACING_STEP.as_millis() as u64);
+            // Drain first: an empty queue has no backlog, so the pacing sees a
+            // young queue and climbs.
+            source.try_frame();
+            source.push(Frame::new(step + 1, 0, 1, 1, vec![0]));
+            seen.push(source.pacing().bitrate_kbps);
+        }
+        let top = *seen.last().expect("some pacing");
+        assert!(
+            top > VIDEO_BITRATE_KBPS,
+            "the bitrate never rose above the configured {VIDEO_BITRATE_KBPS}: {seen:?}"
+        );
+        assert!(
+            top <= VIDEO_BITRATE_CEILING_KBPS,
+            "the ceiling was passed: {top}"
+        );
+
+        // A stalled reader still halves it at the usual speed. The step is
+        // longer than the pacing gate so the fall happens, not the climb.
+        clock.advance(PACING_STEP.as_millis() as u64 + VIDEO_AGE_BUDGET.as_millis() as u64 + 100);
+        source.push(Frame::new(99, 0, 1, 1, vec![99]));
+        assert!(
+            source.pacing().bitrate_kbps < top,
+            "the fall back did not happen: {:?}",
+            source.pacing()
+        );
+    }
+
+    /// Issue #38: a still screen is refined to visually lossless within about
+    /// half a second, then nothing is sent while it stays still; any movement
+    /// resumes the stream at once.
+    #[cfg(unix)]
+    #[test]
+    fn a_still_screen_is_refined_then_goes_quiet_until_it_moves() {
+        let _access = x_access();
+        let Some(xvfb) = Xvfb::start_unlocked() else {
+            eprintln!("skipping: Xvfb not available");
+            return;
+        };
+        let source = Arc::new(DesktopFrameSource::new());
+        let handle = source
+            .start(
+                Some(&xvfb.display),
+                VideoCodec::Vp9,
+                Duration::from_millis(5),
+                VIDEO_BITRATE_KBPS,
+            )
+            .expect("the desktop source starts");
+        let (wake_tx, _wake_rx) = std::sync::mpsc::channel();
+        source.set_wake(Some(wake_tx));
+
+        // The Xvfb screen never moves on its own: frames flow until the
+        // refinement kicks in, then the producer goes quiet.
+        let deadline = Instant::now() + STILL_REFINE_AFTER + Duration::from_secs(2);
+        let mut flowed = 0;
+        while Instant::now() < deadline {
+            if source.try_frame().is_some() {
+                flowed += 1;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(flowed > 0, "no frame ever arrived");
+
+        // Refined and still: nothing is sent.
+        let quiet_until = Instant::now() + Duration::from_millis(300);
+        let mut quiet = 0;
+        while Instant::now() < quiet_until {
+            if source.try_frame().is_some() {
+                quiet += 1;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(quiet, 0, "a refined still screen keeps sending frames");
+
+        // Movement ends the refinement and the stream resumes.
+        let conn = TestConn::open(&xvfb.display).expect("the host display answers");
+        fill_rect(&conn, 5, 5, 60, 60, 0x00FF00);
+        let moved = wait_for_frame(&source);
+        assert!(!moved.bytes.is_empty(), "movement produced no packet");
+        source.stop();
+        handle.join().unwrap();
+    }
+
     #[test]
     fn the_video_queue_drops_the_oldest_frame_on_overflow() {
         let source = Arc::new(DesktopFrameSource::new());
@@ -1295,11 +1561,11 @@ mod tests {
 
     /// Issue #34: the producer reacts to the backlog's age before the queue
     /// overflows - a lower bitrate and a slower cadence - and steps back towards
-    /// the configured settings once the pump drains it.
+    /// the ceiling once the pump drains it (issue #38: the climb goes past the
+    /// configured bitrate).
     #[test]
     fn the_producer_encodes_less_and_slows_down_while_the_queue_ages() {
         let (clock, source) = stepped(VIDEO_BITRATE_KBPS);
-        source.push(Frame::new(0, 0, 1, 1, vec![0]));
         assert_eq!(
             source.pacing(),
             Pacing {
@@ -1308,13 +1574,23 @@ mod tests {
             },
             "an empty queue asks for the configured settings"
         );
+        source.push(Frame::new(0, 0, 1, 1, vec![0]));
+        let climbed = source.pacing();
+        assert_eq!(
+            climbed,
+            Pacing {
+                factor: 1000,
+                bitrate_kbps: VIDEO_BITRATE_KBPS * 2
+            },
+            "a young queue climbs past the configured settings"
+        );
 
         // The viewer stops reading: the backlog is older than the budget.
         clock.advance(300);
         source.push(Frame::new(1, 300, 1, 1, vec![1]));
         let slowed = source.pacing();
         assert!(
-            slowed.bitrate_kbps < VIDEO_BITRATE_KBPS,
+            slowed.bitrate_kbps < climbed.bitrate_kbps,
             "the bitrate did not fall: {}",
             slowed.bitrate_kbps
         );
@@ -1324,7 +1600,7 @@ mod tests {
             slowed.factor
         );
 
-        // The pump drains the queue and the link recovers.
+        // The pump drains the queue and the link recovers towards the ceiling.
         source.try_frame();
         clock.advance(PACING_STEP.as_millis() as u64);
         source.push(Frame::new(2, 500, 1, 1, vec![2]));
@@ -1332,9 +1608,9 @@ mod tests {
             source.pacing(),
             Pacing {
                 factor: 1000,
-                bitrate_kbps: VIDEO_BITRATE_KBPS
+                bitrate_kbps: VIDEO_BITRATE_KBPS * 2
             },
-            "a drained queue restores the configured settings"
+            "a drained queue climbs back towards the ceiling"
         );
     }
 
