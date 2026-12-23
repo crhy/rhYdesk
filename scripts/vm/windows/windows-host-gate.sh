@@ -386,7 +386,7 @@ check_qr_route startmenu "$EVIDENCE/launch_startmenu.cmd" || QR_FAIL=1
 # The zip build, unpacked to a temp dir. Its layout puts bin beside the app
 # folder, not inside it, so the launcher carries RHYDESK_BIN_DIR pointing at
 # the zip's own bin folder (the resolution order spawn.rs documents).
-ssh_win 'if exist C:\rd47\zipapp rmdir /s /q C:\rd47\zipapp & mkdir C:\rd47\zipapp & powershell -NoProfile -Command "Expand-Archive -LiteralPath C:\rd47\rhydesk.zip -DestinationPath C:\rd47\zipapp -Force"' >/dev/null 2>&1 \
+ssh_win 'rmdir /s /q C:\rd47\zipapp 2>nul & powershell -NoProfile -Command "Expand-Archive -LiteralPath C:\rd47\rhydesk.zip -DestinationPath C:\rd47\zipapp -Force"' >/dev/null 2>&1 \
     || fail "could not unpack the zip build in the guest"
 ZIP_APP=$(win_ps "(Get-ChildItem 'C:\rd47\zipapp' -Recurse -Filter 'rhydesk.exe' -ErrorAction SilentlyContinue | Where-Object { \$_.DirectoryName -notlike '*\bin' } | Select-Object -First 1).FullName" | tr -d '\r' | head -1)
 if [ -n "$ZIP_APP" ]; then
@@ -413,8 +413,451 @@ else
 fi
 
 # ---------------------------------------------------------------- host gate
+# host_gate(): the two-VM pattern over the private no-internet LAN - a Spaced
+# Linux VM (S) pairs with the Windows host and controls it, the way the
+# Android companion would. Checks, each recorded:
+#   host-gate-lan      S and the Windows guest reach each other on the LAN and
+#                      neither can phone home (no default route, 8.8.8.8 dead)
+#   host-gate-pair     S pairs with the protected invitation (QR + 12 words)
+#   host-gate-frames   a session streams real frames (SSIM against the guest's
+#                      own console screendump)
+#   host-gate-mouse    the injected pointer lands on the real Windows cursor
+#   host-gate-typing   typed text reaches Notepad on Windows (UIA read-back)
+#   host-gate-stop     the tray's "Stop sharing" ends the session in < 300 ms
+#   host-gate-viewonly a view-only session streams frames and drops every input
+#   host-gate-revoke   revoke ends the live session; the next connect is refused
+#   host-gate-tray     the connected announcement reached the tray backend
+#   host-gate-pcap     the LAN capture saw only the two peers' traffic
+# Slice (b) (Android emulator drives Windows) and (c) (Windows client controls
+# Spaced) are the next slices; see the task notes.
+ppm_size() {
+    python3 - "$1" <<'PY'
+import sys
+with open(sys.argv[1], "rb") as fh:
+    if fh.readline().strip() != b"P6":
+        sys.exit("not a PPM file")
+    while True:
+        line = fh.readline()
+        if not line or not line.startswith(b"#"):
+            break
+    width, height = map(int, line.split()[:2])
+    print(width, height)
+PY
+}
+
+host_gate() {
+    local SPACED_IP=192.168.77.10 WIN_IP=192.168.77.20
+    local SPACED_SSH_PORT=2270 SHARE_PORT=21000
+    local SPACED_NAME=rd47-s WIN_NAME=RD47WIN
+    local SSIM_MIN=0.9 MOUSE_TOLERANCE=4 STOP_MS_MAX=300
+    local XENV='export DISPLAY=:0 XAUTHORITY=/home/user/.Xauthority'
+    local SPACED_ISO="${RHYDESK_VM_ISO:-}"
+    if [ -z "$SPACED_ISO" ] || [ ! -f "$SPACED_ISO" ]; then
+        SPACED_ISO=/media/rhy/data/boot503/iso/spaced-linux-12.26.2-amd64.iso
+    fi
+    if [ ! -f "$SPACED_ISO" ]; then
+        record host-gate 0 "no Spaced ISO at $SPACED_ISO (set RHYDESK_VM_ISO)"
+        return 1
+    fi
+    python3 -c 'import numpy' 2>/dev/null || { record host-gate 0 "host python3 lacks numpy"; return 1; }
+
+    ssh_spaced() { sshpass -p spaced ssh -p "$SPACED_SSH_PORT" $SSH_OPTS root@127.0.0.1 "$1"; }
+    push_spaced() { sshpass -p spaced scp -P "$SPACED_SSH_PORT" $SSH_OPTS "$@"; }
+    pull_spaced() { sshpass -p spaced scp -P "$SPACED_SSH_PORT" $SSH_OPTS "root@127.0.0.1:$1" "$2"; }
+
+    # The Windows daemon's own log, read over SSH: fresh per host_gate run.
+    win_daemon_log() { ssh_win 'type C:\rd47\rhydeskd.log 2>nul' 2>/dev/null | tr -d '\r'; }
+    wait_win_daemon() {  # pattern tries -> 0 on match
+        local pat="$1" tries="${2:-120}" _ out
+        for _ in $(seq 1 "$tries"); do
+            out=$(win_daemon_log)
+            grep -q "$pat" <<<"$out" && { WIN_DAEMON_LOG="$out"; return 0; }
+            sleep 0.5
+        done
+        WIN_DAEMON_LOG="$out"
+        return 1
+    }
+
+    # Run win-uia-action.ps1 on the console desktop as a scheduled task (an SSH
+    # process lands in session 0 and sees no desktop), wait for its terminal
+    # marker in the guest log, pull the log into the evidence and print it.
+    WIN_UIA_SEQ=0
+    win_uia() {  # <action-args...> ; waits 90 s for the marker by default
+        WIN_UIA_SEQ=$((WIN_UIA_SEQ + 1))
+        local tn="rd47uia_${WIN_UIA_SEQ}" glo="C:\\rd47\\uia_${WIN_UIA_SEQ}.log" out cmd a
+        # Build the task command and hand it -Log (the script requires it). A
+        # value carrying a space (the button names) is underscored so schtasks
+        # gives PowerShell one argument; win-uia-action.ps1 restores the spaces
+        # when it searches the UIA tree, so the marker keeps the real name.
+        cmd="powershell -NoProfile -ExecutionPolicy Bypass -File C:\\rd47\\win-uia-action.ps1"
+        for a in "$@"; do
+            cmd="$cmd ${a// /_}"
+        done
+        cmd="$cmd -Log $glo"
+        ssh_win "del $glo >nul 2>&1 & schtasks /create /tn $tn /tr \"$cmd\" /sc once /st 23:59 /f >nul && schtasks /run /tn $tn >nul && schtasks /delete /tn $tn /f >nul 2>&1" >/dev/null 2>&1
+        for _ in $(seq 1 90); do
+            out=$(ssh_win "type $glo 2>nul" 2>/dev/null | tr -d '\r')
+            grep -qE 'CLICKED|FAIL|STOP_SHARING_MS=|NOTEPAD_TEXT=|FOCUSED|STRIP=' <<<"$out" && break
+            sleep 1
+        done
+        pull_win "$glo" "$EVIDENCE/uia_${WIN_UIA_SEQ}.log" >/dev/null 2>&1 || true
+        printf '%s\n' "$out"
+    }
+
+    # The release binaries for the controller, built into the shared target dir.
+    local TDIR="${CARGO_TARGET_DIR:-/media/rhy/data/rhydesk-target}"
+    mkdir -p "$TDIR/release"
+    log "host-gate: building the controller binaries (release)"
+    if ! (cd "$REPO_ROOT" && CARGO_TARGET_DIR="$TDIR" cargo build --release --bin rhydesk --bin rhydeskd) \
+            >>"$EVIDENCE/build-spaced.log" 2>&1; then
+        tail -5 "$EVIDENCE/build-spaced.log"
+        record host-gate 0 "cargo build failed (see build-spaced.log)"
+        return 1
+    fi
+
+    # Boot S on the same private LAN: WAN slirp for SSH, LAN socket connecting
+    # to the Windows VM's listener (point-to-point over loopback, no router).
+    qemu-img create -f qcow2 "$WORKDIR/disk-s.qcow2" 8G >>"$GATE_LOG" 2>&1 \
+        || { record host-gate 0 "disk-s create failed"; return 1; }
+    qemu-system-x86_64 -enable-kvm -cpu host -m 2048 -smp 2 \
+        -vga std -display none -boot order=d -cdrom "$SPACED_ISO" \
+        -drive file="$WORKDIR/disk-s.qcow2",if=virtio \
+        -netdev user,id=wan,hostfwd=tcp:127.0.0.1:$SPACED_SSH_PORT-:22 \
+        -device virtio-net-pci,netdev=wan \
+        -netdev socket,id=lan,connect=127.0.0.1:$WIN_LAN_PORT \
+        -device virtio-net-pci,netdev=lan,mac=52:54:00:47:00:0a \
+        -qmp unix:$WORKDIR/qmp-s.sock,server,nowait \
+        -serial file:$WORKDIR/serial-s.log \
+        >>"$WORKDIR/qemu-s.log" 2>&1 &
+    local SPACED_PID=$!
+    log "host-gate: Spaced VM S launched (pid $SPACED_PID, SSH :$SPACED_SSH_PORT)"
+
+    local _
+    for _ in $(seq 1 180); do
+        ssh_spaced true >/dev/null 2>&1 && break
+        sleep 1
+    done
+    ssh_spaced true >/dev/null 2>&1 || { kill "$SPACED_PID" 2>/dev/null; record host-gate 0 "S: SSH never came up"; return 1; }
+    for _ in $(seq 1 180); do
+        ssh_spaced 'pgrep -x mate-panel >/dev/null 2>&1' && break
+        sleep 1
+    done
+    ssh_spaced 'pgrep -x mate-panel >/dev/null 2>&1' || { kill "$SPACED_PID" 2>/dev/null; record host-gate 0 "S: desktop never came up"; return 1; }
+    log "host-gate: S is up (SSH + desktop)"
+
+    # Guest setup: static LAN address, no default route, binaries, identity.
+    push_spaced "$TDIR/release/rhydesk" "$TDIR/release/rhydeskd" \
+        "$VM_SCRIPTS/guest-setup.sh" "$VM_SCRIPTS/guest-pcap.py" "$VM_SCRIPTS/xwin-list.py" \
+        root@127.0.0.1:/tmp/ >>"$GATE_LOG" 2>&1 || { kill "$SPACED_PID" 2>/dev/null; record host-gate 0 "S: copy failed"; return 1; }
+    ssh_spaced "bash /tmp/guest-setup.sh $SPACED_IP" >"$EVIDENCE/setup-s.log" 2>&1 \
+        || { tail -8 "$EVIDENCE/setup-s.log"; kill "$SPACED_PID" 2>/dev/null; record host-gate 0 "S: guest setup failed"; return 1; }
+    log "host-gate: S guest setup ok"
+
+    # The Windows guest's LAN interface takes a static address on the same
+    # subnet (the answer file leaves it without one); both guests then lose
+    # their default route so neither can phone home.
+    cat >"$EVIDENCE/win-lan.ps1" <<'PS'
+$lan = Get-NetAdapter | Where-Object Status -eq 'Up' |
+    Where-Object { -not (Get-NetIPAddress -InterfaceAlias $_.Name -AddressFamily IPv4 -ErrorAction SilentlyContinue |
+        Where-Object PrefixOrigin -eq 'Dhcp') } | Select-Object -First 1
+if (-not $lan) { Write-Output 'NO-LAN-IF'; exit 1 }
+netsh interface ip set address name=$($lan.Name) static 192.168.77.20 255.255.255.0 | Out-Null
+Write-Output ("LAN_IF=" + $lan.Name)
+PS
+    push_win "$EVIDENCE/win-lan.ps1" "$WIN_USER@127.0.0.1:C:/rd47/win-lan.ps1" >/dev/null 2>&1 \
+        || { kill "$SPACED_PID" 2>/dev/null; record host-gate 0 "could not push win-lan.ps1"; return 1; }
+    local LAN_IF
+    LAN_IF=$(win_ps 'powershell -NoProfile -ExecutionPolicy Bypass -File C:\rd47\win-lan.ps1' | tr -d '\r' | grep -o 'LAN_IF=.*' | cut -d= -f2)
+    [ -n "$LAN_IF" ] || { kill "$SPACED_PID" 2>/dev/null; record host-gate 0 "no LAN interface found on the Windows guest"; return 1; }
+    log "host-gate: Windows LAN interface '$LAN_IF' set to $WIN_IP"
+    win_ps 'route delete 0.0.0.0' >/dev/null 2>&1 || true
+    # Windows drops inbound ICMP echo by default; allow it so the reachability
+    # check (and the later sessions) can prove the two guests see each other.
+    win_ps 'netsh advfirewall firewall add rule name=rd47-icmp-in protocol=icmpv4:8,any dir=in action=allow' >/dev/null 2>&1 || true
+    ssh_spaced 'ping -c4 -W3 '$WIN_IP'' >"$EVIDENCE/lan-s-to-win.log" 2>&1 \
+        || { kill "$SPACED_PID" 2>/dev/null; record host-gate 0 "S cannot reach the Windows guest on the LAN"; return 1; }
+    ssh_spaced 'ip -4 route show default | grep -q .' && { kill "$SPACED_PID" 2>/dev/null; record host-gate 0 "S still has a default route"; return 1; }
+    win_ps 'ping -n 1 -w 2000 8.8.8.8' | grep -qi 'TTL\|reply' && { kill "$SPACED_PID" 2>/dev/null; record host-gate 0 "the Windows guest still reaches the internet"; return 1; }
+    record host-gate-lan 1 "S ($SPACED_IP) and the Windows guest ($WIN_IP, $LAN_IF) reach each other; both isolated (no default route, 8.8.8.8 unreachable)"
+    log "host-gate: LAN up and isolated"
+
+    # Quiet Windows so the LAN capture sees only the two peers' traffic. The
+    # check is strict (every frame ARP or unicast IPv4 between the two IPs), so
+    # kill IPv6 router solicitations, NetBIOS, LLMNR and SSDP on the LAN NIC.
+    ssh_win "powershell -NoProfile -Command \"Disable-NetAdapterBinding -Name '$LAN_IF' -ComponentID ms_ipv6 -ErrorAction SilentlyContinue; Disable-NetAdapterBinding -Name '$LAN_IF' -ComponentID ms_client_for_microsoft_networks -ErrorAction SilentlyContinue; Disable-NetAdapterBinding -Name '$LAN_IF' -ComponentID ms_lltdio -ErrorAction SilentlyContinue; net stop fdrespub >\$null 2>&1; net stop ssdp >\$null 2>&1; net stop upnphost >\$null 2>&1; net stop browser >\$null 2>&1\"" >/dev/null 2>&1 || true
+
+    # The LAN pcap runs on S for the whole host-gate phase.
+    local S_LAN_IF
+    S_LAN_IF=$(ssh_spaced 'cat /tmp/rd23-lan-if 2>/dev/null' | tr -d '[:space:]')
+    [ -n "$S_LAN_IF" ] || { kill "$SPACED_PID" 2>/dev/null; record host-gate 0 "S did not record its LAN interface"; return 1; }
+    ssh_spaced 'rm -f /tmp/rd23-lan.pcap /tmp/cap.pid /tmp/cap.log' >/dev/null 2>&1
+    ssh_spaced "setsid python3 /tmp/guest-pcap.py $S_LAN_IF /tmp/rd23-lan.pcap 0 /tmp/cap.pid </dev/null >/tmp/cap.log 2>&1 &" >/dev/null 2>&1
+    for _ in $(seq 1 20); do
+        ssh_spaced '[ -f /tmp/cap.pid ]' >/dev/null 2>&1 && break
+        sleep 0.5
+    done
+    ssh_spaced '[ -f /tmp/cap.pid ]' >/dev/null 2>&1 || { kill "$SPACED_PID" 2>/dev/null; record host-gate 0 "pcap did not start on S"; return 1; }
+
+    # The Windows host side, all on the console desktop: daemon, app, Notepad.
+    ssh_win 'taskkill /im rhydesk.exe /f >nul 2>&1 & taskkill /im rhydeskd.exe /f >nul 2>&1 & del C:\rd47\rhydeskd.log >nul 2>&1 & del C:\rd47\share.log >nul 2>&1 & exit /b 0' >/dev/null 2>&1 || true
+    sleep 1
+    printf '@echo off\r\n"C:\\Program Files\\rhydesk\\bin\\rhydeskd.exe" --supervise >> C:\\rd47\\rhydeskd.log 2>&1\r\n' \
+        >"$EVIDENCE/launch_daemon.cmd"
+    win_launch daemon "$EVIDENCE/launch_daemon.cmd" || { kill "$SPACED_PID" 2>/dev/null; record host-gate 0 "the daemon would not start on the console"; return 1; }
+    printf '@echo off\r\n"C:\\Program Files\\rhydesk\\rhydesk.exe"\r\n' >"$EVIDENCE/launch_app.cmd"
+    win_launch app "$EVIDENCE/launch_app.cmd" || { kill "$SPACED_PID" 2>/dev/null; record host-gate 0 "the app would not start on the console"; return 1; }
+    printf '@echo off\r\nnotepad.exe\r\n' >"$EVIDENCE/launch_notepad.cmd"
+    win_launch notepad "$EVIDENCE/launch_notepad.cmd" || true
+    push_win "$VM_WINDOWS/win-uia-action.ps1" "$WIN_USER@127.0.0.1:C:/rd47/win-uia-action.ps1" >/dev/null 2>&1 \
+        || { kill "$SPACED_PID" 2>/dev/null; record host-gate 0 "could not push win-uia-action.ps1"; return 1; }
+    wait_win_daemon 'listening' 20 || true  # the daemon's own startup lines
+    log "host-gate: daemon, app and Notepad are up on the console"
+
+    # The host shares a protected invitation; S pairs with it. The share reads
+    # its consent answer from stdin, so the gate hands it a "y" file first.
+    ssh_win 'if not exist C:\rd47 mkdir C:\rd47' >/dev/null 2>&1
+    ssh_win 'powershell -NoProfile -Command "Set-Content -LiteralPath C:\rd47\share-answer -Value y -Force"' >/dev/null 2>&1
+    ssh_win 'if exist C:\rd47\share-answer (echo ANSWER_OK) else (echo ANSWER_MISSING)' | tr -d '\r' | grep -q ANSWER_OK \
+        || { kill "$SPACED_PID" 2>/dev/null; record host-gate 0 "could not create the share consent answer file"; return 1; }
+    printf '@echo off\r\n"C:\\Program Files\\rhydesk\\bin\\rhydesk.exe" share --words --name %s --timeout 180 < C:\\rd47\\share-answer > C:\\rd47\\share.log 2>&1\r\n' "$WIN_NAME" \
+        >"$EVIDENCE/launch_share.cmd"
+    win_launch share "$EVIDENCE/launch_share.cmd" || { kill "$SPACED_PID" 2>/dev/null; record host-gate 0 "share would not start"; return 1; }
+    local WORDS="" QR=""
+    for _ in $(seq 1 60); do
+        WORDS=$(ssh_win 'findstr /b "words: " C:\rd47\share.log 2>nul' 2>/dev/null | tr -d '\r' | sed -n 's/^words: //p' | head -1)
+        QR=$(ssh_win 'findstr /b "qr: " C:\rd47\share.log 2>nul' 2>/dev/null | tr -d '\r' | sed -n 's/^qr: //p' | head -1)
+        [ -n "$WORDS" ] && [ -n "$QR" ] && break
+        sleep 1
+    done
+    [ -n "$WORDS" ] && [ -n "$QR" ] || {
+        # Diagnostic: run the share binary directly so the real error lands in
+        # the gate log instead of a silent empty (or missing) share.log.
+        ssh_win 'type C:\rd47\share.log 2>nul' >>"$GATE_LOG" 2>&1
+        ssh_win '"C:\Program Files\rhydesk\bin\rhydesk.exe" share --words --name RD47WIN --timeout 4 < C:\rd47\share-answer' >>"$GATE_LOG" 2>&1 || true
+        kill "$SPACED_PID" 2>/dev/null; record host-gate 0 "the Windows guest produced no share QR and words"; return 1;
+    }
+    ssh_spaced "rhydesk add '$QR' --words '$WORDS' --host $WIN_IP:$SHARE_PORT --name $SPACED_NAME" \
+        >"$EVIDENCE/pair-s.log" 2>&1 || { tail -4 "$EVIDENCE/pair-s.log"; kill "$SPACED_PID" 2>/dev/null; record host-gate 0 "S could not pair with the Windows host"; return 1; }
+    grep -q "paired with" "$EVIDENCE/pair-s.log" || { kill "$SPACED_PID" 2>/dev/null; record host-gate 0 "pairing not confirmed"; return 1; }
+    ssh_win 'type C:\rd47\share.log' >"$EVIDENCE/pair-win.log" 2>&1
+    grep -q "approved" "$EVIDENCE/pair-win.log" || { kill "$SPACED_PID" 2>/dev/null; record host-gate 0 "the Windows host did not approve S"; return 1; }
+    record host-gate-pair 1 "S paired with the Windows host by the protected invitation (QR + 12 words); the host approved it"
+    log "host-gate: paired"
+
+    # Frames + mouse + typing in one control session.
+    ssh_spaced 'rm -f /tmp/xd4-frame.ppm /tmp/xd4-connect.log /tmp/xd4-connect.pid' >/dev/null 2>&1
+    ssh_spaced "setsid sh -c 'echo \$\$ >/tmp/xd4-connect.pid; $XENV; exec rhydesk connect $WIN_NAME --save-frame /tmp/xd4-frame.ppm' </dev/null >/tmp/xd4-connect.log 2>&1 &" >/dev/null 2>&1
+    # Consent goes to the app's dialog (nothing is logged until it is answered);
+    # win_uia click polls for the button, so no daemon-log wait is needed.
+    local UIA_OUT
+    UIA_OUT=$(win_uia -Action click -Button 'Allow control')
+    grep -q 'CLICKED Allow control' <<<"$UIA_OUT" || UIA_OUT=$(win_uia -Action click -Button Yes -ProcessName rhydeskd)
+    grep -q 'CLICKED' <<<"$UIA_OUT" || {
+        printf '%s\n' "$UIA_OUT" >>"$GATE_LOG"
+        # Diagnostics: what the daemon logged and what is on the console now.
+        printf '--- daemon log at consent failure ---\n' >>"$GATE_LOG"
+        win_daemon_log >>"$GATE_LOG" 2>&1
+        python3 "$VM_SCRIPTS/qmp-screendump.py" "$WORKDIR/qmp-win.sock" "$EVIDENCE/consent-fail.ppm" \
+            >>"$GATE_LOG" 2>&1 || true
+        kill "$SPACED_PID" 2>/dev/null; record host-gate 0 "the consent could not be answered on the console"; return 1;
+    }
+    local S_LOG=""
+    for _ in $(seq 1 80); do
+        S_LOG=$(ssh_spaced 'cat /tmp/xd4-connect.log 2>/dev/null')
+        grep -q "connected to" <<<"$S_LOG" && break
+        sleep 1
+    done
+    grep -q "connected to" <<<"$S_LOG" || { kill "$SPACED_PID" 2>/dev/null; record host-gate 0 "S did not connect to the Windows host"; return 1; }
+    log "host-gate: S connected ($(grep 'connected to' <<<"$S_LOG" | head -1))"
+
+    # The connected indicator: the host strip announces the live session (the
+    # tray backend mirrors it; the balloon itself is never logged). Read it now,
+    # while the session is still up.
+    UIA_OUT=$(win_uia -Action read-strip)
+    grep -q "STRIP=Being viewed by $SPACED_NAME" <<<"$UIA_OUT" \
+        || { printf '%s\n' "$UIA_OUT" >>"$GATE_LOG" 2>&1; kill "$SPACED_PID" 2>/dev/null; record host-gate 0 "the connected indicator never announced the session"; return 1; }
+    record host-gate-tray 1 "the connected indicator announced the session ('$(grep -o 'STRIP=.*' <<<"$UIA_OUT" | head -1)')"
+    log "host-gate: tray/strip ok"
+
+    # The console screendump gives the guest's real screen; S's viewer shows it
+    # one-to-one, so the saved frame must resemble the console's own pixels.
+    python3 "$VM_SCRIPTS/qmp-screendump.py" "$WORKDIR/qmp-win.sock" "$EVIDENCE/desktop-win.ppm" \
+        >>"$GATE_LOG" 2>&1 || { kill "$SPACED_PID" 2>/dev/null; record host-gate 0 "Windows console screendump failed"; return 1; }
+    sleep 3
+    ssh_spaced 'kill -9 "$(cat /tmp/xd4-connect.pid)"' >/dev/null 2>&1
+    wait_win_daemon "session with $SPACED_NAME" 30 || true
+    local SESS FRAMES
+    SESS=$(grep "session with $SPACED_NAME" <<<"$WIN_DAEMON_LOG" | tail -1)
+    FRAMES=$(grep -oE '[0-9]+ frames streamed' <<<"$SESS" | head -1 | awk '{print $1}')
+    [ "${FRAMES:-0}" -ge 1 ] || { kill "$SPACED_PID" 2>/dev/null; record host-gate 0 "no frames streamed ($SESS)"; return 1; }
+    pull_spaced /tmp/xd4-frame.ppm "$EVIDENCE/frame-s-on-win.ppm" >/dev/null 2>&1 \
+        || { kill "$SPACED_PID" 2>/dev/null; record host-gate 0 "could not pull the saved frame"; return 1; }
+    python3 "$VM_SCRIPTS/ssim.py" "$EVIDENCE/frame-s-on-win.ppm" "$EVIDENCE/desktop-win.ppm" --min "$SSIM_MIN" \
+        >"$EVIDENCE/ssim-frames.log" 2>&1 || { cat "$EVIDENCE/ssim-frames.log"; kill "$SPACED_PID" 2>/dev/null; record host-gate 0 "frame fidelity below $SSIM_MIN"; return 1; }
+    record host-gate-frames 1 "a control session streamed frames ($SESS); fidelity $(cat "$EVIDENCE/ssim-frames.log")"
+    log "host-gate: frames ok"
+
+    # Mouse: S moves its pointer over the viewer; the real Windows cursor must
+    # land on the same pixel (absolute moves over the virtual screen).
+    local SW SH
+    read -r SW SH <<<"$(python3 "$VM_SCRIPTS/qmp-screendump.py" "$WORKDIR/qmp-win.sock" "$EVIDENCE/desktop-win2.ppm" >/dev/null 2>&1; ppm_size "$EVIDENCE/desktop-win2.ppm" 2>/dev/null)"
+    [ -n "$SW" ] || { kill "$SPACED_PID" 2>/dev/null; record host-gate 0 "cannot read the Windows screen size"; return 1; }
+    ssh_spaced "$XENV; python3 /tmp/xwin-list.py" >"$WORKDIR/wins-s-before" 2>/dev/null || true
+    ssh_spaced 'rm -f /tmp/xd4-connect.log /tmp/xd4-connect.pid' >/dev/null 2>&1
+    ssh_spaced "setsid sh -c 'echo \$\$ >/tmp/xd4-connect.pid; $XENV; exec rhydesk connect $WIN_NAME' </dev/null >/tmp/xd4-connect.log 2>&1 &" >/dev/null 2>&1
+    UIA_OUT=$(win_uia -Action click -Button 'Allow control')
+    grep -q 'CLICKED' <<<"$UIA_OUT" || { kill "$SPACED_PID" 2>/dev/null; record host-gate 0 "the mouse session's consent could not be answered"; return 1; }
+    for _ in $(seq 1 80); do
+        S_LOG=$(ssh_spaced 'cat /tmp/xd4-connect.log 2>/dev/null')
+        grep -q "connected to" <<<"$S_LOG" && break
+        sleep 1
+    done
+    grep -q "connected to" <<<"$S_LOG" || { kill "$SPACED_PID" 2>/dev/null; record host-gate 0 "S did not connect for the mouse check"; return 1; }
+    ssh_spaced "$XENV; python3 /tmp/xwin-list.py" >"$WORKDIR/wins-s-after" 2>/dev/null || true
+    local WIN_ID="" VX=0 VY=0 VW=0 VH=0
+    WIN_ID=$(awk -F '\t' 'NR==FNR{seen[$1]=1;next} !($1 in seen) && $6 ~ /rhYdesk/ && $4 ~ /^[0-9]+x[0-9]+/ {print $1; exit}' "$WORKDIR/wins-s-before" "$WORKDIR/wins-s-after")
+    [ -n "$WIN_ID" ] || { kill "$SPACED_PID" 2>/dev/null; record host-gate 0 "the viewer window never appeared on S"; return 1; }
+    read -r VX VY VW VH <<<"$(ssh_spaced "$XENV; python3 /tmp/xwin-list.py 2>/dev/null" | awk -v id="$WIN_ID" '$1==id {split($4,wh,"x"); print $2,$3,wh[1],wh[2]; exit}')"
+    # The viewer shows the Windows screen one-to-one; the target point is the
+    # viewer's centre, clamped to the guest's real screen so it stays in bounds.
+    local IX0=$VX IX1=$((VX + VW)) IY0=$VY IY1=$((VY + VH)) TX TY
+    [ "$IX0" -lt 0 ] && IX0=0
+    [ "$IX1" -gt "$SW" ] && IX1=$SW
+    [ "$IY0" -lt 0 ] && IY0=0
+    [ "$IY1" -gt "$SH" ] && IY1=$SH
+    TX=$(( (IX0 + IX1) / 2 )); TY=$(( (IY0 + IY1) / 2 ))
+    ssh_spaced "$XENV; xdotool windowmove $WIN_ID 0 0 >/dev/null 2>&1 || true" >/dev/null 2>&1
+    sleep 1
+    ssh_spaced "$XENV; xdotool mousemove $TX $TY" >/dev/null 2>&1
+    sleep 2
+    local CURSOR_LOG
+    CURSOR_LOG=$(win_uia -Action cursor -Seconds 2)
+    local got got_y
+    got=$(grep -o 'CURSOR [0-9]*,[0-9]*' <<<"$CURSOR_LOG" | tail -1 | awk -F'[ ,]' '{print $2}')
+    got_y=$(grep -o 'CURSOR [0-9]*,[0-9]*' <<<"$CURSOR_LOG" | tail -1 | awk -F'[ ,]' '{print $3}')
+    case "$got:$got_y" in [0-9]*:[0-9]*) ;; *) kill "$SPACED_PID" 2>/dev/null; record host-gate 0 "no cursor position from the guest"; return 1 ;; esac
+    local dx=$(( got - TX )) dy=$(( got_y - TY ))
+    [ "$dx" -lt 0 ] && dx=$(( -dx )); [ "$dy" -lt 0 ] && dy=$(( -dy ))
+    [ "$dx" -le "$MOUSE_TOLERANCE" ] && [ "$dy" -le "$MOUSE_TOLERANCE" ] \
+        || { kill "$SPACED_PID" 2>/dev/null; record host-gate 0 "cursor at ($got,$got_y), expected ($TX,$TY) within ${MOUSE_TOLERANCE}px"; return 1; }
+    record host-gate-mouse 1 "the injected pointer landed on the real Windows cursor ($got,$got_y) for the requested ($TX,$TY)"
+    log "host-gate: mouse ok"
+
+    # Typing: Notepad focused on Windows, S types into the viewer, UIA reads it.
+    UIA_OUT=$(win_uia -Action focus-notepad)
+    grep -q 'FOCUSED notepad' <<<"$UIA_OUT" || { kill "$SPACED_PID" 2>/dev/null; record host-gate 0 "Notepad could not be focused"; return 1; }
+    ssh_spaced "$XENV; xdotool windowactivate --sync $WIN_ID >/dev/null 2>&1 || true" >/dev/null 2>&1
+    ssh_spaced "$XENV; xdotool type 'xd4-marker-control'" >/dev/null 2>&1
+    ssh_spaced "$XENV; xdotool key Return" >/dev/null 2>&1
+    sleep 3
+    UIA_OUT=$(win_uia -Action read-notepad)
+    grep -q 'NOTEPAD_TEXT=.*xd4-marker-control' <<<"$UIA_OUT" \
+        || { grep 'NOTEPAD_TEXT' <<<"$UIA_OUT" >>"$GATE_LOG" 2>&1; kill "$SPACED_PID" 2>/dev/null; record host-gate 0 "typed text never reached Notepad"; return 1; }
+    record host-gate-typing 1 "typed text reached Notepad on Windows (UIA read-back contains xd4-marker-control)"
+    log "host-gate: typing ok"
+
+    # Stop sharing from the tray's connected indicator: the click to the
+    # session's end, timed by the daemon's own log on one clock.
+    UIA_OUT=$(win_uia -Action click-stop -WatchLog 'C:\rd47\rhydeskd.log' -TimeoutSec 30)
+    local STOP_MS
+    STOP_MS=$(grep -o 'STOP_SHARING_MS=[0-9]*' <<<"$UIA_OUT" | cut -d= -f2)
+    [ -n "$STOP_MS" ] && [ "$STOP_MS" -le "$STOP_MS_MAX" ] \
+        || { printf '%s\n' "$UIA_OUT" >>"$GATE_LOG" 2>&1; kill "$SPACED_PID" 2>/dev/null; record host-gate 0 "Stop sharing did not end the session within ${STOP_MS_MAX} ms (${STOP_MS:-no reading})"; return 1; }
+    record host-gate-stop 1 "Stop sharing ended the live session in ${STOP_MS} ms (< ${STOP_MS_MAX} ms)"
+    log "host-gate: stop sharing ok (${STOP_MS} ms)"
+
+    # View only: a second session answers view-only; frames flow, input dies.
+    ssh_spaced 'rm -f /tmp/xd4-vo.log /tmp/xd4-vo.pid' >/dev/null 2>&1
+    ssh_spaced "setsid sh -c 'echo \$\$ >/tmp/xd4-vo.pid; $XENV; exec rhydesk connect $WIN_NAME' </dev/null >/tmp/xd4-vo.log 2>&1 &" >/dev/null 2>&1
+    UIA_OUT=$(win_uia -Action click -Button 'View only')
+    grep -q 'CLICKED View only' <<<"$UIA_OUT" || { kill "$SPACED_PID" 2>/dev/null; record host-gate 0 "the view-only answer could not be clicked"; return 1; }
+    local VO_LOG=""
+    for _ in $(seq 1 80); do
+        VO_LOG=$(ssh_spaced 'cat /tmp/xd4-vo.log 2>/dev/null')
+        grep -q "connected to" <<<"$VO_LOG" && break
+        sleep 1
+    done
+    grep -q "scope: view" <<<"$VO_LOG" && ! grep -q "scope: view, control" <<<"$VO_LOG" \
+        || { cat <<<"$VO_LOG" >>"$GATE_LOG"; kill "$SPACED_PID" 2>/dev/null; record host-gate 0 "the session is not view-only"; return 1; }
+    ssh_spaced "$XENV; python3 /tmp/xwin-list.py" >"$WORKDIR/wins-s-before-vo" 2>/dev/null || true
+    local VO_WIN_ID
+    VO_WIN_ID=$(awk -F '\t' 'NR==FNR{seen[$1]=1;next} !($1 in seen) && $6 ~ /rhYdesk/ && $4 ~ /^[0-9]+x[0-9]+/ {print $1; exit}' "$WORKDIR/wins-s-before-vo" <(ssh_spaced "$XENV; python3 /tmp/xwin-list.py" 2>/dev/null))
+    [ -n "$VO_WIN_ID" ] || { kill "$SPACED_PID" 2>/dev/null; record host-gate 0 "the view-only viewer never appeared"; return 1; }
+    ssh_spaced "$XENV; xdotool windowactivate --sync $VO_WIN_ID >/dev/null 2>&1 || true" >/dev/null 2>&1
+    ssh_spaced "$XENV; xdotool type 'xd4-marker-view'" >/dev/null 2>&1
+    ssh_spaced "$XENV; xdotool key Return" >/dev/null 2>&1
+    sleep 3
+    UIA_OUT=$(win_uia -Action read-notepad)
+    grep -q 'NOTEPAD_TEXT=.*xd4-marker-view' <<<"$UIA_OUT" \
+        && { kill "$SPACED_PID" 2>/dev/null; record host-gate 0 "view-only input reached the host anyway"; return 1; }
+    ssh_spaced 'kill -9 "$(cat /tmp/xd4-vo.pid)"' >/dev/null 2>&1
+    wait_win_daemon "session with $SPACED_NAME" 30 || true
+    local VO_SESS VO_FRAMES VO_DROPPED
+    VO_SESS=$(grep "session with $SPACED_NAME" <<<"$WIN_DAEMON_LOG" | tail -1)
+    VO_FRAMES=$(grep -oE '[0-9]+ frames streamed' <<<"$VO_SESS" | head -1 | awk '{print $1}')
+    VO_DROPPED=$(grep -oE '[0-9]+ input events dropped' <<<"$VO_SESS" | head -1 | awk '{print $1}')
+    [ "${VO_FRAMES:-0}" -ge 1 ] && [ "${VO_DROPPED:-0}" -ge 1 ] \
+        || { kill "$SPACED_PID" 2>/dev/null; record host-gate 0 "view-only session did not stream frames and drop input ($VO_SESS)"; return 1; }
+    record host-gate-viewonly 1 "view-only session streamed frames and dropped every input event ($VO_SESS)"
+    log "host-gate: view-only ok"
+
+    # Revoke: a fresh live session ends at once and the next connect is refused.
+    # The view-only client was killed above, so its log cannot show the revoke's
+    # "session ended"; this session is live when the grant is revoked.
+    ssh_spaced 'rm -f /tmp/xd4-rev.log /tmp/xd4-rev.pid' >/dev/null 2>&1
+    ssh_spaced "setsid sh -c 'echo \$\$ >/tmp/xd4-rev.pid; $XENV; exec rhydesk connect $WIN_NAME' </dev/null >/tmp/xd4-rev.log 2>&1 &" >/dev/null 2>&1
+    UIA_OUT=$(win_uia -Action click -Button 'Allow control')
+    grep -q 'CLICKED' <<<"$UIA_OUT" || { kill "$SPACED_PID" 2>/dev/null; record host-gate 0 "the revoke session's consent could not be answered"; return 1; }
+    local REV_LOG=""
+    for _ in $(seq 1 80); do
+        REV_LOG=$(ssh_spaced 'cat /tmp/xd4-rev.log 2>/dev/null')
+        grep -q "connected to" <<<"$REV_LOG" && break
+        sleep 1
+    done
+    grep -q "connected to" <<<"$REV_LOG" || { kill "$SPACED_PID" 2>/dev/null; record host-gate 0 "the revoke session never connected"; return 1; }
+    local DEV
+    DEV=$(ssh_win "\"C:\\Program Files\\rhydesk\\bin\\rhydesk.exe\" access" | tr -d '\r' | sed -n "s/^$SPACED_NAME | \([^ ]*\) |.*/\1/p")
+    [ -n "$DEV" ] || { ssh_win '"C:\Program Files\rhydesk\bin\rhydesk.exe" access' >>"$GATE_LOG" 2>&1; kill "$SPACED_PID" 2>/dev/null; record host-gate 0 "the Windows host lists no grant for S"; return 1; }
+    ssh_win "\"C:\\Program Files\\rhydesk\\bin\\rhydesk.exe\" revoke $DEV" >"$EVIDENCE/revoke-on-win.log" 2>&1
+    grep -q "revoked $DEV" "$EVIDENCE/revoke-on-win.log" || { cat "$EVIDENCE/revoke-on-win.log"; kill "$SPACED_PID" 2>/dev/null; record host-gate 0 "revoke did not take effect"; return 1; }
+    local END_LOG=""
+    for _ in $(seq 1 40); do
+        END_LOG=$(ssh_spaced 'cat /tmp/xd4-rev.log 2>/dev/null')
+        grep -q "session ended" <<<"$END_LOG" && break
+        sleep 0.5
+    done
+    grep -q "session ended" <<<"$END_LOG" || { kill "$SPACED_PID" 2>/dev/null; record host-gate 0 "the live session did not end on revoke"; return 1; }
+    ssh_spaced "rhydesk connect $WIN_NAME 2>&1; echo rc=\$?" >"$EVIDENCE/reconnect-after-revoke.log" 2>&1
+    grep -q "host refused: access revoked" "$EVIDENCE/reconnect-after-revoke.log" \
+        || { cat "$EVIDENCE/reconnect-after-revoke.log"; kill "$SPACED_PID" 2>/dev/null; record host-gate 0 "the reconnect after revoke was not refused"; return 1; }
+    grep -q 'rc=[1-9]' "$EVIDENCE/reconnect-after-revoke.log" \
+        || { cat "$EVIDENCE/reconnect-after-revoke.log"; kill "$SPACED_PID" 2>/dev/null; record host-gate 0 "the refused reconnect exited 0"; return 1; }
+    record host-gate-revoke 1 "revoke ended the live session; the revoked device was refused on the next connect"
+    log "host-gate: revoke ok"
+
+    # The pcap proves only the two peers' traffic crossed the LAN.
+    local CAP_PID
+    CAP_PID=$(ssh_spaced 'cat /tmp/cap.pid 2>/dev/null')
+    if [ -n "$CAP_PID" ]; then
+        ssh_spaced "kill '$CAP_PID' 2>/dev/null; true" >/dev/null 2>&1
+        for _ in $(seq 1 20); do
+            ssh_spaced "kill -0 '$CAP_PID' 2>/dev/null" >/dev/null 2>&1 || break
+            sleep 0.5
+        done
+    fi
+    pull_spaced /tmp/rd23-lan.pcap "$EVIDENCE/lan-s-win.pcap" >/dev/null 2>&1 \
+        || { kill "$SPACED_PID" 2>/dev/null; record host-gate 0 "could not pull the LAN pcap"; return 1; }
+    python3 "$VM_SCRIPTS/pcap-check.py" "$EVIDENCE/lan-s-win.pcap" --ips "$SPACED_IP" "$WIN_IP" \
+        >"$EVIDENCE/pcap-check.log" 2>&1 || { cat "$EVIDENCE/pcap-check.log"; kill "$SPACED_PID" 2>/dev/null; record host-gate 0 "LAN pcap rules violated"; return 1; }
+    record host-gate-pcap 1 "the LAN capture saw only the two peers' traffic ($(head -1 "$EVIDENCE/pcap-check.log"))"
+
+    kill "$SPACED_PID" 2>/dev/null || true
+    return 0
+}
+
+# ---------------------------------------------------------------- host gate
 # The two-VM pattern over a private LAN. This is the larger half of the gate;
-# it is implemented in phases and each check is recorded. (Filled in below.)
+# it is implemented in phases and each check is recorded.
 HOST_GATE_OK=0
 if [ "${RHYDESK_WIN_SKIP_HOST:-0}" != 1 ]; then
     log "host-gate phase starting"

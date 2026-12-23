@@ -33,6 +33,11 @@
 #
 #   -Action focus-notepad
 #       Bring Notepad to the foreground so injected keys land in it.
+#
+#   -Action read-strip [-TimeoutSec <n>]
+#       Poll the app window for the host strip's "Being viewed by ..." text (the
+#       connected indicator the tray backend mirrors) and log it, so the gate can
+#       prove the connection was announced while a session is live.
 param(
     [Parameter(Mandatory = $true)][string]$Action,
     [Parameter(Mandatory = $true)][string]$Log,
@@ -67,6 +72,10 @@ try {
 
     switch ($Action) {
         'click' {
+            # The gate underscores spaced button names to survive the schtasks
+            # command line; restore them so the UIA search and the marker carry
+            # the real button text ("Allow control", "View only").
+            $Button = $Button -replace '_', ' '
             $proc = Find-Window $ProcessName
             if (-not $proc) { Say "FAIL no window for $ProcessName"; exit 1 }
             $root = [System.Windows.Automation.AutomationElement]::FromHandle($proc.MainWindowHandle)
@@ -185,6 +194,29 @@ try {
             [Win32.Foreground]::SetForegroundWindow($proc.MainWindowHandle) | Out-Null
             Start-Sleep -Milliseconds 300
             Say 'FOCUSED notepad'
+        }
+        'read-strip' {
+            # The host strip's connected indicator: "Being viewed by <name>
+            # (<scope>)". Poll until it appears (a session must be live), then
+            # log it so the gate can prove the announcement.
+            $proc = Find-Window 'rhydesk'
+            if (-not $proc) { Say 'FAIL no rhydesk window'; exit 1 }
+            $root = [System.Windows.Automation.AutomationElement]::FromHandle($proc.MainWindowHandle)
+            $textCond = New-Object System.Windows.Automation.PropertyCondition(
+                [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
+                [System.Windows.Automation.ControlType]::Text)
+            $deadline = (Get-Date).AddSeconds($TimeoutSec)
+            $strip = ''
+            while ((Get-Date) -lt $deadline) {
+                $all = $root.FindAll([System.Windows.Automation.TreeScope]::Descendants, $textCond)
+                foreach ($el in $all) {
+                    if ($el.Current.Name -match 'Being viewed by') { $strip = $el.Current.Name; break }
+                }
+                if ($strip) { break }
+                Start-Sleep -Milliseconds 250
+            }
+            if (-not $strip) { Say 'FAIL no host strip (no live session?)'; exit 1 }
+            Say ("STRIP=" + $strip)
         }
         default {
             Say "FAIL unknown action $Action"
