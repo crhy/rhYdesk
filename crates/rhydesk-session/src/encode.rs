@@ -136,6 +136,8 @@ pub struct Encoder {
     image: vpx::vpx_image_t,
     /// Encode the next frame as a keyframe (a viewer joined or lost one).
     force_keyframe: bool,
+    /// The encoder config used at init, for runtime changes (issue #38 rk2b).
+    config: vpx::vpx_codec_enc_cfg_t,
 }
 
 impl Encoder {
@@ -214,6 +216,7 @@ impl Encoder {
             },
             image: vpx::vpx_image_t::default(),
             force_keyframe: false,
+            config: vpx::vpx_codec_enc_cfg_t::default(),
         };
         encoder.init_codec()?;
         Ok(encoder)
@@ -264,16 +267,20 @@ impl Encoder {
             cfg.g_profile = 1;
         }
 
+        // Store the config for runtime changes (issue #38 rk2b).
+        self.config = cfg;
+        let cfg = &self.config;
+
         check(
             unsafe {
                 // SAFETY: self.ctx is a zero-initialized (or just destroyed)
-                // context, iface a valid static interface and `&cfg` a config
+                // context, iface a valid static interface and `cfg` a config
                 // that lives for the call; libvpx initializes the codec state
                 // inside ctx.
                 vpx::vpx_codec_enc_init_ver(
                     &mut self.ctx,
                     iface,
-                    &cfg,
+                    cfg,
                     0,
                     vpx::VPX_ENCODER_ABI_VERSION,
                 )
@@ -348,22 +355,12 @@ impl Encoder {
         if bitrate_kbps == 0 || bitrate_kbps == self.bitrate_kbps {
             return Ok(());
         }
-        // SAFETY: self.ctx is the live encoder init_codec opened; the config
-        // pointer is read from the context and written back to it, and the
-        // struct lives for the call.
-        let mut cfg = unsafe {
-            let mut cfg = vpx::vpx_codec_enc_cfg_t::default();
-            check(
-                vpx::vpx_codec_enc_config_get(&self.ctx, &mut cfg),
-                "vpx_codec_enc_config_get",
-            )?;
-            cfg
-        };
-        cfg.rc_target_bitrate = bitrate_kbps;
-        // SAFETY: self.ctx is a live encoder and cfg is a config that lives for
-        // the call; libvpx updates the rate control inside the context.
+        self.config.rc_target_bitrate = bitrate_kbps;
+        // SAFETY: self.ctx is a live encoder and self.config is the config that
+        // was used at init, modified for the new bitrate; libvpx updates the rate
+        // control inside the context.
         check(
-            unsafe { vpx::vpx_codec_enc_config_set(&mut self.ctx, &cfg) },
+            unsafe { vpx::vpx_codec_enc_config_set(&mut self.ctx, &self.config) },
             "vpx_codec_enc_config_set",
         )?;
         self.bitrate_kbps = bitrate_kbps;
@@ -380,22 +377,13 @@ impl Encoder {
     /// quantization, not a lossless keyframe. Each call steps the limits down;
     /// the desktop's refinement logic decides when to stop.
     pub fn set_quantizer_limits(&mut self, min_qp: u32, max_qp: u32) -> Result<()> {
-        // SAFETY: self.ctx is the live encoder; the config is read from it,
-        // modified and written back, and lives for the call.
-        let mut cfg = unsafe {
-            let mut cfg = vpx::vpx_codec_enc_cfg_t::default();
-            check(
-                vpx::vpx_codec_enc_config_get(&self.ctx, &mut cfg),
-                "vpx_codec_enc_config_get",
-            )?;
-            cfg
-        };
-        cfg.rc_min_quantizer = min_qp;
-        cfg.rc_max_quantizer = max_qp;
-        // SAFETY: self.ctx is a live encoder and cfg lives for the call; libvpx
-        // updates the quantizer limits inside the context.
+        self.config.rc_min_quantizer = min_qp;
+        self.config.rc_max_quantizer = max_qp;
+        // SAFETY: self.ctx is a live encoder and self.config is the config that
+        // was used at init, modified for the new quantizer limits; libvpx updates
+        // the quantizer limits inside the context.
         check(
-            unsafe { vpx::vpx_codec_enc_config_set(&mut self.ctx, &cfg) },
+            unsafe { vpx::vpx_codec_enc_config_set(&mut self.ctx, &self.config) },
             "vpx_codec_enc_config_set",
         )?;
         Ok(())

@@ -496,7 +496,7 @@ impl NvencEncoder {
         // SAFETY (all zeroed() below): NVENC parameter structs are plain C
         // data - integers, enums, pointers and reserved arrays - for which
         // all-zero is the documented "unset" value.
-        let mut config = unsafe { std::mem::zeroed() };
+        let mut config: nv::NV_ENC_CONFIG = unsafe { std::mem::zeroed() };
         config.version = CONFIG_VER;
         config.profileGUID = H264_PROFILE_BASELINE_GUID;
         config.gopLength = INFINITE_GOPLENGTH;
@@ -532,7 +532,7 @@ impl NvencEncoder {
         init.version = INITIALIZE_PARAMS_VER;
         init.encodeGUID = CODEC_H264_GUID;
         init.presetGUID = PRESET_P1_GUID;
-        init.tuningInfo = nv::_NV_ENC_TUNING_INFO_NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY;
+        init.tuningInfo = nv::NV_ENC_TUNING_INFO_NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY;
         init.encodeWidth = self.width;
         init.encodeHeight = self.height;
         init.darWidth = self.width;

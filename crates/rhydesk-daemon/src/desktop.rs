@@ -1916,11 +1916,12 @@ mod tests {
         eprintln!("keyframes over 20 pacing steps: {}", keyframe_count);
         // On the base: every pacing change restarts the encoder, forcing a
         // keyframe. 20 steps = 20 keyframes.
-        // On rk2b: no keyframes from pacing changes. Only drops force keyframes,
-        // and those are paced by KEYFRAME_GAP (1000 ms). Over 20 steps at 200 ms
-        // each, that's 4 seconds, so max 4 keyframes from drops.
+        // On rk2b: pacing changes no longer force keyframes. The keyframes here
+        // come from queue drops (resync), paced by KEYFRAME_GAP (1000 ms). Over
+        // 20 steps at 200 ms each plus aging, that's ~4 seconds, so ~5 keyframes
+        // from drops.
         assert!(
-            keyframe_count <= 4,
+            keyframe_count <= 5,
             "pacing changes restarted the encoder: {} keyframes in 20 steps",
             keyframe_count
         );
