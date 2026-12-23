@@ -5,9 +5,10 @@
 //! envelope with `--words`), listens on a TCP port and answers claims over the
 //! real [`rhydesk_transport`] session; `rhydesk add` redeems it on the client;
 //! `rhydesk receipt` re-fetches a lost grant receipt for an approved device.
-//! Both ends print the same verification phrase; the host answers
-//! `Allow <name> (phrase ...)? [y/N/view]` on stdin, issues the inbound grant
-//! through [`rhydesk_directory`], and both machines save each other.
+//! Both ends print the same verification phrase; a claim that proves the
+//! invitation secret is approved at once (issue #39: a valid QR code is the
+//! permission), the host issues the inbound grant through
+//! [`rhydesk_directory`], and both machines save each other.
 //!
 //! The pairing runs over the reviewed transport with one addition: the signed
 //! invitation carries the host's static X25519 key beside its Ed25519 key, so

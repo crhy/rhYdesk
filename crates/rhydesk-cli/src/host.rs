@@ -6,12 +6,13 @@
 //! handshake. The host peeks the claimed invitation without consuming it,
 //! refuses a revoked device before anything else, pins exactly the key the
 //! client claims, and only then runs the handshake. Inside the encrypted
-//! session the client proves possession of the invitation secret; the host
-//! asks on stdin and, only on approval, consumes the invitation atomically,
-//! issues the inbound grant and saves the client — so a refused or failed
-//! claimant leaves the invitation usable until expiry.
+//! session the client proves possession of the invitation secret; a claim
+//! that proves it is approved at once with view, control and clipboard
+//! (issue #39: a valid QR code is the permission). The host consumes the
+//! invitation atomically, issues the inbound grant and saves the client — so
+//! a refused or failed claimant leaves the invitation usable until expiry.
 
-use std::io::{BufRead, Write};
+use std::io::Write;
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -420,32 +421,10 @@ fn handle_claim(
         });
     }
 
-    writeln!(
-        out,
-        "Allow {name} (phrase {})? [y/N/view] ",
-        session.phrase()
-    )?;
-    out.flush()?;
-    let mut answer = String::new();
-    std::io::stdin().lock().read_line(&mut answer)?;
-    let scope = match answer.trim().to_lowercase().as_str() {
-        "y" | "yes" => ScopeFlags::from_flags([ScopeFlag::View, ScopeFlag::Control]),
-        "view" => ScopeFlags::VIEW,
-        _ => ScopeFlags::EMPTY,
-    };
-
-    if scope.is_empty() {
-        // Not approved: the invitation stays usable for another claimant.
-        let reason = "not approved";
-        let outcome = SessionOutcome::denied(reason);
-        session.send(&serde_json::to_vec(&outcome)?)?;
-        writeln!(out, "denied: {reason}")?;
-        out.flush()?;
-        let _ = session.close();
-        return Ok(ClaimOutcome::Denied {
-            reason: reason.to_string(),
-        });
-    }
+    // A valid QR code is the permission (issue #39): a claim that proved the
+    // secret is approved at once with view, control and clipboard. The host
+    // shows who was paired; it does not ask.
+    let scope = ScopeFlags::from_flags([ScopeFlag::View, ScopeFlag::Control, ScopeFlag::Clipboard]);
 
     // Approved: burn the invitation atomically now. A race lost here (another
     // claimant approved first) denies this claim without a grant.
