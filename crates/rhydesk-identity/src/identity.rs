@@ -11,6 +11,7 @@ use crate::device_id::DeviceId;
 /// getrandom) and the private material is zeroized on drop (ed25519-dalek
 /// implements `ZeroizeOnDrop` for `SigningKey` with its default features).
 /// `Debug` prints only the device ID, never key material.
+#[derive(Clone)]
 pub struct Identity {
     signing_key: SigningKey,
     device_id: DeviceId,

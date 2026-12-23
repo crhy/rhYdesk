@@ -3330,6 +3330,279 @@ mod tests {
         testutil::cleanup(&owner_dir);
     }
 
+    /// Task rk3o step 7: the app side joins and dials host B through its own
+    /// running daemon's control channel (steps 4 and 5) and receives a frame,
+    /// while that daemon also answers a visitor on its LAN listener. Runs in the
+    /// re-exec'd run so the owner CA is in SSL_CERT_FILE before the process
+    /// starts.
+    #[cfg(feature = "integration")]
+    #[test]
+    fn app_joins_and_dials_host_b_through_its_daemon() {
+        let Some(work) = std::env::var_os(MESH_WORK_ENV) else {
+            return; // the parent re-execs; the real run happens in the child
+        };
+        let work = PathBuf::from(work);
+        // Serialize against the other mesh gates so they do not run at once.
+        let _serial = crate::mesh::TSNET_SERIAL
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let tls = work.join("tls");
+        let headscale_port: u16 = MESH_CONTROL_PORT + 30;
+        let control_port: u16 = MESH_CONTROL_PORT + 20;
+        let control_url = format!("https://127.0.0.1:{headscale_port}");
+
+        // Host A: the machine whose daemon the app runs on. It grants the LAN
+        // visitor so the daemon can answer it.
+        let dir_a = work.join("rk3o-host-a");
+        std::fs::create_dir_all(&dir_a).unwrap();
+        let host_a = rhydesk_identity::Identity::generate();
+        let host_a_key = host_a.public_key();
+        let host_a_keys = rhydesk_transport::StaticKeys::generate();
+        let visitor = rhydesk_identity::Identity::generate();
+        rhydesk_directory::GrantStore::open(&dir_a)
+            .unwrap()
+            .issue(
+                *host_a.device_id(),
+                *visitor.device_id(),
+                "Visitor",
+                view_and_control(),
+                None,
+            )
+            .unwrap();
+        let queue_a = Arc::new(crate::source::FrameQueue::new());
+        let ui_a = Arc::new(FixedHostUi::new(ConsentDecision::approved(
+            view_and_control(),
+        )));
+        // The identity the hub owns; a copy drives the dial and the host B grant.
+        let host_a_dial = host_a.clone();
+        let (hub_a, lan_a) = spawn_hub(
+            &dir_a,
+            host_a,
+            &host_a_keys,
+            ui_a,
+            Arc::clone(&queue_a) as Arc<dyn crate::source::FrameSource>,
+            Arc::new(crate::source::NoopInputSink),
+        );
+        // Host A's daemon: the mesh supervisor and the control channel the app
+        // speaks to.
+        let mesh_a = crate::mesh::spawn(
+            hub_a.clone(),
+            dir_a.clone(),
+            MESH_DESK_PORT,
+            "mesh-a".to_string(),
+            None,
+        );
+        let control_a = crate::control::spawn(control_port, hub_a.clone(), mesh_a)
+            .expect("the control channel must start");
+
+        // The owner's loopback Headscale on a port away from the other gates.
+        let owner_dir = work.join("rk3o-owner");
+        std::fs::create_dir_all(&owner_dir).unwrap();
+        let mut config =
+            rhydesk_mesh::config::OwnerConfig::new(control_url.clone(), owner_dir.clone());
+        config.listen_addr = format!("127.0.0.1:{headscale_port}");
+        config.grpc_listen_addr = format!("127.0.0.1:{}", headscale_port + 1);
+        std::fs::write(
+            owner_dir.join("config.yaml"),
+            rhydesk_mesh::config::render_headscale_config(&config),
+        )
+        .unwrap();
+        std::fs::write(
+            owner_dir.join("policy.hujson"),
+            format!(
+                concat!(
+                    "{{\n  \"acls\": [\n",
+                    "    {{\n      \"action\": \"accept\",\n      \"proto\": \"tcp\",\n",
+                    "      \"src\": [\"mesh-a@\"],\n      \"dst\": [\"mesh-b@:{port}\"]\n    }},\n",
+                    "    {{\n      \"action\": \"accept\",\n      \"proto\": \"tcp\",\n",
+                    "      \"src\": [\"mesh-b@\"],\n      \"dst\": [\"mesh-a@:{port}\"]\n    }}\n",
+                    "  ]\n}}\n"
+                ),
+                port = MESH_DESK_PORT
+            ),
+        )
+        .unwrap();
+        std::fs::copy(tls.join("cert.pem"), owner_dir.join("cert.pem")).unwrap();
+        std::fs::copy(tls.join("key.pem"), owner_dir.join("key.pem")).unwrap();
+        let headscale = mesh_headscale_binary();
+        let config_path = owner_dir.join("config.yaml");
+        let mut owner = rhydesk_mesh::spawn_pinned(&headscale, &config_path)
+            .expect("the loopback Headscale must start");
+        mesh_wait_ready(&headscale, &config_path);
+        let key_a = mesh_preauth_key(&headscale, &config_path, "mesh-a");
+        let key_b = mesh_preauth_key(&headscale, &config_path, "mesh-b");
+
+        // A visitor connects to host A's LAN listener while the mesh work runs:
+        // the daemon answers it on the same hub that serves the mesh dial.
+        let visitor_handle = std::thread::spawn(move || {
+            let (visitor_session, visitor_consent) = establish(
+                &lan_a,
+                &visitor,
+                host_a_key,
+                host_a_keys.public(),
+                &["view", "control"],
+            )
+            .expect("the daemon must answer a LAN visitor while the mesh dial runs");
+            assert!(visitor_consent.is_approved());
+            visitor_session
+        });
+
+        // The app joins host A through the daemon's control channel (step 5: the
+        // asker hears the result in one line).
+        let mut app =
+            TcpStream::connect(control_a.addr).expect("the app must reach the control channel");
+        write_control_hello(&mut app, &control_a.token, crate::control::Role::Command);
+        control_send(
+            &mut app,
+            &crate::control::UiCommand::MeshJoin {
+                server: control_url.clone(),
+                key: key_a,
+            },
+        );
+        let join_reply = control_read_reply(&mut app);
+        assert!(
+            join_reply.ok,
+            "the join through the daemon must succeed, got {join_reply:?}"
+        );
+        assert!(
+            crate::mesh::load(&dir_a).is_some(),
+            "host A's record must be saved once it joined"
+        );
+
+        // Host B joins and answers mesh sessions; it grants host A so host A's
+        // controller is accepted at hello over the mesh.
+        let dir_b = work.join("rk3o-host-b");
+        std::fs::create_dir_all(&dir_b).unwrap();
+        let host_b = rhydesk_identity::Identity::generate();
+        let host_b_key = host_b.public_key();
+        let host_b_keys = rhydesk_transport::StaticKeys::generate();
+        rhydesk_directory::GrantStore::open(&dir_b)
+            .unwrap()
+            .issue(
+                *host_b.device_id(),
+                *host_a_dial.device_id(),
+                "Host A",
+                view_and_control(),
+                None,
+            )
+            .unwrap();
+        let queue_b = Arc::new(crate::source::FrameQueue::new());
+        let ui_b = Arc::new(FixedHostUi::new(ConsentDecision::approved(
+            view_and_control(),
+        )));
+        let (hub_b, _lan_b) = spawn_hub(
+            &dir_b,
+            host_b,
+            &host_b_keys,
+            ui_b,
+            Arc::clone(&queue_b) as Arc<dyn crate::source::FrameSource>,
+            Arc::new(crate::source::NoopInputSink),
+        );
+        let run_b = crate::mesh::join(&dir_b, &control_url, &key_b, "mesh-b", MESH_DESK_PORT)
+            .expect("host B must join the owner's mesh");
+        hub_b.set_mesh_listener(run_b.sessions);
+        let address_b = run_b.member.address;
+
+        // The app dials host B through its own daemon (step 4): one reply line,
+        // then the connection is relayed to host B and the app uses that stream.
+        let mut dialer =
+            TcpStream::connect(control_a.addr).expect("the app must reach the control channel");
+        write_control_hello(&mut dialer, &control_a.token, crate::control::Role::Command);
+        control_send(
+            &mut dialer,
+            &crate::control::UiCommand::MeshDial {
+                addr: format!("{address_b}:{MESH_DESK_PORT}"),
+            },
+        );
+        let dial_reply = control_read_reply(&mut dialer);
+        assert!(
+            dial_reply.ok,
+            "the dial through the daemon must succeed, got {dial_reply:?}"
+        );
+        queue_b.push(crate::protocol::Frame::new(
+            0,
+            0,
+            640,
+            480,
+            vec![0x5A; 40_000],
+        ));
+        let (mut session, consent) = establish_on(
+            dialer,
+            &host_a_dial,
+            host_b_key,
+            host_b_keys.public(),
+            &["view", "control"],
+        )
+        .expect("the session over the mesh through the daemon must establish");
+        assert!(consent.is_approved());
+        let frame = receive_frame(&mut session, 30);
+        assert_eq!(
+            frame.seq, 0,
+            "the frame must arrive over the mesh through the daemon"
+        );
+
+        // The visitor the daemon answered while the mesh work ran.
+        let mut visitor_session = visitor_handle
+            .join()
+            .expect("the visitor session must not panic");
+        let _ = visitor_session.close();
+
+        owner.kill().unwrap();
+        owner.wait().unwrap();
+        hub_a.stop();
+        hub_b.stop();
+        testutil::cleanup(&dir_a);
+        testutil::cleanup(&dir_b);
+        testutil::cleanup(&owner_dir);
+    }
+
+    /// Open a control connection with the hello line (token and role).
+    #[cfg(feature = "integration")]
+    fn write_control_hello(stream: &mut TcpStream, token: &str, role: crate::control::Role) {
+        use std::io::Write;
+        let hello = crate::control::Hello {
+            token: token.to_string(),
+            role,
+        };
+        let mut line = serde_json::to_string(&hello).unwrap();
+        line.push('\n');
+        stream.write_all(line.as_bytes()).unwrap();
+        stream.flush().unwrap();
+    }
+
+    /// Send one command line over a control connection.
+    #[cfg(feature = "integration")]
+    fn control_send(stream: &mut TcpStream, command: &crate::control::UiCommand) {
+        use std::io::Write;
+        let mut line = serde_json::to_string(command).unwrap();
+        line.push('\n');
+        stream.write_all(line.as_bytes()).unwrap();
+        stream.flush().unwrap();
+    }
+
+    /// Read one reply line over a control connection, byte by byte so nothing
+    /// past the line is buffered away before the relayed session begins.
+    #[cfg(feature = "integration")]
+    fn control_read_reply(stream: &mut TcpStream) -> crate::control::MeshReply {
+        use std::io::Read;
+        let mut buf = Vec::new();
+        let mut byte = [0u8; 1];
+        stream.set_read_timeout(Some(Duration::from_secs(90))).ok();
+        loop {
+            match stream.read(&mut byte) {
+                Ok(0) => break,
+                Ok(_) => {
+                    if byte[0] == b'\n' {
+                        break;
+                    }
+                    buf.push(byte[0]);
+                }
+                Err(_) => break,
+            }
+        }
+        serde_json::from_slice(&buf).unwrap_or_else(|_| crate::control::MeshReply::err("no reply"))
+    }
+
     /// Receive one complete frame, waiting up to `seconds` for it.
     #[cfg(feature = "integration")]
     fn receive_frame(session: &mut Session<TcpStream>, seconds: u64) -> Frame {
