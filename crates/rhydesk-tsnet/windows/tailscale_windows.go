@@ -32,6 +32,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"os"
 	"strconv"
@@ -78,8 +79,8 @@ func (s *server) recErr(err error) C.int {
 // handle, and maps a listener handle to its tsnet listener and hand-off queue.
 var winTables struct {
 	mu        sync.Mutex
-	listeners map[C.int]*winListener
-	conns     map[C.int]net.Conn
+	listeners map[C.longlong]*winListener
+	conns     map[C.longlong]net.Conn
 }
 
 // winListener is one tsnet listener plus the loopback listener that hands its
@@ -93,14 +94,14 @@ type winListener struct {
 
 func winInit() {
 	if winTables.listeners == nil {
-		winTables.listeners = map[C.int]*winListener{}
-		winTables.conns = map[C.int]net.Conn{}
+		winTables.listeners = map[C.longlong]*winListener{}
+		winTables.conns = map[C.longlong]net.Conn{}
 	}
 }
 
 // winKeep remembers a connection under the handle rhYdesk was given, so the
 // Go runtime never collects (and closes) it behind rhYdesk's back.
-func winKeep(fd C.int, conn net.Conn) {
+func winKeep(fd C.longlong, conn net.Conn) {
 	winInit()
 	winTables.mu.Lock()
 	winTables.conns[fd] = conn
@@ -108,15 +109,17 @@ func winKeep(fd C.int, conn net.Conn) {
 }
 
 // winForget drops a connection rhYdesk has closed.
-func winForget(fd C.int) {
+func winForget(fd C.longlong) {
 	winTables.mu.Lock()
 	delete(winTables.conns, fd)
 	winTables.mu.Unlock()
 }
 
-// winSocket is the Winsock handle of a TCP connection or listener, as the int
-// rhYdesk holds.
-func winSocket(conn net.Conn) (C.int, error) {
+// winSocket is the Winsock handle of a TCP connection or listener, as the
+// 64-bit integer rhYdesk holds. A Winsock SOCKET is wider than a C int on
+// 64-bit Windows, so it crosses the boundary as a long long (task rk3n step
+// 1): a C.int would truncate it. INVALID_SOCKET is rejected, not handed over.
+func winSocket(conn net.Conn) (C.longlong, error) {
 	tcp, ok := conn.(*net.TCPConn)
 	if !ok {
 		return -1, fmt.Errorf("the connection is not a TCP socket")
@@ -131,11 +134,16 @@ func winSocket(conn net.Conn) (C.int, error) {
 	}); err != nil {
 		return -1, err
 	}
-	return C.int(fd), nil
+	if fd == ^uintptr(0) || fd > math.MaxInt64 {
+		return -1, fmt.Errorf("the socket handle is INVALID_SOCKET")
+	}
+	return C.longlong(fd), nil
 }
 
-// winListenerSocket is the Winsock handle of a listening TCP socket.
-func winListenerSocket(listener net.Listener) (C.int, error) {
+// winListenerSocket is the Winsock handle of a listening TCP socket, as a
+// 64-bit integer (task rk3n step 1): same widening and INVALID_SOCKET rule
+// as winSocket.
+func winListenerSocket(listener net.Listener) (C.longlong, error) {
 	tcp, ok := listener.(*net.TCPListener)
 	if !ok {
 		return -1, fmt.Errorf("the listener is not a TCP socket")
@@ -150,7 +158,10 @@ func winListenerSocket(listener net.Listener) (C.int, error) {
 	}); err != nil {
 		return -1, err
 	}
-	return C.int(fd), nil
+	if fd == ^uintptr(0) || fd > math.MaxInt64 {
+		return -1, fmt.Errorf("the socket handle is INVALID_SOCKET")
+	}
+	return C.longlong(fd), nil
 }
 
 // winProxy copies both ways until either side ends, then closes the pair.
@@ -384,10 +395,11 @@ func TsnetSetLogFD(sd, fd C.int) C.int {
 }
 
 // RhydeskTsnetDialSocket connects through the node and returns the local end
-// of a loopback pair carrying the connection, as a Winsock socket.
+// of a loopback pair carrying the connection, as a Winsock socket (64-bit,
+// task rk3n step 1). -1 means failure.
 //
 //export RhydeskTsnetDialSocket
-func RhydeskTsnetDialSocket(sd C.int, network, addr *C.char) C.int {
+func RhydeskTsnetDialSocket(sd C.int, network, addr *C.char) C.longlong {
 	s := getServer(sd)
 	if s == nil {
 		return -1
@@ -423,10 +435,11 @@ func RhydeskTsnetDialSocket(sd C.int, network, addr *C.char) C.int {
 }
 
 // RhydeskTsnetListenSocket listens on the tailnet port and returns the handle
-// RhydeskTsnetAcceptSocket accepts on.
+// RhydeskTsnetAcceptSocket accepts on, as a 64-bit Winsock socket (task rk3n
+// step 1). -1 means failure.
 //
 //export RhydeskTsnetListenSocket
-func RhydeskTsnetListenSocket(sd C.int, port C.int) C.int {
+func RhydeskTsnetListenSocket(sd C.int, port C.int) C.longlong {
 	s := getServer(sd)
 	if s == nil {
 		return -1
@@ -476,7 +489,7 @@ func RhydeskTsnetListenSocket(sd C.int, port C.int) C.int {
 // and returns its local end as a Winsock socket, blocking until one arrives.
 //
 //export RhydeskTsnetAcceptSocket
-func RhydeskTsnetAcceptSocket(listener C.int, connOut *C.int) C.int {
+func RhydeskTsnetAcceptSocket(listener C.longlong, connOut *C.longlong) C.int {
 	winInit()
 	winTables.mu.Lock()
 	entry := winTables.listeners[listener]
@@ -507,7 +520,7 @@ func RhydeskTsnetAcceptSocket(listener C.int, connOut *C.int) C.int {
 // RhydeskTsnetCloseListener closes a listener handle rhYdesk is done with.
 //
 //export RhydeskTsnetCloseListener
-func RhydeskTsnetCloseListener(fd C.int) C.int {
+func RhydeskTsnetCloseListener(fd C.longlong) C.int {
 	winInit()
 	winTables.mu.Lock()
 	entry := winTables.listeners[fd]

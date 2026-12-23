@@ -26,7 +26,7 @@
 //! inside the process, and this crate wraps those instead.
 
 #[cfg(has_libtailscale)]
-use std::ffi::{c_int, CStr, CString};
+use std::ffi::{c_int, c_longlong, CStr, CString};
 use std::net::{Ipv4Addr, TcpStream};
 #[cfg(all(has_libtailscale, unix))]
 use std::os::fd::FromRawFd;
@@ -48,7 +48,7 @@ use thiserror::Error;
 /// Winsock socket over a loopback pair instead (task rk3m).
 #[cfg(has_libtailscale)]
 mod ffi {
-    use std::ffi::{c_char, c_int};
+    use std::ffi::{c_char, c_int, c_longlong};
 
     extern "C" {
         pub fn TsnetNewServer() -> c_int;
@@ -76,18 +76,21 @@ mod ffi {
         pub fn TsnetSetLogFD(sd: c_int, fd: c_int) -> c_int;
         #[cfg(unix)]
         pub fn close(fd: c_int) -> c_int;
+        // The Winsock handles cross as 64-bit integers: a Windows SOCKET is
+        // wider than a C int, so a c_int would truncate it (task rk3n step 1).
+        // -1 (INVALID_SOCKET) means failure and is never handed over.
         #[cfg(windows)]
         pub fn RhydeskTsnetDialSocket(
             sd: c_int,
             network: *const c_char,
             addr: *const c_char,
-        ) -> c_int;
+        ) -> c_longlong;
         #[cfg(windows)]
-        pub fn RhydeskTsnetListenSocket(sd: c_int, port: c_int) -> c_int;
+        pub fn RhydeskTsnetListenSocket(sd: c_int, port: c_int) -> c_longlong;
         #[cfg(windows)]
-        pub fn RhydeskTsnetAcceptSocket(listener: c_int, conn_out: *mut c_int) -> c_int;
+        pub fn RhydeskTsnetAcceptSocket(listener: c_longlong, conn_out: *mut c_longlong) -> c_int;
         #[cfg(windows)]
-        pub fn RhydeskTsnetCloseListener(listener: c_int) -> c_int;
+        pub fn RhydeskTsnetCloseListener(listener: c_longlong) -> c_int;
     }
 }
 
@@ -271,9 +274,10 @@ impl Node {
                 return Err(TsnetError(errmsg(self.sd)));
             }
             // SAFETY: the Go side keeps the tailnet end alive and forgets the
-            // handle when the copy ends; TcpStream takes the socket over and
-            // closes it on drop.
-            Ok(unsafe { TcpStream::from_raw_socket(u64::from(fd)) })
+            // handle when the copy ends; fd is a full 64-bit Winsock SOCKET
+            // (INVALID_SOCKET already rejected above), so TcpStream takes the
+            // socket over and closes it on drop.
+            Ok(unsafe { TcpStream::from_raw_socket(fd as u64) })
         }
     }
 
@@ -363,10 +367,14 @@ impl Drop for Node {
 /// A tailnet listener: on Unix one side of libtailscale's socketpair, closed
 /// by closing the fd (which tells libtailscale to tear the listener down); on
 /// Windows the handle of the loopback listener the Go side pairs with the
-/// tailnet one (task rk3m).
+/// tailnet one (task rk3m). The handle is a full Winsock SOCKET on Windows -
+/// wider than a C int, so it is kept as a 64-bit integer there (task rk3n).
 #[cfg(has_libtailscale)]
 pub struct Listener {
+    #[cfg(unix)]
     fd: c_int,
+    #[cfg(windows)]
+    fd: c_longlong,
 }
 
 /// A tailnet listener (task rd58b): on a platform with no libtailscale the
@@ -380,9 +388,9 @@ impl Listener {
     /// Accept the next tailnet connection as an ordinary `TcpStream`. The
     /// call blocks until one arrives.
     pub fn accept(&self) -> Result<TcpStream, TsnetError> {
-        let mut fd: c_int = 0;
         #[cfg(unix)]
         {
+            let mut fd: c_int = 0;
             // SAFETY: self.fd is this listener's socketpair fd and fd receives
             // the connection libtailscale allocates.
             let rc = unsafe { ffi::TsnetAccept(self.fd, &mut fd) };
@@ -397,6 +405,7 @@ impl Listener {
         }
         #[cfg(windows)]
         {
+            let mut fd: c_longlong = 0;
             // SAFETY: self.fd is this listener's handle and fd receives the
             // connection the Go side paired with the next tailnet one.
             let rc = unsafe { ffi::RhydeskTsnetAcceptSocket(self.fd, &mut fd) };
@@ -405,9 +414,10 @@ impl Listener {
                     "the listener is gone (no tailnet connection arrived)".to_string(),
                 ));
             }
-            // SAFETY: the socket belongs to this call; TcpStream takes it over
-            // and closes it on drop.
-            Ok(unsafe { TcpStream::from_raw_socket(u64::from(fd)) })
+            // SAFETY: the socket belongs to this call; it is a full 64-bit
+            // Winsock SOCKET (the Go side rejects INVALID_SOCKET), so TcpStream
+            // takes it over and closes it on drop.
+            Ok(unsafe { TcpStream::from_raw_socket(fd as u64) })
         }
     }
 }

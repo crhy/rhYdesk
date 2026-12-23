@@ -55,6 +55,32 @@ jobs:
           export AR_aarch64_linux_android="$ndk/llvm-ar"
           cargo check -p rhydesk-daemon --target aarch64-linux-android
 
+  # The Windows mesh client only compiles with has_libtailscale on (task rk3n
+  # step 1): this job builds the pinned libtailscale Windows ABI with the
+  # mingw-w64 cross compiler and checks the Rust side against it, so a
+  # Windows-only break cannot come back unseen (issue #5).
+  windows:
+    name: Rust compiles for Windows (mesh client)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          targets: x86_64-pc-windows-gnu
+      - name: System packages (mingw-w64 cross compiler for the ABI)
+        run: sudo apt-get update && sudo apt-get install -y gcc-mingw-w64-x86-64
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: 1.27.5
+      # build-tsnet.sh only needs the NDK path for the Android ABIs, but its
+      # toolchain search runs anyway; the runner's NDK satisfies it.
+      - name: Build the pinned libtailscale Windows ABI
+        env:
+          ANDROID_NDK_ROOT: ${{ env.ANDROID_NDK_LATEST_HOME }}
+        run: bash scripts/build-tsnet.sh --only x86_64-windows
+      - name: cargo check (Windows)
+        run: cargo check -p rhydesk-tsnet -p rhydesk-daemon --target x86_64-pc-windows-gnu
+
   flutter:
     name: Flutter analyze + test
     runs-on: ubuntu-latest
