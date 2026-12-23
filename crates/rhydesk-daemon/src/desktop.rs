@@ -107,6 +107,11 @@ pub const VIDEO_BITRATE_FLOOR_KBPS: u32 = 250;
 /// 2 Mbit/s that took several seconds of blur after every large change.
 pub const VIDEO_BITRATE_CEILING_KBPS: u32 = 50_000;
 
+/// What a new viewer's session starts at, in kbps (issue #38). TailRemote
+/// starts at 12 Mbit/s for the same reason: the first picture is the largest,
+/// and a slow link says so within a few frames.
+pub const VIDEO_BITRATE_START_KBPS: u32 = 8_000;
+
 /// Past the configured bitrate, a frame that waits this long says that the
 /// last climb was too much (issue #38).
 const EARLY_BACKLOG: Duration = Duration::from_millis(40);
@@ -327,7 +332,10 @@ impl Queue {
             if self.bitrate_kbps > self.base_bitrate_kbps {
                 self.link_limit = Some((self.bitrate_kbps / 4 * 3, now));
             }
-            self.bitrate_kbps = (self.bitrate_kbps / 2).max(VIDEO_BITRATE_FLOOR_KBPS);
+            // A stall falls below the configured bitrate at once, from
+            // however high the link had climbed.
+            let from = self.bitrate_kbps.min(self.base_bitrate_kbps);
+            self.bitrate_kbps = (from / 2).max(VIDEO_BITRATE_FLOOR_KBPS);
             self.pace_factor = (self.pace_factor * 3 / 2).min(PACE_FACTOR_MAX);
             return;
         }
@@ -859,7 +867,17 @@ impl EncoderSettings {
 
 impl FrameSource for DesktopFrameSource {
     fn try_frame(&self) -> Option<Frame> {
-        let (frame, captured) = lock_state(&self.queue, "frame queue").frames.pop_front()?;
+        let (frame, captured, more) = {
+            let mut queue = lock_state(&self.queue, "frame queue");
+            let (frame, captured) = queue.frames.pop_front()?;
+            (frame, captured, !queue.frames.is_empty())
+        };
+        // The pump sends one frame per wake and wakes are merged, so frames
+        // left behind need a wake of their own: the producer waits for the
+        // queue to empty and would not push another (issue #38).
+        if more {
+            lock_state(&self.wake, "frame waker").notify();
+        }
         // The unsent age (issue #34): how long this frame waited in the queue
         // before the pump took it. Bounded: the last AGE_SAMPLES of them.
         let waited = self.clock.now().saturating_duration_since(captured);
@@ -899,6 +917,13 @@ impl FrameSource for DesktopFrameSource {
 
     fn set_viewer_request(&self, request: &SessionRequest) {
         self.i444_wanted.store(request.i444, Ordering::Relaxed);
+        // Another viewer is another link: start high and learn it anew.
+        {
+            let mut queue = lock_state(&self.queue, "frame queue");
+            queue.bitrate_kbps = queue.base_bitrate_kbps.max(VIDEO_BITRATE_START_KBPS);
+            queue.link_limit = None;
+            queue.recent_bits = 0;
+        }
         self.h264_wanted
             .store(request.accepts(CODEC_H264), Ordering::Relaxed);
         // Issue #33: the viewer advertises its display's rate and size; the
@@ -1275,6 +1300,101 @@ mod tests {
         let source = DesktopFrameSource::with_clock(Arc::clone(&clock) as Arc<dyn Clock>);
         source.seed(bitrate_kbps);
         (clock, source)
+    }
+
+    /// Issue #38: past the configured bitrate the pacing climbs only while the
+    /// picture uses what it has, and it remembers what was too much.
+    #[test]
+    fn the_bitrate_climbs_on_evidence_and_remembers_the_limit() {
+        let (clock, source) = stepped(VIDEO_BITRATE_KBPS);
+        let step = PACING_STEP.as_millis() as u64;
+        let mut seq = 0;
+        let mut send = |bytes: usize| {
+            clock.advance(step);
+            source.push(Frame::new(seq, 0, 1, 1, vec![0; bytes]));
+            seq += 1;
+            source.pacing().bitrate_kbps
+        };
+        let quiet: Vec<u32> = (0..10)
+            .map(|_| send(20))
+            .inspect(|_| drop(source.try_frame()))
+            .collect();
+        assert!(
+            quiet.iter().all(|kbps| *kbps == VIDEO_BITRATE_KBPS),
+            "a quiet screen says nothing about the link: {quiet:?}"
+        );
+        // 4 MB per step is more than any bitrate here asks for.
+        let busy: Vec<u32> = (0..12)
+            .map(|_| send(4_000_000))
+            .inspect(|_| drop(source.try_frame()))
+            .collect();
+        assert_eq!(busy.last(), Some(&VIDEO_BITRATE_CEILING_KBPS), "{busy:?}");
+
+        // One frame waits a little too long, then the link is fine again.
+        source.push(Frame::new(900, 0, 1, 1, vec![0; 4_000_000]));
+        clock.advance(EARLY_BACKLOG.as_millis() as u64 + 5);
+        assert!(
+            !source.link_is_busy() || source.pacing().bitrate_kbps <= VIDEO_BITRATE_CEILING_KBPS
+        );
+        clock.advance(step);
+        assert!(source.link_is_busy());
+        let after_stall = source.pacing().bitrate_kbps;
+        assert!(
+            after_stall < VIDEO_BITRATE_KBPS,
+            "a stall falls at once: {after_stall}"
+        );
+        source.try_frame();
+        let again: Vec<u32> = (0..12)
+            .map(|_| send(4_000_000))
+            .inspect(|_| drop(source.try_frame()))
+            .collect();
+        assert_eq!(
+            again.last(),
+            Some(&(VIDEO_BITRATE_CEILING_KBPS / 4 * 3)),
+            "the climb must stop below what was too much: {again:?}"
+        );
+    }
+
+    /// Issue #38: no periodic keyframe repairs a dropped frame any more, so a
+    /// keyframe that came too soon after the last one stays owed.
+    #[test]
+    fn a_drop_right_after_a_keyframe_still_gets_one() {
+        let (clock, source) = stepped(VIDEO_BITRATE_KBPS);
+        let asked = |source: &DesktopFrameSource| source.stats().keyframes;
+        let drop_one = |source: &DesktopFrameSource, seq: u32| {
+            source.push(Frame::new(seq, 0, 1, 1, vec![0]));
+            clock.advance(VIDEO_AGE_BUDGET.as_millis() as u64 + 1);
+            source.push(Frame::new(seq + 1, 0, 1, 1, vec![0]));
+            while source.try_frame().is_some() {}
+        };
+        drop_one(&source, 0);
+        assert_eq!(asked(&source), 1);
+        drop_one(&source, 10);
+        assert_eq!(asked(&source), 1, "keyframes are paced");
+        clock.advance(KEYFRAME_GAP.as_millis() as u64);
+        source.push(Frame::new(20, 0, 1, 1, vec![0]));
+        assert_eq!(asked(&source), 2, "the second drop was never repaired");
+        clock.advance(KEYFRAME_GAP.as_millis() as u64);
+        source.try_frame();
+        source.push(Frame::new(21, 0, 1, 1, vec![0]));
+        assert_eq!(asked(&source), 2, "one drop, one keyframe");
+    }
+
+    /// Issue #38: wakes are merged, so taking one of two frames wakes the pump
+    /// for the other; the producer pushes nothing until both are gone.
+    #[test]
+    fn a_frame_left_in_the_queue_wakes_the_pump_again() {
+        let (_clock, source) = stepped(VIDEO_BITRATE_KBPS);
+        let (wake, woken) = std::sync::mpsc::channel();
+        source.set_wake(Some(wake));
+        source.push(Frame::new(0, 0, 1, 1, vec![0]));
+        source.push(Frame::new(1, 0, 1, 1, vec![0]));
+        for seq in 0..2 {
+            assert!(woken.try_recv().is_ok(), "no wake for frame {seq}");
+            source.serve_wake();
+            assert_eq!(source.try_frame().map(|frame| frame.seq), Some(seq));
+        }
+        assert!(woken.try_recv().is_err(), "a wake without a frame");
     }
 
     /// Issue #33: the negotiated period is the exact fraction of a second -

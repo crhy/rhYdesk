@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use rhydesk_daemon::desktop::{Clock, DesktopFrameSource, VIDEO_BITRATE_KBPS};
-use rhydesk_daemon::protocol::Frame;
+use rhydesk_daemon::protocol::{Frame, SessionRequest};
 use rhydesk_daemon::source::FrameSource;
 use rhydesk_session::{StreamCodec, VideoCodec, VideoDecoder, VideoEncoder};
 
@@ -99,6 +99,7 @@ fn watch(mut encoder: VideoEncoder, codec: StreamCodec, link_kbps: u64) -> Outco
     let clock = Arc::new(StepClock(Instant::now(), AtomicU64::new(0)));
     let source = DesktopFrameSource::with_clock(Arc::clone(&clock) as Arc<dyn Clock>);
     source.seed(VIDEO_BITRATE_KBPS);
+    source.set_viewer_request(&SessionRequest::new(&["view".to_string()]));
     let mut decoder = VideoDecoder::new(codec).expect("a decoder");
     let mut image = page(1);
     let mut applied = VIDEO_BITRATE_KBPS;
@@ -194,14 +195,33 @@ fn report(name: &str, link: u64, seen: &Outcome) {
     );
 }
 
+/// Before issue #38 the same screens gave 24 dB on the graphics card and as
+/// little as 18 dB in software, at any link speed.
 #[test]
 fn text_gets_sharp_and_stays_sharp() {
     for link in [2_000, 10_000, 100_000] {
         let seen = watch(software(), StreamCodec::Vp9, link);
         report("VP9", link, &seen);
-        let gpu = VideoEncoder::h264_nvenc(WIDTH as u32, HEIGHT as u32, VIDEO_BITRATE_KBPS);
-        match gpu {
-            Ok(encoder) => report("NVENC", link, &watch(encoder, StreamCodec::H264, link)),
+        assert_eq!(seen.keyframes, 1, "nothing asked for another keyframe");
+        assert!(seen.worst_later > 45.0 || link == 2_000 && seen.after[2] > 45.0);
+        if link > 2_000 {
+            assert!(seen.latest_ms < 200, "{} ms late", seen.latest_ms);
+        }
+        match VideoEncoder::h264_nvenc(WIDTH as u32, HEIGHT as u32, VIDEO_BITRATE_KBPS) {
+            Ok(encoder) => {
+                let seen = watch(encoder, StreamCodec::H264, link);
+                report("NVENC", link, &seen);
+                assert_eq!(seen.keyframes, 1, "nothing asked for another keyframe");
+                if link > 2_000 {
+                    assert!(seen.after[1] > 33.0, "{:.0} dB after 2 s", seen.after[1]);
+                    assert!(
+                        seen.worst_later > 34.0,
+                        "fell to {:.0} dB",
+                        seen.worst_later
+                    );
+                    assert!(seen.latest_ms < 200, "{} ms late", seen.latest_ms);
+                }
+            }
             Err(error) => eprintln!("NVENC not measured: {error}"),
         }
     }

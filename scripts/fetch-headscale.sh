@@ -29,15 +29,16 @@ URL="https://github.com/juanfont/headscale/releases/download/$VERSION/$ASSET"
 echo "fetch-headscale: $URL"
 mkdir -p "$DEST"
 
-PART="$DEST/$ASSET.part"
+# A file of its own: the tests run side by side and may all fetch at once.
+PART=$(mktemp "$DEST/$ASSET.XXXXXX.part")
+trap 'rm -f "$PART"' EXIT
 curl -fL --retry 3 -o "$PART" "$URL"
 
 echo "$SHA256  $PART" | sha256sum -c - || {
-    rm -f "$PART"
     echo "fetch-headscale: sha256 mismatch - the download is not the pinned release" >&2
     exit 1
 }
 
+chmod 755 "$PART"
 mv "$PART" "$DEST/$ASSET"
-chmod +x "$DEST/$ASSET"
 echo "fetch-headscale: verified $DEST/$ASSET ($VERSION)"
