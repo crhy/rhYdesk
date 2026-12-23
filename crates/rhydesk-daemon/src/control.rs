@@ -83,16 +83,21 @@ pub enum Role {
 pub struct MeshReply {
     /// Whether the mesh action worked.
     pub ok: bool,
+    /// The tailnet address the daemon joined at: present on a successful join
+    /// (task rk3p), absent elsewhere.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub address: Option<String>,
     /// The plain-word reason when it did not.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
 }
 
 impl MeshReply {
-    /// A successful reply.
-    pub fn ok() -> Self {
+    /// A successful reply, carrying the joined address when there is one.
+    pub fn ok(address: Option<String>) -> Self {
         Self {
             ok: true,
+            address,
             message: None,
         }
     }
@@ -101,6 +106,7 @@ impl MeshReply {
     pub fn err(message: impl Into<String>) -> Self {
         Self {
             ok: false,
+            address: None,
             message: Some(message.into()),
         }
     }
@@ -435,13 +441,12 @@ fn serve_connection(
 
     // The hello is the first line of every connection (task rk3o step 1). A
     // connection that never sends one is closed after this bounded wait, so a
-    // silent client cannot hold the serve thread.
+    // silent client cannot hold the serve thread. Lines are read byte by byte
+    // from the stream itself (task rk3p step 2): a buffered reader would
+    // swallow the app's first bytes behind the dial command into its own
+    // buffer, and they would be lost before the relay.
     stream.set_read_timeout(Some(Duration::from_secs(5))).ok();
-    let Some(reader_stream) = stream.try_clone().ok() else {
-        return;
-    };
-    let mut reader = BufReader::new(reader_stream);
-    let Some(hello_line) = read_bounded_line(&mut reader) else {
+    let Some(hello_line) = read_bounded_line(&mut stream) else {
         return;
     };
     let Ok(hello) = serde_json::from_str::<Hello>(hello_line.trim()) else {
@@ -460,7 +465,7 @@ fn serve_connection(
     // The hello arrived: the command loop waits without a bound.
     stream.set_read_timeout(None).ok();
 
-    while let Some(line) = read_bounded_line(&mut reader) {
+    while let Some(line) = read_bounded_line(&mut stream) {
         match serde_json::from_str::<UiCommand>(line.trim()) {
             Ok(UiCommand::Answer { id, answer }) => {
                 let mut pending = lock_state(&channel.pending, "pending consent");
@@ -483,7 +488,7 @@ fn serve_connection(
             }
             Ok(UiCommand::MeshDial { addr }) => match dial_mesh(&mesh, &addr) {
                 Ok(peer) => {
-                    write_reply(&mut stream, &MeshReply::ok());
+                    write_reply(&mut stream, &MeshReply::ok(None));
                     relay(stream, peer);
                     return;
                 }
@@ -531,9 +536,10 @@ fn dial_mesh(
 /// its plain-word reason.
 fn write_mesh_outcome(stream: &mut TcpStream, reply_rx: mpsc::Receiver<crate::mesh::MeshOutcome>) {
     match reply_rx.recv() {
-        Ok(crate::mesh::MeshOutcome::Joined(_)) | Ok(crate::mesh::MeshOutcome::Left) => {
-            write_reply(stream, &MeshReply::ok());
+        Ok(crate::mesh::MeshOutcome::Joined(address)) => {
+            write_reply(stream, &MeshReply::ok(Some(address)));
         }
+        Ok(crate::mesh::MeshOutcome::Left) => write_reply(stream, &MeshReply::ok(None)),
         Ok(crate::mesh::MeshOutcome::Failed(error)) => {
             write_reply(stream, &MeshReply::err(error.to_string()));
         }
@@ -633,13 +639,14 @@ fn answer_to_consent(answer: &str) -> ConsentAnswer {
 
 /// Read one newline-terminated line, bounded by [`MAX_LINE_BYTES`]; `None` at
 /// end of input or an overlong line (which drops the connection). Bytes are
-/// consumed one at a time from the buffered reader, so a read that delivered
+/// consumed one at a time from the stream itself, so a read that delivered
 /// several lines at once does not drop the ones after the first newline.
-fn read_bounded_line(reader: &mut BufReader<TcpStream>) -> Option<String> {
+fn read_bounded_line(stream: &mut TcpStream) -> Option<String> {
+    use std::io::Read;
     let mut line: Vec<u8> = Vec::with_capacity(64);
     let mut byte = [0u8; 1];
     loop {
-        match reader.read(&mut byte) {
+        match stream.read(&mut byte) {
             Ok(0) => return None,
             Ok(_) => {
                 if byte[0] == b'\n' {
@@ -1179,6 +1186,61 @@ mod tests {
             "a connection with no hello must be closed"
         );
 
+        testutil::cleanup(&dir);
+    }
+
+    /// Task rk3p step 2: the daemon's reader must not hold the app's first bytes
+    /// behind the dial command line: the app writes the hello, the dial command
+    /// and its first session bytes in ONE write; after the daemon answers ok the
+    /// relay carries those bytes to the peer.
+    #[test]
+    fn the_relay_carries_the_apps_first_bytes_to_the_peer() {
+        use std::io::{Read, Write};
+
+        let dir = testutil::temp_dir("control-relay");
+        let hub = hub_in(&dir);
+        let peer_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let peer_addr = peer_listener.local_addr().unwrap();
+        // A control handle whose dial reaches a real peer, so the relay runs
+        // without a mesh server.
+        let mesh = crate::mesh::MeshControl::with_dial(move |addr: &str| {
+            let _ = addr;
+            TcpStream::connect(peer_addr)
+                .map_err(|error| crate::mesh::MeshError::Other(error.to_string()))
+        });
+        let server = spawn(0, hub.clone(), mesh).unwrap();
+
+        let mut app = TcpStream::connect(server.addr).unwrap();
+        // One write: the hello, the dial command and the app's first bytes.
+        let hello = Hello {
+            token: server.token.clone(),
+            role: Role::Command,
+        };
+        let mut payload = serde_json::to_string(&hello).unwrap();
+        payload.push('\n');
+        let command = UiCommand::MeshDial {
+            addr: "100.64.0.7:21001".to_string(),
+        };
+        payload.push_str(&serde_json::to_string(&command).unwrap());
+        payload.push('\n');
+        payload.push_str("ABCDE");
+        app.write_all(payload.as_bytes()).unwrap();
+        app.flush().unwrap();
+
+        let (mut peer, _) = peer_listener.accept().unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut buf = [0u8; 8];
+        match peer.read(&mut buf) {
+            Ok(n) => assert_eq!(
+                &buf[..n],
+                b"ABCDE",
+                "the peer must receive the app's first bytes"
+            ),
+            Err(error) => panic!("the daemon ate the app's first bytes: {error}"),
+        }
+        drop(app);
+        drop(peer);
+        hub.stop();
         testutil::cleanup(&dir);
     }
 }

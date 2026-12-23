@@ -302,6 +302,7 @@ pub struct MeshControl {
     attempts: Arc<AtomicUsize>,
     leave: Arc<AtomicBool>,
     node: Arc<Mutex<Option<Arc<Node>>>>,
+    dial: Arc<dyn Fn(&str) -> Result<TcpStream, MeshError> + Send + Sync>,
     inert: bool,
 }
 
@@ -370,13 +371,7 @@ impl MeshControl {
     /// same membership the daemon answers on, no second node on the state.
     /// `None`-free: an error when the mesh is not up.
     pub fn dial(&self, addr: &str) -> Result<TcpStream, MeshError> {
-        let node = self
-            .node
-            .lock()
-            .ok()
-            .and_then(|guard| guard.clone())
-            .ok_or(MeshError::Other("the mesh is not up yet".to_string()))?;
-        node.dial_tcp(addr).map_err(MeshError::from_tsnet)
+        (self.dial)(addr)
     }
 
     /// A handle with no supervisor behind it: [`Self::join`] and [`Self::leave`]
@@ -390,6 +385,26 @@ impl MeshControl {
             attempts: Arc::new(AtomicUsize::new(0)),
             leave: Arc::new(AtomicBool::new(false)),
             node: Arc::new(Mutex::new(None)),
+            dial: Arc::new(|_| Err(MeshError::Other("the mesh is not up yet".to_string()))),
+            inert: true,
+        }
+    }
+
+    /// A handle with no supervisor behind it whose dials go through the
+    /// injected function (task rk3p step 2): the control channel's relay path
+    /// runs against a real peer without a mesh server.
+    pub fn with_dial(
+        dial: impl Fn(&str) -> Result<TcpStream, MeshError> + Send + Sync + 'static,
+    ) -> Self {
+        let (wake_tx, _wake_rx) = mpsc::channel();
+        MeshControl {
+            pending: Arc::new(Mutex::new(None)),
+            leave_reply: Arc::new(Mutex::new(None)),
+            wake: wake_tx,
+            attempts: Arc::new(AtomicUsize::new(0)),
+            leave: Arc::new(AtomicBool::new(false)),
+            node: Arc::new(Mutex::new(None)),
+            dial: Arc::new(dial),
             inert: true,
         }
     }
@@ -418,6 +433,7 @@ pub fn spawn(
     // The running node the control channel dials with (task rk3o step 4): held
     // here so it outlives one attempt and is dropped on a leave.
     let node_slot: Arc<Mutex<Option<Arc<Node>>>> = Arc::new(Mutex::new(None));
+    let dial_slot = Arc::clone(&node_slot);
     let control = MeshControl {
         pending: Arc::clone(&pending),
         leave_reply: Arc::clone(&leave_reply),
@@ -425,6 +441,14 @@ pub fn spawn(
         attempts: Arc::clone(&attempts),
         leave: Arc::clone(&leave),
         node: Arc::clone(&node_slot),
+        dial: Arc::new(move |addr: &str| {
+            let node = dial_slot
+                .lock()
+                .ok()
+                .and_then(|guard| guard.clone())
+                .ok_or(MeshError::Other("the mesh is not up yet".to_string()))?;
+            node.dial_tcp(addr).map_err(MeshError::from_tsnet)
+        }),
         inert: false,
     };
     thread::spawn(move || {
