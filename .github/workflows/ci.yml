@@ -35,8 +35,21 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
       # RHYDESK_REQUIRE_XVFB=1 turns the Xvfb skip into a failure, so CI can
       # never go green by silently skipping the X11 tests (docs/BUILDING.md).
+      # The log is kept so the next step can name the display tests that ran.
       - name: cargo test
-        run: RHYDESK_REQUIRE_XVFB=1 cargo test --workspace
+        run: |
+          set -o pipefail
+          RHYDESK_REQUIRE_XVFB=1 cargo test --workspace 2>&1 | tee target/cargo-test.log
+      # Issue #21: report which native display tests really exercised X11.
+      # They live in rhydesk-session (capture, X11 input, X11 clipboard, the
+      # Xvfb harness), rhydesk-daemon (desktop, hub) and the CLI viewer; with
+      # RHYDESK_REQUIRE_XVFB=1 none of them can skip silently, and this prints
+      # each test name with its result.
+      - name: X11 display tests exercised (named)
+        run: |
+          echo "Native display tests that exercised X11:"
+          grep -E '^test (capture|input::x11|clipboard_x11|desktop|hub|viewer|xvfb)::.* ok$' target/cargo-test.log
+          grep -E '^test (a_viewer_|typed_input).* ok$' target/cargo-test.log
 
   flutter:
     name: Flutter analyze + test
