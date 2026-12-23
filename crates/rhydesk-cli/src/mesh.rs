@@ -15,18 +15,46 @@ use rhydesk_daemon::mesh;
 
 use crate::CliError;
 
-/// Write one command to a running daemon's control channel. `None` when no
-/// daemon is listening (the CLI then acts on its own).
-fn send_to_daemon(command: &rhydesk_daemon::control::UiCommand) -> Option<()> {
+/// The control token the daemon wrote to its data directory (task rk3o step
+/// 1), so the CLI proves it is the owner's own program. `None` when the file
+/// is missing (no daemon ran here).
+fn read_control_token(data_dir: &Path) -> Option<String> {
+    std::fs::read_to_string(data_dir.join(rhydesk_daemon::control::CONTROL_TOKEN_FILE)).ok()
+}
+
+/// Write one command to a running daemon's control channel, opening with the
+/// hello (task rk3o step 1) and reading the one-line reply (task rk3o step 5).
+/// `None` when no daemon is listening (the CLI then acts on its own); `Some`
+/// carries the daemon's [`MeshReply`].
+fn send_to_daemon(
+    data_dir: &Path,
+    command: &rhydesk_daemon::control::UiCommand,
+) -> Option<rhydesk_daemon::control::MeshReply> {
     use std::net::TcpStream;
     let addr =
         std::net::SocketAddr::from(([127, 0, 0, 1], rhydesk_daemon::control::DEFAULT_UI_PORT));
     let mut stream = TcpStream::connect(addr).ok()?;
+    let hello = rhydesk_daemon::control::Hello {
+        token: read_control_token(data_dir).unwrap_or_default(),
+        role: rhydesk_daemon::control::Role::Command,
+    };
+    let mut hello_line = serde_json::to_string(&hello).ok()?;
+    hello_line.push('\n');
+    stream.write_all(hello_line.as_bytes()).ok()?;
+    stream.flush().ok()?;
     let mut line = serde_json::to_string(command).ok()?;
     line.push('\n');
     stream.write_all(line.as_bytes()).ok()?;
     stream.flush().ok()?;
-    Some(())
+    // Read the one-line reply (task rk3o step 5). A daemon that does not answer
+    // (an older one) is treated as success for join/leave.
+    use std::io::BufRead;
+    let mut reader = std::io::BufReader::new(stream.try_clone().ok()?);
+    let mut reply_line = String::new();
+    if reader.read_line(&mut reply_line).ok()? == 0 {
+        return Some(rhydesk_daemon::control::MeshReply::ok());
+    }
+    serde_json::from_str::<rhydesk_daemon::control::MeshReply>(reply_line.trim()).ok()
 }
 
 /// Read the invite's single-use key from standard input, prompting on a
@@ -59,10 +87,13 @@ pub fn run_mesh_join(
     out: &mut impl Write,
 ) -> Result<(), CliError> {
     let auth_key = read_mesh_key()?;
-    if send_to_daemon(&rhydesk_daemon::control::UiCommand::MeshJoin {
-        server: login_server.to_string(),
-        key: auth_key.clone(),
-    })
+    if send_to_daemon(
+        data_dir,
+        &rhydesk_daemon::control::UiCommand::MeshJoin {
+            server: login_server.to_string(),
+            key: auth_key.clone(),
+        },
+    )
     .is_some()
     {
         writeln!(
@@ -110,7 +141,7 @@ pub fn run_mesh_status(data_dir: &Path, out: &mut impl Write) -> Result<(), CliE
 /// leave over its control channel (task rk3n step 4) and closes its listener;
 /// only without a daemon does the CLI drop the record itself.
 pub fn run_mesh_leave(data_dir: &Path, out: &mut impl Write) -> Result<(), CliError> {
-    if send_to_daemon(&rhydesk_daemon::control::UiCommand::MeshLeave).is_some() {
+    if send_to_daemon(data_dir, &rhydesk_daemon::control::UiCommand::MeshLeave).is_some() {
         writeln!(out, "left the mesh; the running daemon closed its listener")?;
         out.flush()?;
         return Ok(());

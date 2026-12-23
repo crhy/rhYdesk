@@ -96,8 +96,17 @@ fn a_panicking_holder_poisons_the_control_channel_locks_and_the_next_ask_recover
         Duration::from_secs(5),
     );
 
-    // Connect as the app and wait for the serve thread to take the slot.
+    // Connect as the app, open with the hello (task rk3o step 1), and wait for
+    // the serve thread to take the slot.
     let mut app = TcpStream::connect(server.addr).unwrap();
+    let hello = rhydesk_daemon::control::Hello {
+        token: server.token.clone(),
+        role: rhydesk_daemon::control::Role::App,
+    };
+    let mut hello_line = serde_json::to_string(&hello).unwrap();
+    hello_line.push('\n');
+    app.write_all(hello_line.as_bytes()).unwrap();
+    app.flush().unwrap();
     let deadline = Instant::now() + Duration::from_secs(5);
     while server.channel.client.lock().unwrap().is_none() {
         assert!(

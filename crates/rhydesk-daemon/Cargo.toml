@@ -37,6 +37,10 @@ rhydesk-tsnet = { path = "../rhydesk-tsnet" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
+# The control channel's hello token (task rk3o step 1): the OS random source
+# fills it and the comparison against the stored token is constant time.
+rand_core = { version = "0.6", features = ["std"] }
+subtle = "2.6"
 # The supervisor's flock(2), sigaction and kill (task rd37); already in the
 # tree through rhydesk-core.
 libc = "0.2"

@@ -519,7 +519,13 @@ const UI_RECONNECT_INTERVAL: Duration = Duration::from_secs(1);
 static UI_LAST_FAILED: Mutex<Option<Instant>> = Mutex::new(None);
 
 fn connect_ui(addr: SocketAddr) -> Result<UiConnection, FfiError> {
-    let stream = TcpStream::connect_timeout(&addr, UI_CONNECT_TIMEOUT).map_err(FfiError::new)?;
+    let mut stream =
+        TcpStream::connect_timeout(&addr, UI_CONNECT_TIMEOUT).map_err(FfiError::new)?;
+    // The hello proves the app is the owner's own program on this machine
+    // (task rk3o step 1): the token the daemon wrote to its data directory,
+    // app role. A missing token file means no daemon is running, and the empty
+    // hello is simply rejected by it.
+    send_control_hello(&mut stream);
     let state = Arc::new(Mutex::new(UiState {
         connected: true,
         ..Default::default()
@@ -540,6 +546,27 @@ fn connect_ui(addr: SocketAddr) -> Result<UiConnection, FfiError> {
         state,
         consent_at,
     })
+}
+
+/// Send the control-channel hello (task rk3o step 1): the machine's token and
+/// the app role. The token comes from the daemon's data directory; a missing
+/// file sends an empty token, which a running daemon rejects (so no daemon, no
+/// connection).
+fn send_control_hello(stream: &mut TcpStream) {
+    let token = machine::data_dir()
+        .ok()
+        .and_then(|dir| {
+            std::fs::read_to_string(dir.join(rhydesk_daemon::control::CONTROL_TOKEN_FILE)).ok()
+        })
+        .unwrap_or_default();
+    let hello = rhydesk_daemon::control::Hello {
+        token,
+        role: rhydesk_daemon::control::Role::App,
+    };
+    let mut line = serde_json::to_string(&hello).unwrap_or_default();
+    line.push('\n');
+    let _ = stream.write_all(line.as_bytes());
+    let _ = stream.flush();
 }
 
 /// Apply one control-channel JSON line to the UI state. A strip event means a

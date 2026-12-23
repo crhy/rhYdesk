@@ -2097,6 +2097,7 @@ version = "0.1.0"
 dependencies = [
  "gtk4",
  "libc",
+ "rand_core 0.6.4",
  "rhydesk-core",
  "rhydesk-directory",
  "rhydesk-identity",
@@ -2106,6 +2107,7 @@ dependencies = [
  "rhydesk-tsnet",
  "serde",
  "serde_json",
+ "subtle",
  "thiserror 2.0.21",
  "zbus",
 ]

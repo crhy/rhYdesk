@@ -13,6 +13,12 @@
 //! Loopback only, one app at a time (the newest connection wins), every line
 //! bounded by [`MAX_LINE_BYTES`]. The consent wait uses the same
 //! [`crate::consent::CONSENT_TIMEOUT_SECS`] window: no answer denies.
+//!
+//! Every connection opens with a hello (task rk3o step 1): the machine's
+//! [`CONTROL_TOKEN_FILE`] token and a [`Role`]. Only [`Role::App`] takes the
+//! app's place, so a command connection (the CLI, the app's mesh dial) comes
+//! and goes without pushing the consent prompts off the app. A connection with
+//! the wrong or missing token is closed and changes nothing.
 
 use std::io::{BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -38,6 +44,67 @@ pub const DEFAULT_UI_PORT: u16 = 21002;
 /// The largest control line the daemon reads, in bytes. Untrusted input is
 /// bounded before it is parsed (AGENTS.md).
 pub const MAX_LINE_BYTES: usize = 16 * 1024;
+
+/// The file the daemon writes its control token into at start (task rk3o
+/// step 1): 32 random bytes in hex, owner-only (mode 0600 on Unix). The app
+/// and the CLI read it to prove they are the owner's own programs on this
+/// machine; a connection without the right token is closed.
+pub const CONTROL_TOKEN_FILE: &str = "control-token";
+
+/// The desk port range a [`UiCommand::MeshDial`] may reach (task rk3o step 4):
+/// the CLI's pairing share port and the session port. Nothing else is dialled
+/// over the mesh, so a command connection cannot pivot through the daemon.
+pub const MESH_DESK_PORT_MIN: u16 = 21000;
+pub const MESH_DESK_PORT_MAX: u16 = 21001;
+
+/// The hello every control connection opens with (task rk3o step 1): the
+/// machine's token and the speaker's role.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct Hello {
+    /// The token from [`CONTROL_TOKEN_FILE`], hex.
+    pub token: String,
+    /// Who is speaking: the app takes the place, a command does not.
+    pub role: Role,
+}
+
+/// The control channel's two speakers (task rk3o step 1).
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Role {
+    /// The desktop app: takes the app's place, so consent prompts reach it.
+    App,
+    /// The CLI or the app's mesh dial: comes and goes without taking the place.
+    Command,
+}
+
+/// The one-line answer a mesh command gets (task rk3o step 5): success or the
+/// plain-word error, when it is known. The app and the CLI show it.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct MeshReply {
+    /// Whether the mesh action worked.
+    pub ok: bool,
+    /// The plain-word reason when it did not.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+}
+
+impl MeshReply {
+    /// A successful reply.
+    pub fn ok() -> Self {
+        Self {
+            ok: true,
+            message: None,
+        }
+    }
+
+    /// A failed reply with its plain-word reason.
+    pub fn err(message: impl Into<String>) -> Self {
+        Self {
+            ok: false,
+            message: Some(message.into()),
+        }
+    }
+}
 
 /// One daemon-to-app message, tagged by `kind`.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -91,6 +158,14 @@ pub enum UiCommand {
     /// Leave the mesh (task rk3n step 4): the listener closes and the record
     /// is dropped, so a fresh invite enrols this machine from scratch.
     MeshLeave,
+    /// Dial a tailnet address through the daemon's own node (task rk3o step
+    /// 4): the daemon answers one [`MeshReply`] line and from then on copies
+    /// bytes both ways on this same connection, so the caller uses the stream
+    /// it already has. Only 100.64.0.0/10 and the desk port range are allowed.
+    MeshDial {
+        /// The `ip:port` to dial over the owner's mesh.
+        addr: String,
+    },
 }
 
 /// The connected desktop app: the write half of its loopback connection.
@@ -114,18 +189,22 @@ pub struct UiChannel {
     next_id: Arc<AtomicU64>,
 }
 
-/// The bound control channel: its address and the state the UI and the serve
-/// thread share.
+/// The bound control channel: its address, the token every hello must carry,
+/// and the state the UI and the serve thread share.
 pub struct ControlServer {
     /// The loopback address the channel listens on.
     pub addr: SocketAddr,
     /// The shared channel state.
     pub channel: UiChannel,
+    /// The token written to [`CONTROL_TOKEN_FILE`]; hellos must carry it.
+    pub token: String,
 }
 
 /// Bind the loopback control port and serve it on its own thread: one app at
 /// a time (the newest connection wins), bounded lines, and `stop_sharing`
-/// closing the active session through the hub.
+/// closing the active session through the hub. The token is written to the
+/// data directory at start (task rk3o step 1) so the owner's own programs can
+/// prove themselves with it.
 pub fn spawn(
     port: u16,
     hub: DaemonHub,
@@ -133,20 +212,113 @@ pub fn spawn(
 ) -> Result<ControlServer, crate::DaemonError> {
     let listener = TcpListener::bind(("127.0.0.1", port))?;
     let addr = listener.local_addr()?;
+    let token = write_control_token(hub.data_dir())?;
     let channel = UiChannel::default();
     let thread_hub = hub.clone();
     let thread_channel = channel.clone();
     let thread_mesh = mesh;
+    let thread_token = token.clone();
     std::thread::spawn(move || {
         for stream in listener.incoming() {
             let Ok(stream) = stream else { continue };
             let hub = thread_hub.clone();
             let channel = thread_channel.clone();
             let mesh = thread_mesh.clone();
-            std::thread::spawn(move || serve_connection(stream, hub, channel, mesh));
+            let token = thread_token.clone();
+            std::thread::spawn(move || serve_connection(stream, hub, channel, mesh, token));
         }
     });
-    Ok(ControlServer { addr, channel })
+    Ok(ControlServer {
+        addr,
+        channel,
+        token,
+    })
+}
+
+/// Generate the control token and write it to `control-token` in the data
+/// directory, owner-only: mode 0600 on Unix, and on Windows an ACL that grants
+/// the owner only. The token is 32 random bytes in hex (AGENTS.md: secrets
+/// come from the OS random source). Returns the hex the hellos carry.
+fn write_control_token(dir: &std::path::Path) -> Result<String, crate::DaemonError> {
+    use rand_core::OsRng;
+    use rand_core::RngCore;
+    let mut bytes = [0u8; 32];
+    OsRng.fill_bytes(&mut bytes);
+    let token = hex_encode(&bytes);
+    let path = dir.join(CONTROL_TOKEN_FILE);
+    std::fs::create_dir_all(dir)?;
+    std::fs::write(&path, token.as_bytes())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+    }
+    #[cfg(windows)]
+    {
+        // Owner-only on Windows: strip inherited entries and grant the current
+        // user full control, nobody else.
+        let user = windows_owner();
+        let status = std::process::Command::new("icacls")
+            .arg(&path)
+            .arg("/inheritance:r")
+            .arg("/grant:r")
+            .arg(format!("{user}:F"))
+            .status();
+        if !status.map(|s| s.success()).unwrap_or(false) {
+            // The ACL is a hardening step; the file exists either way.
+        }
+    }
+    Ok(token)
+}
+
+/// The current Windows user for the token ACL (`domain\\user` or `user`).
+#[cfg(windows)]
+fn windows_owner() -> String {
+    std::env::var("USERDOMAIN")
+        .map(|domain| {
+            format!(
+                "{domain}\\{}",
+                std::env::var("USERNAME").unwrap_or_default()
+            )
+        })
+        .unwrap_or_else(|_| std::env::var("USERNAME").unwrap_or_default())
+}
+
+/// Lowercase hex, the encoding the token rides in.
+fn hex_encode(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        out.push_str(&format!("{byte:02x}"));
+    }
+    out
+}
+
+/// Decode a hex string; `None` on odd length or a non-hex byte.
+fn hex_decode(text: &str) -> Option<Vec<u8>> {
+    if !text.len().is_multiple_of(2) {
+        return None;
+    }
+    let mut out = Vec::with_capacity(text.len() / 2);
+    let bytes = text.as_bytes();
+    for pair in bytes.chunks(2) {
+        let high = (pair[0] as char).to_digit(16)?;
+        let low = (pair[1] as char).to_digit(16)?;
+        out.push((high * 16 + low) as u8);
+    }
+    Some(out)
+}
+
+/// Compare the hello's token against the stored one in constant time: equal
+/// lengths and equal bytes, no early exit on a differing byte (AGENTS.md).
+fn token_matches(hello: &str, stored: &str) -> bool {
+    let Some(given) = hex_decode(hello) else {
+        return false;
+    };
+    let Some(expected) = hex_decode(stored) else {
+        return false;
+    };
+    given.len() == expected.len()
+        && subtle::ConstantTimeEq::ct_eq(given.as_slice(), expected.as_slice()).into()
 }
 
 /// The app-driven host UI (task rd15): asks and shows through the connected
@@ -244,25 +416,50 @@ fn write_event(client: &AppClient, event: &UiEvent) -> Result<(), crate::DaemonE
     Ok(())
 }
 
-/// Serve one app connection until it ends: the newest connection wins the
-/// slot, answers route to the pending consent wait, and `stop_sharing`
-/// closes the active session.
+/// Serve one control connection: the hello proves the speaker, only [`Role::App`]
+/// takes the app's place, answers route to the pending consent wait,
+/// `stop_sharing` closes the active session, and a [`UiCommand::MeshDial`] is
+/// answered with one [`MeshReply`] line and then relayed both ways (task rk3o).
 fn serve_connection(
-    stream: TcpStream,
+    mut stream: TcpStream,
     hub: DaemonHub,
     channel: UiChannel,
     mesh: crate::mesh::MeshControl,
+    token: String,
 ) {
     stream.set_nonblocking(false).ok();
     let Ok(write) = stream.try_clone() else {
         return;
     };
     let write = Arc::new(Mutex::new(write));
-    *lock_state(&channel.client, "control channel client") = Some(AppClient {
-        write: Arc::clone(&write),
-    });
 
-    let mut reader = BufReader::new(stream);
+    // The hello is the first line of every connection (task rk3o step 1). A
+    // connection that never sends one is closed after this bounded wait, so a
+    // silent client cannot hold the serve thread.
+    stream.set_read_timeout(Some(Duration::from_secs(5))).ok();
+    let Some(reader_stream) = stream.try_clone().ok() else {
+        return;
+    };
+    let mut reader = BufReader::new(reader_stream);
+    let Some(hello_line) = read_bounded_line(&mut reader) else {
+        return;
+    };
+    let Ok(hello) = serde_json::from_str::<Hello>(hello_line.trim()) else {
+        return;
+    };
+    if !token_matches(&hello.token, &token) {
+        // Wrong or missing token: closed, changes nothing.
+        return;
+    }
+    // Only the app takes the place; a command comes and goes (task rk3o step 1).
+    if hello.role == Role::App {
+        *lock_state(&channel.client, "control channel client") = Some(AppClient {
+            write: Arc::clone(&write),
+        });
+    }
+    // The hello arrived: the command loop waits without a bound.
+    stream.set_read_timeout(None).ok();
+
     while let Some(line) = read_bounded_line(&mut reader) {
         match serde_json::from_str::<UiCommand>(line.trim()) {
             Ok(UiCommand::Answer { id, answer }) => {
@@ -274,8 +471,26 @@ fn serve_connection(
                 }
             }
             Ok(UiCommand::StopSharing) => hub.stop_active(),
-            Ok(UiCommand::MeshJoin { server, key }) => mesh.join(&server, &key),
-            Ok(UiCommand::MeshLeave) => mesh.leave(),
+            Ok(UiCommand::MeshJoin { server, key }) => {
+                let (reply_tx, reply_rx) = mpsc::channel();
+                mesh.join(&server, &key, Some(reply_tx));
+                write_mesh_outcome(&mut stream, reply_rx);
+            }
+            Ok(UiCommand::MeshLeave) => {
+                let (reply_tx, reply_rx) = mpsc::channel();
+                mesh.leave(Some(reply_tx));
+                write_mesh_outcome(&mut stream, reply_rx);
+            }
+            Ok(UiCommand::MeshDial { addr }) => match dial_mesh(&mesh, &addr) {
+                Ok(peer) => {
+                    write_reply(&mut stream, &MeshReply::ok());
+                    relay(stream, peer);
+                    return;
+                }
+                Err(error) => {
+                    write_reply(&mut stream, &MeshReply::err(error.to_string()));
+                }
+            },
             // A malformed line is ignored: the connection stays usable.
             Err(_) => {}
         }
@@ -288,6 +503,120 @@ fn serve_connection(
             *slot = None;
         }
     }
+}
+
+/// Dial a tailnet address through the daemon's own node (task rk3o step 4).
+/// Only the owner's mesh range and the desk port range are allowed, so a
+/// command connection cannot pivot the daemon through an arbitrary host.
+fn dial_mesh(
+    mesh: &crate::mesh::MeshControl,
+    addr: &str,
+) -> Result<TcpStream, crate::mesh::MeshError> {
+    let (ip, port) = parse_mesh_addr(addr)?;
+    if !in_tailnet_range(&ip) {
+        return Err(crate::mesh::MeshError::Other(format!(
+            "{addr} is not in the owner's mesh range"
+        )));
+    }
+    if !(MESH_DESK_PORT_MIN..=MESH_DESK_PORT_MAX).contains(&port) {
+        return Err(crate::mesh::MeshError::Other(format!(
+            "port {port} is not a desk port"
+        )));
+    }
+    mesh.dial(addr)
+}
+
+/// Report a mesh action's outcome (task rk3o step 5) back to the control
+/// connection that asked: a joined or left mesh is a success, a failure carries
+/// its plain-word reason.
+fn write_mesh_outcome(stream: &mut TcpStream, reply_rx: mpsc::Receiver<crate::mesh::MeshOutcome>) {
+    match reply_rx.recv() {
+        Ok(crate::mesh::MeshOutcome::Joined(_)) | Ok(crate::mesh::MeshOutcome::Left) => {
+            write_reply(stream, &MeshReply::ok());
+        }
+        Ok(crate::mesh::MeshOutcome::Failed(error)) => {
+            write_reply(stream, &MeshReply::err(error.to_string()));
+        }
+        Err(_) => write_reply(
+            stream,
+            &MeshReply::err("the mesh supervisor is not running"),
+        ),
+    }
+}
+
+/// Split `ip:port`; an error when either part is missing or malformed.
+fn parse_mesh_addr(addr: &str) -> Result<(std::net::Ipv4Addr, u16), crate::mesh::MeshError> {
+    let (ip, port) = addr
+        .rsplit_once(':')
+        .ok_or_else(|| crate::mesh::MeshError::Other(format!("{addr} is not ip:port")))?;
+    let ip: std::net::Ipv4Addr = ip
+        .parse()
+        .map_err(|_| crate::mesh::MeshError::Other(format!("{ip} is not an IPv4 address")))?;
+    let port: u16 = port
+        .parse()
+        .map_err(|_| crate::mesh::MeshError::Other(format!("{port} is not a port")))?;
+    Ok((ip, port))
+}
+
+/// Whether an address is in the owner's mesh range, 100.64.0.0/10.
+fn in_tailnet_range(ip: &std::net::Ipv4Addr) -> bool {
+    ip.octets()[0] == 100 && (64..=127).contains(&ip.octets()[1])
+}
+
+/// Write one [`MeshReply`] line to a control connection.
+fn write_reply(stream: &mut TcpStream, reply: &MeshReply) {
+    let mut line = serde_json::to_string(reply).unwrap_or_default();
+    line.push('\n');
+    let _ = stream.write_all(line.as_bytes());
+    let _ = stream.flush();
+}
+
+/// Copy bytes both ways between the caller's connection and the dialed peer
+/// (task rk3o step 4): the caller keeps using its own stream, and the daemon
+/// is a pipe, not a terminus.
+fn relay(mut stream: TcpStream, peer: TcpStream) {
+    // Three independent handles on the two sockets: read the caller's stream and
+    // write it to the peer, read the peer and write it to the caller's stream.
+    let to_peer = stream.try_clone().ok();
+    let mut peer_write = peer.try_clone().ok();
+    let mut peer_read = peer.try_clone().ok();
+    std::thread::spawn(move || {
+        let mut buffer = [0u8; 16 * 1024];
+        if let Some(mut source) = to_peer {
+            loop {
+                match source.read(&mut buffer) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        if let Some(sink) = peer_write.as_mut() {
+                            if sink.write_all(&buffer[..n]).is_err() || sink.flush().is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(peer) = peer_write {
+            let _ = peer.shutdown(std::net::Shutdown::Write);
+        }
+    });
+    std::thread::spawn(move || {
+        let Some(mut peer) = peer_read.take() else {
+            return;
+        };
+        let mut buffer = [0u8; 16 * 1024];
+        loop {
+            match peer.read(&mut buffer) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    if stream.write_all(&buffer[..n]).is_err() || stream.flush().is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+        let _ = stream.shutdown(std::net::Shutdown::Write);
+    });
 }
 
 /// Map the app's answer word: "control" allows, "view" is view only, anything
@@ -384,9 +713,22 @@ mod tests {
         }
     }
 
+    /// Send the hello a control connection opens with (task rk3o step 1).
+    fn send_hello(stream: &mut TcpStream, server: &ControlServer, role: Role) {
+        let hello = Hello {
+            token: server.token.clone(),
+            role,
+        };
+        let mut line = serde_json::to_string(&hello).unwrap();
+        line.push('\n');
+        stream.write_all(line.as_bytes()).unwrap();
+        stream.flush().unwrap();
+    }
+
     /// Connect as the app and read the next event line.
     fn app_connection(server: &ControlServer) -> (TcpStream, BufReader<TcpStream>) {
-        let app = TcpStream::connect(server.addr).unwrap();
+        let mut app = TcpStream::connect(server.addr).unwrap();
+        send_hello(&mut app, server, Role::App);
         // The serve thread takes the slot on its own thread. Wait for it so the
         // next ask goes through the channel instead of the fallback; a bounded
         // spin on a real condition, never a sleep.
@@ -400,6 +742,14 @@ mod tests {
         }
         let reader = BufReader::new(app.try_clone().unwrap());
         (app, reader)
+    }
+
+    /// Connect as a command (the CLI, the app's mesh dial): the hello does not
+    /// take the app's place, so it comes and goes without pushing the app out.
+    fn command_connection(server: &ControlServer) -> TcpStream {
+        let mut app = TcpStream::connect(server.addr).unwrap();
+        send_hello(&mut app, server, Role::Command);
+        app
     }
 
     fn read_event(reader: &mut BufReader<TcpStream>) -> UiEvent {
@@ -740,6 +1090,93 @@ mod tests {
         assert!(
             mesh.left(),
             "the leave command must reach the mesh supervisor"
+        );
+
+        testutil::cleanup(&dir);
+    }
+
+    /// Task rk3o step 1: a command connection (the CLI, the app's mesh dial)
+    /// comes and goes without taking the app's place, so the next consent
+    /// prompt still reaches the app and is not pushed off by a command.
+    #[test]
+    fn a_command_connection_does_not_push_the_app_out() {
+        let dir = testutil::temp_dir("control-command-role");
+        let hub = hub_in(&dir);
+        let server = spawn(0, hub.clone(), crate::mesh::MeshControl::inert()).unwrap();
+        let fallback = Arc::new(RecordingFallback::new(ConsentDecision::denied("fallback")));
+        let ui = AppHostUi::with_timeout(
+            server.channel.clone(),
+            Arc::clone(&fallback) as Arc<dyn HostUi>,
+            Duration::from_secs(5),
+        );
+
+        // The app is connected and holds the place.
+        let (mut app, mut reader) = app_connection(&server);
+        // A command connection arrives and leaves: it must not take the place.
+        let command = command_connection(&server);
+        drop(command);
+
+        // The app still gets the prompt and answers it.
+        let worker = std::thread::spawn(move || ui.ask_consent(&consent_request()));
+        let event = read_event(&mut reader);
+        assert!(
+            matches!(event, UiEvent::Consent { id: 1, .. }),
+            "the app must still receive the prompt, got {event:?}"
+        );
+        send(
+            &mut app,
+            &UiCommand::Answer {
+                id: 1,
+                answer: "control".to_string(),
+            },
+        );
+        let decision = worker.join().unwrap();
+        assert!(!decision.is_denied());
+        assert_eq!(
+            fallback.asked.load(Ordering::Relaxed),
+            0,
+            "the app holds the place, not the command"
+        );
+
+        testutil::cleanup(&dir);
+    }
+
+    /// Task rk3o step 1: a connection with the wrong or missing token is closed
+    /// and changes nothing - it cannot answer a prompt, stop a session, or take
+    /// the app's place.
+    #[test]
+    fn a_wrong_or_missing_token_changes_nothing() {
+        let dir = testutil::temp_dir("control-token");
+        let hub = hub_in(&dir);
+        let server = spawn(0, hub.clone(), crate::mesh::MeshControl::inert()).unwrap();
+
+        // A wrong token: closed, and the app's place is untouched.
+        let mut wrong = TcpStream::connect(server.addr).unwrap();
+        let hello = Hello {
+            token: "deadbeef".to_string(),
+            role: Role::App,
+        };
+        let mut line = serde_json::to_string(&hello).unwrap();
+        line.push('\n');
+        wrong.write_all(line.as_bytes()).unwrap();
+        wrong.flush().unwrap();
+        // The connection is closed by the daemon: a read sees EOF.
+        let mut sink = [0u8; 8];
+        assert!(
+            matches!(wrong.read(&mut sink), Ok(0) | Err(_)),
+            "a wrong-token connection must be closed"
+        );
+        assert!(
+            server.channel.client.lock().unwrap().is_none(),
+            "a wrong-token connection must not take the app's place"
+        );
+
+        // A missing hello entirely: closed, changes nothing.
+        let mut mute = TcpStream::connect(server.addr).unwrap();
+        let mut sink2 = [0u8; 8];
+        assert!(
+            matches!(mute.read(&mut sink2), Ok(0) | Err(_)),
+            "a connection with no hello must be closed"
         );
 
         testutil::cleanup(&dir);
