@@ -253,12 +253,17 @@ fn write_control_token(dir: &std::path::Path) -> Result<String, crate::DaemonErr
     let token = hex_encode(&bytes);
     let path = dir.join(CONTROL_TOKEN_FILE);
     std::fs::create_dir_all(dir)?;
-    std::fs::write(&path, token.as_bytes())?;
+    // A new file, private from its first byte: written first and restricted
+    // afterwards, another user could open it in between.
+    let _ = std::fs::remove_file(&path);
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
     }
+    options.open(&path)?.write_all(token.as_bytes())?;
     #[cfg(windows)]
     {
         // Owner-only on Windows: strip inherited entries and grant the current

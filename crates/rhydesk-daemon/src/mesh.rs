@@ -259,6 +259,57 @@ pub fn join(
     hostname: &str,
     port: u16,
 ) -> Result<MeshRun, MeshError> {
+    join_within(
+        dir,
+        login_server,
+        auth_key,
+        hostname,
+        port,
+        FIRST_ATTEMPT_TIMEOUT,
+    )
+}
+
+/// Join with a new invite on a computer that may already be on a mesh: the new
+/// membership replaces the old one, and only once it works. When it does not,
+/// the old record and node state are put back.
+fn rejoin(
+    dir: &Path,
+    login_server: &str,
+    auth_key: &str,
+    hostname: &str,
+    port: u16,
+    timeout: Duration,
+) -> Result<MeshRun, MeshError> {
+    let old_member = dir.join(format!("{MESH_MEMBER_FILE}.old"));
+    let old_state = dir.join(format!("{STATE_DIR}.old"));
+    let _ = std::fs::remove_file(&old_member);
+    let _ = std::fs::remove_dir_all(&old_state);
+    let had_member = std::fs::rename(member_path(dir), &old_member).is_ok();
+    let had_state = std::fs::rename(state_path(dir), &old_state).is_ok();
+    let result = join_within(dir, login_server, auth_key, hostname, port, timeout);
+    if result.is_err() {
+        if had_state {
+            let _ = std::fs::remove_dir_all(state_path(dir));
+            let _ = std::fs::rename(&old_state, state_path(dir));
+        }
+        if had_member {
+            let _ = std::fs::rename(&old_member, member_path(dir));
+        }
+    } else {
+        let _ = std::fs::remove_file(&old_member);
+        let _ = std::fs::remove_dir_all(&old_state);
+    }
+    result
+}
+
+fn join_within(
+    dir: &Path,
+    login_server: &str,
+    auth_key: &str,
+    hostname: &str,
+    port: u16,
+    timeout: Duration,
+) -> Result<MeshRun, MeshError> {
     std::fs::create_dir_all(state_path(dir)).map_err(|e| MeshError::Other(e.to_string()))?;
     // Bring the node up first: its tailnet address is only known once Up has
     // registered it, and reading it before Up panics inside libtailscale.
@@ -268,7 +319,7 @@ pub fn join(
         address: String::new(),
         hostname: hostname.to_string(),
     };
-    let mut run = bring_up(dir, &seed, auth_key, port, FIRST_ATTEMPT_TIMEOUT)?;
+    let mut run = bring_up(dir, &seed, auth_key, port, timeout)?;
     let address = run
         .node
         .ip4()
@@ -491,11 +542,19 @@ pub fn spawn(
             let invite = pending.lock().ok().and_then(|mut slot| slot.take());
             let invite_for_attempt = invite.clone();
             thread::spawn(move || {
-                let result = match (load(&dir_c), invite_for_attempt) {
-                    (Some(member), _) => run_with(&dir_c, &member, "", port).map(Some),
-                    (None, Some(pending)) => {
-                        join(&dir_c, &pending.server, &pending.key, &hostname_c, port).map(Some)
-                    }
+                // An invite wins over the record: whoever gave it wants this
+                // computer on that mesh, not back on the one it knows.
+                let result = match (invite_for_attempt, load(&dir_c)) {
+                    (Some(pending), _) => rejoin(
+                        &dir_c,
+                        &pending.server,
+                        &pending.key,
+                        &hostname_c,
+                        port,
+                        FIRST_ATTEMPT_TIMEOUT,
+                    )
+                    .map(Some),
+                    (None, Some(member)) => run_with(&dir_c, &member, "", port).map(Some),
                     (None, None) => Ok(None),
                 };
                 let _ = tx.send(result);
@@ -548,7 +607,7 @@ pub fn spawn(
                     // An expired/revoked invite is spent (task rk3o step 3): clear
                     // it. An unreachable one is kept so the retry uses it.
                     match &error {
-                        MeshError::InviteExpired | MeshError::Revoked => {
+                        MeshError::InviteExpired | MeshError::Revoked | MeshError::Other(_) => {
                             if let Some(invite) = invite {
                                 if let Some(reply) = invite.reply {
                                     let _ = reply.send(MeshOutcome::Failed(error.clone()));
@@ -562,7 +621,6 @@ pub fn spawn(
                                 }
                             }
                         }
-                        _ => {}
                     }
                     eprintln!(
                         "the mesh is not up yet ({error}); retrying in {}s",
@@ -594,6 +652,31 @@ pub(crate) static TSNET_SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(())
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A new invite that does not work leaves the computer on its old mesh.
+    #[test]
+    fn a_failed_new_invite_keeps_the_old_membership() {
+        let _serial = TSNET_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("rhydesk-rejoin-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(state_path(&dir)).unwrap();
+        std::fs::write(state_path(&dir).join("node-key"), "old").unwrap();
+        let old = MeshMember::new("http://old.invalid", "100.64.0.9".to_string(), "desk");
+        save(&dir, &old).unwrap();
+        let tried = rejoin(
+            &dir,
+            "http://127.0.0.1:9",
+            "key",
+            "desk",
+            0,
+            Duration::from_secs(2),
+        );
+        assert!(tried.is_err());
+        assert_eq!(load(&dir), Some(old));
+        let kept = std::fs::read_to_string(state_path(&dir).join("node-key")).unwrap();
+        assert_eq!(kept, "old");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     /// The host's boot never waits for the mesh (task rk3n step 2): a dead
     /// control server fails the attempt, the supervisor retries with growing
