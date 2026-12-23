@@ -82,7 +82,9 @@ pub use capture::{display_info, Capturer};
 #[cfg(any(target_os = "windows", all(unix, not(target_os = "android"))))]
 pub use clipboard::{ClipboardGrant, SessionClipboard};
 pub use codec::{StreamCodec, VideoDecoder, VideoEncoder};
-pub use encode::{psnr_bgra, DecodedFrame, Decoder, Encoder, Packet, VideoCodec};
+pub use encode::{
+    i420_to_bgra_into, psnr_bgra, DecodedFrame, Decoder, Encoder, Packet, VideoCodec,
+};
 pub use frame::{Frame, SystemTimestamp, TimestampSource};
 #[cfg(not(target_os = "android"))]
 pub use h264::H264Decoder;

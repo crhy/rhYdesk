@@ -29,7 +29,7 @@ use rhydesk_core::protocol::{
 use rhydesk_core::CoreError;
 use rhydesk_directory::Computers;
 use rhydesk_identity::{Identity, Vault, VaultError};
-use rhydesk_session::{DecodedFrame, StreamCodec, VideoDecoder};
+use rhydesk_session::{i420_to_bgra_into, DecodedFrame, StreamCodec, VideoDecoder};
 use rhydesk_transport::{StaticKeys, TransportError};
 use zeroize::Zeroize;
 
@@ -114,28 +114,36 @@ pub struct FrameImage {
     pub len: u64,
 }
 
-/// One frame waiting to be delivered to the app.
+/// One frame waiting to be delivered to the app: its pixels sit in the
+/// slot's spare buffer until the lend (issue #36), so the delivery names
+/// only what the app needs to wrap them.
 pub(crate) struct FrameDelivery {
     pub(crate) seq: u64,
     pub(crate) width: u32,
     pub(crate) height: u32,
-    pub(crate) bgra: Vec<u8>,
 }
 
 /// The newest frame for the app: each stored frame is delivered once, and a
-/// newer frame supersedes an undelivered one.
+/// newer frame supersedes an undelivered one. The BGRA pixels are converted
+/// into `spare` - the buffer a previous lend freed (issue #36) - so a steady
+/// session keeps two frame buffers alive instead of allocating one per
+/// delivered frame.
 #[derive(Default)]
 pub(crate) struct FrameSlot {
     pub(crate) latest: Option<FrameDelivery>,
     /// The pixels last lent to the app; kept alive until the next lend.
     pub(crate) lent: Vec<u8>,
+    /// The converted pixels waiting for the next lend: the loan that ended
+    /// there becomes the next conversion's buffer (issue #36).
+    pub(crate) spare: Vec<u8>,
 }
 
 impl FrameSlot {
-    /// Take the newest frame and lend its pixels: the previous loan ends here.
+    /// Take the newest frame and lend its pixels: the previous loan ends here
+    /// and its buffer becomes the next conversion's spare.
     pub(crate) fn lend(&mut self) -> Option<FrameImage> {
         let frame = self.latest.take()?;
-        self.lent = frame.bgra;
+        std::mem::swap(&mut self.lent, &mut self.spare);
         Some(FrameImage {
             seq: frame.seq,
             width: frame.width,
@@ -607,13 +615,15 @@ fn pump(
                 // viewer does.
                 let decode_started = Instant::now();
                 match decoded.decode(&frame.bytes) {
-                    Ok(screen) => {
+                    Ok(mut screen) => {
                         crate::viewerlog::stats_frame_decoded(
                             decode_started.elapsed().as_micros() as u64
                         );
-                        if let Some(screen) = screen.last() {
+                        // The last decoded frame is owned here: a change moves
+                        // its YUV into the shown slot, not a copy (issue #36).
+                        if let Some(screen) = screen.pop() {
                             if shown.replace_if_changed(screen) {
-                                store_frame(screen, frame.seq, frames);
+                                store_frame(&shown, frame.seq, frames);
                             }
                         }
                     }
@@ -629,6 +639,8 @@ fn pump(
 /// The last picture handed to the app. A static screen decodes to the same
 /// picture 30 times a second; only a change is converted and delivered, so an
 /// idle session costs the viewer no colour conversion and no texture upload.
+/// The shown picture owns the frame's YUV: a change moves it in (issue #36),
+/// it is not copied, and the exact comparison still skips an unchanged frame.
 #[frb(ignore)]
 #[derive(Default)]
 struct ShownFrame {
@@ -637,26 +649,30 @@ struct ShownFrame {
 }
 
 impl ShownFrame {
-    /// Remember `screen` and say whether it differs from the last one.
-    fn replace_if_changed(&mut self, screen: &DecodedFrame) -> bool {
+    /// Remember `screen` and say whether it differs from the last one. The
+    /// frame's YUV is moved into the slot, not cloned (issue #36).
+    fn replace_if_changed(&mut self, screen: DecodedFrame) -> bool {
         let size = (screen.width, screen.height);
         if size == self.size && screen.yuv == self.yuv {
             return false;
         }
         self.size = size;
-        self.yuv.clone_from(&screen.yuv);
+        self.yuv = screen.yuv;
         true
     }
 }
 
-/// Convert one decoded frame to BGRA and store it as the newest frame.
-fn store_frame(screen: &DecodedFrame, seq: u32, frames: &Arc<Mutex<FrameSlot>>) {
-    let bgra = screen.to_bgra();
-    frames.lock().unwrap().latest = Some(FrameDelivery {
+/// Convert the shown frame's YUV into the slot's spare buffer and store it as
+/// the newest frame (issue #36): the conversion reuses the buffer a previous
+/// lend freed, so a steady session allocates no frame-sized memory.
+fn store_frame(shown: &ShownFrame, seq: u32, frames: &Arc<Mutex<FrameSlot>>) {
+    let (width, height) = shown.size;
+    let mut slot = frames.lock().unwrap();
+    i420_to_bgra_into(&shown.yuv, width, height, &mut slot.spare);
+    slot.latest = Some(FrameDelivery {
         seq: u64::from(seq),
-        width: screen.width,
-        height: screen.height,
-        bgra,
+        width,
+        height,
     });
 }
 
@@ -854,22 +870,25 @@ mod tests {
 
     #[test]
     fn a_lent_frame_stays_valid_until_the_next_take() {
-        let delivery = |seq: u64, level: u8| FrameDelivery {
+        let delivery = |seq: u64| FrameDelivery {
             seq,
             width: 2,
             height: 1,
-            bgra: vec![level; 8],
         };
         let mut slot = FrameSlot::default();
         assert!(slot.lend().is_none(), "nothing to lend yet");
-        slot.latest = Some(delivery(1, 10));
+        // The pump stores a frame by converting into the spare, then lends.
+        slot.spare = vec![10; 8];
+        slot.latest = Some(delivery(1));
         let first = slot.lend().expect("the first frame");
         assert_eq!(
             (first.seq, first.width, first.height, first.len),
             (1, 2, 1, 8)
         );
-        // The pump stores a newer frame: the loaned pixels are untouched.
-        slot.latest = Some(delivery(2, 20));
+        // The pump stores a newer frame into the freed loan: the loaned
+        // pixels are untouched.
+        slot.spare = vec![20; 8];
+        slot.latest = Some(delivery(2));
         assert_eq!(slot.lent.as_ptr() as u64, first.address);
         assert_eq!(slot.lent, vec![10; 8]);
         // No new frame: nothing is lent and the old loan stays put.
@@ -888,18 +907,130 @@ mod tests {
             yuv: vec![level; 4 * 2 + 2 + 2],
         };
         let mut shown = ShownFrame::default();
-        assert!(
-            shown.replace_if_changed(&frame(16)),
-            "the first frame shows"
-        );
-        assert!(!shown.replace_if_changed(&frame(16)), "a repeat is skipped");
-        assert!(shown.replace_if_changed(&frame(200)), "a change shows");
+        assert!(shown.replace_if_changed(frame(16)), "the first frame shows");
+        assert!(!shown.replace_if_changed(frame(16)), "a repeat is skipped");
+        assert!(shown.replace_if_changed(frame(200)), "a change shows");
         let resized = DecodedFrame {
             width: 2,
             height: 4,
             yuv: vec![200; 4 * 2 + 2 + 2],
         };
-        assert!(shown.replace_if_changed(&resized), "a new size shows");
+        assert!(shown.replace_if_changed(resized), "a new size shows");
+    }
+
+    /// Issue #36: a changed frame's YUV moves into the shown slot - the same
+    /// allocation the frame arrived with - instead of being cloned, so the
+    /// duplicate check costs one comparison, not a full-frame copy.
+    #[test]
+    fn a_changed_frame_keeps_its_yuv_without_copying_it() {
+        let mut shown = ShownFrame::default();
+        let first = DecodedFrame {
+            width: 4,
+            height: 2,
+            yuv: vec![16; 12],
+        };
+        let first_yuv = first.yuv.as_ptr() as u64;
+        assert!(shown.replace_if_changed(first));
+        assert_eq!(
+            shown.yuv.as_ptr() as u64,
+            first_yuv,
+            "the frame's own YUV buffer is kept, not a copy"
+        );
+        let second = DecodedFrame {
+            width: 4,
+            height: 2,
+            yuv: vec![200; 12],
+        };
+        let second_yuv = second.yuv.as_ptr() as u64;
+        assert!(shown.replace_if_changed(second));
+        assert_eq!(
+            shown.yuv.as_ptr() as u64,
+            second_yuv,
+            "the newer frame's YUV replaces it, still without a copy"
+        );
+    }
+
+    /// Issue #36: delivered frames convert into the buffer a previous lend
+    /// freed, not a fresh allocation - a steady session keeps two frame
+    /// buffers alive. The third delivery reuses the first's pixels.
+    #[test]
+    fn delivered_frames_reuse_one_bgra_buffer() {
+        let frames = Arc::new(Mutex::new(FrameSlot::default()));
+        let mut shown = ShownFrame::default();
+        // 4x2: Y plane 8 bytes at level, U and V planes 2 bytes at 128.
+        let frame = |level: u8| DecodedFrame {
+            width: 4,
+            height: 2,
+            yuv: [vec![level; 8], vec![128; 4]].concat(),
+        };
+        let mut addresses = Vec::new();
+        let mut pixels = Vec::new();
+        for (seq, level) in [16u8, 200, 16].into_iter().enumerate() {
+            assert!(shown.replace_if_changed(frame(level)));
+            store_frame(&shown, seq as u32, &frames);
+            let image = frames.lock().unwrap().lend().expect("the frame was stored");
+            assert_eq!(image.len, 4 * 2 * 4);
+            addresses.push(image.address);
+            pixels.push(unsafe {
+                std::slice::from_raw_parts(image.address as *const u8, image.len as usize).to_vec()
+            });
+        }
+        assert_ne!(
+            addresses[0], addresses[1],
+            "the second delivery uses the other buffer"
+        );
+        assert_eq!(
+            addresses[0], addresses[2],
+            "the third delivery reuses the first frame's buffer"
+        );
+        assert_eq!(
+            pixels[0], pixels[2],
+            "the reused buffer holds the right pixels"
+        );
+        assert_eq!(pixels[0][3], 255, "alpha is set");
+        assert!(
+            pixels[1][0] > pixels[0][0],
+            "the brighter frame is brighter"
+        );
+    }
+
+    /// Issue #36's measurement: what one changed 1440p frame costs the viewer
+    /// through compare, convert and lend. Prints the numbers for the issue's
+    /// record (no wall-clock assertion: this machine is shared with the model
+    /// server); the structural proof is the buffer-reuse test above.
+    #[test]
+    fn the_viewer_delivery_of_a_1440p_frame_is_measured() {
+        let (width, height) = (2560u32, 1440u32);
+        let frames = Arc::new(Mutex::new(FrameSlot::default()));
+        let mut shown = ShownFrame::default();
+        // 30 changed frames: the luma alternates, every one differs.
+        let start = Instant::now();
+        for seq in 0..30u32 {
+            let level = if seq % 2 == 0 { 16 } else { 200 };
+            let mut yuv = vec![level; (width * height) as usize];
+            yuv.extend(std::iter::repeat_n(
+                128u8,
+                (width * height / 4) as usize * 2,
+            ));
+            assert!(shown.replace_if_changed(DecodedFrame { width, height, yuv }));
+            store_frame(&shown, seq, &frames);
+            let image = frames.lock().unwrap().lend().expect("the frame was stored");
+            assert_eq!(image.len, (width * height * 4) as u64);
+        }
+        let per_frame = start.elapsed() / 30;
+        let yuv_bytes = (width * height * 3 / 2) as u64;
+        let bgra_bytes = (width * height * 4) as u64;
+        eprintln!(
+            "1440p60 viewer delivery, 30 changed frames: {per_frame:?} per frame; \
+             per frame {yuv_bytes} B compared twice + {bgra_bytes} B converted \
+             ({} MiB of traffic), two buffers reused",
+            (2 * yuv_bytes + bgra_bytes) / (1024 * 1024)
+        );
+        assert_eq!(
+            frames.lock().unwrap().spare.len(),
+            bgra_bytes as usize,
+            "the freed loan is the next conversion's spare"
+        );
     }
 
     /// One encoded VP8 keyframe as a single-chunk wire message.
