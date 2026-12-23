@@ -41,12 +41,11 @@ pub const MESH_PHASE_JOINED: &str = "joined";
 /// Settings screen can show "connecting" without a mesh server in sight.
 static MESH_JOINING: AtomicBool = AtomicBool::new(false);
 
-/// The embedded node of this app run, once it is up: the same node every
+/// The embedded node of this app run, once it is up: the same membership every
 /// later join and every mesh dial reuses, until the app exits. Its node key
-/// lives in the tsnet state directory and survives restarts, so a restart
-/// resumes the membership from there (task rd58b: the state survives
-/// restarts).
-static LIVE_NODE: Mutex<Option<rhydesk_tsnet::Node>> = Mutex::new(None);
+/// lives in the tsnet state directory and survives restarts (task rd58b: the
+/// state survives restarts).
+static LIVE_NODE: Mutex<Option<rhydesk_daemon::mesh::MeshRun>> = Mutex::new(None);
 
 /// What went wrong joining the mesh. Every variant maps to one plain message
 /// the phone shows as-is - the task's "clear message" rule for an expired or
@@ -235,11 +234,12 @@ pub fn status(dir: &Path) -> crate::api::MeshStatus {
     }
 }
 
-/// The real embedded mesh client: one tsnet node per app run, its state in
-/// the app's private directory (`<data dir>/mesh`), resumed from the node
-/// key that lives there. On a platform libtailscale has no backend for,
-/// [`rhydesk_tsnet::start`] fails with a plain reason and the join reports
-/// it - the phone never falls back to a third-party server.
+/// The real embedded mesh client: one mesh run per app run through the daemon's
+/// own mesh code ([`rhydesk_daemon::mesh::join`]), its state in the app's
+/// private directory (`<data dir>/mesh`), resumed from the node key that lives
+/// there. On a platform libtailscale has no backend for, the join fails with a
+/// plain reason and the join reports it - the phone never falls back to a
+/// third-party server.
 pub struct TsnetMeshClient {
     dir: PathBuf,
 }
@@ -260,16 +260,27 @@ impl MeshClient for TsnetMeshClient {
         hostname: &str,
     ) -> Result<Ipv4Addr, MeshJoinError> {
         // Already up in this app run: the membership is live, nothing to do.
-        if let Some(node) = LIVE_NODE.lock().unwrap().as_ref() {
-            return node.ip4().map_err(|error| classify_tsnet_error(&error.0));
+        if let Some(run) = LIVE_NODE.lock().unwrap().as_ref() {
+            return run.node.ip4().map_err(|error| classify_tsnet_error(&error.0));
         }
         // A record means this phone joined before: the node key in the state
         // directory resumes the membership, and the invite's key only matters
         // if that key is gone (a revoke or a wiped state directory).
         let had_record = load_mesh_record(&self.dir).is_some();
-        let node = rhydesk_tsnet::start(&self.dir.join("mesh"), hostname, login_server, auth_key)
-            .map_err(|error| {
-            let classified = classify_tsnet_error(&error.0);
+        let run = rhydesk_daemon::mesh::join(
+            &self.dir.join("mesh"),
+            login_server,
+            auth_key,
+            hostname,
+            rhydesk_daemon::hub::DEFAULT_PORT,
+        )
+        .map_err(|error| match error {
+            rhydesk_daemon::mesh::MeshError::ControlUnreachable => MeshJoinError::ControlUnreachable,
+            rhydesk_daemon::mesh::MeshError::InviteExpired => MeshJoinError::InviteExpired,
+            rhydesk_daemon::mesh::MeshError::Revoked => MeshJoinError::Revoked,
+            rhydesk_daemon::mesh::MeshError::Other(detail) => classify_tsnet_error(&detail),
+        })
+        .map_err(|classified| {
             if had_record
                 && matches!(
                     classified,
@@ -285,20 +296,20 @@ impl MeshClient for TsnetMeshClient {
             }
             classified
         })?;
-        let address = node.ip4().map_err(|error| classify_tsnet_error(&error.0))?;
-        *LIVE_NODE.lock().unwrap() = Some(node);
+        let address = parse_mesh_address(&run.member.address)?;
+        *LIVE_NODE.lock().unwrap() = Some(run);
         Ok(address)
     }
 
     fn dial_tcp(&self, addr: SocketAddr) -> io::Result<TcpStream> {
         let live = LIVE_NODE.lock().unwrap();
-        let node = live.as_ref().ok_or_else(|| {
+        let run = live.as_ref().ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::NotConnected,
                 "the phone is not on the mesh yet",
             )
         })?;
-        node.dial_tcp(&addr.to_string()).map_err(io::Error::other)
+        run.node.dial_tcp(&addr.to_string()).map_err(io::Error::other)
     }
 }
 
@@ -348,9 +359,13 @@ pub fn daemon_mesh_join(server: &str, auth_key: &str) -> io::Result<Option<Strin
         key: auth_key.to_string(),
     };
     write_daemon_command(&mut stream, &command)?;
-    match read_daemon_reply(&mut stream)? {
-        rhydesk_daemon::control::MeshReply::Ok { address } => Ok(address),
-        rhydesk_daemon::control::MeshReply::Err { message } => Err(io::Error::other(message)),
+    let reply = read_daemon_reply(&mut stream)?;
+    if reply.ok {
+        Ok(reply.address)
+    } else {
+        Err(io::Error::other(
+            reply.message.unwrap_or_else(|| "the mesh join failed".to_string()),
+        ))
     }
 }
 
@@ -365,7 +380,7 @@ fn send_daemon_hello(stream: &mut std::net::TcpStream) -> io::Result<()> {
             std::fs::read_to_string(dir.join(rhydesk_daemon::control::CONTROL_TOKEN_FILE)).ok()
         })
         .unwrap_or_default();
-    let hello = rhydesk_daemon::control::Hello::Hello {
+    let hello = rhydesk_daemon::control::Hello {
         token,
         role: rhydesk_daemon::control::Role::Command,
     };
@@ -389,15 +404,31 @@ fn write_daemon_command(
     stream.flush()
 }
 
-/// Read one [`MeshReply`] line from a daemon connection.
+/// Read one [`MeshReply`] line from a daemon connection, byte by byte from the
+/// stream itself (task rk3p step 2): a buffered reader swallows the bytes behind
+/// the line into its own buffer, and they are lost when the reader is dropped.
+/// Bounded at 4096 bytes, and bounded in time so a silent daemon cannot hang the
+/// caller forever.
 fn read_daemon_reply(
     stream: &mut std::net::TcpStream,
 ) -> io::Result<rhydesk_daemon::control::MeshReply> {
-    use std::io::BufRead;
-    let mut reader = std::io::BufReader::new(stream.try_clone()?);
-    let mut line = String::new();
-    reader.read_line(&mut line)?;
-    serde_json::from_str::<rhydesk_daemon::control::MeshReply>(line.trim())
+    use std::io::Read;
+    stream.set_read_timeout(Some(std::time::Duration::from_secs(75)))?;
+    let mut line: Vec<u8> = Vec::new();
+    let mut byte = [0u8; 1];
+    while line.len() < 4096 {
+        match stream.read(&mut byte) {
+            Ok(0) => break,
+            Ok(_) => {
+                if byte[0] == b'\n' {
+                    break;
+                }
+                line.push(byte[0]);
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    serde_json::from_slice::<rhydesk_daemon::control::MeshReply>(&line)
         .map_err(|error| io::Error::other(error.to_string()))
 }
 
@@ -478,9 +509,15 @@ impl MeshClient for DaemonMeshClient {
                 addr: addr.to_string(),
             },
         )?;
-        match read_daemon_reply(&mut stream)? {
-            rhydesk_daemon::control::MeshReply::Ok { .. } => Ok(stream),
-            rhydesk_daemon::control::MeshReply::Err { message } => Err(io::Error::other(message)),
+        let reply = read_daemon_reply(&mut stream)?;
+        if reply.ok {
+            // The stream is now the peer: no read bound of its own.
+            stream.set_read_timeout(None)?;
+            Ok(stream)
+        } else {
+            Err(io::Error::other(
+                reply.message.unwrap_or_else(|| "the mesh dial failed".to_string()),
+            ))
         }
     }
 }
@@ -1208,6 +1245,64 @@ mod tests {
         assert!(!dir.join("mesh-join.json").exists());
 
         crate::meshjoin::set_daemon_control_override(None);
+        cleanup(&dir);
+    }
+
+    /// Task rk3p step 2: after a dial the stream IS the connection to the other
+    /// computer, so whatever came in the same packet behind the ok line must
+    /// survive: a fake daemon sends the ok line and 5 bytes in ONE write, and
+    /// the caller receives those 5 bytes.
+    #[test]
+    fn a_dial_keeps_the_bytes_behind_the_ok_line() {
+        use std::io::{BufRead, Read, Write};
+
+        let _lock = run_lock();
+        let dir = temp_dir("dial-bytes");
+        // The hello carries the machine's token (task rk3o step 1): the app's
+        // data directory holds one.
+        std::fs::write(dir.join(rhydesk_daemon::control::CONTROL_TOKEN_FILE), "00").unwrap();
+        crate::machine::set_data_dir_override(Some(dir.clone()));
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        crate::meshjoin::set_daemon_control_override(Some(addr));
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
+            let mut hello_buf = Vec::new();
+            reader.read_until(b'\n', &mut hello_buf).unwrap();
+            let mut buf = Vec::new();
+            reader.read_until(b'\n', &mut buf).unwrap();
+            let _command: rhydesk_daemon::control::UiCommand = serde_json::from_slice(&buf).unwrap();
+            // One write: the ok line and the peer's first bytes behind it.
+            let reply = rhydesk_daemon::control::MeshReply::ok(None);
+            let mut line = serde_json::to_string(&reply).unwrap();
+            line.push('\n');
+            line.push_str("ABCDE");
+            stream.write_all(line.as_bytes()).unwrap();
+            stream.flush().unwrap();
+            // Hold the connection open until the caller has its bytes and closes.
+            let mut sink = [0u8; 1];
+            let _ = reader.read(&mut sink);
+        });
+
+        let mesh = crate::meshjoin::DaemonMeshClient::new(&dir);
+        let mut stream = mesh
+            .dial_tcp(SocketAddr::from((Ipv4Addr::new(100, 64, 0, 7), 21001)))
+            .expect("the dial must answer ok");
+        stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut buf = [0u8; 8];
+        match stream.read(&mut buf) {
+            Ok(n) => assert_eq!(
+                &buf[..n],
+                b"ABCDE",
+                "the bytes behind the ok line must survive the dial"
+            ),
+            Err(error) => panic!("the bytes behind the ok line were lost: {error}"),
+        }
+        drop(stream);
+        handle.join().unwrap();
+        crate::meshjoin::set_daemon_control_override(None);
+        crate::machine::set_data_dir_override(None);
         cleanup(&dir);
     }
 }
