@@ -39,6 +39,9 @@ pub const MESH_MEMBER_FILE: &str = "mesh-member.json";
 pub const MESH_MEMBER_VERSION: u32 = 1;
 /// The node's private state directory inside the data directory.
 const STATE_DIR: &str = "mesh-state";
+/// The node's state directory name, for the app resuming the daemon's node
+/// (task rk3n step 5): one membership per computer, owned by the daemon.
+pub const STATE_DIR_NAME: &str = STATE_DIR;
 
 /// What went wrong joining or running the mesh. Every variant maps to one
 /// plain message the daemon prints; none carries a key.

@@ -1021,10 +1021,15 @@ pub fn start_link_with_invitation_in(
 pub fn wallet_link_join(qr_text: &str, words: Option<String>) -> Result<LinkState, FfiError> {
     let dir = machine::data_dir()?;
     // Task rd58b: a version-3 share QR joins the owner's mesh in-process, so
-    // the join carries the phone's embedded mesh client. A plain invitation
-    // never touches it.
-    let mesh: Arc<dyn crate::meshjoin::MeshClient> =
-        Arc::new(crate::meshjoin::TsnetMeshClient::new(&dir));
+    // the join carries an embedded mesh client. A plain invitation never
+    // touches it. On a computer whose daemon runs (task rk3n step 5) the one
+    // membership is the daemon's: the app asks the daemon to join and dials over
+    // the same membership. The phone, with no daemon, keeps its own node.
+    let mesh: Arc<dyn crate::meshjoin::MeshClient> = if crate::meshjoin::daemon_running() {
+        Arc::new(crate::meshjoin::DaemonMeshClient::new(&dir))
+    } else {
+        Arc::new(crate::meshjoin::TsnetMeshClient::new(&dir))
+    };
     join_link_in_with_mesh(
         &dir,
         qr_text,

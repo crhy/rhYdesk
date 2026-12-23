@@ -17,10 +17,12 @@
 //!   pinned against representative libtailscale strings.
 
 use std::io;
+use std::io::Write;
 use std::net::{Ipv4Addr, SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
@@ -305,6 +307,143 @@ impl MeshClient for TsnetMeshClient {
 /// The error a join reports when this build has no embedded mesh client.
 pub(crate) fn no_mesh_client() -> crate::FfiError {
     crate::FfiError::new("this app build has no embedded mesh client")
+}
+
+/// The loopback address of a running daemon's control channel (task rk3n
+/// step 5): the app asks the daemon to join the mesh here, so one membership
+/// per computer is owned by the daemon when it runs.
+static DAEMON_CONTROL_OVERRIDE: Mutex<Option<SocketAddr>> = Mutex::new(None);
+
+/// Point the daemon control address somewhere else (tests): a fake daemon.
+pub fn set_daemon_control_override(addr: Option<SocketAddr>) {
+    *DAEMON_CONTROL_OVERRIDE.lock().unwrap() = addr;
+}
+
+fn daemon_control_addr() -> SocketAddr {
+    DAEMON_CONTROL_OVERRIDE
+        .lock()
+        .unwrap()
+        .unwrap_or(SocketAddr::from((
+            [127, 0, 0, 1],
+            rhydesk_daemon::control::DEFAULT_UI_PORT,
+        )))
+}
+
+/// Whether a daemon is listening on the control channel: the computer's mesh
+/// membership is then the daemon's, not the app's own.
+pub fn daemon_running() -> bool {
+    std::net::TcpStream::connect(daemon_control_addr()).is_ok()
+}
+
+/// Ask a running daemon to join the owner's mesh with this invite (task rk3n
+/// step 5): the daemon spends the key and listens, so the computer is reachable
+/// as a host over the mesh with no command and no second invitation. The key is
+/// written to the daemon over loopback and never stored here.
+pub fn daemon_mesh_join(server: &str, auth_key: &str) -> io::Result<()> {
+    let mut stream = std::net::TcpStream::connect(daemon_control_addr())?;
+    let command = rhydesk_daemon::control::UiCommand::MeshJoin {
+        server: server.to_string(),
+        key: auth_key.to_string(),
+    };
+    let mut line =
+        serde_json::to_string(&command).map_err(|error| io::Error::other(error.to_string()))?;
+    line.push('\n');
+    stream.write_all(line.as_bytes())?;
+    stream.flush()
+}
+
+/// The daemon's membership record (`mesh-member.json`), the one membership a
+/// computer holds when its daemon runs: public values only, no key.
+#[derive(Clone, Debug, Deserialize)]
+struct DaemonMember {
+    #[allow(dead_code)]
+    version: u32,
+    login_server: String,
+    address: String,
+    #[allow(dead_code)]
+    hostname: String,
+}
+
+fn daemon_member_path(dir: &Path) -> PathBuf {
+    dir.join(rhydesk_daemon::mesh::MESH_MEMBER_FILE)
+}
+
+/// Read the daemon's membership record; `None` when the daemon has not joined.
+fn load_daemon_member(dir: &Path) -> Option<DaemonMember> {
+    let contents = std::fs::read(daemon_member_path(dir)).ok()?;
+    serde_json::from_slice(&contents).ok()
+}
+
+/// The computer's mesh client when its daemon runs (task rk3n step 5): one
+/// membership per computer, owned by the daemon. [`ensure_joined`] asks the
+/// daemon to join (spending the invite's key) and reads the daemon's record;
+/// [`dial_tcp`] resumes the daemon's node from its state directory, so the app
+/// dials over the same membership the daemon answers on. The phone, with no
+/// daemon, keeps [`TsnetMeshClient`] and its own record.
+pub struct DaemonMeshClient {
+    dir: PathBuf,
+}
+
+impl DaemonMeshClient {
+    pub fn new(dir: &Path) -> Self {
+        Self {
+            dir: dir.to_path_buf(),
+        }
+    }
+}
+
+impl MeshClient for DaemonMeshClient {
+    fn ensure_joined(
+        &self,
+        login_server: &str,
+        auth_key: &str,
+        _hostname: &str,
+    ) -> Result<Ipv4Addr, MeshJoinError> {
+        // The daemon already joined: its record is the computer's membership.
+        if let Some(member) = load_daemon_member(&self.dir) {
+            return parse_mesh_address(&member.address);
+        }
+        // Not yet joined: ask the running daemon to join with this invite, then
+        // wait for its record to appear (bounded; the daemon retries on its own).
+        daemon_mesh_join(login_server, auth_key)
+            .map_err(|error| classify_tsnet_error(&error.to_string()))?;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Some(member) = load_daemon_member(&self.dir) {
+                return parse_mesh_address(&member.address);
+            }
+            if Instant::now() >= deadline {
+                return Err(MeshJoinError::ControlUnreachable);
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    fn dial_tcp(&self, addr: SocketAddr) -> io::Result<TcpStream> {
+        let member = load_daemon_member(&self.dir).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotConnected,
+                "the computer is not on the mesh yet",
+            )
+        })?;
+        // Resume the daemon's node from its state directory: the same membership
+        // the daemon answers on, no second invite and no second record.
+        let node = rhydesk_tsnet::start(
+            &self.dir.join(rhydesk_daemon::mesh::STATE_DIR_NAME),
+            &member.hostname,
+            &member.login_server,
+            "",
+        )
+        .map_err(|error| io::Error::other(error.0))?;
+        node.dial_tcp(&addr.to_string())
+            .map_err(|error| io::Error::other(error.0))
+    }
+}
+
+fn parse_mesh_address(address: &str) -> Result<Ipv4Addr, MeshJoinError> {
+    address
+        .parse()
+        .map_err(|_| MeshJoinError::Other(format!("the mesh address {address} is not valid")))
 }
 
 /// Use the same mesh for a later phone link, delivery, or desktop session
@@ -960,5 +1099,57 @@ mod tests {
             MESH_PHASE_NOT_JOINED
         );
         cleanup(&phone_dir);
+    }
+
+    /// Task rk3n step 5: on a computer whose daemon runs, one membership per
+    /// computer is the daemon's. The app asks the daemon to join with the
+    /// invite (over the control channel) and reads the daemon's record; the
+    /// phone's own record is never written. The phone path, with no daemon, is
+    /// untouched.
+    #[test]
+    fn a_computer_with_a_daemon_uses_the_daemons_one_membership() {
+        use std::io::BufRead;
+
+        let _lock = run_lock();
+        let dir = temp_dir("daemon-mesh-computer");
+        // The fake daemon: a control listener that takes the MeshJoin command,
+        // checks it, and then writes the membership record the daemon leaves.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        crate::meshjoin::set_daemon_control_override(Some(addr));
+        let dir_c = dir.clone();
+        let handle = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut reader = std::io::BufReader::new(stream);
+            let mut buf = Vec::new();
+            reader.read_until(b'\n', &mut buf).unwrap();
+            let command: rhydesk_daemon::control::UiCommand = serde_json::from_slice(&buf).unwrap();
+            match command {
+                rhydesk_daemon::control::UiCommand::MeshJoin { server, key } => {
+                    assert_eq!(server, MESH_LOGIN_SERVER);
+                    assert_eq!(key.len(), MESH_AUTH_KEY.len());
+                    std::fs::write(
+                        dir_c.join(rhydesk_daemon::mesh::MESH_MEMBER_FILE),
+                        br#"{"version":1,"login_server":"https://mesh.example.test:443","address":"100.64.0.7","hostname":"Office PC"}"#,
+                    )
+                    .unwrap();
+                }
+                other => panic!("unexpected command: {other:?}"),
+            }
+        });
+
+        let mesh = crate::meshjoin::DaemonMeshClient::new(&dir);
+        let address = mesh
+            .ensure_joined(MESH_LOGIN_SERVER, MESH_AUTH_KEY, "Office PC")
+            .unwrap();
+        assert_eq!(address, Ipv4Addr::new(100, 64, 0, 7));
+        handle.join().unwrap();
+
+        // One membership: the daemon's record, not the phone's.
+        assert!(dir.join(rhydesk_daemon::mesh::MESH_MEMBER_FILE).is_file());
+        assert!(!dir.join("mesh-join.json").exists());
+
+        crate::meshjoin::set_daemon_control_override(None);
+        cleanup(&dir);
     }
 }
