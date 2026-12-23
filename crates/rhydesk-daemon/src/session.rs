@@ -34,7 +34,7 @@ use crate::protocol::{
     endpoint_hints, hex_decode, message_kind, read_bounded, write_bounded, ConsentResult,
     EndpointList, Frame, Hello, HelloAck, InputEvent, SessionRequest, ENDPOINTS_MAX_BYTES,
     HELLO_MAX_BYTES, HELLO_VERSION, KIND_CONSENT, KIND_ENDPOINTS, KIND_FRAME, KIND_INPUT,
-    KIND_REQUEST,
+    KIND_KEYFRAME, KIND_REQUEST,
 };
 use crate::source::{FrameSource, FrameWakeSender, InputSink, PumpWake};
 use crate::ui::HostUi;
@@ -469,6 +469,10 @@ fn pump(
                         KIND_REQUEST => {
                             return Err(DaemonError::Protocol("a session requests once".into()));
                         }
+                        // Issue #17: the viewer's decoder lost a reference, so
+                        // the host forces a keyframe on the next frame. The
+                        // record carries no payload and never ends the session.
+                        KIND_KEYFRAME => source.request_keyframe(),
                         KIND_FRAME => {
                             return Err(DaemonError::Protocol(
                                 "the controller sent a frame".into(),

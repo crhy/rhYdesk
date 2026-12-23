@@ -96,6 +96,12 @@ pub trait FrameSource: Send + Sync {
     /// its capture rate picks the best within what the viewer takes; the
     /// default ignores it.
     fn set_viewer_request(&self, _request: &crate::protocol::SessionRequest) {}
+
+    /// The attached viewer asked for a keyframe (issue #17): its decoder lost
+    /// a reference, so the next frame should start a new GOP. A source with an
+    /// encoder forces one; the default does nothing, for sources that never
+    /// encode.
+    fn request_keyframe(&self) {}
 }
 
 /// Where granted input events are applied on the host.

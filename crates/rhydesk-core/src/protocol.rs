@@ -11,7 +11,8 @@
 //! * [`KIND_FRAME`] — a [`Frame`] video packet streamed to the controller,
 //! * [`KIND_INPUT`] — an [`InputEvent`] from the controller,
 //! * [`KIND_ENDPOINTS`] — the host's [`EndpointList`] of reachable addresses,
-//!   offered once right after the handshake (design 04).
+//!   offered once right after the handshake (design 04),
+//! * [`KIND_KEYFRAME`] — the controller's request for a keyframe (issue #17).
 //!
 //! Untrusted input is bounded before parsing (AGENTS.md): the hello exchange is
 //! capped at [`HELLO_MAX_BYTES`], frame chunks at [`MAX_CHUNK_BODY`], reassembled
@@ -60,6 +61,12 @@ pub const KIND_INPUT: u8 = 0x04;
 /// (design 04). The controller never trusts an address it has not seen inside
 /// a verified session.
 pub const KIND_ENDPOINTS: u8 = 0x05;
+
+/// Kind byte: the controller asks the host for a keyframe (issue #17). The
+/// host encodes the next frame as a keyframe, so a viewer whose decoder lost a
+/// reference resyncs at once instead of waiting for the next periodic one. It
+/// carries no payload; a host that does not understand it ignores the record.
+pub const KIND_KEYFRAME: u8 = 0x06;
 
 /// Largest endpoint-hint message the controller accepts, in bytes.
 pub const ENDPOINTS_MAX_BYTES: usize = 1024;

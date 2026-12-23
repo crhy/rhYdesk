@@ -442,7 +442,8 @@ mod tests {
     use crate::protocol::{
         hex_encode, ConsentResult, EndpointList, Frame, FrameAssembler, Hello, HelloAck,
         InputEvent, MouseButton, SessionRequest, CODEC_VP9, HELLO_MAX_BYTES, HELLO_VERSION,
-        KIND_CONSENT, KIND_ENDPOINTS, KIND_INPUT, KIND_REQUEST, MAX_CHUNK_BODY, MAX_ENDPOINTS,
+        KIND_CONSENT, KIND_ENDPOINTS, KIND_INPUT, KIND_KEYFRAME, KIND_REQUEST, MAX_CHUNK_BODY,
+        MAX_ENDPOINTS,
     };
     use crate::source::{
         FrameQueue, FrameSource, InputSink, NoopInputSink, NullFrameSource, RecordingSink,
@@ -1412,6 +1413,92 @@ mod tests {
             session.recv(&mut buffer),
             Err(TransportError::Closed)
         ));
+
+        hub.stop();
+        testutil::cleanup(&dir);
+    }
+
+    /// A source that reports the keyframe requests the pump passes on
+    /// (issue #17), through a channel so the test waits on a signal.
+    struct KeyframeSource {
+        tx: mpsc::Sender<()>,
+    }
+
+    impl FrameSource for KeyframeSource {
+        fn try_frame(&self) -> Option<Frame> {
+            None
+        }
+
+        fn request_keyframe(&self) {
+            let _ = self.tx.send(());
+        }
+    }
+
+    /// Issue #17: a viewer whose decoder lost a reference asks the host for a
+    /// keyframe, and the pump passes that on to the source without ending the
+    /// session.
+    #[test]
+    fn a_viewer_keyframe_request_reaches_the_source() {
+        let dir = testutil::temp_dir("keyframe-request");
+        let host = Identity::generate();
+        let host_key = host.public_key();
+        let host_keys = StaticKeys::generate();
+        let controller = Identity::generate();
+        let controller_id = *controller.device_id();
+
+        GrantStore::open(&dir)
+            .unwrap()
+            .issue(
+                *host.device_id(),
+                controller_id,
+                "Road laptop",
+                view_and_control(),
+                None,
+            )
+            .unwrap();
+
+        let (keyframe_tx, keyframe_rx) = mpsc::channel();
+        let source = Arc::new(KeyframeSource { tx: keyframe_tx });
+        let (input_tx, input_rx) = mpsc::channel();
+        let sink = Arc::new(ChannelSink { tx: input_tx });
+        let ui = Arc::new(FixedHostUi::new(ConsentDecision::approved(
+            view_and_control(),
+        )));
+        let (hub, addr) = spawn_hub(
+            &dir,
+            host,
+            &host_keys,
+            ui,
+            Arc::clone(&source) as Arc<dyn FrameSource>,
+            sink,
+        );
+
+        let (mut session, consent) = establish(
+            &addr,
+            &controller,
+            host_key,
+            host_keys.public(),
+            &["view", "control"],
+        )
+        .unwrap();
+        assert!(consent.is_approved());
+
+        session.send(&[KIND_KEYFRAME]).unwrap();
+        assert!(
+            keyframe_rx.recv_timeout(Duration::from_secs(5)).is_ok(),
+            "the source was never asked for a keyframe"
+        );
+
+        // The session stays live: the request is not the end of it.
+        let mut input = vec![KIND_INPUT];
+        input.extend_from_slice(
+            &serde_json::to_vec(&InputEvent::Text { text: "x".into() }).unwrap(),
+        );
+        session.send(&input).unwrap();
+        assert!(
+            input_rx.recv_timeout(Duration::from_secs(5)).is_ok(),
+            "the session ended after a keyframe request"
+        );
 
         hub.stop();
         testutil::cleanup(&dir);

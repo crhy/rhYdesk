@@ -786,6 +786,12 @@ impl FrameSource for DesktopFrameSource {
         self.wake.lock().unwrap().served();
     }
 
+    /// The viewer asked for a keyframe (issue #17): flag a resync, which the
+    /// capture thread turns into a forced keyframe on the next frame.
+    fn request_keyframe(&self) {
+        self.resync.store(true, Ordering::Relaxed);
+    }
+
     fn set_viewer_request(&self, request: &SessionRequest) {
         self.h264_wanted
             .store(request.accepts(CODEC_H264), Ordering::Relaxed);

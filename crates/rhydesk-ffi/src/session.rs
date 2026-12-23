@@ -24,7 +24,7 @@ use flutter_rust_bridge::frb;
 use rhydesk_core::client::{establish_with_dial, ClientOptions, ConnectPhase, Established};
 use rhydesk_core::protocol::{
     message_kind, FrameAssembler, InputEvent, MouseButton, CODEC_H264, CODEC_VP8, CODEC_VP9,
-    INPUT_TEXT_MAX_BYTES, KIND_FRAME, KIND_INPUT,
+    INPUT_TEXT_MAX_BYTES, KIND_FRAME, KIND_INPUT, KIND_KEYFRAME,
 };
 use rhydesk_core::CoreError;
 use rhydesk_directory::Computers;
@@ -207,6 +207,10 @@ pub(crate) static RUN_LOCK: Mutex<()> = Mutex::new(());
 /// instead of riding the next frame's arrival (up to 33 ms, or 50 before).
 /// A timeout part-way through a record keeps what arrived.
 const IDLE_POLL: Duration = Duration::from_millis(4);
+
+/// The least time between two keyframe requests (issue #17): a decoder that
+/// stays broken asks once a second, never every frame.
+const KEYFRAME_REQUEST_MIN: Duration = Duration::from_secs(1);
 
 /// Load this device's identity and its Noise static secret from the vault.
 fn load_identity(dir: &Path) -> Result<(Identity, [u8; 32]), FfiError> {
@@ -553,6 +557,10 @@ fn pump(
     // The last input this pump sent: the first frame after it is the round
     // trip the viewer can measure (task rd54).
     let mut last_input_sent: Option<Instant> = None;
+    // The last keyframe request (issue #17): a decoder that cannot use a frame
+    // asks the host for one, at most once per KEYFRAME_REQUEST_MIN, so a stream
+    // that stays undecodable asks instead of flooding the link.
+    let mut last_keyframe_request: Option<Instant> = None;
     loop {
         if cancel.load(Ordering::Relaxed) {
             return PumpOutcome::Cancelled;
@@ -627,7 +635,23 @@ fn pump(
                             }
                         }
                     }
-                    Err(_) => crate::viewerlog::stats_frame_dropped(),
+                    Err(_) => {
+                        crate::viewerlog::stats_frame_dropped();
+                        // Issue #17: this frame's reference is gone, so asking
+                        // the host for a keyframe resyncs the stream now
+                        // instead of at the next periodic one. Bounded: one
+                        // request per KEYFRAME_REQUEST_MIN.
+                        let due = match last_keyframe_request {
+                            Some(then) => then.elapsed() >= KEYFRAME_REQUEST_MIN,
+                            None => true,
+                        };
+                        if due {
+                            last_keyframe_request = Some(Instant::now());
+                            if let Err(error) = established.session.send(&[KIND_KEYFRAME]) {
+                                return PumpOutcome::Failed(error);
+                            }
+                        }
+                    }
                 }
             }
             Err(TransportError::Io(error)) if error.kind() == std::io::ErrorKind::WouldBlock => {}
