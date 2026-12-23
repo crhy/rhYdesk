@@ -495,6 +495,7 @@ impl DesktopFrameSource {
     /// Raise the pacing bitrate towards `kbps`, capped at the ceiling (issue
     /// #38): the still-screen refinement carries its own bitrate, and the
     /// queue's state should say so while the producer sends nothing.
+    #[allow(dead_code)]
     fn raise_bitrate(&self, kbps: u32) {
         let mut queue = lock_state(&self.queue, "frame queue");
         queue.bitrate_kbps = queue.bitrate_kbps.max(kbps).min(queue.ceiling_bitrate_kbps);
@@ -685,7 +686,7 @@ impl DesktopFrameSource {
                     });
                 }
                 match worker.next_packets(source.queue_backlog(), source.link_recovered()) {
-                    Ok((packets, timings, event)) => {
+                    Ok((packets, timings, _event)) => {
                         retry = CAPTURE_RETRY_MIN;
                         if packets.is_empty() {
                             // A refined still screen sends nothing, so the
@@ -1499,7 +1500,7 @@ mod tests {
             .start(
                 Some(&xvfb.display),
                 VideoCodec::Vp9,
-                Duration::from_millis(5),
+                Duration::from_millis(33),
                 VIDEO_BITRATE_KBPS,
             )
             .expect("the desktop source starts");
@@ -1943,12 +1944,12 @@ mod tests {
         };
         // 1920x1080 at 2 Mbit/s. The source uses VIDEO_BITRATE_KBPS (2000).
         let source = Arc::new(DesktopFrameSource::new());
-        let handle = source
+        source
             .start(
                 Some(&xvfb.display),
                 VideoCodec::Vp9,
                 Duration::from_millis(33),
-                2000, // 2 Mbit/s
+                VIDEO_BITRATE_KBPS,
             )
             .expect("the desktop source starts");
         let (wake_tx, _wake_rx) = std::sync::mpsc::channel();
@@ -1984,5 +1985,6 @@ mod tests {
             frame_arrived,
             "the change after still did not reach the viewer within 200 ms"
         );
+        source.stop();
     }
 }
