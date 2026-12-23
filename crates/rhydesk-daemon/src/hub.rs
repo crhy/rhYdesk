@@ -355,6 +355,16 @@ impl DaemonHub {
             .is_ok_and(|grant| grant.is_unattended_at(self.clock.now_unix_secs()))
     }
 
+    /// The live standing grant for `device` (issue #39), if it holds one: a
+    /// fresh read that is live (no grant, revoked or expired fails) and marked
+    /// standing. The consent phase serves it without the prompt, with the
+    /// grant's own scope.
+    pub fn standing_grant(&self, device: &DeviceId) -> Option<Grant> {
+        self.authorize_fresh(device)
+            .ok()
+            .filter(|grant| grant.is_standing())
+    }
+
     /// Every grant's unattended window, read fresh from disk.
     fn unattended_windows(&self) -> UnattendedWindows {
         Access::open_with(&self.data_dir, self.clock.clone())
@@ -1378,6 +1388,56 @@ mod tests {
             std::thread::yield_now();
         }
         assert!(!hub.is_unattended(&controller_id));
+
+        let _ = session.close();
+        hub.stop();
+        testutil::cleanup(&dir);
+    }
+
+    #[test]
+    fn a_standing_grant_is_served_without_the_prompt_with_its_own_scope() {
+        // Issue #39: a QR-paired device is served without the consent prompt,
+        // with the grant's own scope — view only here, not the unattended set.
+        let dir = testutil::temp_dir("standing");
+        let host = Identity::generate();
+        let host_key = host.public_key();
+        let host_keys = StaticKeys::generate();
+        let controller = Identity::generate();
+        let controller_id = *controller.device_id();
+
+        GrantStore::open(&dir)
+            .unwrap()
+            .issue_standing(
+                *host.device_id(),
+                controller_id,
+                "Road laptop",
+                ScopeFlags::VIEW,
+                None,
+                None,
+            )
+            .unwrap();
+
+        let (tx, _rx) = mpsc::channel();
+        // A UI that would deny if asked: the standing grant must skip it.
+        let ui = Arc::new(FixedHostUi::new(ConsentDecision::denied("the host asked")));
+        let (hub, addr) = spawn_hub(
+            &dir,
+            host,
+            &host_keys,
+            ui,
+            Arc::new(NullFrameSource),
+            Arc::new(ChannelSink { tx }),
+        );
+        let (mut session, consent) = establish(
+            &addr,
+            &controller,
+            host_key,
+            host_keys.public(),
+            &["view", "control"],
+        )
+        .unwrap();
+        assert!(consent.is_approved(), "{consent:?}");
+        assert_eq!(consent.granted, vec!["view".to_string()]);
 
         let _ = session.close();
         hub.stop();

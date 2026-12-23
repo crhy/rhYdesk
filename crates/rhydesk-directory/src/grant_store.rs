@@ -144,6 +144,42 @@ impl GrantStore {
             expiry,
             revoked: false,
             unattended_until: None,
+            standing: false,
+            via: None,
+        };
+        self.compare_and_swap(expected, |grants| {
+            grants.retain(|existing| existing.subject != subject);
+            grants.push(grant.clone());
+            true
+        })?;
+        Ok(grant)
+    }
+
+    /// Approve `subject` as a standing grant (issue #39: a valid QR code is
+    /// the permission): the host approved at QR pairing and serves the device
+    /// without the consent prompt until the grant is revoked or expires.
+    /// `via` names the phone that passed the grant on, if any. The same
+    /// replacement rule as [`GrantStore::issue`]: one grant per subject.
+    pub fn issue_standing(
+        &self,
+        issuer: DeviceId,
+        subject: DeviceId,
+        subject_name: &str,
+        scope: ScopeFlags,
+        expiry: Option<u64>,
+        via: Option<DeviceId>,
+    ) -> Result<Grant, GrantStoreError> {
+        let expected = self.generation();
+        let grant = Grant {
+            issuer,
+            subject,
+            subject_name: subject_name.to_string(),
+            scope,
+            expiry,
+            revoked: false,
+            unattended_until: None,
+            standing: true,
+            via,
         };
         self.compare_and_swap(expected, |grants| {
             grants.retain(|existing| existing.subject != subject);
@@ -373,6 +409,43 @@ mod tests {
         // The generation survives a re-open: it is persisted, not memory.
         let reloaded = GrantStore::open(&dir).unwrap();
         assert_eq!(reloaded.generation(), 2);
+        testutil::cleanup(&dir);
+    }
+
+    #[test]
+    fn issue_standing_writes_a_standing_grant_and_records_the_phone() {
+        // Issue #39: QR pairing writes a standing grant; the phone that passed
+        // it on is recorded when there is one.
+        let dir = testutil::temp_dir("standing-issue");
+        let store = GrantStore::open(&dir).unwrap();
+        let (host, road, phone) = (device_id(9), device_id(1), device_id(2));
+        let grant = store
+            .issue_standing(
+                host,
+                road,
+                "Road laptop",
+                ScopeFlags::VIEW,
+                None,
+                Some(phone),
+            )
+            .unwrap();
+        assert!(grant.is_standing());
+        assert_eq!(grant.via(), Some(phone));
+
+        let access = read_access(&dir);
+        let loaded = access.get(&road).unwrap();
+        assert!(loaded.is_standing());
+        assert_eq!(loaded.via(), Some(phone));
+
+        // An attended issue leaves the flag out, so older readers see the same file.
+        let studio = device_id(3);
+        store
+            .issue(host, studio, "Studio PC", ScopeFlags::VIEW, None)
+            .unwrap();
+        let access = read_access(&dir);
+        let attended = access.get(&studio).unwrap();
+        assert!(!attended.is_standing());
+        assert_eq!(attended.via(), None);
         testutil::cleanup(&dir);
     }
 

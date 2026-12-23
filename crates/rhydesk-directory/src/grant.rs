@@ -108,6 +108,24 @@ pub struct Grant {
     /// absent in files written before it existed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) unattended_until: Option<u64>,
+    /// Standing access (issue #39: a valid QR code is the permission): the
+    /// host approved at QR pairing and serves the device without the consent
+    /// prompt until the grant is revoked or expires. Only
+    /// [`crate::GrantStore::issue_standing`] writes it; absent in files
+    /// written before it existed.
+    #[serde(default, skip_serializing_if = "crate::grant::standing_unset")]
+    pub(crate) standing: bool,
+    /// The phone that passed this grant on (issue #39): the device ID of the
+    /// phone whose standing grant carried the ticket. `None` for a grant the
+    /// host paired directly; absent in files written before it existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) via: Option<DeviceId>,
+}
+
+/// Whether a standing flag is unset, so it is not written and older readers
+/// see the same file.
+pub fn standing_unset(value: &bool) -> bool {
+    !value
 }
 
 impl Grant {
@@ -144,6 +162,17 @@ impl Grant {
     /// The end of the unattended window in Unix seconds, if one was approved.
     pub fn unattended_until(&self) -> Option<u64> {
         self.unattended_until
+    }
+
+    /// Whether the grant is standing (issue #39): approved at QR pairing, so
+    /// the host serves it without the consent prompt until revoked or expired.
+    pub fn is_standing(&self) -> bool {
+        self.standing
+    }
+
+    /// The phone that passed this grant on, if any (issue #39).
+    pub fn via(&self) -> Option<DeviceId> {
+        self.via
     }
 
     /// Whether the host may serve this controller without asking at `now`:
@@ -210,6 +239,8 @@ mod tests {
             expiry,
             revoked,
             unattended_until,
+            standing: false,
+            via: None,
         }
     }
 
@@ -249,6 +280,44 @@ mod tests {
         assert_eq!(g.unattended_until(), None);
         // And an unset window is not written, so older readers see the same file.
         assert!(!serde_json::to_string(&g).unwrap().contains("unattended"));
+    }
+
+    #[test]
+    fn grants_written_before_standing_existed_still_load() {
+        // Issue #39: standing and via are absent in old files and load as unset.
+        let id = DeviceId::from_public_key(&[7; 32]);
+        let json = format!(
+            r#"{{"issuer":"{id}","subject":"{id}","subject_name":"Road","scope":["view"],"expiry":null,"revoked":false}}"#
+        );
+        let g: Grant = serde_json::from_str(&json).unwrap();
+        assert!(!g.is_standing());
+        assert_eq!(g.via(), None);
+        // And unset fields are not written, so older readers see the same file.
+        let written = serde_json::to_string(&g).unwrap();
+        assert!(!written.contains("standing"));
+        assert!(!written.contains("via"));
+    }
+
+    #[test]
+    fn a_standing_grant_round_trips_with_the_phone_that_passed_it_on() {
+        let id = DeviceId::from_public_key(&[7; 32]);
+        let phone = DeviceId::from_public_key(&[9; 32]);
+        let g = Grant {
+            issuer: id,
+            subject: id,
+            subject_name: "Road".to_string(),
+            scope: ScopeFlags::VIEW,
+            expiry: None,
+            revoked: false,
+            unattended_until: None,
+            standing: true,
+            via: Some(phone),
+        };
+        let json = serde_json::to_string(&g).unwrap();
+        assert!(json.contains("\"standing\":true"), "{json}");
+        let restored: Grant = serde_json::from_str(&json).unwrap();
+        assert!(restored.is_standing());
+        assert_eq!(restored.via(), Some(phone));
     }
 
     #[test]

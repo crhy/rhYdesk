@@ -376,10 +376,11 @@ fn consent_phase(
     }
 
     // An unattended grant (design 06: approved locally per controller, with an
-    // expiry) is served without the prompt; the grant is still re-checked
-    // below and on every pump pass, and the strip still shows the controller.
-    // Otherwise the host UI asks; no answer within the window denies (task
-    // rd12).
+    // expiry) is served without the prompt; a standing grant (issue #39: a
+    // valid QR code is the permission) is served the same way, with the
+    // grant's own scope. The grant is still re-checked below and on every pump
+    // pass, and the strip still shows the controller. Otherwise the host UI
+    // asks; no answer within the window denies (task rd12).
     let decision = if hub.is_unattended(&device) {
         println!("unattended session for {name} ({device})");
         // An unattended grant was approved locally with Allow control, so it
@@ -389,6 +390,9 @@ fn consent_phase(
             ScopeFlag::Control,
             ScopeFlag::Clipboard,
         ]))
+    } else if let Some(grant) = hub.standing_grant(&device) {
+        println!("standing session for {name} ({device})");
+        ConsentDecision::approved(grant.scope())
     } else {
         ui.ask_consent(&ConsentRequest {
             name: name.to_string(),

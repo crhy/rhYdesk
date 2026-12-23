@@ -440,7 +440,14 @@ fn handle_claim(
 
     // Issue the grant through the single writer and save the client, pinning
     // the static key the handshake proved the client holds.
-    GrantStore::open(data_dir)?.issue(*identity.device_id(), device_id, &name, scope, None)?;
+    GrantStore::open(data_dir)?.issue_standing(
+        *identity.device_id(),
+        device_id,
+        &name,
+        scope,
+        None,
+        None,
+    )?;
     let mut computers = Computers::open(data_dir)?;
     let record = PeerRecord::new(
         device_id,
