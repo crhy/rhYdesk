@@ -1880,7 +1880,10 @@ mod tests {
 
         assert!(frames_seen > 0, "no frames arrived in 10 seconds");
         let stats = source.stats();
-        eprintln!("keyframes: {}, bytes: {}, frames: {}", stats.keyframes, bytes, frames_seen);
+        eprintln!(
+            "keyframes: {}, bytes: {}, frames: {}",
+            stats.keyframes, bytes, frames_seen
+        );
         // On the base: the encoder restarts every blink (every 500 ms), so over
         // 10 seconds that's ~20 keyframes. On rk2b: no keyframes beyond the normal
         // schedule (every 60 frames = ~5 over 300 frames).
