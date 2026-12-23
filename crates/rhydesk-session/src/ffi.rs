@@ -45,6 +45,10 @@ pub const PROP_MODE_REPLACE: i32 = 0;
 // poll(2) constant for the clipboard event pump.
 pub const POLLIN: raw::c_short = 1;
 
+// DAMAGE extension level (X11/extensions/XDamage.h): RawDamageEvent reports
+// every damaged region of the tracked window.
+pub const RAW_DAMAGE_EVENT: raw::c_int = 0;
+
 #[repr(C)]
 pub struct SelectionRequestEvent {
     pub event_type: raw::c_int,
@@ -152,6 +156,7 @@ extern "C" {
     pub fn XFlush(dpy: *mut Display) -> raw::c_int;
     pub fn XPending(dpy: *mut Display) -> raw::c_int;
     pub fn XNextEvent(dpy: *mut Display, event: *mut raw::c_void);
+    pub fn XSync(dpy: *mut Display, discard: raw::c_int);
     pub fn XQueryPointer(
         dpy: *mut Display,
         w: Window,
@@ -242,6 +247,27 @@ extern "C" {
         depth_return: *mut raw::c_uint,
     ) -> raw::c_int;
     pub fn XDestroyImage(image: *mut raw::c_void);
+    // This system's Xlib.h declares the five-argument form: the major opcode,
+    // the first event number (the extension's event base) and the first error
+    // number. DAMAGE's events are first_event + XDamageNotify.
+    pub fn XQueryExtension(
+        dpy: *mut Display,
+        name: *const raw::c_char,
+        major_opcode_return: *mut raw::c_int,
+        first_event_return: *mut raw::c_int,
+        first_error_return: *mut raw::c_int,
+    ) -> raw::c_int;
+}
+
+// DAMAGE change tracking (X11/extensions/XDamage.h, libxdamage): a tracker on
+// the root window reports every draw there and in its children, so the capture
+// thread can skip the grab when nothing was drawn (issue #35). XDamageCreate
+// returns the tracker's resource id (XID, c_ulong); 0 means the server
+// refused it.
+#[link(name = "Xdamage")]
+extern "C" {
+    pub fn XDamageCreate(dpy: *mut Display, window: Window, level: raw::c_int) -> raw::c_ulong;
+    pub fn XDamageDestroy(dpy: *mut Display, damage: raw::c_ulong);
 }
 
 // MIT-SHM capture (X11/extensions/XShm.h, libxext-dev): the XShm path the

@@ -5,9 +5,9 @@ What it takes to build and test the workspace on Spaced Linux (Devuan, X11, sysv
 
 ## System packages
 
-One apt line (all six are already installed on the dev machine):
+One apt line (all seven are already installed on the dev machine):
 
-    apt install libvpx-dev libx11-dev libxext-dev libxtst-dev libxrandr-dev xvfb
+    apt install libvpx-dev libx11-dev libxext-dev libxtst-dev libxrandr-dev libxdamage-dev xvfb
 
 | Package | Needed for |
 |---|---|
@@ -16,6 +16,7 @@ One apt line (all six are already installed on the dev machine):
 | `libxext-dev` (1.3.4) | MIT-SHM screen capture (`libXext`, `X11/extensions/XShm.h`) |
 | `libxtst-dev` | XTest input injection (`libXtst`) |
 | `libxrandr-dev` | XRandr refresh-rate probe that caps the host's capture rate (issue #33, `libXrandr`) |
+| `libxdamage-dev` | DAMAGE change tracking that lets an idle host skip the grab (issue #35, `libXdamage`) |
 | `xvfb` | Test-only X server (also provides `xvfb-run`); tests that need it skip when it is absent |
 
 `RHYDESK_REQUIRE_XVFB=1` turns the skip into a failure: with it set, every X11
