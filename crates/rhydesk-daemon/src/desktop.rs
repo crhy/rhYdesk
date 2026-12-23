@@ -99,7 +99,7 @@ const KEYFRAME_GAP: Duration = Duration::from_millis(1000);
 
 /// The lowest bitrate the pacing falls to, in kbps: enough for a readable
 /// desktop, small enough that a 2 Mbit/s link can still carry it.
-const VIDEO_BITRATE_FLOOR_KBPS: u32 = 250;
+pub const VIDEO_BITRATE_FLOOR_KBPS: u32 = 250;
 
 /// How often the pacing may change its bitrate and cadence. Changing the
 /// bitrate reopens the encoder, so it must not happen on every frame; at 200 ms
@@ -109,6 +109,10 @@ const PACING_STEP: Duration = Duration::from_millis(200);
 
 /// How many unsent ages are kept for the p95 (issue #34): bounded memory.
 const AGE_SAMPLES: usize = 256;
+/// How far the capture interval may stretch under load, per-mille of the base
+/// (issue #34): a slow link needs the producer to slow down enough that the
+/// queue stops aging, not merely twice as slow.
+const PACE_FACTOR_MAX: u32 = 8000;
 
 /// The capture interval: about 30 frames per second.
 pub const VIDEO_INTERVAL: Duration = Duration::from_millis(33);
@@ -189,6 +193,11 @@ struct Queue {
     unpaced_drops: u64,
 }
 
+/// Whole milliseconds between two instants, saturating at `u64::MAX`.
+fn millis(now: Instant, then: Instant) -> u64 {
+    u64::try_from(now.saturating_duration_since(then).as_millis()).unwrap_or(u64::MAX)
+}
+
 impl Default for Queue {
     fn default() -> Self {
         Self {
@@ -207,7 +216,7 @@ impl Default for Queue {
 impl Queue {
     /// Drop everything older than the age budget and everything past the count
     /// bound, then ask for less video when the backlog was old.
-    fn admit(&mut self, frame: Frame, now: Instant) -> (u64, bool) {
+    fn admit(&mut self, frame: Frame, now: Instant) -> (u64, bool, Vec<u64>) {
         // The backlog's age before the drops: what the pacing reacts to. After
         // the drops the newest frame is always fresh, so measuring afterwards
         // would never see the overload.
@@ -217,17 +226,22 @@ impl Queue {
             .map(|(_, captured)| now.saturating_duration_since(*captured))
             .unwrap_or(Duration::ZERO);
         let mut dropped = 0u64;
+        // The ages of the frames that are dropped, so the p95 sees the backlog
+        // the viewer never received and not only the frames the pump took.
+        let mut aged = Vec::new();
         // The age budget (issue #34): a frame the viewer has waited for longer
         // than the budget is stale, so the newest screen wins over the backlog.
         while let Some((_, captured)) = self.frames.front() {
             if now.saturating_duration_since(*captured) < VIDEO_AGE_BUDGET {
                 break;
             }
-            self.frames.pop_front();
+            let (_, captured) = self.frames.pop_front().expect("the front pops");
+            aged.push(millis(now, captured));
             dropped += 1;
         }
         if self.frames.len() >= VIDEO_QUEUE_CAPACITY {
-            self.frames.pop_front();
+            let (_, captured) = self.frames.pop_front().expect("the front pops");
+            aged.push(millis(now, captured));
             dropped += 1;
         }
         self.frames.push_back((frame, now));
@@ -249,7 +263,7 @@ impl Queue {
         }
         self.unpaced_drops += dropped;
         self.pace(backlog, now);
-        (dropped, resync)
+        (dropped, resync, aged)
     }
 
     /// Encode less and capture less often when the backlog is old, and step
@@ -265,7 +279,7 @@ impl Queue {
         let dropping = std::mem::take(&mut self.unpaced_drops) > 0;
         if dropping || backlog > VIDEO_AGE_BUDGET {
             self.bitrate_kbps = (self.bitrate_kbps / 2).max(VIDEO_BITRATE_FLOOR_KBPS);
-            self.pace_factor = (self.pace_factor * 3 / 2).min(2000);
+            self.pace_factor = (self.pace_factor * 3 / 2).min(PACE_FACTOR_MAX);
         } else if self.bitrate_kbps < self.base_bitrate_kbps || self.pace_factor > 1000 {
             self.bitrate_kbps = (self.bitrate_kbps * 2).min(self.base_bitrate_kbps);
             self.pace_factor = (self.pace_factor / 2).max(1000);
@@ -377,7 +391,7 @@ impl DesktopFrameSource {
 
     fn push_when(&self, frame: Frame, wanted: impl FnOnce() -> bool) {
         let now = self.clock.now();
-        let (dropped, resync) = {
+        let (dropped, resync, aged) = {
             let mut queue = self.queue.lock().unwrap();
             if !wanted() {
                 return;
@@ -386,6 +400,10 @@ impl DesktopFrameSource {
         };
         if dropped > 0 {
             self.dropped.fetch_add(dropped, Ordering::Relaxed);
+            let mut ages = self.ages.lock().unwrap();
+            for age in aged {
+                ages.record(age);
+            }
         }
         if resync {
             self.keyframes.fetch_add(1, Ordering::Relaxed);
@@ -626,8 +644,15 @@ impl FrameSource for DesktopFrameSource {
         let (frame, captured) = self.queue.lock().unwrap().frames.pop_front()?;
         // The unsent age (issue #34): how long this frame waited in the queue
         // before the pump took it. Bounded: the last AGE_SAMPLES of them.
-        let millis = self.clock.now().saturating_duration_since(captured).as_millis();
-        self.ages.lock().unwrap().record(u64::try_from(millis).unwrap_or(u64::MAX));
+        let millis = self
+            .clock
+            .now()
+            .saturating_duration_since(captured)
+            .as_millis();
+        self.ages
+            .lock()
+            .unwrap()
+            .record(u64::try_from(millis).unwrap_or(u64::MAX));
         Some(frame)
     }
 
@@ -836,7 +861,7 @@ mod tests {
 
     #[test]
     fn the_video_queue_drops_the_oldest_frame_on_overflow() {
-        let source = DesktopFrameSource::new();
+        let source = Arc::new(DesktopFrameSource::new());
         let pushed = VIDEO_QUEUE_CAPACITY as u32 + 2;
         for seq in 0..pushed {
             source.push(Frame::new(seq, 0, 1, 1, vec![seq as u8]));
@@ -861,7 +886,10 @@ mod tests {
 
         assert_eq!(source.dropped(), 1, "the stale frame was dropped");
         assert_eq!(source.try_frame().expect("the newest frame").seq, 1);
-        assert!(source.try_frame().is_none(), "only the newest frame is left");
+        assert!(
+            source.try_frame().is_none(),
+            "only the newest frame is left"
+        );
     }
 
     /// Issue #34: the producer reacts to the backlog's age before the queue
