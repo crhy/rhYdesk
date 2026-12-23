@@ -41,6 +41,10 @@ pub mod source;
 // task rd46; the single-instance lock is the flock file on desktop Unix and a
 // named mutex in the logon session's namespace on Windows.
 pub mod supervisor;
+// Stopping the daemon on SIGTERM (issue #37): the sysvinit stop ends the live
+// session and releases what the host holds before the daemon goes.
+#[cfg(unix)]
+pub mod term;
 pub mod ui;
 // The visible consent fallback for a desktop session without GTK4 (issue #13);
 // pure std, so it compiles on every target and simply finds no zenity there.

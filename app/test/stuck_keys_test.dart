@@ -1,8 +1,16 @@
 import 'package:flutter/gestures.dart' show PointerDeviceKind;
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:flutter/widgets.dart' show AppLifecycleState, FocusManager;
-import 'package:material_ui/material_ui.dart' show Key;
+import 'package:flutter/widgets.dart'
+    show
+        AppLifecycleState,
+        DefaultTextStyle,
+        FocusManager,
+        ListenableBuilder,
+        Text,
+        TextDecoration,
+        TextStyle;
+import 'package:material_ui/material_ui.dart' show Key, MaterialApp;
 import 'package:rhydesk/src/app.dart';
 import 'package:rhydesk/src/controller.dart';
 import 'package:rhydesk/src/fake_backend.dart';
@@ -342,4 +350,144 @@ void main() {
 
     await endSession(tester, controller);
   });
+
+/// Every state of the session screen carries its own text style: the phases
+/// rhY sees (connecting, waiting, the first frame, view only, reconnecting,
+/// ended) each render every text with the theme's style, never the fallback.
+  testWidgets('the session screen styles every text in every state', (
+    tester,
+  ) async {
+    final connecting = await mountState(
+      tester,
+      const SessionState(
+        phase: 'connecting',
+        granted: ['view', 'control'],
+        control: true,
+      ),
+    );
+    expect(find.textContaining('Connecting to'), findsOneWidget);
+    expectNoUnstyledText(tester);
+    await endSession(tester, connecting);
+
+    final waiting = await mountState(
+      tester,
+      const SessionState(
+        phase: 'waiting_for_approval',
+        alias: 'Studio PC',
+        granted: ['view', 'control'],
+        control: true,
+      ),
+    );
+    expect(find.textContaining('Waiting for host approval'), findsOneWidget);
+    expectNoUnstyledText(tester);
+    await endSession(tester, waiting);
+
+    final firstFrame = await mountState(tester, viewing(), frame: true);
+    expect(find.byKey(const Key('session-bar')), findsOneWidget);
+    expectNoUnstyledText(tester);
+    await endSession(tester, firstFrame);
+
+    // View only, still waiting for the first frame: the centred message is the
+    // text the bar golden showed huge and underlined.
+    final viewOnly = await mountState(tester, viewing(control: false));
+    expect(find.text('Waiting for the first frame…'), findsOneWidget);
+    expectNoUnstyledText(tester);
+    await endSession(tester, viewOnly);
+
+    final reconnecting = await mountState(
+      tester,
+      const SessionState(
+        phase: 'reconnecting',
+        alias: 'Studio PC',
+        granted: ['view', 'control'],
+        control: true,
+      ),
+    );
+    expect(find.textContaining('Reconnecting to'), findsOneWidget);
+    expectNoUnstyledText(tester);
+    await endSession(tester, reconnecting);
+
+    final ended = await mountState(
+      tester,
+      const SessionState(
+        phase: 'failed',
+        alias: 'Studio PC',
+        granted: ['view', 'control'],
+        control: true,
+        error: 'The host closed the session.',
+      ),
+    );
+    expect(find.textContaining('The host closed the session.'), findsWidgets);
+    expectNoUnstyledText(tester);
+    await endSession(tester, ended);
+  });
+
+}
+/// Mount the session screen the way the app does - outside the app's Scaffold,
+/// with no Material ancestor of its own - in the given state, and return the
+/// controller so the test can end the session.
+Future<Controller> mountState(
+  WidgetTester tester,
+  SessionState state, {
+  bool frame = false,
+}) async {
+  final backend = seededBackend();
+  final controller = Controller(backend: backend, clock: () => now)..refresh();
+  backend.session = state;
+  controller.refresh();
+  if (frame) backend.frames.add(tinyFrame());
+  await tester.pumpWidget(
+    MaterialApp(
+      home: ListenableBuilder(
+        listenable: controller,
+        builder: (context, _) => SessionOverlay(controller: controller),
+      ),
+    ),
+  );
+  await tester.pump();
+  if (frame) {
+    await tester.runAsync(
+      () => Future<void>.delayed(const Duration(milliseconds: 50)),
+    );
+    await tester.pump();
+  }
+  return controller;
+}
+
+/// Issue #37's second bug: no text on the session screen may lack a style. The
+/// screen covers the window outside the app's Scaffold, so a text with no
+/// Material ancestor falls back to Flutter's 48 px monospace fallback - huge,
+/// red and double underlined. Every text is checked against the style it really
+/// renders with.
+void expectNoUnstyledText(WidgetTester tester) {
+  final elements = tester.elementList(find.byType(Text));
+  for (final element in elements) {
+    final text = element.widget as Text;
+    DefaultTextStyle? inherited;
+    element.visitAncestorElements((node) {
+      if (node.widget is DefaultTextStyle) {
+        inherited = node.widget as DefaultTextStyle;
+        return false;
+      }
+      return true;
+    });
+    final style = (inherited?.style ?? const TextStyle()).merge(text.style);
+    // The fallback is Flutter's 48 px monospace, red and double underlined.
+    expect(
+      style.fontSize,
+      lessThan(40),
+      reason: '"${text.data}" renders huge',
+    );
+    expect(
+      style.fontFamily,
+      isNot('monospace'),
+      reason: '"${text.data}" renders with the fallback style',
+    );
+    final decoration = style.decoration ?? TextDecoration.none;
+    expect(
+      decoration.contains(TextDecoration.underline),
+      isFalse,
+      reason: '"${text.data}" renders underlined',
+    );
+  }
 }

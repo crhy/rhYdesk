@@ -120,6 +120,12 @@ fn run(args: &[String]) -> Result<(), DaemonError> {
     // pin; the daemon presents it on every session (task rd20).
     let keys = StaticKeys::from_secret_bytes(static_secret);
     let hub = DaemonHub::new(identity, keys, dir);
+    // Issue #37: the sysvinit stop reaches the daemon as SIGTERM. Stopping the
+    // hub here ends the live session through its own teardown, so whatever the
+    // host holds is released before the daemon goes; dying on the signal would
+    // leave the keys and buttons pressed on the display.
+    #[cfg(unix)]
+    let _term = rhydesk_daemon::term::watch_term(hub.clone());
     let listener = DaemonHub::bind(port)?;
 
     // Task rd44 + rd46b: the host announces every connected session, and the

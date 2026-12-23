@@ -44,21 +44,27 @@ class SessionOverlay extends StatelessWidget {
     if (session == null || session.phase == SessionPhase.idle) {
       return const SizedBox.shrink();
     }
-    if (session.phase == SessionPhase.failed) {
-      return _EndedCard(
-        controller: controller,
-        session: session,
-        onExchangeQr: onExchangeQr,
-      );
-    }
-    if (session.phase == SessionPhase.viewing) {
-      return _ViewingScreen(
-        controller: controller,
-        session: session,
-        phone: phone,
-      );
-    }
-    return _ProgressCard(controller: controller, session: session);
+    // Every text on this screen inherits its style from a Material: the screen
+    // covers the window outside the app's Scaffold, so without one its texts
+    // fall back to Flutter's 48 px monospace fallback - huge, red and double
+    // underlined (issue #37's second bug). The Material is transparent and
+    // paints nothing; it only carries the theme's text style.
+    return Material(
+      type: MaterialType.transparency,
+      child: switch (session.phase) {
+        SessionPhase.failed => _EndedCard(
+          controller: controller,
+          session: session,
+          onExchangeQr: onExchangeQr,
+        ),
+        SessionPhase.viewing => _ViewingScreen(
+          controller: controller,
+          session: session,
+          phone: phone,
+        ),
+        _ => _ProgressCard(controller: controller, session: session),
+      },
+    );
   }
 }
 

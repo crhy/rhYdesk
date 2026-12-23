@@ -417,6 +417,9 @@ fn pump(
 ) -> Result<(), DaemonError> {
     let mut message = Vec::new();
     let mut first_pass = true;
+    // Whether the session held Control on the pass before this one, so a grant
+    // that narrows to view only is noticed the moment it lands (issue #37).
+    let mut held_control = false;
     loop {
         if stop_rx.try_recv().is_ok() {
             return Ok(());
@@ -431,6 +434,16 @@ fn pump(
         if scope.is_empty() {
             return Ok(());
         }
+
+        // Issue #37: Control taken away while the session runs (the host
+        // switched to view only) ends the input the session holds. Everything
+        // pressed is released at once, so a key the controller sent before the
+        // switch never stays stuck on the host.
+        let control = scope.has(ScopeFlag::Control);
+        if held_control && !control {
+            sink.release_all();
+        }
+        held_control = control;
 
         if scope.has(ScopeFlag::View) {
             if first_pass {

@@ -134,6 +134,25 @@ impl DaemonHub {
         sink: Arc<dyn InputSink>,
     ) -> Result<(), DaemonError> {
         println!("rhydeskd listening on {}", listener.local_addr()?);
+        let release = Arc::clone(&sink);
+        let outcome = self.accept(listener, ui, source, sink);
+        // Issue #37: the daemon going down ends every live session with it, so
+        // whatever the host still holds is released before it goes. A session
+        // thread that is still pumping sees the cut and releases through its
+        // own teardown; this covers the one that is not.
+        release.release_all();
+        outcome
+    }
+
+    /// The accept loop itself: one controller at a time, the grant list watched
+    /// every tick, and a close request served when one is pending.
+    fn accept(
+        &self,
+        listener: TcpListener,
+        ui: Arc<dyn HostUi>,
+        source: Arc<dyn FrameSource>,
+        sink: Arc<dyn InputSink>,
+    ) -> Result<(), DaemonError> {
         while !self.stop.load(Ordering::Relaxed) {
             self.watch_access();
             self.service_close_request();
@@ -2436,6 +2455,305 @@ mod tests {
             Err(AccessError::NoGrant(_))
         ));
 
+        testutil::cleanup(&dir);
+    }
+
+    /// A sink that reports what it applied and every release through channels,
+    /// so a test waits on a signal instead of sleeping (issue #37).
+    struct ReleaseSink {
+        applied: mpsc::Sender<InputEvent>,
+        releases: mpsc::Sender<()>,
+    }
+
+    impl InputSink for ReleaseSink {
+        fn apply(&self, event: &InputEvent) {
+            let _ = self.applied.send(event.clone());
+        }
+
+        fn release_all(&self) {
+            let _ = self.releases.send(());
+        }
+    }
+
+    /// A live controlling session with a release-reporting sink: the hub, its
+    /// address, the connected controller and the two channels (issue #37).
+    struct ReleaseSetup {
+        hub: DaemonHub,
+        addr: SocketAddr,
+        session: Session<TcpStream>,
+        applied: mpsc::Receiver<InputEvent>,
+        released: mpsc::Receiver<()>,
+        host_device: DeviceId,
+        host_key: VerifyingKey,
+        host_static: [u8; 32],
+        controller: DeviceId,
+    }
+
+    /// A host with one controller holding View and Control, connected and
+    /// approved (issue #37).
+    fn live_control(dir: &Path) -> ReleaseSetup {
+        let host = Identity::generate();
+        let host_key = host.public_key();
+        let host_device = *host.device_id();
+        let host_keys = StaticKeys::generate();
+        let host_static = *host_keys.public();
+        let controller = Identity::generate();
+        let controller_id = *controller.device_id();
+        GrantStore::open(dir)
+            .unwrap()
+            .issue(
+                *host.device_id(),
+                controller_id,
+                "Road laptop",
+                view_and_control(),
+                None,
+            )
+            .unwrap();
+        let (applied_tx, applied_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let sink = Arc::new(ReleaseSink {
+            applied: applied_tx,
+            releases: release_tx,
+        });
+        let ui = Arc::new(FixedHostUi::new(ConsentDecision::approved(
+            view_and_control(),
+        )));
+        let (hub, addr) = spawn_hub(
+            dir,
+            host,
+            &host_keys,
+            ui,
+            Arc::new(NullFrameSource),
+            Arc::clone(&sink) as Arc<dyn InputSink>,
+        );
+        let (session, consent) = establish(
+            &addr,
+            &controller,
+            host_key,
+            &host_static,
+            &["view", "control"],
+        )
+        .unwrap();
+        assert!(consent.is_approved());
+        ReleaseSetup {
+            hub,
+            addr,
+            session,
+            applied: applied_rx,
+            released: release_rx,
+            host_device,
+            host_key,
+            host_static,
+            controller: controller_id,
+        }
+    }
+
+    /// Issue #37: a key held when the viewer disconnects is released by the
+    /// host's own session teardown, not left down.
+    #[test]
+    fn the_host_releases_held_input_when_the_viewer_disconnects() {
+        let dir = testutil::temp_dir("release-disconnect");
+        let mut setup = live_control(&dir);
+
+        send_input(
+            &mut setup.session,
+            &InputEvent::Key {
+                keysym: 0xffe3,
+                down: true,
+            },
+        );
+        assert!(
+            setup.applied.recv_timeout(Duration::from_secs(5)).is_ok(),
+            "the held key must reach the host first"
+        );
+
+        setup.hub.stop_active();
+        assert!(
+            setup.released.recv_timeout(Duration::from_secs(5)).is_ok(),
+            "a disconnect must release what the host holds"
+        );
+
+        let _ = setup.session.close();
+        setup.hub.stop();
+        testutil::cleanup(&dir);
+    }
+
+    /// Issue #37: a key held when the connection is lost is released by the
+    /// host, which sees the end of the stream.
+    #[test]
+    fn the_host_releases_held_input_when_the_connection_is_lost() {
+        let dir = testutil::temp_dir("release-lost");
+        let mut setup = live_control(&dir);
+
+        send_input(
+            &mut setup.session,
+            &InputEvent::Key {
+                keysym: 0xffe3,
+                down: true,
+            },
+        );
+        assert!(
+            setup.applied.recv_timeout(Duration::from_secs(5)).is_ok(),
+            "the held key must reach the host first"
+        );
+
+        drop(setup.session);
+        assert!(
+            setup.released.recv_timeout(Duration::from_secs(5)).is_ok(),
+            "a lost connection must release what the host holds"
+        );
+
+        setup.hub.stop();
+        testutil::cleanup(&dir);
+    }
+
+    /// Issue #37: a key held when a second controller takes the session over is
+    /// released at the handover, so the new controller never finds a key down.
+    #[test]
+    fn the_host_releases_held_input_when_a_second_controller_takes_over() {
+        let dir = testutil::temp_dir("release-takeover");
+        let mut setup = live_control(&dir);
+
+        send_input(
+            &mut setup.session,
+            &InputEvent::Key {
+                keysym: 0xffe3,
+                down: true,
+            },
+        );
+        assert!(
+            setup.applied.recv_timeout(Duration::from_secs(5)).is_ok(),
+            "the held key must reach the host first"
+        );
+
+        let _ = setup.session.close();
+        assert!(
+            setup.released.recv_timeout(Duration::from_secs(5)).is_ok(),
+            "a handover must release what the outgoing session holds"
+        );
+
+        let second = Identity::generate();
+        GrantStore::open(&dir)
+            .unwrap()
+            .issue(
+                setup.host_device,
+                *second.device_id(),
+                "Annex",
+                view_and_control(),
+                None,
+            )
+            .unwrap();
+        let (mut takeover, consent) = establish(
+            &setup.addr,
+            &second,
+            setup.host_key,
+            &setup.host_static,
+            &["view", "control"],
+        )
+        .unwrap();
+        assert!(consent.is_approved());
+        let _ = takeover.close();
+
+        setup.hub.stop();
+        testutil::cleanup(&dir);
+    }
+
+    /// Issue #37: the daemon stopping (the sysvinit path) ends the live session
+    /// and releases what the host holds before it goes.
+    #[test]
+    fn the_host_releases_held_input_when_the_daemon_stops() {
+        let dir = testutil::temp_dir("release-stop");
+        let mut setup = live_control(&dir);
+
+        send_input(
+            &mut setup.session,
+            &InputEvent::Key {
+                keysym: 0xffe3,
+                down: true,
+            },
+        );
+        assert!(
+            setup.applied.recv_timeout(Duration::from_secs(5)).is_ok(),
+            "the held key must reach the host first"
+        );
+
+        setup.hub.stop();
+        assert!(
+            setup.released.recv_timeout(Duration::from_secs(5)).is_ok(),
+            "the daemon stopping must release what the host holds"
+        );
+
+        let _ = setup.session.close();
+        testutil::cleanup(&dir);
+    }
+
+    /// Issue #37: Control taken away while the session runs releases what the
+    /// host holds at once, so a key sent before the switch is not left down on
+    /// a view-only session.
+    #[test]
+    fn the_host_releases_held_input_when_control_is_taken_away_mid_session() {
+        let dir = testutil::temp_dir("release-view-only");
+        let mut setup = live_control(&dir);
+
+        send_input(
+            &mut setup.session,
+            &InputEvent::Key {
+                keysym: 0xffe3,
+                down: true,
+            },
+        );
+        assert!(
+            setup.applied.recv_timeout(Duration::from_secs(5)).is_ok(),
+            "the held key must reach the host first"
+        );
+
+        GrantStore::open(&dir)
+            .unwrap()
+            .issue(
+                setup.host_device,
+                setup.controller,
+                "Road laptop",
+                ScopeFlags::VIEW,
+                None,
+            )
+            .unwrap();
+
+        // The hub reloads the list on its own tick, so wait for the narrowed
+        // grant to be the one the pump reads (never sleep: the wait is on hub
+        // state).
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let scope = setup
+                .hub
+                .current_grant(&setup.controller)
+                .map(|grant| grant.scope())
+                .unwrap_or_default();
+            if !scope.has(ScopeFlag::Control) {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the hub must reload the narrowed grant"
+            );
+            std::thread::yield_now();
+        }
+
+        // The next record wakes the pump, which re-evaluates the grant and lets
+        // go of what the session holds.
+        send_input(
+            &mut setup.session,
+            &InputEvent::Key {
+                keysym: 0xffe9,
+                down: true,
+            },
+        );
+        assert!(
+            setup.released.recv_timeout(Duration::from_secs(5)).is_ok(),
+            "taking Control away must release what the host holds"
+        );
+
+        let _ = setup.session.close();
+        setup.hub.stop();
         testutil::cleanup(&dir);
     }
 }
