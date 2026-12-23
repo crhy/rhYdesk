@@ -194,8 +194,8 @@ cat >"$OUT" <<XML
                 </SynchronousCommand>
                 <SynchronousCommand wcm:action="add">
                     <Order>3</Order>
-                    <CommandLine>cmd /c "sc query sshd | findstr RUNNING &gt;nul &amp;&amp; echo RD47_SSHD_UP&gt;COM1 || echo RD47_SSHD_DOWN&gt;COM1"</CommandLine>
-                    <Description>Signal the gate over the serial line whether sshd ended up running</Description>
+                    <CommandLine>powershell -NoProfile -Command "for(\$i=0;\$i -lt 60;\$i++){if((Get-Service sshd -ErrorAction SilentlyContinue).Status -eq 'Running'){Set-Content -Path COM1 -Value 'RD47_SSHD_UP';exit 0};Start-Sleep 5};Set-Content -Path COM1 -Value 'RD47_SSHD_DOWN'"</CommandLine>
+                    <Description>Signal the gate over the serial line whether sshd ended up running (polls up to 5 min)</Description>
                 </SynchronousCommand>
             </FirstLogonCommands>
         </component>
@@ -225,9 +225,11 @@ try {
     \$url = 'https://github.com/PowerShell/Win32-OpenSSH/releases/download/10.4.0.0p1-Preview/OpenSSH-Win64.zip'
     curl.exe -L --fail -o C:\rd47\openssh.zip \$url
     if (\$LASTEXITCODE -ne 0) { throw "curl exit \$LASTEXITCODE" }
+    echo RD47_STEP_CURL_OK > COM1
     Expand-Archive -Path C:\rd47\openssh.zip -DestinationPath C:\rd47\ossh -Force
     Move-Item -Path C:\rd47\ossh\OpenSSH-Win64 -Destination 'C:\Program Files\OpenSSH'
     & 'C:\Program Files\OpenSSH\install-sshd.ps1'
+    echo RD47_STEP_OSSH_OK > COM1
     New-Item -ItemType Directory -Force -Path 'C:\ProgramData\ssh' | Out-Null
     & 'C:\Program Files\OpenSSH\ssh-keygen.exe' -A
     if (-not (Test-Path 'C:\ProgramData\ssh\sshd_config')) {
@@ -238,11 +240,15 @@ try {
         icacls \$_.FullName /remove '${COMPUTER_NAME^^}\\${ACCOUNT}' | Out-Null
     }
     Add-Content -Path C:\ProgramData\ssh\sshd_config -Value 'PasswordAuthentication yes'
+    echo RD47_STEP_KEYS_OK > COM1
     netsh advfirewall firewall delete rule name=sshd | Out-Null
     netsh advfirewall firewall add rule name=RD47sshd dir=in action=allow program='C:\Program Files\OpenSSH\sshd.exe' profile=any | Out-Null
     Set-Service sshd -StartupType Automatic
     Start-Service sshd
+    echo RD47_STEP_SSHD_START > COM1
+    echo "RD47_STEP_SSHD_STATE=\$((Get-Service sshd).Status)" > COM1
 } catch {
+    echo "RD47_STEP_ERROR \$_" > COM1
     "FIRSTLOGON ERROR: \$_" | Out-File -FilePath C:\rd47\firstlogon-error.log -Append
 }
 Stop-Transcript
