@@ -339,23 +339,34 @@ impl Encoder {
         Ok(())
     }
 
-    /// Re-open the codec at a new target bitrate (issue #34): the producer
-    /// lowers the bitrate when the viewer's queue grows, and raises it again
-    /// when the link recovers. libvpx has no runtime target-bitrate control,
-    /// so the codec is destroyed and reopened; the new one has no reference
-    /// frames, so the next frame is a keyframe and the viewer resumes from a
-    /// decodable boundary instead of waiting for the periodic one.
+    /// Change the target bitrate without restarting the encoder (issue #38 rk2b):
+    /// libvpx's `vpx_codec_enc_config_set` updates the rate control at runtime, so
+    /// the next frame is an ordinary P-frame, not a keyframe. The producer lowers
+    /// the bitrate when the viewer's queue grows, and raises it again when the link
+    /// recovers.
     pub fn set_bitrate(&mut self, bitrate_kbps: u32) -> Result<()> {
         if bitrate_kbps == 0 || bitrate_kbps == self.bitrate_kbps {
             return Ok(());
         }
-        // SAFETY: self.ctx is the live encoder init_codec opened; destroy
-        // releases it once, and init_codec below opens a fresh one that Drop
-        // then releases.
-        unsafe { vpx::vpx_codec_destroy(&mut self.ctx) };
+        // SAFETY: self.ctx is the live encoder init_codec opened; the config
+        // pointer is read from the context and written back to it, and the
+        // struct lives for the call.
+        let mut cfg = unsafe {
+            let mut cfg = vpx::vpx_codec_enc_cfg_t::default();
+            check(
+                vpx::vpx_codec_enc_config_get(&self.ctx, &mut cfg),
+                "vpx_codec_enc_config_get",
+            )?;
+            cfg
+        };
+        cfg.rc_target_bitrate = bitrate_kbps;
+        // SAFETY: self.ctx is a live encoder and cfg is a config that lives for
+        // the call; libvpx updates the rate control inside the context.
+        check(
+            unsafe { vpx::vpx_codec_enc_config_set(&mut self.ctx, &cfg) },
+            "vpx_codec_enc_config_set",
+        )?;
         self.bitrate_kbps = bitrate_kbps;
-        self.init_codec()?;
-        self.force_keyframe = true;
         Ok(())
     }
 
@@ -364,16 +375,41 @@ impl Encoder {
         self.bitrate_kbps
     }
 
+    /// Lower the quantizer limits at runtime for still-screen refinement
+    /// (issue #38 rk2b): the encoder uses ordinary P-frames with tighter
+    /// quantization, not a lossless keyframe. Each call steps the limits down;
+    /// the desktop's refinement logic decides when to stop.
+    pub fn set_quantizer_limits(&mut self, min_qp: u32, max_qp: u32) -> Result<()> {
+        // SAFETY: self.ctx is the live encoder; the config is read from it,
+        // modified and written back, and lives for the call.
+        let mut cfg = unsafe {
+            let mut cfg = vpx::vpx_codec_enc_cfg_t::default();
+            check(
+                vpx::vpx_codec_enc_config_get(&self.ctx, &mut cfg),
+                "vpx_codec_enc_config_get",
+            )?;
+            cfg
+        };
+        cfg.rc_min_quantizer = min_qp;
+        cfg.rc_max_quantizer = max_qp;
+        // SAFETY: self.ctx is a live encoder and cfg lives for the call; libvpx
+        // updates the quantizer limits inside the context.
+        check(
+            unsafe { vpx::vpx_codec_enc_config_set(&mut self.ctx, &cfg) },
+            "vpx_codec_enc_config_set",
+        )?;
+        Ok(())
+    }
+
     /// Whether frames carry full-resolution chroma (issue #38).
     pub fn i444(&self) -> bool {
         self.i444
     }
 
-    /// Switch the VP9 codec between lossy and lossless coding (issue #38):
-    /// the still-screen refinement refines a still desktop to visually
-    /// lossless, and movement returns it to normal coding. The codec is
-    /// reopened (libvpx has no runtime switch), so the next frame is a
-    /// keyframe. VP8 has no lossless mode and ignores this.
+    /// Mark the encoder as refining a still screen (issue #38 rk2b): the
+    /// desktop's refinement logic steps the quantizer limits down with
+    /// `set_quantizer_limits`, using ordinary P-frames. No codec reopen, no
+    /// keyframe. VP8 has no refinement and ignores this.
     pub fn set_still(&mut self, still: bool) -> Result<()> {
         if still == self.lossless {
             return Ok(());
@@ -381,13 +417,7 @@ impl Encoder {
         if self.codec != VideoCodec::Vp9 {
             return Ok(());
         }
-        // SAFETY: self.ctx is the live encoder init_codec opened; destroy
-        // releases it once, and init_codec below opens a fresh one that Drop
-        // then releases.
-        unsafe { vpx::vpx_codec_destroy(&mut self.ctx) };
         self.lossless = still;
-        self.init_codec()?;
-        self.force_keyframe = true;
         Ok(())
     }
 

@@ -482,38 +482,79 @@ impl NvencEncoder {
         Ok(())
     }
 
-    /// Re-open the NVENC session at a new target bitrate (issue #34): the
-    /// encoder and its buffers are destroyed and a fresh session is opened, so
-    /// the next frame is an IDR the viewer can decode from.
+    /// Change the target bitrate without restarting the encoder (issue #38 rk2b):
+    /// `nvEncReconfigureEncoder` updates the rate control at runtime with
+    /// `resetEncoder = 0` and `forceIDR = 0`, so the next frame is an ordinary
+    /// P-frame, not an IDR. The producer lowers the bitrate when the viewer's
+    /// queue grows, and raises it again when the link recovers.
     pub fn set_bitrate(&mut self, bitrate_kbps: u32) -> Result<()> {
         if bitrate_kbps == 0 {
             return Ok(());
         }
         let _ctx = CtxGuard::push(&self.cuda, self.cu_ctx)?;
-        // SAFETY: each handle belongs to this session and is destroyed once;
-        // null handles (a session that never opened) are skipped.
-        unsafe {
-            if !self.encoder.is_null() {
-                if !self.input.is_null() {
-                    if let Some(f) = self.api.nvEncDestroyInputBuffer {
-                        f(self.encoder, self.input);
-                    }
-                }
-                if !self.output.is_null() {
-                    if let Some(f) = self.api.nvEncDestroyBitstreamBuffer {
-                        f(self.encoder, self.output);
-                    }
-                }
-                if let Some(f) = self.api.nvEncDestroyEncoder {
-                    f(self.encoder);
-                }
-            }
-        }
-        self.encoder = ptr::null_mut();
-        self.input = ptr::null_mut();
-        self.output = ptr::null_mut();
-        drop(_ctx);
-        self.open_session(bitrate_kbps)
+
+        // SAFETY (all zeroed() below): NVENC parameter structs are plain C
+        // data - integers, enums, pointers and reserved arrays - for which
+        // all-zero is the documented "unset" value.
+        let mut config = unsafe { std::mem::zeroed() };
+        config.version = CONFIG_VER;
+        config.profileGUID = H264_PROFILE_BASELINE_GUID;
+        config.gopLength = INFINITE_GOPLENGTH;
+        config.frameIntervalP = 1;
+        let bits_per_second = bitrate_kbps.saturating_mul(1000);
+        config.rcParams.version = RC_PARAMS_VER;
+        config.rcParams.rateControlMode = nv::_NV_ENC_PARAMS_RC_MODE_NV_ENC_PARAMS_RC_CBR;
+        config.rcParams.multiPass = nv::_NV_ENC_MULTI_PASS_NV_ENC_MULTI_PASS_DISABLED;
+        config.rcParams.averageBitRate = bits_per_second;
+        config.rcParams.maxBitRate = bits_per_second;
+        config.rcParams.vbvBufferSize = bits_per_second / 30;
+        config.rcParams.vbvInitialDelay = bits_per_second / 30;
+        config.rcParams.lookaheadDepth = 0;
+        config.rcParams.set_enableMinQP(1);
+        config.rcParams.minQP = nv::NV_ENC_QP {
+            qpInterP: MIN_QP,
+            qpInterB: MIN_QP,
+            qpIntra: MIN_QP,
+        };
+        // SAFETY: h264Config is the active member of the codec-config union
+        // for an H.264 session.
+        let h264 = unsafe { &mut config.encodeCodecConfig.h264Config };
+        h264.idrPeriod = INFINITE_GOPLENGTH;
+        h264.set_enableIntraRefresh(1);
+        h264.intraRefreshPeriod = INTRA_REFRESH_PERIOD;
+        h264.intraRefreshCnt = INTRA_REFRESH_CNT;
+        h264.set_repeatSPSPPS(1);
+        h264.maxNumRefFrames = 1;
+        h264.entropyCodingMode =
+            nv::_NV_ENC_H264_ENTROPY_CODING_MODE_NV_ENC_H264_ENTROPY_CODING_MODE_CAVLC;
+
+        let mut init: nv::NV_ENC_INITIALIZE_PARAMS = unsafe { std::mem::zeroed() };
+        init.version = INITIALIZE_PARAMS_VER;
+        init.encodeGUID = CODEC_H264_GUID;
+        init.presetGUID = PRESET_P1_GUID;
+        init.tuningInfo = nv::_NV_ENC_TUNING_INFO_NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY;
+        init.encodeWidth = self.width;
+        init.encodeHeight = self.height;
+        init.darWidth = self.width;
+        init.darHeight = self.height;
+        init.maxEncodeWidth = self.width;
+        init.maxEncodeHeight = self.height;
+        init.frameRateNum = FRAME_RATE;
+        init.frameRateDen = 1;
+        init.enablePTD = 1;
+        init.enableEncodeAsync = 0;
+        init.encodeConfig = &mut config;
+
+        let mut reconfig: nv::_NV_ENC_RECONFIGURE_PARAMS = unsafe { std::mem::zeroed() };
+        reconfig.version = struct_version(2);
+        reconfig.reInitEncodeParams = init;
+        reconfig.set_resetEncoder(0);
+        reconfig.set_forceIDR(0);
+
+        // SAFETY: self.encoder is the live session; reconfig is a versioned
+        // param struct that lives for the call; the CUDA context is current.
+        unsafe { nvcall!(self.nvEncReconfigureEncoder(self.encoder, &mut reconfig)) }?;
+        Ok(())
     }
 
     /// Make the next frame an IDR (for a viewer that joins or lost a frame).

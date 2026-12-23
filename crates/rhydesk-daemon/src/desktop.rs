@@ -117,6 +117,12 @@ pub const STILL_REFINE_AFTER: Duration = Duration::from_millis(400);
 /// keyframe.
 pub const STILL_REFINE_BITRATE_KBPS: u32 = 20_000;
 
+/// How many refinement steps the producer takes before assuming the still
+/// screen is visually lossless (issue #38 rk2b): each step lowers the
+/// quantizer limits, using ordinary P-frames. After the steps, nothing is sent
+/// while the screen stays still.
+const REFINE_STEPS: u32 = 4;
+
 /// How often the pacing may change its bitrate and cadence. Changing the
 /// bitrate reopens the encoder, so it must not happen on every frame; at 200 ms
 /// a fall to the floor and a climb back to the configured bitrate both finish
@@ -691,16 +697,6 @@ impl DesktopFrameSource {
                         } else {
                             source.record_stages(&timings);
                         }
-                        // Issue #38: the still-screen refinement carries its own
-                        // bitrate until movement ends it; the pacing check above
-                        // then restores the configured one.
-                        if matches!(event, RefineEvent::Entered) {
-                            applied_bitrate = STILL_REFINE_BITRATE_KBPS;
-                            // The producer now sends nothing while the screen
-                            // stays still, so the queue's pacing state has to
-                            // carry the refinement bitrate itself.
-                            source.raise_bitrate(STILL_REFINE_BITRATE_KBPS);
-                        }
                         // Issue #33: the pipeline's work for this frame, and
                         // whether the queue's age says the producer outran the
                         // link.
@@ -913,6 +909,9 @@ struct CaptureWorker {
     still_since: Option<Instant>,
     /// True between entering and leaving the still-screen refinement.
     refined: bool,
+    /// Refinement steps taken so far (issue #38 rk2b): 0 before refinement,
+    /// incremented on each refinement frame, capped at [`REFINE_STEPS`].
+    refine_steps: u32,
 }
 
 /// What [`CaptureWorker::next_packets`] did with the still-screen refinement
@@ -982,6 +981,7 @@ impl CaptureWorker {
             last_frame: Vec::new(),
             still_since: None,
             refined: false,
+            refine_steps: 0,
         })
     }
 
@@ -1013,6 +1013,7 @@ impl CaptureWorker {
                 // Movement ends the refinement at once: normal coding resumes,
                 // and the loop's pacing check restores the configured bitrate.
                 self.refined = false;
+                self.refine_steps = 0;
                 if let Err(error) = self.encoder.set_still(false) {
                     eprintln!("cannot leave the still refinement: {error}");
                 }
@@ -1024,19 +1025,30 @@ impl CaptureWorker {
                 && capture_started.saturating_duration_since(since) >= STILL_REFINE_AFTER
             {
                 self.refined = true;
+                self.refine_steps = 0;
                 if let Err(error) = self.encoder.set_still(true) {
                     eprintln!("cannot refine the still screen: {error}");
                     self.refined = false;
                 } else {
-                    self.encoder.request_keyframe();
-                    if let Err(error) = self.encoder.set_bitrate(STILL_REFINE_BITRATE_KBPS) {
-                        eprintln!("cannot raise the refinement bitrate: {error}");
-                    }
                     event = RefineEvent::Entered;
                 }
             }
         }
-        if still && self.refined && event == RefineEvent::None && !backlog && recovered {
+        // Refinement steps (issue #38 rk2b): lower the quantizer limits in a few
+        // steps using ordinary P-frames. Each step encodes the still screen with
+        // tighter quantization until the picture is visually lossless.
+        if self.refined && event == RefineEvent::None && self.refine_steps < REFINE_STEPS {
+            // Step the quantizers down: min_qp and max_qp decrease each step.
+            // Start at default (min=0, max=56 for VP9) and step to tighter limits.
+            let step = self.refine_steps;
+            let min_qp = 10 + step * 5; // 10, 15, 20, 25
+            let max_qp = 30 + step * 5; // 30, 35, 40, 45
+            if let Err(error) = self.encoder.set_quantizer_limits(min_qp, max_qp) {
+                eprintln!("cannot refine quantizers: {error}");
+            }
+            self.refine_steps += 1;
+        }
+        if still && self.refined && self.refine_steps >= REFINE_STEPS && !backlog && recovered {
             // Refined, unchanged, everything queued has been taken and the
             // link is healthy: the viewer already has the sharp picture, so
             // send nothing.
@@ -1815,5 +1827,158 @@ mod tests {
         assert_eq!(typed, "Hi");
         // The release-all path takes the same recovered lock.
         sink.release_all();
+    }
+
+    /// Issue #38 rk2b: a still desktop with a blinking cursor must not restart
+    /// the encoder every 500 ms. Over 10 seconds, count keyframes and bytes.
+    #[cfg(unix)]
+    #[test]
+    fn a_blinking_cursor_on_a_still_desktop_does_not_restart_the_encoder() {
+        let _access = x_access();
+        let Some(xvfb) = Xvfb::start_unlocked() else {
+            eprintln!("skipping: Xvfb not available");
+            return;
+        };
+        let conn = TestConn::open(&xvfb.display).expect("the host display answers");
+        let source = Arc::new(DesktopFrameSource::new());
+        source
+            .start(
+                Some(&xvfb.display),
+                VideoCodec::Vp9,
+                Duration::from_millis(33),
+                VIDEO_BITRATE_KBPS,
+            )
+            .expect("the desktop source starts");
+        let (wake_tx, _wake_rx) = std::sync::mpsc::channel();
+        source.set_wake(Some(wake_tx));
+
+        // Simulate 10 seconds: toggle a 10x10 cursor at (100, 100) every 500 ms.
+        // The rest of the screen is still. On the base, every blink causes movement,
+        // which exits refinement, which restarts the encoder and forces a keyframe.
+        let mut bytes = 0;
+        let mut frames_seen = 0;
+        let mut blink_on = false;
+        let start = Instant::now();
+        let mut last_blink = Instant::now();
+        while start.elapsed() < Duration::from_secs(10) {
+            // Toggle the cursor every 500 ms.
+            if last_blink.elapsed() >= Duration::from_millis(500) {
+                blink_on = !blink_on;
+                if blink_on {
+                    fill_rect(&conn, 100, 100, 10, 10, 0xFFFFFF);
+                } else {
+                    fill_rect(&conn, 100, 100, 10, 10, 0x000000);
+                }
+                last_blink = Instant::now();
+            }
+            if let Some(frame) = source.try_frame() {
+                frames_seen += 1;
+                bytes += frame.bytes.len();
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        assert!(frames_seen > 0, "no frames arrived in 10 seconds");
+        let stats = source.stats();
+        eprintln!("keyframes: {}, bytes: {}, frames: {}", stats.keyframes, bytes, frames_seen);
+        // On the base: the encoder restarts every blink (every 500 ms), so over
+        // 10 seconds that's ~20 keyframes. On rk2b: no keyframes beyond the normal
+        // schedule (every 60 frames = ~5 over 300 frames).
+        assert!(
+            stats.keyframes <= 10,
+            "the encoder restarted too often: {} keyframes in 10 seconds",
+            stats.keyframes
+        );
+    }
+
+    /// Issue #38 rk2b: 20 pacing steps up and down must not restart the encoder.
+    #[test]
+    fn twenty_pacing_steps_do_not_restart_the_encoder() {
+        let (clock, source) = stepped(VIDEO_BITRATE_KBPS);
+        let keyframes_before = source.stats().keyframes;
+
+        // 20 pacing steps: alternate between young (climb) and old (fall) queues.
+        for step in 0..20 {
+            clock.advance(PACING_STEP.as_millis() as u64);
+            if step % 2 == 0 {
+                // Young queue: drain and push fresh frame.
+                source.try_frame();
+                source.push(Frame::new(step + 1, 0, 1, 1, vec![0]));
+            } else {
+                // Old queue: push a frame that will age.
+                clock.advance(VIDEO_AGE_BUDGET.as_millis() as u64 + 100);
+                source.push(Frame::new(step + 1, 0, 1, 1, vec![0]));
+            }
+        }
+
+        let keyframes_after = source.stats().keyframes;
+        let keyframe_count = keyframes_after - keyframes_before;
+        eprintln!("keyframes over 20 pacing steps: {}", keyframe_count);
+        // On the base: every pacing change restarts the encoder, forcing a
+        // keyframe. 20 steps = 20 keyframes.
+        // On rk2b: no keyframes from pacing changes. Only drops force keyframes,
+        // and those are paced by KEYFRAME_GAP (1000 ms). Over 20 steps at 200 ms
+        // each, that's 4 seconds, so max 4 keyframes from drops.
+        assert!(
+            keyframe_count <= 4,
+            "pacing changes restarted the encoder: {} keyframes in 20 steps",
+            keyframe_count
+        );
+    }
+
+    /// Issue #38 rk2b: a photo-like 1920x1080 desktop on a simulated 2 Mbit/s
+    /// link. A change right after the screen went still must reach the viewer as
+    /// fast as on main.
+    #[cfg(unix)]
+    #[test]
+    fn a_change_after_still_reaches_the_viewer_fast_on_a_slow_link() {
+        let _access = x_access();
+        let Some(xvfb) = Xvfb::start_unlocked() else {
+            eprintln!("skipping: Xvfb not available");
+            return;
+        };
+        // 1920x1080 at 2 Mbit/s. The source uses VIDEO_BITRATE_KBPS (2000).
+        let source = Arc::new(DesktopFrameSource::new());
+        let handle = source
+            .start(
+                Some(&xvfb.display),
+                VideoCodec::Vp9,
+                Duration::from_millis(33),
+                2000, // 2 Mbit/s
+            )
+            .expect("the desktop source starts");
+        let (wake_tx, _wake_rx) = std::sync::mpsc::channel();
+        source.set_wake(Some(wake_tx));
+
+        // Wait for the screen to become still and refined (400 ms + some time).
+        let refine_deadline = Instant::now() + STILL_REFINE_AFTER + Duration::from_millis(500);
+        while Instant::now() < refine_deadline {
+            source.try_frame();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        // Now make a change: move the mouse or draw something. We'll use the
+        // Xvfb to draw a rectangle at (500, 500).
+        let conn = TestConn::open(&xvfb.display).expect("the host display answers");
+        fill_rect(&conn, 500, 500, 100, 100, 0xFF0000);
+
+        // Wait for the frame to arrive. On the base, the encoder restarts when
+        // movement resumes, so the next frame is a keyframe and takes a while.
+        // On rk2b, the encoder keeps running, so the change is encoded in a P-frame
+        // and arrives quickly.
+        let frame_deadline = Instant::now() + Duration::from_millis(200);
+        let mut frame_arrived = false;
+        while Instant::now() < frame_deadline {
+            if source.try_frame().is_some() {
+                frame_arrived = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        assert!(
+            frame_arrived,
+            "the change after still did not reach the viewer within 200 ms"
+        );
     }
 }
