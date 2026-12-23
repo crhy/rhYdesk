@@ -28,7 +28,7 @@ jobs:
         with:
           components: clippy, rustfmt
       - name: System packages (docs/BUILDING.md)
-        run: sudo apt-get update && sudo apt-get install -y libvpx-dev libx11-dev libxext-dev libxtst-dev xvfb
+        run: sudo apt-get update && sudo apt-get install -y libvpx-dev libx11-dev libxext-dev libxtst-dev libxrandr-dev xvfb
       - name: cargo fmt --check
         run: cargo fmt --all --check
       - name: cargo clippy
