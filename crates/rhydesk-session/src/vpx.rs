@@ -199,10 +199,6 @@ extern "C" {
         ctx: *mut vpx_codec_ctx_t,
         cfg: *const vpx_codec_enc_cfg_t,
     ) -> Err;
-    pub fn vpx_codec_enc_config_get(
-        ctx: *const vpx_codec_ctx_t,
-        cfg: *mut vpx_codec_enc_cfg_t,
-    ) -> Err;
     pub fn vpx_codec_enc_init_ver(
         ctx: *mut vpx_codec_ctx_t,
         iface: *const vpx_codec_iface_t,

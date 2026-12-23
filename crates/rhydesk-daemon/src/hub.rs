@@ -2148,10 +2148,8 @@ mod tests {
         .unwrap();
         assert!(consent.is_approved());
 
-        // The viewer stops reading for two seconds: the socket buffers fill,
-        // the pump blocks and the queue ages, so the pacing falls from the
-        // ceiling (issue #38) rather than staying there.
-        std::thread::sleep(Duration::from_millis(2000));
+        // The viewer stops reading for half a second.
+        std::thread::sleep(Duration::from_millis(500));
         let stalled = source.stats();
         assert!(stalled.dropped > 0, "the stalled viewer dropped nothing");
         assert!(

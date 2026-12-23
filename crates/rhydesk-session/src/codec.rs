@@ -159,28 +159,6 @@ impl VideoEncoder {
         }
     }
 
-    /// Switch the encoder between lossy and still-screen refinement coding
-    /// (issue #38): VP9 marks the state, NVENC has no lossless mode and the
-    /// daemon raises its bitrate instead. No codec reopen, no keyframe.
-    pub fn set_still(&mut self, still: bool) -> Result<()> {
-        match self {
-            VideoEncoder::Vpx { encoder, .. } => encoder.set_still(still),
-            #[cfg(target_os = "linux")]
-            VideoEncoder::Nvenc(_) => Ok(()),
-        }
-    }
-
-    /// Lower the quantizer limits at runtime for still-screen refinement
-    /// (issue #38 rk2b): VP9 steps the limits down with ordinary P-frames.
-    /// NVENC has no runtime quantizer control and ignores this.
-    pub fn set_quantizer_limits(&mut self, min_qp: u32, max_qp: u32) -> Result<()> {
-        match self {
-            VideoEncoder::Vpx { encoder, .. } => encoder.set_quantizer_limits(min_qp, max_qp),
-            #[cfg(target_os = "linux")]
-            VideoEncoder::Nvenc(_) => Ok(()),
-        }
-    }
-
     pub fn flush(&mut self) -> Result<Vec<Packet>> {
         match self {
             VideoEncoder::Vpx { encoder, .. } => encoder.flush(),

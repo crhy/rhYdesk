@@ -4,8 +4,8 @@
 //! (I420 and I444) and NVENC H.264. The numbers land in the task notes.
 
 use rhydesk_session::{
-    bgra_to_i420_packed, bgra_to_i444_packed, psnr_bgra, Decoder, StreamCodec, VideoCodec,
-    VideoDecoder, VideoEncoder,
+    bgra_to_i420_packed, bgra_to_i444_packed, psnr_bgra, StreamCodec, VideoCodec, VideoDecoder,
+    VideoEncoder,
 };
 
 const WIDTH: usize = 1280;
@@ -229,25 +229,4 @@ fn the_fixed_desktop_measurements_for_libvpx_and_nvenc() {
         }
         Err(error) => eprintln!("NVENC not measured: {error}"),
     }
-}
-
-/// The still-screen refinement's codec mode on the same image: a still
-/// desktop encoded losslessly must come back byte-exact (the I420 the encoder
-/// converted it to, which is what the viewer shows).
-#[test]
-fn a_still_desktop_refined_losslessly_is_pixel_exact() {
-    let image = desktop_image();
-    let mut encoder =
-        VideoEncoder::software(VideoCodec::Vp9, WIDTH as u32, HEIGHT as u32, 2000).expect("vp9");
-    encoder.set_still(true).expect("lossless");
-    let mut decoder = Decoder::vp9().expect("decoder");
-    let packets = encoder.encode(0, &image).expect("encode");
-    assert!(!packets.is_empty());
-    let frames = decoder.decode(&packets[0].data).expect("decode");
-    assert_eq!(frames.len(), 1);
-    let reference = bgra_to_i420_packed(&image, WIDTH, HEIGHT);
-    assert_eq!(
-        frames[0].yuv, reference,
-        "lossless refinement is not byte-exact"
-    );
 }

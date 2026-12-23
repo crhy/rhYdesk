@@ -32,10 +32,11 @@ use std::time::{Duration, Instant};
 /// I420 plane stride alignment, as RustDesk uses it (vpx_img_alloc callers).
 const STRIDE_ALIGN: raw::c_uint = 64;
 
-/// The greatest number of frames between two keyframes. At the daemon's
-/// capture interval this is about two seconds, so a dropped frame or a late
-/// joiner resyncs quickly without paying a keyframe every frame.
-pub const KEYFRAME_INTERVAL: u32 = 60;
+/// Frames between keyframes nobody asked for: five minutes at 30 fps. Each one
+/// starts the picture afresh, and on a small bitrate the text turns to mush
+/// until it is built up again (issue #38). A joining viewer, a dropped frame
+/// and a viewer's own request each force one when it is needed.
+pub const KEYFRAME_INTERVAL: u32 = 9_000;
 
 /// Which libvpx algorithm a codec handles.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -127,16 +128,13 @@ pub struct Encoder {
     /// True when frames carry full-resolution chroma (VP9 I444 only): colour
     /// keeps the screen's resolution instead of half of it (issue #38).
     i444: bool,
-    /// True when the VP9 codec runs in lossless mode (the still-screen
-    /// refinement, issue #38): a still desktop becomes visually lossless.
-    lossless: bool,
     // Reused per frame: the I420 buffer, its layout and wrapped image.
     yuv: Vec<u8>,
     layout: I420Layout,
     image: vpx::vpx_image_t,
     /// Encode the next frame as a keyframe (a viewer joined or lost one).
     force_keyframe: bool,
-    /// The encoder config used at init, for runtime changes (issue #38 rk2b).
+    /// The encoder config used at init, for runtime changes (issue #38).
     config: vpx::vpx_codec_enc_cfg_t,
 }
 
@@ -206,7 +204,6 @@ impl Encoder {
             codec,
             bitrate_kbps,
             i444,
-            lossless: false,
             yuv: vec![0u8; yuv_len],
             layout: I420Layout {
                 y_stride,
@@ -267,7 +264,7 @@ impl Encoder {
             cfg.g_profile = 1;
         }
 
-        // Store the config for runtime changes (issue #38 rk2b).
+        // Store the config for runtime changes (issue #38).
         self.config = cfg;
         let cfg = &self.config;
 
@@ -317,19 +314,6 @@ impl Encoder {
                     },
                     "VP9E_SET_TILE_COLUMNS",
                 )?;
-                if self.lossless {
-                    // The still-screen refinement (issue #38): lossless coding
-                    // makes a still desktop visually lossless at a tiny size.
-                    check(
-                        unsafe {
-                            // SAFETY: ctx is a live encoder and the value is
-                            // the documented unsigned-int lossless switch; the
-                            // call retains nothing.
-                            vpx::vpx_codec_control_(&mut self.ctx, vpx::VP9E_SET_LOSSLESS, 1u32)
-                        },
-                        "VP9E_SET_LOSSLESS",
-                    )?;
-                }
             }
             VideoCodec::Vp8 => {
                 check(
@@ -346,7 +330,7 @@ impl Encoder {
         Ok(())
     }
 
-    /// Change the target bitrate without restarting the encoder (issue #38 rk2b):
+    /// Change the target bitrate without restarting the encoder (issue #38):
     /// libvpx's `vpx_codec_enc_config_set` updates the rate control at runtime, so
     /// the next frame is an ordinary P-frame, not a keyframe. The producer lowers
     /// the bitrate when the viewer's queue grows, and raises it again when the link
@@ -372,41 +356,9 @@ impl Encoder {
         self.bitrate_kbps
     }
 
-    /// Lower the quantizer limits at runtime for still-screen refinement
-    /// (issue #38 rk2b): the encoder uses ordinary P-frames with tighter
-    /// quantization, not a lossless keyframe. Each call steps the limits down;
-    /// the desktop's refinement logic decides when to stop.
-    pub fn set_quantizer_limits(&mut self, min_qp: u32, max_qp: u32) -> Result<()> {
-        self.config.rc_min_quantizer = min_qp;
-        self.config.rc_max_quantizer = max_qp;
-        // SAFETY: self.ctx is a live encoder and self.config is the config that
-        // was used at init, modified for the new quantizer limits; libvpx updates
-        // the quantizer limits inside the context.
-        check(
-            unsafe { vpx::vpx_codec_enc_config_set(&mut self.ctx, &self.config) },
-            "vpx_codec_enc_config_set",
-        )?;
-        Ok(())
-    }
-
     /// Whether frames carry full-resolution chroma (issue #38).
     pub fn i444(&self) -> bool {
         self.i444
-    }
-
-    /// Mark the encoder as refining a still screen (issue #38 rk2b): the
-    /// desktop's refinement logic steps the quantizer limits down with
-    /// `set_quantizer_limits`, using ordinary P-frames. No codec reopen, no
-    /// keyframe. VP8 has no refinement and ignores this.
-    pub fn set_still(&mut self, still: bool) -> Result<()> {
-        if still == self.lossless {
-            return Ok(());
-        }
-        if self.codec != VideoCodec::Vp9 {
-            return Ok(());
-        }
-        self.lossless = still;
-        Ok(())
     }
 
     /// Encode one BGRA frame (4 bytes per pixel, byte order B, G, R, A) and
@@ -1218,24 +1170,27 @@ mod tests {
     #[test]
     fn a_dropped_keyframe_resyncs_at_the_next_keyframe() {
         let (width, height) = (128u32, 128u32);
-        // One frame past the interval, so the forced keyframe is in the stream.
-        let frames = usize::try_from(KEYFRAME_INTERVAL).expect("fits") + 5;
+        let frames = 65;
         let mut encoder = Encoder::vp8(width, height, 2000).expect("encoder");
         let mut packets = Vec::new();
         for i in 0..frames {
+            // What the daemon does after a drop (Queue::admit asks for it).
+            if i == 40 {
+                encoder.request_keyframe();
+            }
             let frame = synthetic_bgra(width as usize, height as usize, i);
             packets.extend(encoder.encode(i as i64 * 33, &frame).expect("encode"));
         }
         packets.extend(encoder.flush().expect("flush"));
 
-        // The stream opens with a keyframe and the interval forces a second.
+        // The stream opens with a keyframe and the request brings a second.
         assert!(
             packets.first().is_some_and(|p| p.key),
             "the first frame is not a keyframe"
         );
         assert!(
             packets.iter().filter(|p| p.key).count() >= 2,
-            "no keyframe within {KEYFRAME_INTERVAL} frames, so a dropped frame could not resync"
+            "the requested keyframe never came, so a dropped frame could not resync"
         );
 
         // The queue dropped the first keyframe, so a controller joining at the
