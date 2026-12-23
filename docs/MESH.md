@@ -45,16 +45,18 @@ until the owner is started). To reach the owner from anywhere, see
         --directory ~/.local/share/rhydesk
 
 `check` lists every missing prerequisite with its fix - the pinned binary, the
-data directory and its TLS material, the enroll URL, the rhYdesk directory -
-and `owner` runs the same checks before it writes anything, so a fresh install
+loopback owner's TLS material, the enroll URL, the rhYdesk directory - and
+`owner` runs the same checks before it writes anything, so a fresh install
 fails with the command that resolves it instead of a raw headscale error
-(issue #30). The Linux package ships `rhydesk-meshd` and the
+(issue #30). The data directory is not one of them: the owner setup creates the
+directory it writes its configuration into, so a fresh install names nothing
+there. The Linux package ships `rhydesk-meshd` and the
 `/etc/init.d/headscale` service script; the owner stays off until you run it.
 
 **Creating a new mesh** is the owner setup above on your own PC. **Joining an
 existing mesh** needs no setup on the joining machine: take the owner's server
 URL and a single-use preauth key (`rhydesk-meshd invite-member` on the owner, or
-the phone share QR) and run `tailscale up --login-server <url> --auth-key <key>`
+the phone share QR) and run `tailscale up --login-server <url> --authkey <key>`
 on it, then add the desk-port route ([Enrollment](#enrollment) below).
 
 `owner` verifies the binary, writes `config.yaml` (loopback listen, SQLite,
@@ -118,7 +120,7 @@ talks to the running server over its unix socket):
 
 On each member:
 
-    tailscale up --login-server https://owner.example:8443 --auth-key <key>
+    tailscale up --login-server https://owner.example:8443 --authkey <key>
 
 The member's mesh address is then its tailnet IP; the rhYdesk route to the
 peer's desk port is a manual route like any other:
@@ -153,7 +155,7 @@ the key — follows the invitation bytes and the whole payload stays within the
 QR's limit even at its worst size (`crates/rhydesk-invite`). The phone joins
 like any member:
 
-    tailscale up --login-server <the owner's URL> --auth-key <the key from the QR>
+    tailscale up --login-server <the owner's URL> --authkey <the key from the QR>
 
 The share window also manages what it issued: the pending invite shows with a
 **Cancel** that expires its key now, closing the fifteen-minute window early,
