@@ -340,12 +340,10 @@ impl Encoder {
             return Ok(());
         }
         self.config.rc_target_bitrate = bitrate_kbps;
-        // SAFETY: self.ctx is a live encoder and self.config is the config that
-        // was used at init, modified for the new bitrate; libvpx updates the rate
-        // control inside the context.
         check(
-            // SAFETY: ctx was initialised by Encoder::new and config is the
-            // struct libvpx filled there; both live for the call.
+            // SAFETY: self.ctx is a live encoder and self.config is the config
+            // that was used at init, modified for the new bitrate; libvpx
+            // updates the rate control inside the context.
             unsafe { vpx::vpx_codec_enc_config_set(&mut self.ctx, &self.config) },
             "vpx_codec_enc_config_set",
         )?;
