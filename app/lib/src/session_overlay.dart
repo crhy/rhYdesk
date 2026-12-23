@@ -343,6 +343,10 @@ class _ViewingScreenState extends State<_ViewingScreen> {
   bool _keyboardOpen = false;
   // The mode chip: "Viewing" until input is sent, then "Controlling".
   bool _controlling = false;
+  // Keys released while the user still held them (issue #37): the frame area
+  // reads and writes it, and it outlives a full-screen toggle that builds a
+  // new one.
+  final Map<LogicalKeyboardKey, int> _released = <LogicalKeyboardKey, int>{};
   // The overlay bar's visibility (full screen / phone), its pin, the intro
   // toast, and whether the pointer rests on the bar.
   bool _barShown = false;
@@ -633,6 +637,7 @@ class _ViewingScreenState extends State<_ViewingScreen> {
             frame: frame,
             control: session.control,
             actualSize: _actualSize,
+            released: _released,
             onTopEdge: _edgeHover,
             onInput: _markInput,
           );
@@ -1263,6 +1268,7 @@ class _FrameArea extends StatefulWidget {
     required this.frame,
     required this.control,
     required this.actualSize,
+    required this.released,
     required this.onTopEdge,
     required this.onInput,
   });
@@ -1271,6 +1277,12 @@ class _FrameArea extends StatefulWidget {
   final FrameInfo frame;
   final bool control;
   final bool actualSize;
+
+  /// Keys the session released while the user still held them (issue #37), by
+  /// the key and the keysym they went down with. The screen owns it and hands
+  /// it down: a full-screen toggle builds a new frame area, and the KeyUp that
+  /// follows must not release the same key twice.
+  final Map<LogicalKeyboardKey, int> released;
 
   /// Whether the pointer rests in the top 2 px of the frame (rd45): the
   /// session screen turns that into the full-screen bar's top-edge dwell.
@@ -1284,7 +1296,7 @@ class _FrameArea extends StatefulWidget {
   State<_FrameArea> createState() => _FrameAreaState();
 }
 
-class _FrameAreaState extends State<_FrameArea> {
+class _FrameAreaState extends State<_FrameArea> with WidgetsBindingObserver {
   // The session screen owns the keyboard, so it holds its own focus node and
   // takes focus when it appears: autofocus alone would not steal it from a
   // field focused behind the overlay, and a keystroke must reach the host.
@@ -1295,6 +1307,12 @@ class _FrameAreaState extends State<_FrameArea> {
   // Keys sent down as keysyms, by the key the user pressed, so the release
   // sends the same keysym even if a modifier changed in between.
   final Map<LogicalKeyboardKey, int> _keysDown = <LogicalKeyboardKey, int>{};
+
+  // Keys [_releaseAll] released while the user still holds them, with the
+  // keysym they went down with: the KeyUp that follows must not release them
+  // again (issue #37). The screen owns the map, so a frame area rebuilt by a
+  // full-screen toggle remembers what it released too.
+  Map<LogicalKeyboardKey, int> get _released => widget.released;
 
   // Touch gesture state (task rd28): a press that does not travel is a tap
   // (a click); a press that travels is a drag (pointer moves); a press held
@@ -1313,14 +1331,69 @@ class _FrameAreaState extends State<_FrameArea> {
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    _focusNode.addListener(_onFocusChanged);
     _focusNode.requestFocus();
   }
 
   @override
   void dispose() {
     _longPressTimer?.cancel();
+    _focusNode.removeListener(_onFocusChanged);
+    WidgetsBinding.instance.removeObserver(this);
+    // Issue #37: whatever the host still holds goes down as released when the
+    // frame goes away, so no key or button is left pressed behind it.
+    _releaseAll();
     _focusNode.dispose();
     super.dispose();
+  }
+
+  // The frame loses the keyboard when focus moves away - a shortcut on the
+  // viewer's own desktop, a dialog, another window - and everything sent down
+  // is released at once (issue #37).
+  void _onFocusChanged() {
+    if (!_focusNode.hasFocus) _releaseAll();
+  }
+
+  // The app going to the background ends control the same way: the host keeps
+  // whatever was pressed until it is told to let go.
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state != AppLifecycleState.resumed) _releaseAll();
+  }
+
+  // Control withdrawn while the frame stays (the host took Control away): the
+  // keys and buttons already sent down are released, not left pressed.
+  @override
+  void didUpdateWidget(_FrameArea oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (!widget.control && oldWidget.control) _releaseAll();
+  }
+
+  /// Release everything the host still holds: every key sent down, newest
+  /// first as the host's own release-all does, and every mouse button pressed.
+  /// One method for every way control ends (issue #37), so a key can never
+  /// stay stuck on the host when the frame, the window or the session goes.
+  void _releaseAll() {
+    if (_keysDown.isNotEmpty) {
+      for (final entry in _keysDown.entries.toList().reversed) {
+        widget.controller.sendKey(keysym: entry.value, down: false);
+        _released[entry.key] = entry.value;
+      }
+      _keysDown.clear();
+    }
+    if (_lastButtons != 0) {
+      final held = _lastButtons;
+      _lastButtons = 0;
+      void check(int mask, String name) {
+        if (held & mask != 0) {
+          widget.controller.sendButton(button: name, down: false);
+        }
+      }
+      check(kPrimaryButton, 'left');
+      check(kSecondaryButton, 'right');
+      check(kTertiaryButton, 'middle');
+    }
   }
 
   @override
@@ -1504,14 +1577,18 @@ class _FrameAreaState extends State<_FrameArea> {
 
   KeyEventResult _key(KeyEvent event) {
     // F11 belongs to the viewer (full screen), never to the host, and neither
-    // does Ctrl+Alt+Home (rd45): both bubble up to the session screen.
+    // does Ctrl+Alt+Home (rd45): both bubble up to the session screen. What
+    // the frame sent down is released first, so a shortcut taken while a key
+    // is held never leaves it pressed on the host (issue #37).
     if (event.logicalKey == LogicalKeyboardKey.f11) {
+      _releaseAll();
       return KeyEventResult.ignored;
     }
     final keyboard = HardwareKeyboard.instance;
     if (event.logicalKey == LogicalKeyboardKey.home &&
         keyboard.isControlPressed &&
         keyboard.isAltPressed) {
+      _releaseAll();
       return KeyEventResult.ignored;
     }
     final shortcut =
@@ -1524,6 +1601,9 @@ class _FrameAreaState extends State<_FrameArea> {
       shift: keyboard.isShiftPressed,
     );
     if (event is KeyDownEvent || event is KeyRepeatEvent) {
+      // Pressed anew after a release-all: it travels again and its own KeyUp
+      // releases it once (issue #37).
+      _released.remove(event.logicalKey);
       if (keysym != null) {
         // A named key, a modifier, or a letter under Ctrl/Alt/Super: send the
         // key itself and never its character as well (Backspace's character is
@@ -1541,6 +1621,11 @@ class _FrameAreaState extends State<_FrameArea> {
       return KeyEventResult.handled;
     }
     if (event is KeyUpEvent) {
+      // A key the release-all already released: the user letting go is not a
+      // second release (issue #37).
+      if (_released.remove(event.logicalKey) != null) {
+        return KeyEventResult.handled;
+      }
       final pressed = _keysDown.remove(event.logicalKey) ?? keysym;
       if (pressed != null) {
         widget.controller.sendKey(keysym: pressed, down: false);
