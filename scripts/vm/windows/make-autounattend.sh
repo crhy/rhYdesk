@@ -252,6 +252,16 @@ ping -n 3 127.0.0.1 >nul
 goto poll
 :up
 >COM1 echo RD47_SSHD_UP
+>COM1 echo RD47_STEP_NETSTAT
+netstat -ano | findstr ":22" >C:\rd47\net.log 2>&1
+netstat -ano | findstr /C:LISTENING >>C:\rd47\net.log 2>&1
+for /f "usebackq delims=" %%l in (C:\rd47\net.log) do >COM1 echo RD47_NET %%l
+netstat -ano | findstr ":22" | findstr "LISTENING" >nul 2>&1
+if errorlevel 1 (
+    >COM1 echo RD47_STEP_SSHD_DIRECT
+    start "" /b "C:\Program Files\OpenSSH\sshd.exe"
+    ping -n 4 127.0.0.1 >nul
+)
 exit /b 0
 :down
 >COM1 echo RD47_STEP_SSHD_DIAG
