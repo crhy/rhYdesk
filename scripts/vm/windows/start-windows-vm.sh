@@ -52,7 +52,7 @@ fi
 # plus the first-logon script the answer file calls (the SMI rejects the
 # OpenSSH chain as an answer-file value; see make-autounattend.sh).
 UNATTEND="$WORKDIR/autounattend.xml"
-FIRSTLOGON="$WORKDIR/rd47set.ps1"
+FIRSTLOGON="$WORKDIR/rd47set.cmd"
 SEED="$WORKDIR/seed.img"
 bash "$VM_WINDOWS/make-autounattend.sh" "$UNATTEND" "$FIRSTLOGON" >/dev/null || die "autounattend generation failed"
 python3 "$VM_WINDOWS/make-seed-image.py" "$UNATTEND" "$SEED" "$FIRSTLOGON" >/dev/null || die "seed image generation failed"

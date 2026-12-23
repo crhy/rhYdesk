@@ -184,18 +184,13 @@ cat >"$OUT" <<XML
             <FirstLogonCommands>
                 <SynchronousCommand wcm:action="add">
                     <Order>1</Order>
-                    <CommandLine>cmd /c "if not exist C:\rd47 mkdir C:\rd47 &amp; echo RD47_WINDOWS_READY&gt;COM1"</CommandLine>
-                    <Description>Signal the gate over the serial line that the desktop has logged in</Description>
+                    <CommandLine>cmd /c "if not exist C:\rd47 mkdir C:\rd47 &amp; copy /Y A:\RD47SET.CMD C:\rd47\rd47set.cmd &amp; echo RD47_WINDOWS_READY&gt;COM1"</CommandLine>
+                    <Description>Signal the gate over the serial line that the desktop has logged in, and copy the install batch off the seed floppy</Description>
                 </SynchronousCommand>
                 <SynchronousCommand wcm:action="add">
                     <Order>2</Order>
-                    <CommandLine>cmd /c "echo RD47_STEP_ORDER2&gt;COM1 &amp; powershell -NoProfile -ExecutionPolicy Bypass -File A:\RD47SET.PS1"</CommandLine>
-                    <Description>Run the OpenSSH install script that rides on the seed floppy</Description>
-                </SynchronousCommand>
-                <SynchronousCommand wcm:action="add">
-                    <Order>3</Order>
-                    <CommandLine>powershell -NoProfile -Command "for(\$i=0;\$i -lt 60;\$i++){if((Get-Service sshd -ErrorAction SilentlyContinue).Status -eq 'Running'){Set-Content -Path COM1 -Value 'RD47_SSHD_UP';exit 0};Start-Sleep 5};Set-Content -Path COM1 -Value 'RD47_SSHD_DOWN'"</CommandLine>
-                    <Description>Signal the gate over the serial line whether sshd ended up running (polls up to 5 min)</Description>
+                    <CommandLine>cmd /c "echo RD47_STEP_ORDER2&gt;COM1 &amp; C:\rd47\rd47set.cmd"</CommandLine>
+                    <Description>Run the OpenSSH install batch copied off the seed floppy; it signals RD47_SSHD_UP/DOWN on the serial line</Description>
                 </SynchronousCommand>
             </FirstLogonCommands>
         </component>
@@ -203,68 +198,64 @@ cat >"$OUT" <<XML
 </unattend>
 XML
 
-# The first-logon script, carried on the seed floppy (make-seed-image.py
-# stores it under the 8.3 name RD47SET.PS1, so it must stay pure ASCII and
+# The first-logon batch, carried on the seed floppy (make-seed-image.py
+# stores it under the 8.3 name RD47SET.CMD, so it must stay pure ASCII and
 # its host-side name must fit 8.3). The SMI rejects over-long answer-file
-# values, so the chain that used to be one 1336-character CommandLine lives
-# here and the answer file only calls it. Pure PowerShell 5.1, no modules.
+# values, so the OpenSSH chain lives here and the answer file only calls it.
+# Pure cmd.exe + the exes Windows ships (curl.exe, tar.exe, sc.exe,
+# ssh-keygen.exe): no PowerShell, because on a cold eval install the first
+# powershell.exe launch can stall for many minutes before a single line of
+# the script runs (observed in the xd4b fresh run: ORDER2 fired, the script's
+# first COM1 marker never did).
 cat >"$PS1_OUT" <<PS1
-# rd47set.ps1 - the gate's first-logon script, run by the answer file's
-# FirstLogonCommands as 'powershell -File A:\rd47set.ps1' from the seed
-# floppy. The OpenSSH chain, proven in the live gate guest:
-#   - install-sshd.ps1 generates no host keys and writes no sshd_config, so
-#     ssh-keygen -A runs here and the config is seeded from sshd_config_default.
-#   - ssh-keygen runs as the logon user but sshd runs as LocalSystem and
-#     refuses user-owned keys ("UNPROTECTED PRIVATE KEY FILE"), so the host
-#     keys are re-owned to SYSTEM and the user's ACE is dropped.
-#   - two Block firewall rules named sshd outrank any later allow rule, so
-#     they are deleted and one RD47sshd allow rule for sshd.exe is added.
-\$ErrorActionPreference = 'Stop'
-Start-Transcript -Path C:\rd47\firstlogon.log
-echo RD47_STEP_CHAIN_START > COM1
-try {
-    # slirp hands the guest its DHCP DNS; if that resolver blackholes, curl
-    # hangs before a single byte. Point the live adapter at public DNS first
-    # (slirp NATs it out through the host), keeping the slirp one as backup.
-    \$if = Get-NetAdapter | Where-Object Status -eq 'Up' | Select-Object -First 1
-    if (\$if) { Set-DnsClientServerAddress -InterfaceIndex \$if.InterfaceIndex -ServerAddresses '1.1.1.1','10.0.2.3' }
-    \$url = 'https://github.com/PowerShell/Win32-OpenSSH/releases/download/10.4.0.0p1-Preview/OpenSSH-Win64.zip'
-    echo RD47_STEP_CURL_START > COM1
-    \$ok = \$false
-    for (\$a = 1; \$a -le 2 -and -not \$ok; \$a++) {
-        curl.exe -L --fail --connect-timeout 20 --max-time 240 -o C:\rd47\openssh.zip \$url
-        if (\$LASTEXITCODE -eq 0) { \$ok = \$true }
-    }
-    if (-not \$ok) {
-        Invoke-WebRequest -UseBasicParsing -TimeoutSec 240 -Uri \$url -OutFile C:\rd47\openssh.zip
-    }
-    echo RD47_STEP_CURL_OK > COM1
-    Expand-Archive -Path C:\rd47\openssh.zip -DestinationPath C:\rd47\ossh -Force
-    Move-Item -Path C:\rd47\ossh\OpenSSH-Win64 -Destination 'C:\Program Files\OpenSSH'
-    & 'C:\Program Files\OpenSSH\install-sshd.ps1'
-    echo RD47_STEP_OSSH_OK > COM1
-    New-Item -ItemType Directory -Force -Path 'C:\ProgramData\ssh' | Out-Null
-    & 'C:\Program Files\OpenSSH\ssh-keygen.exe' -A
-    if (-not (Test-Path 'C:\ProgramData\ssh\sshd_config')) {
-        Copy-Item 'C:\Program Files\OpenSSH\sshd_config_default' 'C:\ProgramData\ssh\sshd_config'
-    }
-    Get-ChildItem 'C:\ProgramData\ssh\ssh_host_*_key' | ForEach-Object {
-        icacls \$_.FullName /setowner 'NT AUTHORITY\SYSTEM' | Out-Null
-        icacls \$_.FullName /remove '${COMPUTER_NAME^^}\\${ACCOUNT}' | Out-Null
-    }
-    Add-Content -Path C:\ProgramData\ssh\sshd_config -Value 'PasswordAuthentication yes'
-    echo RD47_STEP_KEYS_OK > COM1
-    netsh advfirewall firewall delete rule name=sshd | Out-Null
-    netsh advfirewall firewall add rule name=RD47sshd dir=in action=allow program='C:\Program Files\OpenSSH\sshd.exe' profile=any | Out-Null
-    Set-Service sshd -StartupType Automatic
-    Start-Service sshd
-    echo RD47_STEP_SSHD_START > COM1
-    echo "RD47_STEP_SSHD_STATE=\$((Get-Service sshd).Status)" > COM1
-} catch {
-    echo "RD47_STEP_ERROR \$_" > COM1
-    "FIRSTLOGON ERROR: \$_" | Out-File -FilePath C:\rd47\firstlogon-error.log -Append
-}
-Stop-Transcript
+@echo off
+rem rd47set.cmd - the gate's first-logon batch. The answer file's order 1
+rem copies it off the seed floppy to C:\rd47\rd47set.cmd; order 2 runs it.
+rem Pure cmd.exe plus the exes Windows ships (curl.exe, tar.exe, sc.exe,
+rem ssh-keygen.exe). Quirks it handles, proven in the live gate guest:
+rem   - install-sshd.ps1 generates no host keys and writes no sshd_config, so
+rem     ssh-keygen -A runs here and the config is seeded from the default.
+rem   - ssh-keygen runs as the logon user but sshd runs as LocalSystem and
+rem     refuses user-owned keys ("UNPROTECTED PRIVATE KEY FILE"), so the host
+rem     keys are re-owned to SYSTEM.
+rem   - two Block firewall rules named sshd outrank any later allow rule, so
+rem     they are deleted and one RD47sshd allow rule for sshd.exe is added.
+>COM1 echo RD47_STEP_CHAIN_START
+if not exist C:\rd47 mkdir C:\rd47
+set URL=https://github.com/PowerShell/Win32-OpenSSH/releases/download/10.4.0.0p1-Preview/OpenSSH-Win64.zip
+curl.exe -L --fail --connect-timeout 20 --max-time 240 -o C:\rd47\openssh.zip %URL%
+if errorlevel 1 (
+    >COM1 echo RD47_STEP_CURL_RETRY
+    curl.exe -L --fail --connect-timeout 20 --max-time 240 -o C:\rd47\openssh.zip %URL%
+)
+>COM1 echo RD47_STEP_CURL_OK
+tar.exe -xf C:\rd47\openssh.zip -C C:\rd47
+move /Y C:\rd47\OpenSSH-Win64 "C:\Program Files\OpenSSH"
+>COM1 echo RD47_STEP_OSSH_OK
+cd /d "C:\Program Files\OpenSSH"
+ssh-keygen.exe -A
+if not exist C:\ProgramData\ssh\sshd_config copy /Y sshd_config_default C:\ProgramData\ssh\sshd_config >nul
+>>C:\ProgramData\ssh\sshd_config echo PasswordAuthentication yes
+for %%f in (C:\ProgramData\ssh\ssh_host_*_key) do icacls "%%f" /setowner "NT AUTHORITY\SYSTEM" >nul
+netsh advfirewall firewall delete rule name=sshd >nul 2>&1
+netsh advfirewall firewall add rule name=RD47sshd dir=in action=allow program="C:\Program Files\OpenSSH\sshd.exe" profile=any >nul
+sc.exe delete sshd >nul 2>&1
+sc.exe create sshd binPath= "C:\Program Files\OpenSSH\sshd.exe" start= auto
+sc.exe start sshd
+>COM1 echo RD47_STEP_SSHD_START
+set TRY=0
+:poll
+sc.exe query sshd | find "RUNNING" >nul && goto up
+set /a TRY+=1
+if %TRY% geq 30 goto down
+ping -n 3 127.0.0.1 >nul
+goto poll
+:up
+>COM1 echo RD47_SSHD_UP
+exit /b 0
+:down
+>COM1 echo RD47_SSHD_DOWN
+exit /b 1
 PS1
 
 echo "wrote $OUT and $PS1_OUT"
