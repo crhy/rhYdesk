@@ -84,6 +84,9 @@ pub struct Established {
     pub granted: Vec<String>,
     /// Whether the grant includes control.
     pub control: bool,
+    /// Whether the session shares clipboard text (issue #20): the host granted
+    /// it, the viewer asked for it and the host's decision approved it.
+    pub clipboard: bool,
 }
 
 /// The peer record for `name`: a device ID, else a unique alias match. Shared
@@ -185,10 +188,18 @@ pub fn establish_with_dial(
     computers.add_route(&record.device_id(), &addr.to_string())?;
     computers.note_authenticated(&record.device_id())?;
 
-    // Request view and control inside the session, advertising the viewer's
-    // display rate and size (issue #33) so the host caps its capture to what
-    // the viewer can present; absent preferences keep the host's default.
-    let scope = vec!["view".to_string(), "control".to_string()];
+    // Request view, control and clipboard inside the session, advertising the
+    // viewer's display rate and size (issue #33) so the host caps its capture to
+    // what the viewer can present; absent preferences keep the host's default.
+    // Clipboard is asked for because a host that does not share it simply does
+    // not grant it: the session's rights are the intersection of the grant, the
+    // request and the host's decision, so an older host that never grants
+    // clipboard leaves the session exactly as it was.
+    let scope = vec![
+        "view".to_string(),
+        "control".to_string(),
+        "clipboard".to_string(),
+    ];
     let mut request_json = SessionRequest::with_viewer_codecs(&scope);
     request_json.rate_hz = options.rate_hz;
     request_json.width = options.width;
@@ -251,6 +262,7 @@ pub fn establish_with_dial(
 
     let granted = result.granted.clone();
     let control = granted.iter().any(|scope| scope == "control");
+    let clipboard = granted.iter().any(|scope| scope == "clipboard");
     Ok(Established {
         session,
         viewer_stream,
@@ -259,6 +271,7 @@ pub fn establish_with_dial(
         device_id: record.device_id(),
         granted,
         control,
+        clipboard,
     })
 }
 

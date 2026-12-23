@@ -257,6 +257,25 @@ class FakeBackend implements Backend {
     );
   }
 
+  @override
+  void setClipboard(String deviceId, bool enabled) {
+    final index = _access.indexWhere((row) => row.subject == deviceId);
+    if (index < 0) return;
+    final row = _access[index];
+    final scopes = enabled
+        ? {...row.scopes, "clipboard"}.toList()
+        : row.scopes.where((s) => s != "clipboard").toList();
+    _access[index] = AccessRow(
+      subject: row.subject,
+      subjectName: row.subjectName,
+      fingerprint: row.fingerprint,
+      scopes: scopes,
+      expiresAtSecs: row.expiresAtSecs,
+      revoked: row.revoked,
+      unattendedUntilSecs: row.unattendedUntilSecs,
+    );
+  }
+
   void _markRevoked(String deviceId) {
     final index = _access.indexWhere((row) => row.subject == deviceId);
     if (index < 0) return;

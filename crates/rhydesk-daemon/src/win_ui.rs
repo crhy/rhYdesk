@@ -124,12 +124,17 @@ impl HostUi for WindowsHostUi {
 /// in the unit tests, which run on every platform.
 #[cfg(any(windows, test))]
 fn dialog_text(request: &ConsentRequest) -> String {
-    format!(
-        "Allow {} ({}) to connect?\n\nRequested: {}\n\nYes - allow viewing and control.\nNo - deny.\nCancel - allow viewing only.",
+    let mut text = format!(
+        "Allow {} ({}) to connect?\n\nRequested: {}\n",
         request.name,
         request.fingerprint,
         request.requested.join(", ")
-    )
+    );
+    if request.requested.iter().any(|name| name == "clipboard") {
+        text.push_str("\nYes also lets this computer copy and paste text here.\n");
+    }
+    text.push_str("\nYes - allow viewing and control.\nNo - deny.\nCancel - allow viewing only.");
+    text
 }
 
 /// Map the MessageBox result to a consent answer: Yes is control, No denies,
@@ -213,6 +218,26 @@ mod tests {
         assert!(text.contains("Yes - allow viewing and control."));
         assert!(text.contains("No - deny."));
         assert!(text.contains("Cancel - allow viewing only."));
+        // A request without clipboard gets no clipboard line.
+        assert!(!text.contains("copy and paste text"));
+    }
+
+    #[test]
+    fn the_dialog_text_explains_the_clipboard_in_plain_words() {
+        // Issue #20: when clipboard is requested, the text says in plain words
+        // what Yes also shares.
+        let with_clipboard = ConsentRequest {
+            name: "Road laptop".to_string(),
+            fingerprint: "aaaa".to_string(),
+            requested: vec![
+                "view".to_string(),
+                "control".to_string(),
+                "clipboard".to_string(),
+            ],
+        };
+        let text = dialog_text(&with_clipboard);
+        assert!(text.contains("copy and paste text"));
+        assert!(text.contains("clipboard"));
     }
 
     #[test]

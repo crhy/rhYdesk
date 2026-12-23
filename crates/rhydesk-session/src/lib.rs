@@ -84,7 +84,7 @@ pub use capture::{display_info, Capturer};
 #[cfg(any(target_os = "windows", all(unix, not(target_os = "android"))))]
 pub use clipboard::{ClipboardGrant, SessionClipboard};
 #[cfg(any(target_os = "windows", all(unix, not(target_os = "android"))))]
-pub use clipboard_sync::{ClipboardSync, CLIPBOARD_SYNC_MAX_BYTES};
+pub use clipboard_sync::{ClipboardSync, CLIPBOARD_SYNC_MAX_BYTES, PUMP_INTERVAL};
 pub use codec::{StreamCodec, VideoDecoder, VideoEncoder};
 pub use encode::{
     i420_to_bgra_into, psnr_bgra, DecodedFrame, Decoder, Encoder, Packet, VideoCodec,
@@ -182,6 +182,25 @@ unsafe extern "C" fn record_x_error(
     0
 }
 
+/// Xlib's connection-loss handler (issue #20): a dead X server - the Xvfb a
+/// test kills at teardown, a host's session ending under it - must not take
+/// the daemon down. Xlib runs this, then the display's exit handler, which by
+/// default calls `exit(1)`; [`open_display`] replaces that too.
+#[cfg(all(unix, not(target_os = "android")))]
+unsafe extern "C" fn record_x_io_error(_dpy: *mut ffi::Display) -> std::os::raw::c_int {
+    0
+}
+
+/// The per-display handler Xlib runs after the connection-loss handler; the
+/// default exits the process. Returning keeps the daemon alive on a dead
+/// display; the failing X call still reports its failure through its return.
+#[cfg(all(unix, not(target_os = "android")))]
+unsafe extern "C" fn survive_x_io_error(
+    _dpy: *mut ffi::Display,
+    _user_data: *mut std::os::raw::c_void,
+) {
+}
+
 /// Replace Xlib's default error handler, which prints the error and EXITS the
 /// process, with one that only counts it. A host daemon must survive a
 /// protocol error: a resolution change made the next `XShmGetImage` fail with
@@ -192,11 +211,12 @@ unsafe extern "C" fn record_x_error(
 pub(crate) fn install_x_error_handler() {
     static INSTALL: std::sync::Once = std::sync::Once::new();
     INSTALL.call_once(|| {
-        // SAFETY: XSetErrorHandler only stores the function pointer; the
-        // handler is a plain `extern "C"` function with the Xlib signature
-        // that touches nothing but an atomic counter.
+        // SAFETY: XSetErrorHandler and XSetIOErrorHandler only store the
+        // function pointers; the handlers are plain `extern "C"` functions
+        // with the Xlib signatures that touch nothing but an atomic counter.
         unsafe {
             ffi::XSetErrorHandler(Some(record_x_error));
+            ffi::XSetIOErrorHandler(Some(record_x_io_error));
         }
     });
 }
@@ -227,6 +247,12 @@ pub(crate) fn open_display(display: Option<&str>) -> Result<*mut ffi::Display> {
             "XOpenDisplay({:?}) failed",
             display
         )));
+    }
+    // SAFETY: `dpy` is the live display XOpenDisplay returned; Xlib stores the
+    // handler pointer on it. The handler touches nothing but the process's
+    // survival, so a dead X server does not exit the daemon (issue #20).
+    unsafe {
+        ffi::XSetIOErrorExitHandler(dpy, Some(survive_x_io_error), std::ptr::null_mut());
     }
     Ok(dpy)
 }

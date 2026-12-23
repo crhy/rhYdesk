@@ -1500,6 +1500,37 @@ fn wire__crate__api__set_unattended_impl(
         },
     )
 }
+fn wire__crate__api__set_clipboard_impl(
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) -> flutter_rust_bridge::for_generated::WireSyncRust2DartSse {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_sync::<flutter_rust_bridge::for_generated::SseCodec, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "set_clipboard",
+            port: None,
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Sync,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_device_id = <String>::sse_decode(&mut deserializer);
+            let api_enabled = <bool>::sse_decode(&mut deserializer);
+            deserializer.end();
+            transform_result_sse::<_, crate::api::FfiError>((move || {
+                let output_ok = crate::api::set_clipboard(&api_device_id, api_enabled)?;
+                std::result::Result::Ok(output_ok)
+            })())
+        },
+    )
+}
 fn wire__crate__api__share_computer_impl(
     ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
     rust_vec_len_: i32,
@@ -2990,6 +3021,7 @@ impl SseDecode for crate::session::SessionState {
         let mut var_route = <Option<String>>::sse_decode(deserializer);
         let mut var_granted = <Vec<String>>::sse_decode(deserializer);
         let mut var_control = <bool>::sse_decode(deserializer);
+        let mut var_clipboard = <bool>::sse_decode(deserializer);
         let mut var_error = <Option<String>>::sse_decode(deserializer);
         return crate::session::SessionState {
             phase: var_phase,
@@ -2998,6 +3030,7 @@ impl SseDecode for crate::session::SessionState {
             route: var_route,
             granted: var_granted,
             control: var_control,
+            clipboard: var_clipboard,
             error: var_error,
         };
     }
@@ -3269,6 +3302,7 @@ fn pde_ffi_dispatcher_sync_impl(
         77 => wire__crate__wallet__wallet_rename_impl(ptr, rust_vec_len, data_len),
         78 => wire__crate__wallet__wallet_send_impl(ptr, rust_vec_len, data_len),
         79 => wire__crate__wallet__wallet_wipe_impl(ptr, rust_vec_len, data_len),
+        80 => wire__crate__api__set_clipboard_impl(ptr, rust_vec_len, data_len),
         _ => unreachable!(),
     }
 }
@@ -3622,6 +3656,7 @@ impl flutter_rust_bridge::IntoDart for crate::session::SessionState {
             self.route.into_into_dart().into_dart(),
             self.granted.into_into_dart().into_dart(),
             self.control.into_into_dart().into_dart(),
+            self.clipboard.into_into_dart().into_dart(),
             self.error.into_into_dart().into_dart(),
         ]
         .into_dart()
@@ -4195,6 +4230,7 @@ impl SseEncode for crate::session::SessionState {
         <Option<String>>::sse_encode(self.route, serializer);
         <Vec<String>>::sse_encode(self.granted, serializer);
         <bool>::sse_encode(self.control, serializer);
+        <bool>::sse_encode(self.clipboard, serializer);
         <Option<String>>::sse_encode(self.error, serializer);
     }
 }

@@ -122,7 +122,8 @@ fn worker(
                 Err(TryRecvError::Disconnected) => return,
             }
         }
-        match clip.get_text() {
+        let probed = clip.get_text();
+        match probed {
             Ok(Some(text)) => {
                 if known.as_deref() != Some(text.as_str()) {
                     known = Some(text.clone());

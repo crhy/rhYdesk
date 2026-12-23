@@ -74,6 +74,12 @@ impl Backend {
         if owner == 0 {
             return Ok(None);
         }
+        // Issue #20: a password manager marks its clipboard with
+        // `x-kde-passwordManagerHint` on the owner window; that clipboard holds
+        // a password the session must not copy, so it is skipped.
+        if password_manager_hint(conn, owner) {
+            return Ok(None);
+        }
         for target in [conn.utf8, conn.text_target, conn.string_target] {
             let result = request_text(conn, self.text.as_deref(), target)?;
             if result.is_some() {
@@ -166,6 +172,18 @@ fn intern(dpy: *mut ffi::Display, name: &str) -> ffi::Atom {
     // SAFETY: dpy is live and `c.as_ptr()` points to a NUL-terminated string
     // that lives for the whole call; only_copy=0 means Xlib does not retain it.
     unsafe { ffi::XInternAtom(dpy, c.as_ptr(), 0) }
+}
+
+/// Whether the selection owner `owner` is a password manager: KDE sets
+/// `x-kde-passwordManagerHint` on the owner window, naming the manager. A
+/// clipboard carrying it holds a password the session must not copy
+/// (issue #20). Absent, empty or unreadable means "not a password manager".
+fn password_manager_hint(conn: &Conn, owner: ffi::Window) -> bool {
+    let hint = intern(conn.dpy, "x-kde-passwordManagerHint");
+    match read_property(conn, hint, owner) {
+        Ok(Some(text)) => !text.trim().is_empty(),
+        Ok(None) | Err(_) => false,
+    }
 }
 
 /// Ask the selection owner for `target` and pump events until the answer.
@@ -391,6 +409,49 @@ mod tests {
         assert_eq!(
             clip.get_text().unwrap().as_deref(),
             Some("rhYdesk clipboard ✓ café"),
+        );
+    }
+
+    #[test]
+    fn a_password_manager_clipboard_is_skipped() {
+        // Issue #20: a clipboard a password manager owns is marked with
+        // `x-kde-passwordManagerHint` on its owner window; the session must not
+        // copy it, so a reader sees no text.
+        let Some(xserver) = xvfb::Xvfb::start() else {
+            eprintln!("skipping: Xvfb not available");
+            return;
+        };
+        let mut owner = SessionClipboard::new(Some(&xserver.display), ClipboardGrant::Granted);
+        owner.set_text("hunter2").unwrap();
+
+        let conn = TestConn::open(&xserver.display).unwrap();
+        // SAFETY: conn.dpy is TestConn's live connection and the atoms are
+        // interned on the same display just below.
+        let clipboard = intern(conn.dpy, "CLIPBOARD");
+        let hint = intern(conn.dpy, "x-kde-passwordManagerHint");
+        let string_type = intern(conn.dpy, "STRING");
+        let owner_window = unsafe { ffi::XGetSelectionOwner(conn.dpy, clipboard) };
+        assert_ne!(owner_window, 0, "the owner session holds the selection");
+        let value = b"keepassxc";
+        unsafe {
+            ffi::XChangeProperty(
+                conn.dpy,
+                owner_window,
+                hint,
+                string_type,
+                8,
+                1, // PropModeReplace
+                value.as_ptr(),
+                value.len() as raw::c_int,
+            );
+            ffi::XFlush(conn.dpy);
+        }
+
+        let mut reader = SessionClipboard::new(Some(&xserver.display), ClipboardGrant::Granted);
+        assert_eq!(
+            reader.get_text().unwrap(),
+            None,
+            "a password manager's clipboard is skipped"
         );
     }
 

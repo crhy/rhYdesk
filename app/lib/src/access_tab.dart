@@ -139,6 +139,17 @@ class AccessTab extends StatelessWidget {
             ),
           ),
           if (!row.revoked) ...[
+            if (row.scopes.contains('control')) ...[
+              Switch(
+                key: ValueKey('clipboard-toggle-${row.subject}'),
+                value: row.scopes.contains('clipboard'),
+                onChanged: (on) =>
+                    controller.setClipboard(row.subject, on == true),
+              ),
+              const SizedBox(width: 8),
+              const Text('Clipboard'),
+              const SizedBox(width: 16),
+            ],
             Switch(
               key: ValueKey('unattended-toggle-${row.subject}'),
               value: unattended != null,

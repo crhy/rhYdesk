@@ -76,6 +76,9 @@ pub struct SessionState {
     pub granted: Vec<String>,
     /// Whether the grant includes control; input is refused without it.
     pub control: bool,
+    /// Whether the grant includes clipboard text (issue #20): the session bar
+    /// shows the clipboard switch from this.
+    pub clipboard: bool,
     /// The last failure, when the flow failed.
     pub error: Option<String>,
 }
@@ -89,6 +92,7 @@ impl Default for SessionState {
             route: None,
             granted: Vec::new(),
             control: false,
+            clipboard: false,
             error: None,
         }
     }
@@ -520,6 +524,7 @@ fn set_viewing(state: &Arc<Mutex<SessionState>>, established: &Established) {
     current.route = Some(established.route.to_string());
     current.granted = established.granted.clone();
     current.control = established.control;
+    current.clipboard = established.clipboard;
 }
 
 /// Record the reconnecting state (task rd28): a dropped session keeps the

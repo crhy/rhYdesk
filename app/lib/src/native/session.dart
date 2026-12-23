@@ -175,6 +175,10 @@ class SessionState {
   /// Whether the grant includes control; input is refused without it.
   final bool control;
 
+  /// Whether the grant includes clipboard text (issue #20): the session bar
+  /// shows the clipboard switch from this.
+  final bool clipboard;
+
   /// The last failure, when the flow failed.
   final String? error;
 
@@ -185,6 +189,7 @@ class SessionState {
     this.route,
     required this.granted,
     required this.control,
+    this.clipboard = false,
     this.error,
   });
 
@@ -199,6 +204,7 @@ class SessionState {
       route.hashCode ^
       granted.hashCode ^
       control.hashCode ^
+      clipboard.hashCode ^
       error.hashCode;
 
   @override
@@ -212,5 +218,6 @@ class SessionState {
           route == other.route &&
           granted == other.granted &&
           control == other.control &&
+          clipboard == other.clipboard &&
           error == other.error;
 }

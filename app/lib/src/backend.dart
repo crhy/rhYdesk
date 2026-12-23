@@ -83,6 +83,11 @@ abstract class Backend {
   /// remote session is live is withdrawn by the daemon.
   void setUnattended(String deviceId, int? days);
 
+  /// Switch clipboard text on or off for one already-approved controller
+  /// (issue #20): the owner can allow clipboard for a device approved for
+  /// view/control without re-prompting.
+  void setClipboard(String deviceId, bool enabled);
+
   /// "Share this computer": a fresh invitation.
   InvitationInfo shareComputer({required bool protected});
 

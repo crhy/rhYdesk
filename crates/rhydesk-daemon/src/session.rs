@@ -25,16 +25,17 @@ use std::time::{Duration, Instant};
 
 use rhydesk_directory::{AccessError, ScopeFlag, ScopeFlags};
 use rhydesk_identity::{DeviceId, VerifyingKey};
+use rhydesk_session::{ClipboardSync, PUMP_INTERVAL};
 use rhydesk_transport::{accept, read_record, Session, SessionConfig, TransportError};
 
 use crate::consent::{parse_scope_names, scope_names, ConsentDecision, ConsentRequest};
 use crate::hub::DaemonHub;
 use crate::notify::SessionMode;
 use crate::protocol::{
-    endpoint_hints, hex_decode, message_kind, read_bounded, write_bounded, ConsentResult,
-    EndpointList, Frame, Hello, HelloAck, InputEvent, SessionRequest, ENDPOINTS_MAX_BYTES,
-    HELLO_MAX_BYTES, HELLO_VERSION, KIND_CONSENT, KIND_ENDPOINTS, KIND_FRAME, KIND_INPUT,
-    KIND_KEYFRAME, KIND_REQUEST,
+    clipboard_message, clipboard_text, endpoint_hints, hex_decode, message_kind, read_bounded,
+    write_bounded, ConsentResult, EndpointList, Frame, Hello, HelloAck, InputEvent, SessionRequest,
+    ENDPOINTS_MAX_BYTES, HELLO_MAX_BYTES, HELLO_VERSION, KIND_CLIPBOARD, KIND_CONSENT,
+    KIND_ENDPOINTS, KIND_FRAME, KIND_INPUT, KIND_KEYFRAME, KIND_REQUEST,
 };
 use crate::source::{FrameSource, FrameWakeSender, InputSink, PumpWake};
 use crate::ui::HostUi;
@@ -45,6 +46,37 @@ use crate::DaemonError;
 /// the pump wakes on frame production and controller records, and the hub's
 /// cut or the peer's close ends the watch.
 const STREAM_TIMEOUT: Duration = Duration::from_millis(500);
+
+/// The session's clipboard worker (issue #20): a thread that owns the host's
+/// clipboard for the session, polling it and serving paste requests. Android is
+/// a controller only and has no host clipboard, so there the worker is a worker
+/// that does nothing and the session code does not branch on the platform.
+#[cfg(any(target_os = "windows", all(unix, not(target_os = "android"))))]
+pub type ClipboardWorker = ClipboardSync;
+
+/// Start the session's clipboard worker on the host's display. `None` is the
+/// daemon's own `$DISPLAY`; a test points it at a private Xvfb.
+#[cfg(any(target_os = "windows", all(unix, not(target_os = "android"))))]
+fn start_clipboard_worker(display: Option<&str>) -> ClipboardWorker {
+    ClipboardSync::start(display.map(str::to_owned))
+}
+
+#[cfg(not(any(target_os = "windows", all(unix, not(target_os = "android")))))]
+pub struct ClipboardWorker;
+
+#[cfg(not(any(target_os = "windows", all(unix, not(target_os = "android")))))]
+fn start_clipboard_worker(_: Option<&str>) -> ClipboardWorker {
+    ClipboardWorker
+}
+
+#[cfg(not(any(target_os = "windows", all(unix, not(target_os = "android")))))]
+impl ClipboardWorker {
+    fn set_remote(&self, _text: String) {}
+
+    fn take_local_change(&self) -> Option<String> {
+        None
+    }
+}
 
 /// Run one controller session to completion over `stream`.
 pub fn handle_connection(
@@ -154,6 +186,14 @@ pub fn handle_connection(
     // Show the strip, then pump until the stop signal, the peer, or a fault.
     let granted_names = scope_names(granted);
     ui.show_strip(&name, &granted_names);
+    // Issue #20: while clipboard holds, a worker thread owns the host's
+    // clipboard for this session - it polls the desktop clipboard, serves paste
+    // requests and takes the text the peer copied. Dropping it at the end stops
+    // the worker and frees the selection, so the session's text does not outlive
+    // the session.
+    let mut clipboard = granted
+        .has(ScopeFlag::Clipboard)
+        .then(|| start_clipboard_worker(hub.clipboard_display()));
     // Task rd44: announce the connected session. The announcement is best
     // effort: with no notifier wired (Android, Windows) it simply says
     // nothing, and the notifier itself decides whether the announcement is
@@ -200,6 +240,7 @@ pub fn handle_connection(
         &hub,
         source.as_ref(),
         sink.as_ref(),
+        &mut clipboard,
         &stop_rx,
         &wake_rx,
         &mut tally,
@@ -324,9 +365,12 @@ fn consent_phase(
     // rd12).
     let decision = if hub.is_unattended(&device) {
         println!("unattended session for {name} ({device})");
+        // An unattended grant was approved locally with Allow control, so it
+        // carries clipboard like any other control session (issue #20).
         ConsentDecision::approved(ScopeFlags::from_flags([
             ScopeFlag::View,
             ScopeFlag::Control,
+            ScopeFlag::Clipboard,
         ]))
     } else {
         ui.ask_consent(&ConsentRequest {
@@ -391,18 +435,21 @@ fn consent_phase(
 }
 
 /// Stream frames while View holds, apply granted input while Control holds,
-/// and stop on the hub's signal, the peer's close, a fault, or a grant that
-/// no longer passes. The rights are re-evaluated on every pass against the
-/// live grant: a revoke, a re-issue or an expiry reaches the session at once
-/// (task rd21). Input without Control is dropped. Frames larger than one
-/// transport message are cut into bounded chunks (task rd22), and a stop
-/// landing mid-frame ends the send at the next chunk.
+/// move clipboard text while Clipboard holds, and stop on the hub's signal, the
+/// peer, a fault, or a grant that no longer passes. The rights are re-evaluated
+/// on every pass against the live grant: a revoke, a re-issue or an expiry
+/// reaches the session at once (task rd21). Input without Control is dropped.
+/// Frames larger than one transport message are cut into bounded chunks (task
+/// rd22), and a stop landing mid-frame ends the send at the next chunk.
 ///
 /// The pump never blocks on the socket (task rd33, issue #6): it waits on the
 /// wake channel the frame producer and the socket watcher feed, so video is
-/// paced by the capture and input is applied the moment it arrives. The first
-/// pass drains the frames the handshake left queued; later passes send one
-/// frame each, so a stop, a revoke and input stay responsive under load.
+/// paced by the capture and input is applied the moment it arrives. The wait is
+/// bounded by [`PUMP_INTERVAL`], the clipboard worker's own rate, so a copy on
+/// the host desktop reaches the peer without a wake of its own; every pass
+/// re-checks the rights, which is what an expiry needs anyway. The first pass
+/// drains the frames the handshake left queued; later passes send one frame
+/// each, so a stop, a revoke and input stay responsive under load.
 #[allow(clippy::too_many_arguments)]
 fn pump(
     session: &mut Session<TcpStream>,
@@ -411,6 +458,7 @@ fn pump(
     hub: &DaemonHub,
     source: &dyn FrameSource,
     sink: &dyn InputSink,
+    clipboard: &mut Option<ClipboardWorker>,
     stop_rx: &mpsc::Receiver<()>,
     wake_rx: &mpsc::Receiver<PumpWake>,
     tally: &mut SessionTally,
@@ -445,6 +493,27 @@ fn pump(
         }
         held_control = control;
 
+        // Issue #20: a copy on the host desktop leaves for the peer while
+        // Clipboard holds. When the grant no longer carries it - the host
+        // switched clipboard off mid-session - the worker is dropped, which
+        // stops it and frees the selection, so the session's text does not
+        // outlive the permission.
+        if scope.has(ScopeFlag::Clipboard) {
+            // The owner may switch clipboard on for an already-approved device
+            // while the session runs (issue #20): the worker starts then.
+            if clipboard.is_none() {
+                *clipboard = Some(start_clipboard_worker(hub.clipboard_display()));
+            }
+            if let Some(text) = clipboard
+                .as_ref()
+                .and_then(|worker| worker.take_local_change())
+            {
+                send_clipboard(session, &text)?;
+            }
+        } else {
+            clipboard.take();
+        }
+
         if scope.has(ScopeFlag::View) {
             if first_pass {
                 while let Some(frame) = source.try_frame() {
@@ -459,8 +528,12 @@ fn pump(
         // Block on the wake channel (task rd33): the frame producer's signal,
         // a controller record the socket watcher framed, or the end of the
         // stream. A hub cut reaches the watcher too: it shuts the stream down,
-        // so the watcher's read ends and reports it.
-        match wake_rx.recv() {
+        // so the watcher's read ends and reports it. The wait is bounded by
+        // [`PUMP_INTERVAL`] - the clipboard's own rate - so a copy on the host
+        // desktop is noticed even when nothing else wakes the pump, and the
+        // pass re-checks the rights either way.
+        let wake = wake_rx.recv_timeout(PUMP_INTERVAL);
+        match wake {
             Ok(PumpWake::Frame) => {
                 source.serve_wake();
                 continue;
@@ -477,6 +550,14 @@ fn pump(
                                 // View only drops input: never accept input from
                                 // a remote session that was not granted Control.
                                 tally.dropped_input += 1;
+                            }
+                        }
+                        // Issue #20: the peer copied text. It goes to the host
+                        // clipboard through the worker, never onto the pump's
+                        // own thread; a session without clipboard drops it.
+                        KIND_CLIPBOARD => {
+                            if let Some(worker) = clipboard.as_ref() {
+                                worker.set_remote(clipboard_text(&message)?);
                             }
                         }
                         KIND_REQUEST => {
@@ -508,7 +589,9 @@ fn pump(
                 Err(error) => return transport_fault(stop_rx, error),
             },
             Ok(PumpWake::End(error)) => return transport_fault(stop_rx, error),
-            // The wake channel is gone: the session is over either way.
+            // The bounded wait ran out: the loop re-checks the rights and the
+            // clipboard. The wake channel is gone only when the session is over.
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
             Err(_) => return Ok(()),
         }
     }
@@ -572,6 +655,15 @@ fn transport_fault(stop_rx: &mpsc::Receiver<()>, error: TransportError) -> Resul
         _ if stop_rx.try_recv().is_ok() => Ok(()),
         other => Err(other.into()),
     }
+}
+
+/// Send one clipboard text to the controller (issue #20). The text is bounded
+/// by [`CLIPBOARD_TEXT_MAX_BYTES`] in the framing itself, so an oversized copy
+/// never reaches the peer; the worker already keeps those local.
+fn send_clipboard(session: &mut Session<TcpStream>, text: &str) -> Result<(), DaemonError> {
+    let message = clipboard_message(text)?;
+    session.send(&message)?;
+    Ok(())
 }
 
 /// Send the session decision to the controller, framed with its kind byte.

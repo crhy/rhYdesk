@@ -91,7 +91,9 @@ pub fn run_connect(
 
     // The window viewer decodes and shows the host's frames over X11 and is a
     // Unix-only convenience; everywhere else, and wherever it cannot open a
-    // display, the headless terminal viewer runs.
+    // display, the headless terminal viewer runs. Clipboard text follows the
+    // session's grant (issue #20): the window viewer owns a clipboard worker on
+    // this computer's display, the terminal viewer has no desktop to own one.
     #[cfg(all(unix, not(target_os = "android")))]
     let frames = if let Ok(mut window) = viewer::Window::open(None) {
         window.pump(
@@ -99,6 +101,7 @@ pub fn run_connect(
             established.viewer_stream.as_raw_fd(),
             established.control,
             options.save_frame.as_deref(),
+            established.clipboard,
         )?
     } else {
         terminal_fallback(&mut established.session, options, out)?

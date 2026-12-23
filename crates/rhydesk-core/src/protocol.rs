@@ -12,7 +12,9 @@
 //! * [`KIND_INPUT`] — an [`InputEvent`] from the controller,
 //! * [`KIND_ENDPOINTS`] — the host's [`EndpointList`] of reachable addresses,
 //!   offered once right after the handshake (design 04),
-//! * [`KIND_KEYFRAME`] — the controller's request for a keyframe (issue #17).
+//! * [`KIND_KEYFRAME`] — the controller's request for a keyframe (issue #17),
+//! * [`KIND_CLIPBOARD`] — one side's copied text, in either direction (issue
+//!   #20), carried as plain UTF-8 bytes capped at [`CLIPBOARD_TEXT_MAX_BYTES`].
 //!
 //! Untrusted input is bounded before parsing (AGENTS.md): the hello exchange is
 //! capped at [`HELLO_MAX_BYTES`], frame chunks at [`MAX_CHUNK_BODY`], reassembled
@@ -67,6 +69,18 @@ pub const KIND_ENDPOINTS: u8 = 0x05;
 /// reference resyncs at once instead of waiting for the next periodic one. It
 /// carries no payload; a host that does not understand it ignores the record.
 pub const KIND_KEYFRAME: u8 = 0x06;
+
+/// Kind byte: one side's copied clipboard text (issue #20). Either end sends
+/// it when its clipboard changed and the session was granted clipboard; the
+/// payload is the text's UTF-8 bytes and nothing else. A peer that does not
+/// understand the kind ignores the record.
+pub const KIND_CLIPBOARD: u8 = 0x07;
+
+/// Largest clipboard text one [`KIND_CLIPBOARD`] message carries (issue #20):
+/// it fits one transport message with room for the kind byte, and larger texts
+/// stay local. The session's clipboard worker uses the same bound, so a text
+/// that arrives is one the sender could send.
+pub const CLIPBOARD_TEXT_MAX_BYTES: usize = 60 * 1024;
 
 /// Largest endpoint-hint message the controller accepts, in bytes.
 pub const ENDPOINTS_MAX_BYTES: usize = 1024;
@@ -276,6 +290,37 @@ impl ConsentResult {
     pub fn is_approved(&self) -> bool {
         !self.granted.is_empty()
     }
+}
+
+/// One side's copied text as a [`KIND_CLIPBOARD`] message (issue #20): the kind
+/// byte followed by the text's UTF-8 bytes, and nothing else. Text longer than
+/// [`CLIPBOARD_TEXT_MAX_BYTES`] is refused, so a sender never frames more than
+/// one transport message carries.
+pub fn clipboard_message(text: &str) -> Result<Vec<u8>, CoreError> {
+    if text.len() > CLIPBOARD_TEXT_MAX_BYTES {
+        return Err(CoreError::Argument(format!(
+            "clipboard text exceeds {CLIPBOARD_TEXT_MAX_BYTES} bytes"
+        )));
+    }
+    let mut message = Vec::with_capacity(1 + text.len());
+    message.push(KIND_CLIPBOARD);
+    message.extend_from_slice(text.as_bytes());
+    Ok(message)
+}
+
+/// The text of a [`KIND_CLIPBOARD`] message: bounded before it is used and
+/// checked as UTF-8 (AGENTS.md: untrusted input is bounded before parsing).
+pub fn clipboard_text(message: &[u8]) -> Result<String, CoreError> {
+    let bytes = message
+        .get(1..)
+        .ok_or_else(|| CoreError::Protocol("an empty clipboard message".into()))?;
+    if bytes.len() > CLIPBOARD_TEXT_MAX_BYTES {
+        return Err(CoreError::Protocol(format!(
+            "clipboard text exceeds {CLIPBOARD_TEXT_MAX_BYTES} bytes"
+        )));
+    }
+    String::from_utf8(bytes.to_vec())
+        .map_err(|_| CoreError::Protocol("clipboard text is not UTF-8".into()))
 }
 
 /// The host's reachable addresses, offered once right after the handshake
@@ -1028,5 +1073,32 @@ mod tests {
         assert_eq!(hex_encode(&[0x00, 0xff, 0xa5]), "00ffa5");
         assert_eq!(hex_decode("00FFA5"), Some(vec![0x00, 0xff, 0xa5]));
         assert_eq!(hex_decode("abc"), None);
+    }
+
+    /// Issue #20: a copied text rides one message as plain UTF-8, unchanged -
+    /// accents, a non-Latin script, several lines and an emoji.
+    #[test]
+    fn clipboard_text_round_trips_unchanged() {
+        let text = "café ✓ 日本語\nsecond line 🎉";
+        let message = clipboard_message(text).unwrap();
+        assert_eq!(message[0], KIND_CLIPBOARD);
+        assert_eq!(message.len(), 1 + text.len());
+        assert_eq!(clipboard_text(&message).unwrap(), text);
+    }
+
+    /// The bound is checked on both sides: a sender refuses more than one
+    /// message carries, and a receiver refuses a peer that sends more.
+    #[test]
+    fn oversized_clipboard_text_is_refused_before_and_after() {
+        let big = "x".repeat(CLIPBOARD_TEXT_MAX_BYTES + 1);
+        assert!(clipboard_message(&big).is_err());
+        assert!(clipboard_message(&"x".repeat(CLIPBOARD_TEXT_MAX_BYTES)).is_ok());
+
+        let mut oversized = vec![KIND_CLIPBOARD];
+        oversized.extend_from_slice(big.as_bytes());
+        assert!(clipboard_text(&oversized).is_err());
+        assert!(clipboard_text(&[KIND_CLIPBOARD]).unwrap().is_empty());
+        assert!(clipboard_text(b"").is_err());
+        assert!(clipboard_text(&[KIND_CLIPBOARD, 0xFF]).is_err());
     }
 }

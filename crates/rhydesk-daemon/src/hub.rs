@@ -85,6 +85,10 @@ pub struct DaemonHub {
     /// the binary once the desktop is up. `None` until then - and in the
     /// tests that do not care - so a session simply announces nothing.
     notifier: Arc<Mutex<Option<Arc<dyn HostNotifier>>>>,
+    /// The X11 display the host's clipboard worker owns (issue #20): `None`
+    /// means the daemon's own `$DISPLAY`. The binary leaves it alone; the
+    /// end-to-end tests point it at a private Xvfb.
+    display: Option<String>,
 }
 
 impl DaemonHub {
@@ -114,7 +118,21 @@ impl DaemonHub {
             clock,
             unattended_snapshot: Arc::new(Mutex::new(None)),
             notifier: Arc::new(Mutex::new(None)),
+            display: None,
         }
+    }
+
+    /// The display the host's clipboard worker opens (issue #20). `None` is the
+    /// daemon's own `$DISPLAY`; a test passes a private Xvfb name.
+    pub fn with_display(mut self, display: Option<String>) -> Self {
+        self.display = display;
+        self
+    }
+
+    /// The display the host's clipboard worker owns, as [`ClipboardSync`] takes
+    /// it: `None` means `$DISPLAY`.
+    pub fn clipboard_display(&self) -> Option<&str> {
+        self.display.as_deref()
     }
 
     /// Bind the listening port; `0` asks the OS for an ephemeral port. The

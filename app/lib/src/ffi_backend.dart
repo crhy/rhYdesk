@@ -120,6 +120,10 @@ class FfiBackend implements Backend {
       api.setUnattended(deviceId: deviceId, days: days);
 
   @override
+  void setClipboard(String deviceId, bool enabled) =>
+      api.setClipboard(deviceId: deviceId, enabled: enabled);
+
+  @override
   InvitationInfo shareComputer({required bool protected}) =>
       api.shareComputer(protected: protected);
 

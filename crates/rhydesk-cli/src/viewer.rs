@@ -32,10 +32,10 @@ use std::path::Path;
 use std::ptr;
 
 use rhydesk_daemon::protocol::{
-    message_kind, FrameAssembler, InputEvent, MouseButton, CODEC_H264, CODEC_VP8, CODEC_VP9,
-    KIND_FRAME, KIND_INPUT,
+    clipboard_message, clipboard_text, message_kind, FrameAssembler, InputEvent, MouseButton,
+    CODEC_H264, CODEC_VP8, CODEC_VP9, KIND_CLIPBOARD, KIND_FRAME, KIND_INPUT,
 };
-use rhydesk_session::{DecodedFrame, StreamCodec, VideoDecoder};
+use rhydesk_session::{ClipboardSync, DecodedFrame, StreamCodec, VideoDecoder, PUMP_INTERVAL};
 use rhydesk_transport::{Session, TransportError};
 
 use crate::connect::session_error;
@@ -443,6 +443,9 @@ impl InputRouter {
 /// frames and forwards input while [`Window::pump`] runs.
 pub struct Window {
     display: *mut raw::c_void,
+    /// The display name this window was opened on (`None` = `$DISPLAY`), which
+    /// is also the display the session's clipboard worker owns (issue #20).
+    display_name: Option<String>,
     visual: *mut raw::c_void,
     window: u64,
     gc: *mut raw::c_void,
@@ -507,6 +510,7 @@ impl Window {
         let fd = unsafe { XConnectionNumber(display) };
         Ok(Window {
             display,
+            display_name: display_name.map(str::to_owned),
             visual,
             window,
             gc,
@@ -528,18 +532,30 @@ impl Window {
     /// Run the viewer until the window closes, the session ends or the display
     /// drops. Returns how many frames were blitted. `session_fd` is a duplicate
     /// of the session socket the poll loop waits on; `control` gates input;
-    /// `save` names a path that receives every decoded frame as a PPM image.
+    /// `save` names a path that receives every decoded frame as a PPM image;
+    /// `clipboard` starts the session's clipboard worker on this window's
+    /// display (issue #20), which polls the desktop clipboard, puts the peer's
+    /// text on it and reports local copies to the peer.
     pub fn pump(
         &mut self,
         session: &mut Session<TcpStream>,
         session_fd: raw::c_int,
         control: bool,
         save: Option<&Path>,
+        clipboard: bool,
     ) -> Result<u64, CliError> {
         let mut assembler = FrameAssembler::new();
         let mut decoder: Option<(u8, VideoDecoder)> = None;
         let mut message = Vec::new();
         let mut frames = 0u64;
+        // A clipboard session polls at the clipboard's own rate so a local copy
+        // is noticed; without one the loop waits forever, as before.
+        let worker = clipboard.then(|| ClipboardSync::start(self.display_name.clone()));
+        let wait_ms: raw::c_int = if worker.is_some() {
+            PUMP_INTERVAL.as_millis() as raw::c_int
+        } else {
+            -1
+        };
         let mut fds = [
             PollFd {
                 fd: self.fd,
@@ -554,6 +570,13 @@ impl Window {
         ];
 
         loop {
+            // A copy on this computer leaves for the peer while the session
+            // holds clipboard.
+            if let Some(text) = worker.as_ref().and_then(ClipboardSync::take_local_change) {
+                let encoded = clipboard_message(&text)?;
+                session.send(&encoded)?;
+            }
+
             // Drain any events already buffered so input leaves immediately.
             while !self.closed && unsafe { XPending(self.display) } > 0 {
                 let mut event = XEventUnion { kind: 0 };
@@ -569,7 +592,7 @@ impl Window {
 
             // Wait for the X connection or the session socket.
             // SAFETY: fds points at two valid descriptors.
-            let ready = unsafe { poll(fds.as_mut_ptr(), 2, -1) };
+            let ready = unsafe { poll(fds.as_mut_ptr(), 2, wait_ms) };
             if ready < 0 {
                 return Err(CliError::Io(std::io::Error::last_os_error()));
             }
@@ -606,6 +629,15 @@ impl Window {
             if fds[1].revents & POLLIN != 0 {
                 match session.recv(&mut message) {
                     Ok(()) => {
+                        // Issue #20: the host copied text. It goes on this
+                        // computer's clipboard through the worker, so a paste
+                        // here uses it before the next poll.
+                        if message_kind(&message).map_err(session_error)? == KIND_CLIPBOARD {
+                            if let Some(worker) = worker.as_ref() {
+                                worker.set_remote(clipboard_text(&message)?);
+                            }
+                            continue;
+                        }
                         if message_kind(&message).map_err(session_error)? != KIND_FRAME {
                             continue;
                         }

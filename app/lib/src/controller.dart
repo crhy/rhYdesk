@@ -383,6 +383,13 @@ class Controller extends ChangeNotifier {
     backend.setUnattended(deviceId, days);
   });
 
+  /// Switch clipboard text sharing on or off for one already-approved
+  /// controller (issue #20): the owner can allow clipboard for a device
+  /// approved for view/control without re-prompting.
+  void setClipboard(String deviceId, bool enabled) => _apply(() {
+    backend.setClipboard(deviceId, enabled);
+  });
+
   /// "Share this computer" / "Show QR code" (design 03): open the share
   /// window, restarting it only when none is open or the last one is spent
   /// (closed, failed or approved). Closing the dialog does not stop the

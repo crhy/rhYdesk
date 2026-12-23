@@ -537,6 +537,13 @@ class _ViewingScreenState extends State<_ViewingScreen> {
     final bar = _SessionBar(
       name: name,
       session: session,
+      clipboardOn: session.clipboard,
+      onToggleClipboard: () => _barAction(() {
+        final target = controller.sessionTarget;
+        if (target != null && session.control) {
+          controller.setClipboard(target, !session.clipboard);
+        }
+      }),
       live: frame != null,
       actualSize: _actualSize,
       keyboardOpen: _keyboardOpen,
@@ -683,6 +690,8 @@ class _SessionBar extends StatelessWidget {
   const _SessionBar({
     required this.name,
     required this.session,
+    required this.clipboardOn,
+    required this.onToggleClipboard,
     required this.live,
     required this.actualSize,
     required this.keyboardOpen,
@@ -702,6 +711,8 @@ class _SessionBar extends StatelessWidget {
 
   final String name;
   final SessionState session;
+  final bool clipboardOn;
+  final VoidCallback onToggleClipboard;
   final bool live;
   final bool actualSize;
   final bool keyboardOpen;
@@ -809,7 +820,7 @@ class _SessionBar extends StatelessWidget {
                       child: Row(
                         mainAxisSize: MainAxisSize.min,
                         children: [
-                          if (!narrow) ...[
+                          if (!compactChip) ...[
                             const BrandMark(size: 20),
                             const SizedBox(width: 8),
                           ],
@@ -831,7 +842,13 @@ class _SessionBar extends StatelessWidget {
                             compact: compactChip,
                           ),
                           if (!narrow) ...[
-                            const SizedBox(width: 8),
+                            const SizedBox(width: 6),
+                            _ClipboardChip(
+                              on: clipboardOn,
+                              controlling: controlling,
+                              onTap: onToggleClipboard,
+                            ),
+                            const SizedBox(width: 6),
                             _StreamDot(live: live),
                           ],
                         ],
@@ -1114,6 +1131,52 @@ class _ModeChip extends StatelessWidget {
             height: 1.2,
           ),
         ),
+      ),
+    );
+  }
+}
+
+/// The clipboard chip (issue #20): shows whether clipboard text sharing is on
+/// for this session. A controller with control can switch it on or off once;
+/// a view-only session sees it but cannot change it.
+class _ClipboardChip extends StatelessWidget {
+  const _ClipboardChip({
+    required this.on,
+    required this.controlling,
+    required this.onTap,
+  });
+
+  final bool on;
+  final bool controlling;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final background =
+        on ? const Color(0xFF79c4ff) : const Color(0x24FFFFFF);
+    final foreground = on ? const Color(0xFF06121f) : Colors.white;
+    final chip = Container(
+      padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 3),
+      decoration: BoxDecoration(
+        color: background,
+        borderRadius: BorderRadius.circular(8),
+      ),
+      child: Icon(
+        on ? Icons.content_paste : Icons.content_paste_go,
+        size: 16,
+        color: foreground,
+      ),
+    );
+    if (!controlling) {
+      return Semantics(label: 'Clipboard: ${on ? 'on' : 'off'}', child: chip);
+    }
+    return Semantics(
+      label: 'Clipboard ${on ? 'on' : 'off'}, tap to switch',
+      button: true,
+      child: InkWell(
+        onTap: onTap,
+        borderRadius: BorderRadius.circular(8),
+        child: chip,
       ),
     );
   }
