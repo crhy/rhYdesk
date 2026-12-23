@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 use rhydesk_daemon::hub::DaemonHub;
 use rhydesk_daemon::protocol::{
     hex_encode, read_bounded, write_bounded, ConsentResult, Hello, HelloAck, SessionRequest,
-    KIND_CONSENT, KIND_ENDPOINTS, KIND_REQUEST, HELLO_MAX_BYTES, HELLO_VERSION,
+    HELLO_MAX_BYTES, HELLO_VERSION, KIND_CONSENT, KIND_ENDPOINTS, KIND_REQUEST,
 };
 use rhydesk_daemon::source::{NoopInputSink, NullFrameSource};
 use rhydesk_daemon::zenity_ui::ZenityHostUi;
@@ -30,7 +30,10 @@ use rhydesk_transport::{connect, Session, SessionConfig, StaticKeys};
 
 /// A throwaway directory for the test (tiny files; removed at the end).
 fn temp_dir(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("rhydesk-zenity-chain-{name}-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!(
+        "rhydesk-zenity-chain-{name}-{}",
+        std::process::id()
+    ));
     std::fs::create_dir_all(&dir).unwrap();
     dir
 }
@@ -61,7 +64,10 @@ fn fake_zenity(dir: &Path, script: &str) -> PathBuf {
         .write_all(format!("#!/bin/sh\n{script}\n").as_bytes())
         .unwrap();
     drop(stdin);
-    assert!(child.wait().unwrap().success(), "writing the fake zenity failed");
+    assert!(
+        child.wait().unwrap().success(),
+        "writing the fake zenity failed"
+    );
     bin
 }
 
@@ -116,7 +122,9 @@ fn establish(
 
     let mut buffer = Vec::new();
     loop {
-        session.recv(&mut buffer).map_err(|error| error.to_string())?;
+        session
+            .recv(&mut buffer)
+            .map_err(|error| error.to_string())?;
         match buffer.first().copied() {
             // The host may offer endpoint hints right after the handshake
             // (design 04); they are not the consent result.
@@ -180,11 +188,22 @@ fn the_desktop_session_without_gtk4_prompts_through_a_visible_zenity_dialog() {
     addr.set_ip(Ipv4Addr::LOCALHOST.into());
     let hub_thread = hub.clone();
     std::thread::spawn(move || {
-        let _ = hub_thread.run(listener, ui, Arc::new(NullFrameSource), Arc::new(NoopInputSink));
+        let _ = hub_thread.run(
+            listener,
+            ui,
+            Arc::new(NullFrameSource),
+            Arc::new(NoopInputSink),
+        );
     });
 
-    let (mut session, consent) =
-        establish(addr, &controller, host_key, host_keys.public(), &["view", "control"]).unwrap();
+    let (mut session, consent) = establish(
+        addr,
+        &controller,
+        host_key,
+        host_keys.public(),
+        &["view", "control"],
+    )
+    .unwrap();
     assert!(consent.is_approved());
     assert_eq!(
         consent.granted,
