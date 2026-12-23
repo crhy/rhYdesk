@@ -977,9 +977,11 @@ impl FrameSource for DesktopFrameSource {
     }
 }
 
-/// How long a screen that stopped changing is still encoded. The first frame
-/// after a change is coarse at these bitrates; the ones after it sharpen it.
-const SETTLE_TIME: Duration = Duration::from_secs(1);
+/// How many more frames a screen that stopped changing is still encoded. The
+/// first frame after a change is coarse at these bitrates; the ones after it
+/// sharpen it. Counted in frames, not in seconds: a graphics card needs about
+/// sixty for small text (issue #38), and a slow link lets fewer through.
+const SETTLE_FRAMES: u32 = 120;
 
 /// A settled screen is still sent this often: the traffic is how each side
 /// notices that the other is gone.
@@ -987,33 +989,36 @@ const LIVENESS_INTERVAL: Duration = Duration::from_secs(1);
 
 /// Decides which captured frames are worth encoding (issue #35).
 #[derive(Default)]
-struct StillScreen {
+pub struct StillScreen {
     last: Vec<u8>,
-    changed: Option<Instant>,
+    /// Frames encoded since the last change; `None` before the first frame.
+    sharpened: Option<u32>,
     encoded: Option<Instant>,
 }
 
 impl StillScreen {
     /// Whether to encode `pixels`, captured at `now`. `force` is for a frame
     /// the viewer needs whatever it shows, such as its first.
-    fn wants(&mut self, pixels: &[u8], force: bool, now: Instant) -> bool {
+    pub fn wants(&mut self, pixels: &[u8], force: bool, now: Instant) -> bool {
         let within = |since: Option<Instant>, time| since.is_some_and(|at| now - at < time);
         if force || self.last != pixels {
             self.last.clear();
             self.last.extend_from_slice(pixels);
-            self.changed = Some(now);
-        } else if !within(self.changed, SETTLE_TIME) && within(self.encoded, LIVENESS_INTERVAL) {
+            self.sharpened = Some(0);
+        } else if self.settling() {
+            self.sharpened = self.sharpened.map(|frames| frames + 1);
+        } else if within(self.encoded, LIVENESS_INTERVAL) {
             return false;
         }
         self.encoded = Some(now);
         true
     }
 
-    /// Whether the last change is recent enough that the frames still sharpen
-    /// the picture. A screen outside its settle time and flagged unchanged by
+    /// Whether the frames after the last change still sharpen the picture. A
+    /// screen that has settled and is flagged unchanged by
     /// the capture backend is not grabbed at all (issue #35).
-    fn settling(&self, now: Instant) -> bool {
-        self.changed.is_some_and(|at| now - at < SETTLE_TIME)
+    fn settling(&self) -> bool {
+        self.sharpened.is_some_and(|frames| frames < SETTLE_FRAMES)
     }
 
     /// The stored pixels for a liveness frame when one is due at `now`, with
@@ -1022,7 +1027,7 @@ impl StillScreen {
     /// liveness frames, and before the first frame.
     fn liveness_pixels(&mut self, now: Instant) -> Option<&[u8]> {
         let within = |since: Option<Instant>, time| since.is_some_and(|at| now - at < time);
-        if self.last.is_empty() || self.settling(now) || within(self.encoded, LIVENESS_INTERVAL) {
+        if self.last.is_empty() || self.settling() || within(self.encoded, LIVENESS_INTERVAL) {
             return None;
         }
         self.encoded = Some(now);
@@ -1122,7 +1127,7 @@ impl CaptureWorker {
     ) -> Result<(CaptureOutcome, CaptureTimings), DaemonError> {
         let now = Instant::now();
         let changed = self.capturer.screen_changed();
-        if !force && !changed && !self.still.settling(now) {
+        if !force && !changed && !self.still.settling() {
             if let Some(pixels) = self.still.liveness_pixels(now) {
                 let capture_started = Instant::now();
                 let pts = self.capturer.timestamp_ms();
@@ -1792,17 +1797,29 @@ mod tests {
         let at = |ms| start + Duration::from_millis(ms);
         let mut screen = StillScreen::default();
         assert!(screen.wants(&[1, 2], false, at(0)), "the first frame");
-        assert!(screen.wants(&[1, 2], false, at(500)), "still sharpening");
-        assert!(screen.wants(&[1, 2], false, at(999)), "still sharpening");
-        assert!(!screen.wants(&[1, 2], false, at(1033)), "settled");
-        assert!(!screen.wants(&[1, 2], false, at(1990)), "settled");
-        assert!(screen.wants(&[1, 2], false, at(2000)), "the liveness frame");
-        assert!(!screen.wants(&[1, 2], false, at(2033)));
-        assert!(screen.wants(&[1, 3], false, at(2066)), "one changed byte");
-        assert!(screen.wants(&[1, 3], false, at(3000)), "sharpening again");
-        assert!(!screen.wants(&[1, 3], false, at(3100)));
-        assert!(screen.wants(&[1, 3], true, at(3133)), "a new viewer");
-        assert!(screen.wants(&[1, 3], false, at(4100)), "sharpening for it");
+        for frame in 0..SETTLE_FRAMES {
+            // However long it takes: a slow link lets few frames through.
+            let slow = at(u64::from(frame) * 100);
+            assert!(screen.wants(&[1, 2], false, slow), "still sharpening");
+        }
+        let done = u64::from(SETTLE_FRAMES - 1) * 100;
+        assert!(!screen.wants(&[1, 2], false, at(done + 33)), "settled");
+        assert!(!screen.wants(&[1, 2], false, at(done + 990)), "settled");
+        assert!(
+            screen.wants(&[1, 2], false, at(done + 1000)),
+            "the liveness frame"
+        );
+        assert!(!screen.wants(&[1, 2], false, at(done + 1033)));
+        assert!(
+            screen.wants(&[1, 3], false, at(done + 1066)),
+            "one changed byte"
+        );
+        assert!(
+            screen.wants(&[1, 3], false, at(done + 1100)),
+            "sharpening again"
+        );
+        assert!(screen.wants(&[1, 3], true, at(done + 1133)), "a new viewer");
+        assert_eq!(screen.sharpened, Some(0), "sharpening for it");
     }
 
     #[cfg(unix)]
@@ -1835,7 +1852,7 @@ mod tests {
             frames
         };
         wait_for_frame(&source);
-        count_for(SETTLE_TIME + Duration::from_millis(300));
+        count_for(Duration::from_millis(20) * SETTLE_FRAMES * 2);
         let still = count_for(Duration::from_secs(2));
         assert!(
             (1..=3).contains(&still),
@@ -1857,7 +1874,7 @@ mod tests {
     #[test]
     fn a_settled_screen_is_not_grabbed_and_the_phases_are_counted_under_xvfb() {
         // Issue #35's measurement, on Xvfb: static text costs no grab past
-        // the settle second, a caret and full-screen motion stream at the
+        // the settle frames, a caret and full-screen motion stream at the
         // capture rate. The counts are the host-side half of the issue's
         // counters (wire bytes and CPU time need the real host).
         let _access = x_access();
@@ -1879,10 +1896,10 @@ mod tests {
         source.set_wake(Some(wake_tx));
         wait_for_frame(&source);
 
-        // Static text: past the settle second nothing is drawn, so the screen
+        // Static text: past the settle frames nothing is drawn, so the screen
         // is not grabbed at all - only the liveness frame is encoded, from the
         // stored pixels.
-        let settle_end = Instant::now() + SETTLE_TIME + Duration::from_millis(200);
+        let settle_end = Instant::now() + Duration::from_millis(20) * SETTLE_FRAMES * 2;
         while Instant::now() < settle_end {
             // Consume the settle frames as a viewer would: an overflowing
             // queue forces a keyframe grab every round, which refreshes the
@@ -1911,7 +1928,7 @@ mod tests {
         );
 
         // A caret: a small rectangle toggling every 400 ms. Every blink is a
-        // change, and the settle second keeps the screen at the capture rate.
+        // change, and sharpening keeps the screen at the capture rate.
         // The frames are drained as a viewer would: a full queue makes the
         // producer wait (issue #34), which would measure the wait, not the caret.
         let mut caret_on = true;

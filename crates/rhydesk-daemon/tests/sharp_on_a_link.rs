@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use rhydesk_daemon::desktop::{Clock, DesktopFrameSource, VIDEO_BITRATE_KBPS};
+use rhydesk_daemon::desktop::{Clock, DesktopFrameSource, StillScreen, VIDEO_BITRATE_KBPS};
 use rhydesk_daemon::protocol::{Frame, SessionRequest};
 use rhydesk_daemon::source::FrameSource;
 use rhydesk_session::{StreamCodec, VideoCodec, VideoDecoder, VideoEncoder};
@@ -94,8 +94,8 @@ struct Outcome {
     keyframes: usize,
 }
 
-/// Ten seconds of one page with a blinking cursor over a link of `link_kbps`.
-fn watch(mut encoder: VideoEncoder, codec: StreamCodec, link_kbps: u64) -> Outcome {
+/// Ten seconds of one page over a link of `link_kbps`, with a blinking cursor or perfectly still.
+fn watch(mut encoder: VideoEncoder, codec: StreamCodec, link_kbps: u64, cursor: bool) -> Outcome {
     let clock = Arc::new(StepClock(Instant::now(), AtomicU64::new(0)));
     let source = DesktopFrameSource::with_clock(Arc::clone(&clock) as Arc<dyn Clock>);
     source.seed(VIDEO_BITRATE_KBPS);
@@ -112,9 +112,10 @@ fn watch(mut encoder: VideoEncoder, codec: StreamCodec, link_kbps: u64) -> Outco
         keyframes: 0,
     };
     let mut asked = 0;
+    let mut still = StillScreen::default();
     for tick in 0..(10_000 / TICK_MS) {
         let now = tick * TICK_MS;
-        if tick > 0 && tick % 15 == 0 {
+        if cursor && tick > 0 && tick % 15 == 0 {
             blink(&mut image);
         }
         if source.pacing().bitrate_kbps != applied {
@@ -128,7 +129,7 @@ fn watch(mut encoder: VideoEncoder, codec: StreamCodec, link_kbps: u64) -> Outco
             asked = source.stats().keyframes;
             encoder.request_keyframe();
         }
-        if !source.link_is_busy() {
+        if !source.link_is_busy() && still.wants(&image, tick == 0, clock.now()) {
             for packet in encoder.encode(now as i64, &image).expect("a frame") {
                 outcome.keyframes += usize::from(packet.key);
                 source.push(Frame::new(tick as u32, now, 1, 1, packet.data));
@@ -200,7 +201,7 @@ fn report(name: &str, link: u64, seen: &Outcome) {
 #[test]
 fn text_gets_sharp_and_stays_sharp() {
     for link in [2_000, 10_000, 100_000] {
-        let seen = watch(software(), StreamCodec::Vp9, link);
+        let seen = watch(software(), StreamCodec::Vp9, link, true);
         report("VP9", link, &seen);
         assert_eq!(seen.keyframes, 1, "nothing asked for another keyframe");
         assert!(seen.worst_later > 45.0 || link == 2_000 && seen.after[2] > 45.0);
@@ -209,7 +210,7 @@ fn text_gets_sharp_and_stays_sharp() {
         }
         match VideoEncoder::h264_nvenc(WIDTH as u32, HEIGHT as u32, VIDEO_BITRATE_KBPS) {
             Ok(encoder) => {
-                let seen = watch(encoder, StreamCodec::H264, link);
+                let seen = watch(encoder, StreamCodec::H264, link, true);
                 report("NVENC", link, &seen);
                 assert_eq!(seen.keyframes, 1, "nothing asked for another keyframe");
                 if link > 2_000 {
@@ -221,6 +222,29 @@ fn text_gets_sharp_and_stays_sharp() {
                     );
                     assert!(seen.latest_ms < 200, "{} ms late", seen.latest_ms);
                 }
+            }
+            Err(error) => eprintln!("NVENC not measured: {error}"),
+        }
+    }
+}
+
+/// Issue #35 stops encoding a still screen. It may do so only once the text is
+/// sharp: with one second of sharpening the graphics card stayed at 28 dB.
+#[test]
+fn a_still_page_is_sharp_before_the_stream_goes_quiet() {
+    for link in [10_000, 100_000] {
+        let seen = watch(software(), StreamCodec::Vp9, link, false);
+        report("VP9", link, &seen);
+        assert!(seen.worst_later > 45.0);
+        match VideoEncoder::h264_nvenc(WIDTH as u32, HEIGHT as u32, VIDEO_BITRATE_KBPS) {
+            Ok(encoder) => {
+                let seen = watch(encoder, StreamCodec::H264, link, false);
+                report("NVENC", link, &seen);
+                assert!(
+                    seen.worst_later > 34.0,
+                    "stayed at {:.0} dB",
+                    seen.worst_later
+                );
             }
             Err(error) => eprintln!("NVENC not measured: {error}"),
         }
