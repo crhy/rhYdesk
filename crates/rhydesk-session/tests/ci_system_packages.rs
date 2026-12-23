@@ -27,7 +27,10 @@ fn workspace_root() -> PathBuf {
         if dir.join(".github/workflows/ci.yml").is_file() {
             return dir;
         }
-        dir = dir.parent().expect("no .github/workflows/ci.yml above the crate").to_path_buf();
+        dir = dir
+            .parent()
+            .expect("no .github/workflows/ci.yml above the crate")
+            .to_path_buf();
     }
 }
 
