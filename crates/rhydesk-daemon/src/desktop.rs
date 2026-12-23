@@ -407,8 +407,9 @@ impl DesktopFrameSource {
     }
 
     /// Set the configured capture bitrate the pacing starts from; [`Self::start`]
-    /// does this for a running source.
-    fn seed(&self, bitrate_kbps: u32) {
+    /// does this for a running source. Tests with an injected clock seed it too,
+    /// so the pacing falls from and recovers to a known base (issue #2).
+    pub fn seed(&self, bitrate_kbps: u32) {
         let mut queue = self.queue.lock().unwrap();
         queue.base_bitrate_kbps = bitrate_kbps;
         queue.bitrate_kbps = bitrate_kbps;
