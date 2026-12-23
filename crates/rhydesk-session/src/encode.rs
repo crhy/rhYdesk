@@ -113,6 +113,9 @@ pub struct Encoder {
     ctx: vpx::vpx_codec_ctx_t,
     width: u32,
     height: u32,
+    codec: VideoCodec,
+    /// The target bitrate the codec was last opened with, in kbps.
+    bitrate_kbps: u32,
     // Reused per frame: the I420 buffer, its layout and wrapped image.
     yuv: Vec<u8>,
     layout: I420Layout,
@@ -134,98 +137,6 @@ impl Encoder {
         if width == 0 || height == 0 {
             return Err(SessionError::Backend("zero-sized video dimensions".into()));
         }
-        // SAFETY: these are libvpx's static `extern` encoder-interface symbols;
-        // a shared reference to them is sound and they live for the program's
-        // lifetime.
-        let iface: *const vpx::vpx_codec_iface_t = unsafe {
-            match codec {
-                VideoCodec::Vp8 => &vpx::vpx_codec_vp8_cx_algo,
-                VideoCodec::Vp9 => &vpx::vpx_codec_vp9_cx_algo,
-            }
-        };
-        let mut cfg = vpx::vpx_codec_enc_cfg_t::default();
-        check(
-            unsafe {
-                // SAFETY: iface is a valid static encoder interface (obtained
-                // above) and `&mut cfg` points to a local default-initialized
-                // config that lives for the call; libvpx fills the defaults and
-                // retains nothing.
-                vpx::vpx_codec_enc_config_default(iface, &mut cfg, 0)
-            },
-            "vpx_codec_enc_config_default",
-        )?;
-
-        cfg.g_w = width;
-        cfg.g_h = height;
-        cfg.g_timebase = vpx::vpx_rational_t { num: 1, den: 1000 };
-        cfg.rc_undershoot_pct = 95;
-        cfg.rc_dropframe_thresh = 25;
-        // No lookahead: libvpx's VP9 default buffers 25 frames before it emits
-        // the first packet (~830 ms at 30 fps), which a remote desktop cannot
-        // afford. RustDesk's settings left this at the default.
-        cfg.g_lag_in_frames = 0;
-        cfg.g_threads = codec_threads(64);
-        cfg.g_error_resilient = vpx::VPX_ERROR_RESILIENT_DEFAULT;
-        cfg.rc_end_usage = vpx::VPX_CBR;
-        cfg.kf_mode = vpx::VPX_KF_AUTO;
-        cfg.kf_min_dist = 0;
-        cfg.kf_max_dist = KEYFRAME_INTERVAL;
-        cfg.rc_target_bitrate = bitrate_kbps;
-
-        let mut ctx = vpx::vpx_codec_ctx_t::default();
-        check(
-            unsafe {
-                // SAFETY: ctx is a local zero-initialized context, iface a valid
-                // static interface and `&cfg` a config that lives for the call;
-                // libvpx initializes the codec state inside ctx.
-                vpx::vpx_codec_enc_init_ver(&mut ctx, iface, &cfg, 0, vpx::VPX_ENCODER_ABI_VERSION)
-            },
-            "vpx_codec_enc_init_ver",
-        )?;
-
-        match codec {
-            VideoCodec::Vp9 => {
-                // Live-encoding speed and multi-threading (RustDesk).
-                check(
-                    unsafe {
-                        // SAFETY: ctx is a live encoder (init above succeeded)
-                        // and the control's value type matches
-                        // VP8E_SET_CPUUSED; the call retains nothing.
-                        vpx::vpx_codec_control_(&mut ctx, vpx::VP8E_SET_CPUUSED, 7)
-                    },
-                    "VP8E_SET_CPUUSED",
-                )?;
-                check(
-                    unsafe {
-                        // SAFETY: ctx is a live encoder and the value matches
-                        // the VP9E_SET_ROW_MT control; the call retains nothing.
-                        vpx::vpx_codec_control_(&mut ctx, vpx::VP9E_SET_ROW_MT, 1u32)
-                    },
-                    "VP9E_SET_ROW_MT",
-                )?;
-                check(
-                    unsafe {
-                        // SAFETY: ctx is a live encoder and the value matches
-                        // the VP9E_SET_TILE_COLUMNS control; the call retains
-                        // nothing.
-                        vpx::vpx_codec_control_(&mut ctx, vpx::VP9E_SET_TILE_COLUMNS, 4)
-                    },
-                    "VP9E_SET_TILE_COLUMNS",
-                )?;
-            }
-            VideoCodec::Vp8 => {
-                check(
-                    unsafe {
-                        // SAFETY: ctx is a live encoder and 12 is the documented
-                        // cpu-used maximum for VP8E_SET_CPUUSED; the call
-                        // retains nothing.
-                        vpx::vpx_codec_control_(&mut ctx, vpx::VP8E_SET_CPUUSED, 12)
-                    },
-                    "VP8E_SET_CPUUSED",
-                )?;
-            }
-        }
-
         // Probe the I420 layout once (RustDesk's get_yuvfmt): strides and
         // plane offsets depend only on the dimensions, the format and
         // STRIDE_ALIGN. Wrapping a sentinel pointer is the documented way
@@ -252,10 +163,12 @@ impl Encoder {
         let chroma_rows = (height as usize).div_ceil(2);
         let yuv_len = v_offset + uv_stride * chroma_rows;
 
-        Ok(Encoder {
-            ctx,
+        let mut encoder = Encoder {
+            ctx: vpx::vpx_codec_ctx_t::default(),
             width,
             height,
+            codec,
+            bitrate_kbps,
             yuv: vec![0u8; yuv_len],
             layout: I420Layout {
                 y_stride,
@@ -265,7 +178,136 @@ impl Encoder {
             },
             image: vpx::vpx_image_t::default(),
             force_keyframe: false,
-        })
+        };
+        encoder.init_codec()?;
+        Ok(encoder)
+    }
+
+    /// Open the libvpx codec for this encoder's size and target bitrate.
+    fn init_codec(&mut self) -> Result<()> {
+        // SAFETY: these are libvpx's static `extern` encoder-interface symbols;
+        // a shared reference to them is sound and they live for the program's
+        // lifetime.
+        let iface: *const vpx::vpx_codec_iface_t = unsafe {
+            match self.codec {
+                VideoCodec::Vp8 => &vpx::vpx_codec_vp8_cx_algo,
+                VideoCodec::Vp9 => &vpx::vpx_codec_vp9_cx_algo,
+            }
+        };
+        let mut cfg = vpx::vpx_codec_enc_cfg_t::default();
+        check(
+            unsafe {
+                // SAFETY: iface is a valid static encoder interface (obtained
+                // above) and `&mut cfg` points to a local default-initialized
+                // config that lives for the call; libvpx fills the defaults and
+                // retains nothing.
+                vpx::vpx_codec_enc_config_default(iface, &mut cfg, 0)
+            },
+            "vpx_codec_enc_config_default",
+        )?;
+
+        cfg.g_w = self.width;
+        cfg.g_h = self.height;
+        cfg.g_timebase = vpx::vpx_rational_t { num: 1, den: 1000 };
+        cfg.rc_undershoot_pct = 95;
+        cfg.rc_dropframe_thresh = 25;
+        // No lookahead: libvpx's VP9 default buffers 25 frames before it emits
+        // the first packet (~830 ms at 30 fps), which a remote desktop cannot
+        // afford. RustDesk's settings left this at the default.
+        cfg.g_lag_in_frames = 0;
+        cfg.g_threads = codec_threads(64);
+        cfg.g_error_resilient = vpx::VPX_ERROR_RESILIENT_DEFAULT;
+        cfg.rc_end_usage = vpx::VPX_CBR;
+        cfg.kf_mode = vpx::VPX_KF_AUTO;
+        cfg.kf_min_dist = 0;
+        cfg.kf_max_dist = KEYFRAME_INTERVAL;
+        cfg.rc_target_bitrate = self.bitrate_kbps;
+
+        check(
+            unsafe {
+                // SAFETY: self.ctx is a zero-initialized (or just destroyed)
+                // context, iface a valid static interface and `&cfg` a config
+                // that lives for the call; libvpx initializes the codec state
+                // inside ctx.
+                vpx::vpx_codec_enc_init_ver(
+                    &mut self.ctx,
+                    iface,
+                    &cfg,
+                    0,
+                    vpx::VPX_ENCODER_ABI_VERSION,
+                )
+            },
+            "vpx_codec_enc_init_ver",
+        )?;
+
+        match self.codec {
+            VideoCodec::Vp9 => {
+                // Live-encoding speed and multi-threading (RustDesk).
+                check(
+                    unsafe {
+                        // SAFETY: ctx is a live encoder (init above succeeded)
+                        // and the control's value type matches
+                        // VP8E_SET_CPUUSED; the call retains nothing.
+                        vpx::vpx_codec_control_(&mut self.ctx, vpx::VP8E_SET_CPUUSED, 7)
+                    },
+                    "VP8E_SET_CPUUSED",
+                )?;
+                check(
+                    unsafe {
+                        // SAFETY: ctx is a live encoder and the value matches
+                        // the VP9E_SET_ROW_MT control; the call retains nothing.
+                        vpx::vpx_codec_control_(&mut self.ctx, vpx::VP9E_SET_ROW_MT, 1u32)
+                    },
+                    "VP9E_SET_ROW_MT",
+                )?;
+                check(
+                    unsafe {
+                        // SAFETY: ctx is a live encoder and the value matches
+                        // the VP9E_SET_TILE_COLUMNS control; the call retains
+                        // nothing.
+                        vpx::vpx_codec_control_(&mut self.ctx, vpx::VP9E_SET_TILE_COLUMNS, 4)
+                    },
+                    "VP9E_SET_TILE_COLUMNS",
+                )?;
+            }
+            VideoCodec::Vp8 => {
+                check(
+                    unsafe {
+                        // SAFETY: ctx is a live encoder and 12 is the documented
+                        // cpu-used maximum for VP8E_SET_CPUUSED; the call
+                        // retains nothing.
+                        vpx::vpx_codec_control_(&mut self.ctx, vpx::VP8E_SET_CPUUSED, 12)
+                    },
+                    "VP8E_SET_CPUUSED",
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Re-open the codec at a new target bitrate (issue #34): the producer
+    /// lowers the bitrate when the viewer's queue grows, and raises it again
+    /// when the link recovers. libvpx has no runtime target-bitrate control,
+    /// so the codec is destroyed and reopened; the new one has no reference
+    /// frames, so the next frame is a keyframe and the viewer resumes from a
+    /// decodable boundary instead of waiting for the periodic one.
+    pub fn set_bitrate(&mut self, bitrate_kbps: u32) -> Result<()> {
+        if bitrate_kbps == 0 || bitrate_kbps == self.bitrate_kbps {
+            return Ok(());
+        }
+        // SAFETY: self.ctx is the live encoder init_codec opened; destroy
+        // releases it once, and init_codec below opens a fresh one that Drop
+        // then releases.
+        unsafe { vpx::vpx_codec_destroy(&mut self.ctx) };
+        self.bitrate_kbps = bitrate_kbps;
+        self.init_codec()?;
+        self.force_keyframe = true;
+        Ok(())
+    }
+
+    /// The target bitrate the codec was opened with, in kbps.
+    pub fn bitrate(&self) -> u32 {
+        self.bitrate_kbps
     }
 
     /// Encode one BGRA frame (4 bytes per pixel, byte order B, G, R, A) and
