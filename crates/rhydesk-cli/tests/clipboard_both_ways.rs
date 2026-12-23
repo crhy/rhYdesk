@@ -173,6 +173,7 @@ fn clipboard_text_pastes_on_the_other_computer_in_both_directions() {
             rate_hz: None,
             width: None,
             height: None,
+            i444: true,
         },
         &mut |_| {},
         &|addr| std::net::TcpStream::connect(addr),

@@ -25,7 +25,9 @@ use std::time::{Duration, Instant};
 
 use rhydesk_directory::{AccessError, ScopeFlag, ScopeFlags};
 use rhydesk_identity::{DeviceId, VerifyingKey};
-use rhydesk_session::{ClipboardSync, PUMP_INTERVAL};
+#[cfg(any(target_os = "windows", all(unix, not(target_os = "android"))))]
+use rhydesk_session::ClipboardSync;
+use rhydesk_session::PUMP_INTERVAL;
 use rhydesk_transport::{accept, read_record, Session, SessionConfig, TransportError};
 
 use crate::consent::{parse_scope_names, scope_names, ConsentDecision, ConsentRequest};

@@ -23,16 +23,12 @@ use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use crate::{ClipboardGrant, SessionClipboard, SessionError};
+use crate::{ClipboardGrant, SessionClipboard, SessionError, PUMP_INTERVAL};
 
 /// The largest clipboard text one sync reports: the total bound of a chunked
 /// send (task rk3b step 6, issue #20) - the transport splits it into several
 /// messages of 60 KB each. Larger texts stay local and set the too-large flag.
 pub const CLIPBOARD_SYNC_MAX_BYTES: usize = 1 << 20;
-
-/// How often the worker looks at the local clipboard (and, on X11, serves
-/// paste requests for text it owns).
-pub const PUMP_INTERVAL: Duration = Duration::from_millis(200);
 
 /// Back-off after the platform clipboard could not be opened (no display).
 const RETRY_INTERVAL: Duration = Duration::from_secs(2);

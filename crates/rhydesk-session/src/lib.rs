@@ -84,7 +84,7 @@ pub use capture::{display_info, Capturer};
 #[cfg(any(target_os = "windows", all(unix, not(target_os = "android"))))]
 pub use clipboard::{ClipboardGrant, SessionClipboard};
 #[cfg(any(target_os = "windows", all(unix, not(target_os = "android"))))]
-pub use clipboard_sync::{ClipboardSync, CLIPBOARD_SYNC_MAX_BYTES, PUMP_INTERVAL};
+pub use clipboard_sync::{ClipboardSync, CLIPBOARD_SYNC_MAX_BYTES};
 pub use codec::{StreamCodec, VideoDecoder, VideoEncoder};
 pub use encode::{
     bgra_to_i420_packed, bgra_to_i444_packed, i420_to_bgra_into, psnr_bgra, DecodedFrame, Decoder,
@@ -102,6 +102,11 @@ pub use nvenc::NvencEncoder;
 pub use win::capture::WindowsCapturer;
 #[cfg(target_os = "windows")]
 pub use win::input::WinInputBackend;
+
+/// How often the worker looks at the local clipboard (and, on X11, serves
+/// paste requests for text it owns).
+/// Android has no clipboard worker, but its session loop keeps the same rate.
+pub const PUMP_INTERVAL: std::time::Duration = std::time::Duration::from_millis(200);
 
 /// Upper bound on clipboard text, applied before any X11 call and before any
 /// property is read back (bounded untrusted input).
