@@ -63,8 +63,6 @@ fn run(args: &[String]) -> Result<(), DaemonError> {
     let mut port = DEFAULT_PORT;
     let mut ui_port = DEFAULT_UI_PORT;
     let mut data_dir_arg: Option<PathBuf> = None;
-    let mut mesh_server: Option<String> = None;
-    let mut mesh_key: Option<String> = None;
     let mut supervise = false;
     let mut index = 0;
     while index < args.len() {
@@ -83,12 +81,6 @@ fn run(args: &[String]) -> Result<(), DaemonError> {
             }
             "--data-dir" => {
                 data_dir_arg = Some(PathBuf::from(flag_value(args, &mut index, "--data-dir")?));
-            }
-            "--mesh-server" => {
-                mesh_server = Some(flag_value(args, &mut index, "--mesh-server")?);
-            }
-            "--mesh-key" => {
-                mesh_key = Some(flag_value(args, &mut index, "--mesh-key")?);
             }
             "--supervise" => {
                 supervise = true;
@@ -163,18 +155,12 @@ fn run(args: &[String]) -> Result<(), DaemonError> {
     // stored server with no key, and the sessions its members dial arrive on
     // this same hub, with the same consent. Nothing runs without a record.
     // Boot never waits for it (task rk3n step 2): the mesh runs on its own
-    // thread and a failed attempt is retried with growing pauses.
-    let pending_invite = match (mesh_server.clone(), mesh_key.clone()) {
-        (Some(server), key) => Some((server, key.unwrap_or_default())),
-        (None, _) => None,
-    };
-    let mesh = rhydesk_daemon::mesh::spawn(
-        hub.clone(),
-        mesh_dir.clone(),
-        port,
-        mesh_hostname(),
-        pending_invite,
-    );
+    // thread and a failed attempt is retried with growing pauses. The invite no
+    // longer rides on the command line (task rk3n step 6): the app or the CLI
+    // sends it to the daemon over the control channel (step 4), so the daemon
+    // starts with no pending invite and resumes from its record when there is one.
+    let mesh =
+        rhydesk_daemon::mesh::spawn(hub.clone(), mesh_dir.clone(), port, mesh_hostname(), None);
 
     let control = match spawn(ui_port, hub.clone(), mesh) {
         Ok(server) => Some(server),
@@ -324,7 +310,6 @@ fn print_usage() {
 
 usage:
   rhydeskd [--port N] [--ui-port N] [--data-dir DIR]
-          [--mesh-server URL [--mesh-key KEY]]
 
 {supervise}Listens for one controller at a time; every new session asks for consent
 (Deny / View only / Allow control, no answer within 60 s denies). The desktop

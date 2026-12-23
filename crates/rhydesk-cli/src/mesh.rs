@@ -29,19 +29,39 @@ fn send_to_daemon(command: &rhydesk_daemon::control::UiCommand) -> Option<()> {
     Some(())
 }
 
-/// Run `rhydesk mesh join <login-server> <key>`: join the owner's mesh for one
-/// invite. A running daemon takes the join over its control channel (task rk3n
-/// step 4), so no second node runs beside the daemon's; only without a daemon
-/// does the CLI join itself and print the address.
+/// Read the invite's single-use key from standard input, prompting on a
+/// terminal (task rk3n step 6): the key never rides in the process list.
+fn read_mesh_key() -> Result<String, CliError> {
+    use std::io::{BufRead, IsTerminal};
+    if std::io::stdin().is_terminal() {
+        eprint!("mesh invite key: ");
+    }
+    let mut key = String::new();
+    std::io::stdin()
+        .lock()
+        .read_line(&mut key)
+        .map_err(|error| CliError::Argument(format!("cannot read the key: {error}")))?;
+    let key = key.trim_end().to_string();
+    if key.is_empty() {
+        return Err(CliError::Argument("the mesh invite key is empty".into()));
+    }
+    Ok(key)
+}
+
+/// Run `rhydesk mesh join <login-server>`: join the owner's mesh for one
+/// invite, reading the key from standard input. A running daemon takes the join
+/// over its control channel (task rk3n step 4), so no second node runs beside
+/// the daemon's; only without a daemon does the CLI join itself and print the
+/// address.
 pub fn run_mesh_join(
     data_dir: &Path,
     login_server: &str,
-    auth_key: &str,
     out: &mut impl Write,
 ) -> Result<(), CliError> {
+    let auth_key = read_mesh_key()?;
     if send_to_daemon(&rhydesk_daemon::control::UiCommand::MeshJoin {
         server: login_server.to_string(),
-        key: auth_key.to_string(),
+        key: auth_key.clone(),
     })
     .is_some()
     {
@@ -55,7 +75,7 @@ pub fn run_mesh_join(
     let run = mesh::join(
         data_dir,
         login_server,
-        auth_key,
+        &auth_key,
         &crate::local_hostname(),
         rhydesk_daemon::hub::DEFAULT_PORT,
     )

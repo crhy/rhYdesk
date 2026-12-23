@@ -142,14 +142,14 @@ fn run(args: &[String]) -> Result<(), CliError> {
         }
         "mesh" => match args.get(1).map(String::as_str) {
             Some("join") => {
-                let (server, key) = mesh_join_args(&args[2..])?;
-                run_mesh_join(&data_dir, &server, &key, &mut stdout)
+                let server = mesh_join_args(&args[2..])?;
+                run_mesh_join(&data_dir, &server, &mut stdout)
             }
             Some("status") => run_mesh_status(&data_dir, &mut stdout),
             Some("leave") => run_mesh_leave(&data_dir, &mut stdout),
             Some(other) => Err(CliError::Argument(format!("unknown mesh action: {other}"))),
             None => Err(CliError::Argument(
-                "usage: rhydesk mesh join <login-server> <key> | mesh status | mesh leave".into(),
+                "usage: rhydesk mesh join <login-server> | mesh status | mesh leave".into(),
             )),
         },
         "route" => match parse_route_args(&args[1..])? {
@@ -361,11 +361,11 @@ fn parse_status_args(args: &[String]) -> Result<StatusOptions, CliError> {
 
 /// Parse `mesh join <login-server> <key>`: the owner's login server and the
 /// single-use invite key, positional and both required.
-fn mesh_join_args(args: &[String]) -> Result<(String, String), CliError> {
+fn mesh_join_args(args: &[String]) -> Result<String, CliError> {
     match args {
-        [server, key] => Ok((server.clone(), key.clone())),
+        [server] => Ok(server.clone()),
         _ => Err(CliError::Argument(
-            "usage: rhydesk mesh join <login-server> <key>".into(),
+            "usage: rhydesk mesh join <login-server> (the key is read from standard input)".into(),
         )),
     }
 }
