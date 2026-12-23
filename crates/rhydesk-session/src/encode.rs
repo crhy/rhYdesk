@@ -32,10 +32,11 @@ use std::time::{Duration, Instant};
 /// I420 plane stride alignment, as RustDesk uses it (vpx_img_alloc callers).
 const STRIDE_ALIGN: raw::c_uint = 64;
 
-/// The greatest number of frames between two keyframes. At the daemon's
-/// capture interval this is about two seconds, so a dropped frame or a late
-/// joiner resyncs quickly without paying a keyframe every frame.
-pub const KEYFRAME_INTERVAL: u32 = 60;
+/// Frames between keyframes nobody asked for: five minutes at 30 fps. Each one
+/// starts the picture afresh, and on a small bitrate the text turns to mush
+/// until it is built up again (issue #38). A joining viewer, a dropped frame
+/// and a viewer's own request each force one when it is needed.
+pub const KEYFRAME_INTERVAL: u32 = 9_000;
 
 /// Which libvpx algorithm a codec handles.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -54,13 +55,16 @@ pub struct Packet {
     pub pts: i64,
 }
 
-/// One decoded frame: packed I420 (plane strides equal the width).
+/// One decoded frame: packed I420 or I444 (plane strides equal the width).
 #[derive(Clone, Debug)]
 pub struct DecodedFrame {
     pub width: u32,
     pub height: u32,
-    /// Y plane (`width * height` bytes), then U, then V
-    /// (`ceil(width/2) * ceil(height/2)` bytes each).
+    /// True when the stream carries full-resolution chroma (I444): then U and
+    /// V are `width * height` bytes each after Y, not half size.
+    pub i444: bool,
+    /// Y plane (`width * height` bytes), then U, then V (half size for I420,
+    /// full size for I444).
     pub yuv: Vec<u8>,
 }
 
@@ -69,7 +73,16 @@ impl DecodedFrame {
     /// input format, BT.601 limited range.
     pub fn to_bgra(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(self.width as usize * self.height as usize * 4);
-        i420_to_bgra_into(&self.yuv, self.width, self.height, &mut out);
+        if self.i444 {
+            i444_to_bgra(
+                &self.yuv,
+                self.width as usize,
+                self.height as usize,
+                &mut out,
+            );
+        } else {
+            i420_to_bgra_into(&self.yuv, self.width, self.height, &mut out);
+        }
         out
     }
 }
@@ -112,28 +125,45 @@ pub struct Encoder {
     codec: VideoCodec,
     /// The target bitrate the codec was last opened with, in kbps.
     bitrate_kbps: u32,
+    /// True when frames carry full-resolution chroma (VP9 I444 only): colour
+    /// keeps the screen's resolution instead of half of it (issue #38).
+    i444: bool,
     // Reused per frame: the I420 buffer, its layout and wrapped image.
     yuv: Vec<u8>,
     layout: I420Layout,
     image: vpx::vpx_image_t,
     /// Encode the next frame as a keyframe (a viewer joined or lost one).
     force_keyframe: bool,
+    /// The encoder config used at init, for runtime changes (issue #38).
+    config: vpx::vpx_codec_enc_cfg_t,
 }
 
 impl Encoder {
     pub fn vp8(width: u32, height: u32, bitrate_kbps: u32) -> Result<Encoder> {
-        Encoder::new(VideoCodec::Vp8, width, height, bitrate_kbps)
+        Encoder::new(VideoCodec::Vp8, width, height, bitrate_kbps, false)
     }
 
     pub fn vp9(width: u32, height: u32, bitrate_kbps: u32) -> Result<Encoder> {
-        Encoder::new(VideoCodec::Vp9, width, height, bitrate_kbps)
+        Encoder::new(VideoCodec::Vp9, width, height, bitrate_kbps, false)
     }
 
-    fn new(codec: VideoCodec, width: u32, height: u32, bitrate_kbps: u32) -> Result<Encoder> {
+    /// A VP9 encoder with full-resolution chroma (I444): coloured text keeps
+    /// its edges instead of the 2x2 chroma average of I420 (issue #38).
+    pub fn vp9_full(width: u32, height: u32, bitrate_kbps: u32) -> Result<Encoder> {
+        Encoder::new(VideoCodec::Vp9, width, height, bitrate_kbps, true)
+    }
+
+    fn new(
+        codec: VideoCodec,
+        width: u32,
+        height: u32,
+        bitrate_kbps: u32,
+        i444: bool,
+    ) -> Result<Encoder> {
         if width == 0 || height == 0 {
             return Err(SessionError::Backend("zero-sized video dimensions".into()));
         }
-        // Probe the I420 layout once (RustDesk's get_yuvfmt): strides and
+        // Probe the plane layout once (RustDesk's get_yuvfmt): strides and
         // plane offsets depend only on the dimensions, the format and
         // STRIDE_ALIGN. Wrapping a sentinel pointer is the documented way
         // to read them without a buffer (vpx_image.h).
@@ -145,7 +175,11 @@ impl Encoder {
             // function) and STRIDE_ALIGN.
             vpx::vpx_img_wrap(
                 &mut probe,
-                vpx::VPX_IMG_FMT_I420,
+                if i444 {
+                    vpx::VPX_IMG_FMT_I444
+                } else {
+                    vpx::VPX_IMG_FMT_I420
+                },
                 width,
                 height,
                 STRIDE_ALIGN,
@@ -156,7 +190,11 @@ impl Encoder {
         let uv_stride = probe.stride[1] as usize;
         let u_offset = (probe.planes[1] as isize - probe.planes[0] as isize) as usize;
         let v_offset = (probe.planes[2] as isize - probe.planes[0] as isize) as usize;
-        let chroma_rows = (height as usize).div_ceil(2);
+        let chroma_rows = if i444 {
+            height as usize
+        } else {
+            (height as usize).div_ceil(2)
+        };
         let yuv_len = v_offset + uv_stride * chroma_rows;
 
         let mut encoder = Encoder {
@@ -165,6 +203,7 @@ impl Encoder {
             height,
             codec,
             bitrate_kbps,
+            i444,
             yuv: vec![0u8; yuv_len],
             layout: I420Layout {
                 y_stride,
@@ -174,6 +213,7 @@ impl Encoder {
             },
             image: vpx::vpx_image_t::default(),
             force_keyframe: false,
+            config: vpx::vpx_codec_enc_cfg_t::default(),
         };
         encoder.init_codec()?;
         Ok(encoder)
@@ -218,17 +258,26 @@ impl Encoder {
         cfg.kf_min_dist = 0;
         cfg.kf_max_dist = KEYFRAME_INTERVAL;
         cfg.rc_target_bitrate = self.bitrate_kbps;
+        if self.i444 && matches!(self.codec, VideoCodec::Vp9) {
+            // VP9 profile 1 is the only profile that carries 4:4:4 chroma;
+            // libvpx rejects I444 input under the default profile 0.
+            cfg.g_profile = 1;
+        }
+
+        // Store the config for runtime changes (issue #38).
+        self.config = cfg;
+        let cfg = &self.config;
 
         check(
             unsafe {
                 // SAFETY: self.ctx is a zero-initialized (or just destroyed)
-                // context, iface a valid static interface and `&cfg` a config
+                // context, iface a valid static interface and `cfg` a config
                 // that lives for the call; libvpx initializes the codec state
                 // inside ctx.
                 vpx::vpx_codec_enc_init_ver(
                     &mut self.ctx,
                     iface,
-                    &cfg,
+                    cfg,
                     0,
                     vpx::VPX_ENCODER_ABI_VERSION,
                 )
@@ -281,29 +330,35 @@ impl Encoder {
         Ok(())
     }
 
-    /// Re-open the codec at a new target bitrate (issue #34): the producer
-    /// lowers the bitrate when the viewer's queue grows, and raises it again
-    /// when the link recovers. libvpx has no runtime target-bitrate control,
-    /// so the codec is destroyed and reopened; the new one has no reference
-    /// frames, so the next frame is a keyframe and the viewer resumes from a
-    /// decodable boundary instead of waiting for the periodic one.
+    /// Change the target bitrate without restarting the encoder (issue #38):
+    /// libvpx's `vpx_codec_enc_config_set` updates the rate control at runtime, so
+    /// the next frame is an ordinary P-frame, not a keyframe. The producer lowers
+    /// the bitrate when the viewer's queue grows, and raises it again when the link
+    /// recovers.
     pub fn set_bitrate(&mut self, bitrate_kbps: u32) -> Result<()> {
         if bitrate_kbps == 0 || bitrate_kbps == self.bitrate_kbps {
             return Ok(());
         }
-        // SAFETY: self.ctx is the live encoder init_codec opened; destroy
-        // releases it once, and init_codec below opens a fresh one that Drop
-        // then releases.
-        unsafe { vpx::vpx_codec_destroy(&mut self.ctx) };
+        self.config.rc_target_bitrate = bitrate_kbps;
+        // SAFETY: self.ctx is a live encoder and self.config is the config that
+        // was used at init, modified for the new bitrate; libvpx updates the rate
+        // control inside the context.
+        check(
+            unsafe { vpx::vpx_codec_enc_config_set(&mut self.ctx, &self.config) },
+            "vpx_codec_enc_config_set",
+        )?;
         self.bitrate_kbps = bitrate_kbps;
-        self.init_codec()?;
-        self.force_keyframe = true;
         Ok(())
     }
 
     /// The target bitrate the codec was opened with, in kbps.
     pub fn bitrate(&self) -> u32 {
         self.bitrate_kbps
+    }
+
+    /// Whether frames carry full-resolution chroma (issue #38).
+    pub fn i444(&self) -> bool {
+        self.i444
     }
 
     /// Encode one BGRA frame (4 bytes per pixel, byte order B, G, R, A) and
@@ -328,23 +383,37 @@ impl Encoder {
             )));
         }
         let convert_started = Instant::now();
-        bgra_to_i420(
-            bgra,
-            self.width as usize,
-            self.height as usize,
-            &self.layout,
-            &mut self.yuv,
-        );
+        if self.i444 {
+            bgra_to_i444(
+                bgra,
+                self.width as usize,
+                self.height as usize,
+                &self.layout,
+                &mut self.yuv,
+            );
+        } else {
+            bgra_to_i420(
+                bgra,
+                self.width as usize,
+                self.height as usize,
+                &self.layout,
+                &mut self.yuv,
+            );
+        }
         let convert = convert_started.elapsed();
         let codec_started = Instant::now();
         unsafe {
             // SAFETY: self.image is a local vpx_image_t owned by this Encoder;
             // the data pointer is the head of self.yuv - a Vec<u8> sized to the
-            // probed I420 layout, which lives as long as the Encoder - and the
+            // probed plane layout, which lives as long as the Encoder - and the
             // dimensions are the non-zero width/height validated in new.
             vpx::vpx_img_wrap(
                 &mut self.image,
-                vpx::VPX_IMG_FMT_I420,
+                if self.i444 {
+                    vpx::VPX_IMG_FMT_I444
+                } else {
+                    vpx::VPX_IMG_FMT_I420
+                },
                 self.width,
                 self.height,
                 STRIDE_ALIGN,
@@ -551,8 +620,17 @@ fn collect_frames(ctx: *mut vpx::vpx_codec_ctx_t) -> Result<Vec<DecodedFrame>> {
             // call, so the planes are copied into packed I420 right away.
             let width = (*img).d_w as u32;
             let height = (*img).d_h as u32;
-            let cw = (width as usize).div_ceil(2);
-            let ch = (height as usize).div_ceil(2);
+            let i444 = (*img).fmt == vpx::VPX_IMG_FMT_I444;
+            let cw = if i444 {
+                width as usize
+            } else {
+                (width as usize).div_ceil(2)
+            };
+            let ch = if i444 {
+                height as usize
+            } else {
+                (height as usize).div_ceil(2)
+            };
             // The frame points into decoder state and is only valid until
             // the next call, so copy the planes into packed I420.
             let mut packed = vec![0u8; width as usize * height as usize + 2 * cw * ch];
@@ -578,6 +656,7 @@ fn collect_frames(ctx: *mut vpx::vpx_codec_ctx_t) -> Result<Vec<DecodedFrame>> {
             out.push(DecodedFrame {
                 width,
                 height,
+                i444,
                 yuv: packed,
             });
         }
@@ -639,7 +718,83 @@ fn bgra_to_i420(bgra: &[u8], width: usize, height: usize, layout: &I420Layout, o
     }
 }
 
-/// Convert packed I420 into `out` as packed BGRA, reusing `out`'s buffer: it
+/// BT.601 limited-range BGRA -> I444: every pixel keeps its own chroma, so
+/// coloured text holds its edges (issue #38). Same matrices as [`bgra_to_i420`],
+/// no 2x2 averaging.
+fn bgra_to_i444(bgra: &[u8], width: usize, height: usize, layout: &I420Layout, out: &mut [u8]) {
+    let I420Layout {
+        y_stride,
+        u_offset,
+        v_offset,
+        uv_stride,
+    } = *layout;
+    for y in 0..height {
+        let row = y * width;
+        let out_row = y * y_stride;
+        let u_row = u_offset + y * uv_stride;
+        let v_row = v_offset + y * uv_stride;
+        for x in 0..width {
+            let i = (row + x) * 4;
+            let b = bgra[i] as i32;
+            let g = bgra[i + 1] as i32;
+            let r = bgra[i + 2] as i32;
+            out[out_row + x] = (16 + ((66 * r + 129 * g + 25 * b + 128) >> 8)) as u8;
+            out[u_row + x] = (128 + ((-38 * r - 74 * g + 112 * b + 128) >> 8)) as u8;
+            out[v_row + x] = (128 + ((112 * r - 94 * g - 18 * b + 128) >> 8)) as u8;
+        }
+    }
+}
+
+/// Convert packed I444 into `out` as packed BGRA: per-pixel BT.601 limited
+/// range, the inverse of [`bgra_to_i444`].
+fn i444_to_bgra(yuv: &[u8], width: usize, height: usize, out: &mut Vec<u8>) {
+    let plane = width * height;
+    out.resize(width * height * 4, 0);
+    for (row, out_row) in out.chunks_exact_mut(width * 4).enumerate() {
+        let y_base = row * width;
+        for (x, px) in out_row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            let c = 298 * (i32::from(yuv[y_base + x]) - 16) + 128;
+            let d = i32::from(yuv[plane + y_base + x]) - 128;
+            let e = i32::from(yuv[2 * plane + y_base + x]) - 128;
+            px[0] = ((c + 516 * d) >> 8).clamp(0, 255) as u8;
+            px[1] = ((c - 100 * d - 208 * e) >> 8).clamp(0, 255) as u8;
+            px[2] = ((c + 409 * e) >> 8).clamp(0, 255) as u8;
+            px[3] = 0xFF;
+        }
+    }
+}
+
+/// The packed I420 of a BGRA frame (strides equal the width), the reference
+/// the encoder's own conversion produces: what a PSNR comparison measures
+/// against (issue #38's benchmark).
+pub fn bgra_to_i420_packed(bgra: &[u8], width: usize, height: usize) -> Vec<u8> {
+    let cw = width.div_ceil(2);
+    let ch = height.div_ceil(2);
+    let mut yuv = vec![0u8; width * height + 2 * cw * ch];
+    let layout = I420Layout {
+        y_stride: width,
+        u_offset: width * height,
+        v_offset: width * height + cw * ch,
+        uv_stride: cw,
+    };
+    bgra_to_i420(bgra, width, height, &layout, &mut yuv);
+    yuv
+}
+
+/// The packed I444 of a BGRA frame (strides equal the width), the reference
+/// the full-resolution encoder's own conversion produces: what the PSNR of
+/// the I444 path measures against (issue #38's benchmark).
+pub fn bgra_to_i444_packed(bgra: &[u8], width: usize, height: usize) -> Vec<u8> {
+    let mut yuv = vec![0u8; width * height * 3];
+    let layout = I420Layout {
+        y_stride: width,
+        u_offset: width * height,
+        v_offset: width * height * 2,
+        uv_stride: width,
+    };
+    bgra_to_i444(bgra, width, height, &layout, &mut yuv);
+    yuv
+}
 /// is resized to the frame size, which only zeroes freshly allocated memory -
 /// a reused buffer of the right size is left untouched (issue #36: the viewer
 /// converts every changed frame into the buffer a previous lend freed, not a
@@ -1015,24 +1170,27 @@ mod tests {
     #[test]
     fn a_dropped_keyframe_resyncs_at_the_next_keyframe() {
         let (width, height) = (128u32, 128u32);
-        // One frame past the interval, so the forced keyframe is in the stream.
-        let frames = usize::try_from(KEYFRAME_INTERVAL).expect("fits") + 5;
+        let frames = 65;
         let mut encoder = Encoder::vp8(width, height, 2000).expect("encoder");
         let mut packets = Vec::new();
         for i in 0..frames {
+            // What the daemon does after a drop (Queue::admit asks for it).
+            if i == 40 {
+                encoder.request_keyframe();
+            }
             let frame = synthetic_bgra(width as usize, height as usize, i);
             packets.extend(encoder.encode(i as i64 * 33, &frame).expect("encode"));
         }
         packets.extend(encoder.flush().expect("flush"));
 
-        // The stream opens with a keyframe and the interval forces a second.
+        // The stream opens with a keyframe and the request brings a second.
         assert!(
             packets.first().is_some_and(|p| p.key),
             "the first frame is not a keyframe"
         );
         assert!(
             packets.iter().filter(|p| p.key).count() >= 2,
-            "no keyframe within {KEYFRAME_INTERVAL} frames, so a dropped frame could not resync"
+            "the requested keyframe never came, so a dropped frame could not resync"
         );
 
         // The queue dropped the first keyframe, so a controller joining at the

@@ -53,6 +53,7 @@ impl H264Decoder {
         Ok(vec![DecodedFrame {
             width: width as u32,
             height: height as u32,
+            i444: false,
             yuv,
         }])
     }

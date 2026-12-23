@@ -1323,6 +1323,7 @@ mod tests {
         let screen = DecodedFrame {
             width: 1,
             height: 1,
+            i444: false,
             yuv: vec![16, 128, 128],
         };
         let ppm = frame_to_ppm(&screen);
@@ -1338,6 +1339,7 @@ mod tests {
         let screen = DecodedFrame {
             width: 1,
             height: 1,
+            i444: false,
             yuv: vec![16, 128, 128],
         };
         save_frame(&path, &screen).expect("the frame is saved");

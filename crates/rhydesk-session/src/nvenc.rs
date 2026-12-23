@@ -49,6 +49,7 @@ const FUNCTION_LIST_VER: u32 = struct_version(2);
 const CONFIG_VER: u32 = struct_version(8) | (1 << 31);
 const PRESET_CONFIG_VER: u32 = struct_version(4) | (1 << 31);
 const INITIALIZE_PARAMS_VER: u32 = struct_version(6) | (1 << 31);
+const RECONFIGURE_PARAMS_VER: u32 = struct_version(1) | (1 << 31);
 const CREATE_INPUT_BUFFER_VER: u32 = struct_version(1);
 const CREATE_BITSTREAM_BUFFER_VER: u32 = struct_version(1);
 const LOCK_INPUT_BUFFER_VER: u32 = struct_version(1);
@@ -273,6 +274,8 @@ macro_rules! nvcall {
 pub struct NvencEncoder {
     api: nv::NV_ENCODE_API_FUNCTION_LIST,
     encoder: *mut c_void,
+    /// What the open session was initialised with, for `set_bitrate`.
+    opened: Option<Box<(nv::NV_ENC_INITIALIZE_PARAMS, nv::NV_ENC_CONFIG)>>,
     input: nv::NV_ENC_INPUT_PTR,
     output: nv::NV_ENC_OUTPUT_PTR,
     width: u32,
@@ -358,6 +361,7 @@ impl NvencEncoder {
         let mut this = NvencEncoder {
             api,
             encoder: ptr::null_mut(),
+            opened: None,
             input: ptr::null_mut(),
             output: ptr::null_mut(),
             width,
@@ -463,6 +467,9 @@ impl NvencEncoder {
         init.encodeConfig = &mut config;
         // SAFETY: init points at config, which outlives the call.
         unsafe { nvcall!(self.nvEncInitializeEncoder(self.encoder, &mut init)) }?;
+        // Kept for set_bitrate; the pointer is set again for each call.
+        init.encodeConfig = ptr::null_mut();
+        self.opened = Some(Box::new((init, config)));
 
         let mut input: nv::NV_ENC_CREATE_INPUT_BUFFER = unsafe { std::mem::zeroed() };
         input.version = CREATE_INPUT_BUFFER_VER;
@@ -482,10 +489,45 @@ impl NvencEncoder {
         Ok(())
     }
 
-    /// Re-open the NVENC session at a new target bitrate (issue #34): the
-    /// encoder and its buffers are destroyed and a fresh session is opened, so
-    /// the next frame is an IDR the viewer can decode from.
+    /// Change the target bitrate while the encoder keeps running (issue #38):
+    /// no IDR and no lost reference, so the picture keeps the sharpness it
+    /// has. Only when the driver refuses is the session opened again.
     pub fn set_bitrate(&mut self, bitrate_kbps: u32) -> Result<()> {
+        if bitrate_kbps == 0 {
+            return Ok(());
+        }
+        if self.reconfigure(bitrate_kbps).is_ok() {
+            return Ok(());
+        }
+        self.reopen(bitrate_kbps)
+    }
+
+    fn reconfigure(&mut self, bitrate_kbps: u32) -> Result<()> {
+        let Some(mut opened) = self.opened.take() else {
+            return Err(SessionError::Backend("no NVENC session is open".into()));
+        };
+        let (init, config) = &mut *opened;
+        let bits_per_second = bitrate_kbps.saturating_mul(1000);
+        config.rcParams.averageBitRate = bits_per_second;
+        config.rcParams.maxBitRate = bits_per_second;
+        config.rcParams.vbvBufferSize = bits_per_second / 30;
+        config.rcParams.vbvInitialDelay = bits_per_second / 30;
+        // SAFETY: a plain C parameter struct, for which all-zero is "unset":
+        // resetEncoder and forceIDR stay 0.
+        let mut params: nv::NV_ENC_RECONFIGURE_PARAMS = unsafe { std::mem::zeroed() };
+        params.version = RECONFIGURE_PARAMS_VER;
+        params.reInitEncodeParams = *init;
+        params.reInitEncodeParams.encodeConfig = config;
+        let _ctx = CtxGuard::push(&self.cuda, self.cu_ctx)?;
+        // SAFETY: self.encoder is the live session `opened` belongs to; params
+        // and the config it points at outlive the call.
+        unsafe { nvcall!(self.nvEncReconfigureEncoder(self.encoder, &mut params)) }?;
+        self.opened = Some(opened);
+        Ok(())
+    }
+
+    /// Open the session again at a new bitrate; the next frame is an IDR.
+    fn reopen(&mut self, bitrate_kbps: u32) -> Result<()> {
         if bitrate_kbps == 0 {
             return Ok(());
         }

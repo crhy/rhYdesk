@@ -102,8 +102,28 @@ const KEYFRAME_GAP: Duration = Duration::from_millis(1000);
 /// desktop, small enough that a 2 Mbit/s link can still carry it.
 pub const VIDEO_BITRATE_FLOOR_KBPS: u32 = 250;
 
-/// How often the pacing may change its bitrate and cadence. Changing the
-/// bitrate reopens the encoder, so it must not happen on every frame; at 200 ms
+/// The highest bitrate a fast link is given, in kbps (issue #38). A screen
+/// full of small text needs about 500 KB to be sharp; at the configured
+/// 2 Mbit/s that took several seconds of blur after every large change.
+pub const VIDEO_BITRATE_CEILING_KBPS: u32 = 50_000;
+
+/// What a new viewer's session starts at, in kbps (issue #38). TailRemote
+/// starts at 12 Mbit/s for the same reason: the first picture is the largest,
+/// and a slow link says so within a few frames.
+pub const VIDEO_BITRATE_START_KBPS: u32 = 8_000;
+
+/// Past the configured bitrate, a frame that waits this long says that the
+/// last climb was too much (issue #38).
+const EARLY_BACKLOG: Duration = Duration::from_millis(40);
+
+/// How long the pacing remembers a bitrate the link could not carry, so a
+/// slow link is not driven into a backlog again and again (issue #38).
+const LINK_LIMIT_MEMORY: Duration = Duration::from_secs(10);
+
+/// How soon the producer looks again whether the link took the last frame.
+const LINK_BUSY_WAIT: Duration = Duration::from_millis(4);
+
+/// How often the pacing may change its bitrate and cadence. At 200 ms
 /// a fall to the floor and a climb back to the configured bitrate both finish
 /// inside the issue's one-second recovery target.
 const PACING_STEP: Duration = Duration::from_millis(200);
@@ -185,6 +205,13 @@ struct Queue {
     frames: VecDeque<(Frame, Instant)>,
     /// The configured capture bitrate, in kbps.
     base_bitrate_kbps: u32,
+    /// Encoded bits queued lately: the bitrate only climbs past the
+    /// configured one while the picture really uses it.
+    recent_bits: u64,
+    /// A drop still needs its keyframe: the last one was too recent.
+    resync_owed: bool,
+    /// The most this link carried lately and when that was learnt.
+    link_limit: Option<(u32, Instant)>,
     /// What the pacing asks for now.
     bitrate_kbps: u32,
     /// The capture interval as a per-mille of the codec's base interval.
@@ -208,6 +235,9 @@ impl Default for Queue {
         Self {
             frames: VecDeque::new(),
             base_bitrate_kbps: 0,
+            recent_bits: 0,
+            resync_owed: false,
+            link_limit: None,
             bitrate_kbps: 0,
             // A queue that never started captures at its base interval.
             pace_factor: 1000,
@@ -225,11 +255,7 @@ impl Queue {
         // The backlog's age before the drops: what the pacing reacts to. After
         // the drops the newest frame is always fresh, so measuring afterwards
         // would never see the overload.
-        let backlog = self
-            .frames
-            .front()
-            .map(|(_, captured)| now.saturating_duration_since(*captured))
-            .unwrap_or(Duration::ZERO);
+        let backlog = self.backlog(now);
         let mut dropped = 0u64;
         // The ages of the frames that are dropped, so the p95 sees the backlog
         // the viewer never received and not only the frames the pump took.
@@ -249,20 +275,23 @@ impl Queue {
             aged.push(millis(now, captured));
             dropped += 1;
         }
+        self.recent_bits += frame.bytes.len() as u64 * 8;
         self.frames.push_back((frame, now));
 
         // A drop loses a reference the frames after it need. Forcing a
         // keyframe on every drop would put the biggest frames on the worst
-        // link, so resyncs are paced and the encoder's periodic keyframe
-        // covers the gap between them.
+        // link, so resyncs are paced; one that has to wait stays owed, because
+        // no periodic keyframe repairs the picture (issue #38).
         let mut resync = false;
-        if dropped > 0 {
+        self.resync_owed |= dropped > 0;
+        if self.resync_owed {
             let paced = match self.last_keyframe {
                 Some(at) => now.saturating_duration_since(at) >= KEYFRAME_GAP,
                 None => true,
             };
             if paced {
                 self.last_keyframe = Some(now);
+                self.resync_owed = false;
                 resync = true;
             }
         }
@@ -271,23 +300,62 @@ impl Queue {
         (dropped, resync, aged)
     }
 
+    /// How long the oldest unsent frame has waited.
+    fn backlog(&self, now: Instant) -> Duration {
+        self.frames
+            .front()
+            .map(|(_, captured)| now.saturating_duration_since(*captured))
+            .unwrap_or(Duration::ZERO)
+    }
+
     /// Encode less and capture less often when the backlog is old, and step
-    /// back towards the configured settings when it is young again (issue
-    /// #34). Changes are paced so the encoder is not reopened every frame.
+    /// back up when it is young again (issue #34). Up to the configured
+    /// bitrate that needs no more than a young queue. Past it (issue #38) the
+    /// picture must also be using what it has: a quiet screen says nothing
+    /// about the link, and a guess would make the next change arrive late.
     fn pace(&mut self, backlog: Duration, now: Instant) {
-        if let Some(at) = self.last_pacing {
-            if now.saturating_duration_since(at) < PACING_STEP {
-                return;
-            }
+        let elapsed = match self.last_pacing {
+            Some(at) => now.saturating_duration_since(at),
+            None => Duration::ZERO,
+        };
+        if self.last_pacing.is_some() && elapsed < PACING_STEP {
+            return;
         }
         self.last_pacing = Some(now);
+        // Half of the last step's bits still count: an encoder pays for one
+        // large frame with several tiny ones.
+        let used =
+            u128::from(self.recent_bits) * 2 >= u128::from(self.bitrate_kbps) * elapsed.as_millis();
+        self.recent_bits /= 2;
         let dropping = std::mem::take(&mut self.unpaced_drops) > 0;
         if dropping || backlog > VIDEO_AGE_BUDGET {
-            self.bitrate_kbps = (self.bitrate_kbps / 2).max(VIDEO_BITRATE_FLOOR_KBPS);
+            if self.bitrate_kbps > self.base_bitrate_kbps {
+                self.link_limit = Some((self.bitrate_kbps / 4 * 3, now));
+            }
+            // A stall falls below the configured bitrate at once, from
+            // however high the link had climbed.
+            let from = self.bitrate_kbps.min(self.base_bitrate_kbps);
+            self.bitrate_kbps = (from / 2).max(VIDEO_BITRATE_FLOOR_KBPS);
             self.pace_factor = (self.pace_factor * 3 / 2).min(PACE_FACTOR_MAX);
-        } else if self.bitrate_kbps < self.base_bitrate_kbps || self.pace_factor > 1000 {
+            return;
+        }
+        self.pace_factor = (self.pace_factor / 2).max(1000);
+        if self.bitrate_kbps > self.base_bitrate_kbps && backlog > EARLY_BACKLOG {
+            // Climbed a step too far: go back before it can be felt.
+            let limit = (self.bitrate_kbps / 4 * 3).max(self.base_bitrate_kbps);
+            self.link_limit = Some((limit, now));
+            self.bitrate_kbps = limit;
+        } else if self.bitrate_kbps < self.base_bitrate_kbps {
             self.bitrate_kbps = (self.bitrate_kbps * 2).min(self.base_bitrate_kbps);
-            self.pace_factor = (self.pace_factor / 2).max(1000);
+        } else if used && backlog.is_zero() && elapsed > Duration::ZERO {
+            let mut top = VIDEO_BITRATE_CEILING_KBPS;
+            if let Some((limit, at)) = self.link_limit {
+                if now.saturating_duration_since(at) < LINK_LIMIT_MEMORY {
+                    top = top.min(limit);
+                }
+            }
+            let top = top.max(self.base_bitrate_kbps);
+            self.bitrate_kbps = (self.bitrate_kbps / 2 * 3).min(top);
         }
     }
 }
@@ -337,6 +405,9 @@ pub struct DesktopFrameSource {
     resync: AtomicBool,
     /// The attached viewer decodes H.264, so NVENC is worth trying.
     h264_wanted: AtomicBool,
+    /// The attached viewer decodes VP9 I444 (issue #38), so the software
+    /// encoder carries full-resolution chroma when it streams VP9.
+    i444_wanted: AtomicBool,
     /// NVENC failed to open on this host once; do not retry every session.
     nvenc_failed: AtomicBool,
     /// The capture rate the attached viewer negotiated, in Hz (issue #33);
@@ -381,6 +452,7 @@ impl Default for DesktopFrameSource {
             viewing: AtomicBool::new(false),
             resync: AtomicBool::new(false),
             h264_wanted: AtomicBool::new(false),
+            i444_wanted: AtomicBool::new(false),
             nvenc_failed: AtomicBool::new(false),
             wanted_rate_hz: AtomicU16::new(0),
             viewer_width: AtomicU32::new(0),
@@ -450,6 +522,21 @@ impl DesktopFrameSource {
             self.resync.store(true, Ordering::Relaxed);
         }
         lock_state(&self.wake, "frame waker").notify();
+    }
+
+    /// Whether the last frame is still waiting to be sent (issue #38). Encoding
+    /// another one now would only have to be thrown away, and the encoder would
+    /// then have to start the picture afresh; the newest screen is captured
+    /// when the link is ready for it instead.
+    pub fn link_is_busy(&self) -> bool {
+        let now = self.clock.now();
+        let mut queue = lock_state(&self.queue, "frame queue");
+        if queue.frames.is_empty() {
+            return false;
+        }
+        let backlog = queue.backlog(now);
+        queue.pace(backlog, now);
+        true
     }
 
     /// What the queue's age asks the capture thread to encode (issue #34).
@@ -554,8 +641,12 @@ impl DesktopFrameSource {
         self.seed(bitrate_kbps);
         // Open the screen now so a daemon with no display fails at start; the
         // encoder it opens is software until a viewer asks for H.264.
-        let mut worker =
-            CaptureWorker::open(display.as_deref(), settings.software_stream(), &settings)?;
+        let mut worker = CaptureWorker::open(
+            display.as_deref(),
+            settings.software_stream(),
+            &settings,
+            false,
+        )?;
         let source = Arc::clone(self);
         Ok(std::thread::spawn(move || {
             let mut seq: u32 = 0;
@@ -574,11 +665,18 @@ impl DesktopFrameSource {
                 }
                 if source.resync.swap(false, Ordering::Relaxed) {
                     let want = source.wanted_codec(&settings);
-                    if worker.encoder.codec() == want {
+                    if worker.encoder.codec() == want
+                        && worker.encoder.i444() == source.wants_i444(want)
+                    {
                         worker.encoder.request_keyframe();
                     } else {
                         // A new encoder starts on a keyframe by itself.
-                        match source.open_worker(display.as_deref(), want, &settings) {
+                        match source.open_worker(
+                            display.as_deref(),
+                            want,
+                            &settings,
+                            source.wants_i444(want),
+                        ) {
                             Ok(reopened) => worker = reopened,
                             Err(error) => {
                                 eprintln!("cannot switch codec: {error}");
@@ -588,8 +686,7 @@ impl DesktopFrameSource {
                     }
                 }
                 // The queue's age asks for a bitrate before the overload
-                // (issue #34): reopens the encoder, whose first frame is a
-                // keyframe, so the viewer resumes from a decodable boundary.
+                // (issue #34); the encoder keeps running through the change.
                 let pacing = source.pacing();
                 if pacing.bitrate_kbps != applied_bitrate {
                     if let Err(error) = worker.encoder.set_bitrate(pacing.bitrate_kbps) {
@@ -612,6 +709,10 @@ impl DesktopFrameSource {
                         StreamCodec::H264 => VIDEO_INTERVAL_H264,
                         _ => interval,
                     });
+                }
+                if source.link_is_busy() {
+                    std::thread::sleep(LINK_BUSY_WAIT);
+                    continue;
                 }
                 match worker.next_packets() {
                     Ok((packets, timings)) => {
@@ -641,7 +742,12 @@ impl DesktopFrameSource {
                         // every frame names its own size, so the viewer follows.
                         eprintln!("capture failed: {error}; reopening the screen");
                         let want = source.wanted_codec(&settings);
-                        match source.open_worker(display.as_deref(), want, &settings) {
+                        match source.open_worker(
+                            display.as_deref(),
+                            want,
+                            &settings,
+                            source.wants_i444(want),
+                        ) {
                             Ok(reopened) => {
                                 eprintln!(
                                     "capturing {}x{} ({:?})",
@@ -705,6 +811,12 @@ impl DesktopFrameSource {
         }
     }
 
+    /// Full-resolution colour: only VP9 carries it, and only a viewer that
+    /// said it can decode it gets it (issue #38).
+    fn wants_i444(&self, codec: StreamCodec) -> bool {
+        codec == StreamCodec::Vp9 && self.i444_wanted.load(Ordering::Relaxed)
+    }
+
     /// Open the screen and an encoder for `want`, falling back to software
     /// (and remembering it) when NVENC cannot open.
     fn open_worker(
@@ -712,12 +824,14 @@ impl DesktopFrameSource {
         display: Option<&str>,
         want: StreamCodec,
         settings: &EncoderSettings,
+        i444: bool,
     ) -> Result<CaptureWorker, DaemonError> {
-        match CaptureWorker::open(display, want, settings) {
+        match CaptureWorker::open(display, want, settings, i444) {
             Err(error) if want == StreamCodec::H264 => {
                 eprintln!("NVENC unavailable ({error}); streaming software video");
                 self.nvenc_failed.store(true, Ordering::Relaxed);
-                CaptureWorker::open(display, settings.software_stream(), settings)
+                let software = settings.software_stream();
+                CaptureWorker::open(display, software, settings, self.wants_i444(software))
             }
             other => other,
         }
@@ -753,7 +867,17 @@ impl EncoderSettings {
 
 impl FrameSource for DesktopFrameSource {
     fn try_frame(&self) -> Option<Frame> {
-        let (frame, captured) = lock_state(&self.queue, "frame queue").frames.pop_front()?;
+        let (frame, captured, more) = {
+            let mut queue = lock_state(&self.queue, "frame queue");
+            let (frame, captured) = queue.frames.pop_front()?;
+            (frame, captured, !queue.frames.is_empty())
+        };
+        // The pump sends one frame per wake and wakes are merged, so frames
+        // left behind need a wake of their own: the producer waits for the
+        // queue to empty and would not push another (issue #38).
+        if more {
+            lock_state(&self.wake, "frame waker").notify();
+        }
         // The unsent age (issue #34): how long this frame waited in the queue
         // before the pump took it. Bounded: the last AGE_SAMPLES of them.
         let waited = self.clock.now().saturating_duration_since(captured);
@@ -792,6 +916,14 @@ impl FrameSource for DesktopFrameSource {
     }
 
     fn set_viewer_request(&self, request: &SessionRequest) {
+        self.i444_wanted.store(request.i444, Ordering::Relaxed);
+        // Another viewer is another link: start high and learn it anew.
+        {
+            let mut queue = lock_state(&self.queue, "frame queue");
+            queue.bitrate_kbps = queue.base_bitrate_kbps.max(VIDEO_BITRATE_START_KBPS);
+            queue.link_limit = None;
+            queue.recent_bits = 0;
+        }
         self.h264_wanted
             .store(request.accepts(CODEC_H264), Ordering::Relaxed);
         // Issue #33: the viewer advertises its display's rate and size; the
@@ -838,6 +970,7 @@ impl CaptureWorker {
         display: Option<&str>,
         want: StreamCodec,
         settings: &EncoderSettings,
+        i444: bool,
     ) -> Result<Self, DaemonError> {
         let capturer = open_capturer(display)?;
         let width = capturer.width();
@@ -846,6 +979,9 @@ impl CaptureWorker {
             StreamCodec::H264 => VideoEncoder::h264_nvenc(width, height, settings.h264_kbps)?,
             StreamCodec::Vp8 => {
                 VideoEncoder::software(VideoCodec::Vp8, width, height, settings.software_kbps)?
+            }
+            StreamCodec::Vp9 if i444 => {
+                VideoEncoder::software_full(width, height, settings.software_kbps)?
             }
             StreamCodec::Vp9 => {
                 VideoEncoder::software(VideoCodec::Vp9, width, height, settings.software_kbps)?
@@ -1164,6 +1300,101 @@ mod tests {
         let source = DesktopFrameSource::with_clock(Arc::clone(&clock) as Arc<dyn Clock>);
         source.seed(bitrate_kbps);
         (clock, source)
+    }
+
+    /// Issue #38: past the configured bitrate the pacing climbs only while the
+    /// picture uses what it has, and it remembers what was too much.
+    #[test]
+    fn the_bitrate_climbs_on_evidence_and_remembers_the_limit() {
+        let (clock, source) = stepped(VIDEO_BITRATE_KBPS);
+        let step = PACING_STEP.as_millis() as u64;
+        let mut seq = 0;
+        let mut send = |bytes: usize| {
+            clock.advance(step);
+            source.push(Frame::new(seq, 0, 1, 1, vec![0; bytes]));
+            seq += 1;
+            source.pacing().bitrate_kbps
+        };
+        let quiet: Vec<u32> = (0..10)
+            .map(|_| send(20))
+            .inspect(|_| drop(source.try_frame()))
+            .collect();
+        assert!(
+            quiet.iter().all(|kbps| *kbps == VIDEO_BITRATE_KBPS),
+            "a quiet screen says nothing about the link: {quiet:?}"
+        );
+        // 4 MB per step is more than any bitrate here asks for.
+        let busy: Vec<u32> = (0..12)
+            .map(|_| send(4_000_000))
+            .inspect(|_| drop(source.try_frame()))
+            .collect();
+        assert_eq!(busy.last(), Some(&VIDEO_BITRATE_CEILING_KBPS), "{busy:?}");
+
+        // One frame waits a little too long, then the link is fine again.
+        source.push(Frame::new(900, 0, 1, 1, vec![0; 4_000_000]));
+        clock.advance(EARLY_BACKLOG.as_millis() as u64 + 5);
+        assert!(
+            !source.link_is_busy() || source.pacing().bitrate_kbps <= VIDEO_BITRATE_CEILING_KBPS
+        );
+        clock.advance(step);
+        assert!(source.link_is_busy());
+        let after_stall = source.pacing().bitrate_kbps;
+        assert!(
+            after_stall < VIDEO_BITRATE_KBPS,
+            "a stall falls at once: {after_stall}"
+        );
+        source.try_frame();
+        let again: Vec<u32> = (0..12)
+            .map(|_| send(4_000_000))
+            .inspect(|_| drop(source.try_frame()))
+            .collect();
+        assert_eq!(
+            again.last(),
+            Some(&(VIDEO_BITRATE_CEILING_KBPS / 4 * 3)),
+            "the climb must stop below what was too much: {again:?}"
+        );
+    }
+
+    /// Issue #38: no periodic keyframe repairs a dropped frame any more, so a
+    /// keyframe that came too soon after the last one stays owed.
+    #[test]
+    fn a_drop_right_after_a_keyframe_still_gets_one() {
+        let (clock, source) = stepped(VIDEO_BITRATE_KBPS);
+        let asked = |source: &DesktopFrameSource| source.stats().keyframes;
+        let drop_one = |source: &DesktopFrameSource, seq: u32| {
+            source.push(Frame::new(seq, 0, 1, 1, vec![0]));
+            clock.advance(VIDEO_AGE_BUDGET.as_millis() as u64 + 1);
+            source.push(Frame::new(seq + 1, 0, 1, 1, vec![0]));
+            while source.try_frame().is_some() {}
+        };
+        drop_one(&source, 0);
+        assert_eq!(asked(&source), 1);
+        drop_one(&source, 10);
+        assert_eq!(asked(&source), 1, "keyframes are paced");
+        clock.advance(KEYFRAME_GAP.as_millis() as u64);
+        source.push(Frame::new(20, 0, 1, 1, vec![0]));
+        assert_eq!(asked(&source), 2, "the second drop was never repaired");
+        clock.advance(KEYFRAME_GAP.as_millis() as u64);
+        source.try_frame();
+        source.push(Frame::new(21, 0, 1, 1, vec![0]));
+        assert_eq!(asked(&source), 2, "one drop, one keyframe");
+    }
+
+    /// Issue #38: wakes are merged, so taking one of two frames wakes the pump
+    /// for the other; the producer pushes nothing until both are gone.
+    #[test]
+    fn a_frame_left_in_the_queue_wakes_the_pump_again() {
+        let (_clock, source) = stepped(VIDEO_BITRATE_KBPS);
+        let (wake, woken) = std::sync::mpsc::channel();
+        source.set_wake(Some(wake));
+        source.push(Frame::new(0, 0, 1, 1, vec![0]));
+        source.push(Frame::new(1, 0, 1, 1, vec![0]));
+        for seq in 0..2 {
+            assert!(woken.try_recv().is_ok(), "no wake for frame {seq}");
+            source.serve_wake();
+            assert_eq!(source.try_frame().map(|frame| frame.seq), Some(seq));
+        }
+        assert!(woken.try_recv().is_err(), "a wake without a frame");
     }
 
     /// Issue #33: the negotiated period is the exact fraction of a second -

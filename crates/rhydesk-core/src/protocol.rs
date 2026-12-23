@@ -210,6 +210,15 @@ pub struct SessionRequest {
     pub width: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub height: Option<u32>,
+    /// The viewer decodes VP9 I444 (full-resolution chroma, issue #38). Absent
+    /// (an older viewer) means I420, today's format: the host keeps working
+    /// with every viewer it has ever shipped.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub i444: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 impl SessionRequest {
@@ -222,6 +231,7 @@ impl SessionRequest {
             rate_hz: None,
             width: None,
             height: None,
+            i444: false,
         }
     }
 
@@ -234,6 +244,7 @@ impl SessionRequest {
             rate_hz: None,
             width: None,
             height: None,
+            i444: false,
         }
     }
 
@@ -925,6 +936,7 @@ mod tests {
             rate_hz: None,
             width: None,
             height: None,
+            i444: false,
         };
         assert!(!flood.accepts(CODEC_H264), "an oversized list is ignored");
         assert!(flood.accepts(CODEC_VP9));
@@ -946,6 +958,7 @@ mod tests {
             rate_hz: Some(120),
             width: Some(2560),
             height: Some(1440),
+            i444: false,
         };
         let json = serde_json::to_string(&request).unwrap();
         let round: SessionRequest = serde_json::from_str(&json).unwrap();
@@ -968,6 +981,21 @@ mod tests {
         assert_eq!(wild.desired_rate_hz(), Some(MAX_VIEWER_RATE_HZ));
     }
     use std::io::Cursor;
+
+    /// Issue #38: i444 is optional; an older viewer sends nothing and keeps
+    /// today's I420, a new viewer negotiates full-resolution chroma.
+    #[test]
+    fn a_session_request_negotiates_i444_with_an_i420_fallback() {
+        let old: SessionRequest = serde_json::from_str(r#"{"scope":["view"]}"#).unwrap();
+        assert!(!old.i444, "an older viewer negotiates no I444");
+        let request = SessionRequest {
+            i444: true,
+            ..SessionRequest::new(&["view".into()])
+        };
+        let json = serde_json::to_string(&request).unwrap();
+        let round: SessionRequest = serde_json::from_str(&json).unwrap();
+        assert!(round.i444, "I444 does not survive the round trip");
+    }
 
     #[test]
     fn hello_acks_round_trip_and_reject_unknown_fields() {

@@ -53,6 +53,8 @@ pub struct ClientOptions {
     /// The viewer's display size in pixels, advertised with the rate.
     pub width: Option<u32>,
     pub height: Option<u32>,
+    /// The viewer decodes VP9 I444 (full-resolution chroma, issue #38).
+    pub i444: bool,
 }
 
 /// What [`establish`] is doing right now, so the caller can show progress while
@@ -204,6 +206,7 @@ pub fn establish_with_dial(
     request_json.rate_hz = options.rate_hz;
     request_json.width = options.width;
     request_json.height = options.height;
+    request_json.i444 = options.i444;
     let mut request = vec![KIND_REQUEST];
     request.extend_from_slice(&serde_json::to_vec(&request_json)?);
     session.send(&request)?;
@@ -502,6 +505,7 @@ mod tests {
             rate_hz: None,
             width: None,
             height: None,
+            i444: false,
         };
         assert_eq!(
             connect_candidates(&record, &options).unwrap(),
@@ -520,6 +524,7 @@ mod tests {
             rate_hz: None,
             width: None,
             height: None,
+            i444: false,
         };
         let candidates = connect_candidates(&record, &options).unwrap();
         assert!(candidates.contains(&addr("10.0.0.5:3000")));
@@ -533,6 +538,7 @@ mod tests {
             rate_hz: None,
             width: None,
             height: None,
+            i444: false,
         };
         assert_eq!(
             connect_candidates(&record, &options).unwrap(),
@@ -573,6 +579,7 @@ mod tests {
             rate_hz: None,
             width: None,
             height: None,
+            i444: false,
         };
         assert_eq!(
             connect_candidates(&record, &options).unwrap(),
@@ -587,6 +594,7 @@ mod tests {
             rate_hz: None,
             width: None,
             height: None,
+            i444: false,
         };
         assert_eq!(
             connect_candidates(&record, &options).unwrap(),
@@ -670,6 +678,7 @@ mod tests {
             rate_hz: None,
             width: None,
             height: None,
+            i444: false,
         };
         assert!(matches!(
             connect_candidates(&record, &options),
@@ -787,6 +796,7 @@ mod tests {
                 rate_hz: None,
                 width: None,
                 height: None,
+                i444: false,
             },
             &mut |phase| phases.push(phase),
         )
@@ -838,6 +848,7 @@ mod tests {
                 rate_hz: None,
                 width: None,
                 height: None,
+                i444: false,
             },
             &mut |phase| phases.push(phase),
         ) {

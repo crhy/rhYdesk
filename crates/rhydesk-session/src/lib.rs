@@ -87,7 +87,8 @@ pub use clipboard::{ClipboardGrant, SessionClipboard};
 pub use clipboard_sync::{ClipboardSync, CLIPBOARD_SYNC_MAX_BYTES, PUMP_INTERVAL};
 pub use codec::{StreamCodec, VideoDecoder, VideoEncoder};
 pub use encode::{
-    i420_to_bgra_into, psnr_bgra, DecodedFrame, Decoder, Encoder, Packet, VideoCodec,
+    bgra_to_i420_packed, bgra_to_i444_packed, i420_to_bgra_into, psnr_bgra, DecodedFrame, Decoder,
+    Encoder, Packet, VideoCodec,
 };
 pub use frame::{Frame, SystemTimestamp, TimestampSource};
 #[cfg(not(target_os = "android"))]

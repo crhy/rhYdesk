@@ -1502,6 +1502,11 @@ class _FrameAreaState extends State<_FrameArea> with WidgetsBindingObserver {
     final frame = widget.frame;
     return LayoutBuilder(
       builder: (context, constraints) {
+        // Actual size is one host pixel per physical screen pixel (issue
+        // #38): the frame is painted at frameWidth/devicePixelRatio logical
+        // pixels, so the renderer's devicePixelRatio scale lands it 1:1 on the
+        // physical screen instead of upscaling it by the ratio.
+        final devicePixelRatio = MediaQuery.devicePixelRatioOf(context);
         return Listener(
           // Opaque so the whole frame surface captures pointer input even
           // before the first image finishes decoding; the letterbox margins
@@ -1566,9 +1571,13 @@ class _FrameAreaState extends State<_FrameArea> with WidgetsBindingObserver {
                 child: RawImage(
                   key: const Key('session-frame'),
                   image: widget.controller.sessionPicture,
-                  width: frame.width.toDouble(),
-                  height: frame.height.toDouble(),
-                  fit: widget.actualSize ? BoxFit.none : BoxFit.contain,
+                  width: widget.actualSize
+                      ? frame.width / devicePixelRatio
+                      : frame.width.toDouble(),
+                  height: widget.actualSize
+                      ? frame.height / devicePixelRatio
+                      : frame.height.toDouble(),
+                  fit: widget.actualSize ? BoxFit.fill : BoxFit.contain,
                 ),
               ),
             ),
@@ -1746,9 +1755,12 @@ class _FrameAreaState extends State<_FrameArea> with WidgetsBindingObserver {
     if (box is! RenderBox || frame.width <= 0 || frame.height <= 0) return;
     final local = box.globalToLocal(position);
     // The same transform the fit and actual-size modes paint with, so the
-    // host pixel under the pointer is the one sent (task rd28).
+    // host pixel under the pointer is the one sent (task rd28). Actual size
+    // maps through the device pixel ratio the frame is painted at (issue
+    // #38), so a click lands on the physical pixel under the pointer.
     final host = hostPoint(
       actualSize: widget.actualSize,
+      devicePixelRatio: MediaQuery.devicePixelRatioOf(context),
       frameWidth: frame.width,
       frameHeight: frame.height,
       boxWidth: constraints.maxWidth,
@@ -1885,9 +1897,13 @@ class _PanelKey extends StatelessWidget {
 /// The host pixel under a local point (task rd28): pure, so the transform is
 /// unit-tested for portrait and landscape boxes. Fit scales the frame to the
 /// box and centres it (the contain fit); actual size shows one host pixel per
-/// screen pixel, centred. Points outside the frame clamp to its edges.
+/// physical screen pixel (issue #38): a host pixel is 1/devicePixelRatio
+/// logical pixels wide, so the frame is painted at frameWidth/devicePixelRatio
+/// logical and the pointer maps through the same scale. Points outside the
+/// frame clamp to its edges.
 Offset hostPoint({
   required bool actualSize,
+  required double devicePixelRatio,
   required int frameWidth,
   required int frameHeight,
   required double boxWidth,
@@ -1895,7 +1911,7 @@ Offset hostPoint({
   required Offset local,
 }) {
   final scale = actualSize
-      ? 1.0
+      ? 1.0 / devicePixelRatio
       : math.min(boxWidth / frameWidth, boxHeight / frameHeight);
   if (scale <= 0) return Offset.zero;
   final offsetX = (boxWidth - frameWidth * scale) / 2;
