@@ -410,6 +410,13 @@ pub struct DesktopFrameSource {
     i444_wanted: AtomicBool,
     /// NVENC failed to open on this host once; do not retry every session.
     nvenc_failed: AtomicBool,
+    /// Issue #35's counts, kept across encoder restarts: screen grabs
+    /// performed, grabs the change signal flagged as moved, encoder runs, and
+    /// wire bytes queued for the viewer.
+    captures: AtomicU64,
+    changes: AtomicU64,
+    encoded: AtomicU64,
+    bytes: AtomicU64,
     /// The capture rate the attached viewer negotiated, in Hz (issue #33);
     /// 0 means it advertised nothing and the default schedule runs.
     wanted_rate_hz: AtomicU16,
@@ -454,6 +461,10 @@ impl Default for DesktopFrameSource {
             h264_wanted: AtomicBool::new(false),
             i444_wanted: AtomicBool::new(false),
             nvenc_failed: AtomicBool::new(false),
+            captures: AtomicU64::new(0),
+            changes: AtomicU64::new(0),
+            encoded: AtomicU64::new(0),
+            bytes: AtomicU64::new(0),
             wanted_rate_hz: AtomicU16::new(0),
             viewer_width: AtomicU32::new(0),
             viewer_height: AtomicU32::new(0),
@@ -498,6 +509,8 @@ impl DesktopFrameSource {
     /// under the queue lock and `set_wake(None)` clears the queue after
     /// clearing `viewing`, so a frame encoded across a detach never lingers.
     fn push_if_viewing(&self, frame: Frame) {
+        self.bytes
+            .fetch_add(frame.bytes.len() as u64, Ordering::Relaxed);
         self.push_when(frame, || self.viewing.load(Ordering::SeqCst));
     }
 
@@ -551,6 +564,27 @@ impl DesktopFrameSource {
     /// How many frames were dropped because the queue was full.
     pub fn dropped(&self) -> u64 {
         self.dropped.load(Ordering::Relaxed)
+    }
+
+    /// Screen grabs performed since start (issue #35's measurement).
+    pub fn captures(&self) -> u64 {
+        self.captures.load(Ordering::Relaxed)
+    }
+
+    /// Grabs the change signal flagged as moved, or forced frames the signal
+    /// was not asked about (issue #35's measurement).
+    pub fn changes(&self) -> u64 {
+        self.changes.load(Ordering::Relaxed)
+    }
+
+    /// Encoder runs since start (issue #35's measurement).
+    pub fn encoded(&self) -> u64 {
+        self.encoded.load(Ordering::Relaxed)
+    }
+
+    /// Wire bytes queued for the viewer since start (issue #35's measurement).
+    pub fn bytes(&self) -> u64 {
+        self.bytes.load(Ordering::Relaxed)
     }
 
     /// Whether the queue's age asks for less video: the capture pacer counts
@@ -663,7 +697,8 @@ impl DesktopFrameSource {
                     std::thread::sleep(pacer.period());
                     continue;
                 }
-                if source.resync.swap(false, Ordering::Relaxed) {
+                let resync = source.resync.swap(false, Ordering::Relaxed);
+                if resync {
                     let want = source.wanted_codec(&settings);
                     if worker.encoder.codec() == want
                         && worker.encoder.i444() == source.wants_i444(want)
@@ -714,16 +749,21 @@ impl DesktopFrameSource {
                     std::thread::sleep(LINK_BUSY_WAIT);
                     continue;
                 }
-                match worker.next_packets() {
-                    Ok((packets, timings)) => {
+                match worker.next_packets(resync) {
+                    Ok((outcome, timings)) => {
                         retry = CAPTURE_RETRY_MIN;
+                        // Issue #35's counters: grabs, changes the signal
+                        // flagged, encoder runs.
+                        source.captures.fetch_add(outcome.grabs, Ordering::Relaxed);
+                        source.changes.fetch_add(outcome.changes, Ordering::Relaxed);
+                        source.encoded.fetch_add(outcome.encodes, Ordering::Relaxed);
                         source.record_stages(&timings);
                         // Issue #33: the pipeline's work for this frame, and
                         // whether the queue's age says the producer outran the
                         // link.
                         pacer.observe(timings.total(), source.queue_pressure());
                         let codec_byte = codec_byte(worker.encoder.codec());
-                        for packet in packets {
+                        for packet in outcome.packets {
                             source.push_if_viewing(Frame::with_codec(
                                 codec_byte,
                                 seq,
@@ -937,6 +977,68 @@ impl FrameSource for DesktopFrameSource {
     }
 }
 
+/// How long a screen that stopped changing is still encoded. The first frame
+/// after a change is coarse at these bitrates; the ones after it sharpen it.
+const SETTLE_TIME: Duration = Duration::from_secs(1);
+
+/// A settled screen is still sent this often: the traffic is how each side
+/// notices that the other is gone.
+const LIVENESS_INTERVAL: Duration = Duration::from_secs(1);
+
+/// Decides which captured frames are worth encoding (issue #35).
+#[derive(Default)]
+struct StillScreen {
+    last: Vec<u8>,
+    changed: Option<Instant>,
+    encoded: Option<Instant>,
+}
+
+impl StillScreen {
+    /// Whether to encode `pixels`, captured at `now`. `force` is for a frame
+    /// the viewer needs whatever it shows, such as its first.
+    fn wants(&mut self, pixels: &[u8], force: bool, now: Instant) -> bool {
+        let within = |since: Option<Instant>, time| since.is_some_and(|at| now - at < time);
+        if force || self.last != pixels {
+            self.last.clear();
+            self.last.extend_from_slice(pixels);
+            self.changed = Some(now);
+        } else if !within(self.changed, SETTLE_TIME) && within(self.encoded, LIVENESS_INTERVAL) {
+            return false;
+        }
+        self.encoded = Some(now);
+        true
+    }
+
+    /// Whether the last change is recent enough that the frames still sharpen
+    /// the picture. A screen outside its settle time and flagged unchanged by
+    /// the capture backend is not grabbed at all (issue #35).
+    fn settling(&self, now: Instant) -> bool {
+        self.changed.is_some_and(|at| now - at < SETTLE_TIME)
+    }
+
+    /// The stored pixels for a liveness frame when one is due at `now`, with
+    /// no grab: a settled screen re-encodes its last picture to keep the
+    /// connection checked (issue #35). `None` while sharpening, between
+    /// liveness frames, and before the first frame.
+    fn liveness_pixels(&mut self, now: Instant) -> Option<&[u8]> {
+        let within = |since: Option<Instant>, time| since.is_some_and(|at| now - at < time);
+        if self.last.is_empty() || self.settling(now) || within(self.encoded, LIVENESS_INTERVAL) {
+            return None;
+        }
+        self.encoded = Some(now);
+        Some(&self.last)
+    }
+}
+
+/// What one capture iteration did (issue #35's counts).
+#[derive(Default)]
+struct CaptureOutcome {
+    packets: Vec<Packet>,
+    grabs: u64,
+    changes: u64,
+    encodes: u64,
+}
+
 /// One capture thread's screen connection and encoder. Both are created on the
 /// calling thread and moved into exactly one spawned thread, where they live
 /// and die alone: the capturer owns a screen handle no other thread opens, and
@@ -944,6 +1046,7 @@ impl FrameSource for DesktopFrameSource {
 struct CaptureWorker {
     capturer: ScreenCapturer,
     encoder: VideoEncoder,
+    still: StillScreen,
     width: u32,
     height: u32,
     /// The screen's refresh rate in Hz (issue #33), best effort: `None` when
@@ -1000,6 +1103,7 @@ impl CaptureWorker {
         Ok(Self {
             capturer,
             encoder,
+            still: StillScreen::default(),
             width,
             height,
             source_refresh_hz,
@@ -1007,15 +1111,68 @@ impl CaptureWorker {
     }
 
     /// Grab one screen frame and encode it into video packets, timing the
-    /// grab, the conversion and the codec pass separately (issue #33).
-    fn next_packets(&mut self) -> Result<(Vec<Packet>, CaptureTimings), DaemonError> {
+    /// grab, the conversion and the codec pass separately (issue #33). A
+    /// settled screen that the change backend calls unchanged is not grabbed
+    /// at all: no readback, no comparison, no encode (issue #35); the
+    /// liveness frame re-encodes the stored pixels instead. `force` is for a
+    /// frame the viewer needs whatever it shows, such as its first.
+    fn next_packets(
+        &mut self,
+        force: bool,
+    ) -> Result<(CaptureOutcome, CaptureTimings), DaemonError> {
+        let now = Instant::now();
+        let changed = self.capturer.screen_changed();
+        if !force && !changed && !self.still.settling(now) {
+            if let Some(pixels) = self.still.liveness_pixels(now) {
+                let capture_started = Instant::now();
+                let pts = self.capturer.timestamp_ms();
+                let (packets, convert, encode) = self.encoder.encode_timed(pts as i64, pixels)?;
+                return Ok((
+                    CaptureOutcome {
+                        packets,
+                        encodes: 1,
+                        ..Default::default()
+                    },
+                    CaptureTimings {
+                        capture: capture_started.elapsed(),
+                        convert,
+                        encode,
+                    },
+                ));
+            }
+            return Ok((
+                CaptureOutcome::default(),
+                CaptureTimings {
+                    capture: Duration::ZERO,
+                    convert: Duration::ZERO,
+                    encode: Duration::ZERO,
+                },
+            ));
+        }
         let capture_started = Instant::now();
         let frame = self.capturer.frame()?;
         let capture = capture_started.elapsed();
+        let mut outcome = CaptureOutcome {
+            grabs: 1,
+            changes: u64::from(changed),
+            ..Default::default()
+        };
+        if !self.still.wants(frame.data, force, now) {
+            return Ok((
+                outcome,
+                CaptureTimings {
+                    capture,
+                    convert: Duration::ZERO,
+                    encode: Duration::ZERO,
+                },
+            ));
+        }
+        outcome.encodes = 1;
         let (packets, convert, encode) =
             self.encoder.encode_timed(frame.pts_ms as i64, frame.data)?;
+        outcome.packets = packets;
         Ok((
-            packets,
+            outcome,
             CaptureTimings {
                 capture,
                 convert,
@@ -1625,6 +1782,192 @@ mod tests {
         );
         std::thread::sleep(Duration::from_millis(100));
         assert!(source.try_frame().is_none(), "kept capturing after detach");
+        source.stop();
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn a_still_screen_is_encoded_until_it_settles_then_once_a_second() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut screen = StillScreen::default();
+        assert!(screen.wants(&[1, 2], false, at(0)), "the first frame");
+        assert!(screen.wants(&[1, 2], false, at(500)), "still sharpening");
+        assert!(screen.wants(&[1, 2], false, at(999)), "still sharpening");
+        assert!(!screen.wants(&[1, 2], false, at(1033)), "settled");
+        assert!(!screen.wants(&[1, 2], false, at(1990)), "settled");
+        assert!(screen.wants(&[1, 2], false, at(2000)), "the liveness frame");
+        assert!(!screen.wants(&[1, 2], false, at(2033)));
+        assert!(screen.wants(&[1, 3], false, at(2066)), "one changed byte");
+        assert!(screen.wants(&[1, 3], false, at(3000)), "sharpening again");
+        assert!(!screen.wants(&[1, 3], false, at(3100)));
+        assert!(screen.wants(&[1, 3], true, at(3133)), "a new viewer");
+        assert!(screen.wants(&[1, 3], false, at(4100)), "sharpening for it");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_still_screen_stops_the_stream_and_a_change_restarts_it() {
+        let _access = x_access();
+        let Some(xvfb) = Xvfb::start_unlocked() else {
+            eprintln!("skipping: Xvfb not available");
+            return;
+        };
+        let conn = TestConn::open(&xvfb.display).expect("the host display answers");
+        let source = Arc::new(DesktopFrameSource::new());
+        let handle = source
+            .start(
+                Some(&xvfb.display),
+                VideoCodec::Vp8,
+                Duration::from_millis(20),
+                VIDEO_BITRATE_KBPS,
+            )
+            .expect("the desktop source starts");
+        let (wake_tx, _wake_rx) = std::sync::mpsc::channel();
+        source.set_wake(Some(wake_tx));
+        let count_for = |time: Duration| {
+            let end = Instant::now() + time;
+            let mut frames = 0;
+            while Instant::now() < end {
+                frames += usize::from(source.try_frame().is_some());
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            frames
+        };
+        wait_for_frame(&source);
+        count_for(SETTLE_TIME + Duration::from_millis(300));
+        let still = count_for(Duration::from_secs(2));
+        assert!(
+            (1..=3).contains(&still),
+            "{still} frames of a still screen in 2 s"
+        );
+
+        fill_rect(&conn, 10, 10, 50, 50, 0xFF0000);
+        let changed = Instant::now();
+        wait_for_frame(&source);
+        assert!(
+            changed.elapsed() < Duration::from_millis(500),
+            "a change reaches the stream at once, not with the next liveness frame"
+        );
+        source.stop();
+        handle.join().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_settled_screen_is_not_grabbed_and_the_phases_are_counted_under_xvfb() {
+        // Issue #35's measurement, on Xvfb: static text costs no grab past
+        // the settle second, a caret and full-screen motion stream at the
+        // capture rate. The counts are the host-side half of the issue's
+        // counters (wire bytes and CPU time need the real host).
+        let _access = x_access();
+        let Some(xvfb) = Xvfb::start_unlocked() else {
+            eprintln!("skipping: Xvfb not available");
+            return;
+        };
+        let conn = TestConn::open(&xvfb.display).expect("the host display answers");
+        let source = Arc::new(DesktopFrameSource::new());
+        let handle = source
+            .start(
+                Some(&xvfb.display),
+                VideoCodec::Vp8,
+                Duration::from_millis(20),
+                VIDEO_BITRATE_KBPS,
+            )
+            .expect("the desktop source starts");
+        let (wake_tx, _wake_rx) = std::sync::mpsc::channel();
+        source.set_wake(Some(wake_tx));
+        wait_for_frame(&source);
+
+        // Static text: past the settle second nothing is drawn, so the screen
+        // is not grabbed at all - only the liveness frame is encoded, from the
+        // stored pixels.
+        let settle_end = Instant::now() + SETTLE_TIME + Duration::from_millis(200);
+        while Instant::now() < settle_end {
+            // Consume the settle frames as a viewer would: an overflowing
+            // queue forces a keyframe grab every round, which refreshes the
+            // settle clock and never lets the screen settle.
+            while source.try_frame().is_some() {}
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let before = (source.captures(), source.encoded());
+        let static_end = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < static_end {
+            // Drain what the liveness frames produce, so the queue never
+            // overflows: an overflow would force a keyframe grab each round
+            // and measure the overflow, not the settled screen.
+            while source.try_frame().is_some() {}
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let static_grabs = source.captures() - before.0;
+        let static_encodes = source.encoded() - before.1;
+        assert!(
+            static_grabs <= 4,
+            "a settled screen grabbed {static_grabs} frames in 2 s"
+        );
+        assert!(
+            (1..=4).contains(&static_encodes),
+            "{static_encodes} liveness encodes in 2 s"
+        );
+
+        // A caret: a small rectangle toggling every 400 ms. Every blink is a
+        // change, and the settle second keeps the screen at the capture rate.
+        // The frames are drained as a viewer would: a full queue makes the
+        // producer wait (issue #34), which would measure the wait, not the caret.
+        let mut caret_on = true;
+        let caret_end = Instant::now() + Duration::from_secs(3);
+        let mut next_blink = Instant::now();
+        let before = source.captures();
+        while Instant::now() < caret_end {
+            if Instant::now() >= next_blink {
+                fill_rect(
+                    &conn,
+                    100,
+                    100,
+                    4,
+                    20,
+                    if caret_on { 0xFFFFFF } else { 0x000000 },
+                );
+                caret_on = !caret_on;
+                next_blink += Duration::from_millis(400);
+            }
+            while source.try_frame().is_some() {}
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let caret_grabs = source.captures() - before;
+        assert!(
+            caret_grabs >= 30,
+            "the caret only grabbed {caret_grabs} frames in 3 s"
+        );
+
+        // Full-screen motion: a large rectangle repainted every 25 ms is a
+        // change at every capture, so the screen is grabbed at the pace, and
+        // the frames are drained like a viewer's.
+        let before = source.captures();
+        let motion_end = Instant::now() + Duration::from_secs(2);
+        let mut top = true;
+        while Instant::now() < motion_end {
+            fill_rect(
+                &conn,
+                0,
+                if top { 0 } else { 400 },
+                1024,
+                400,
+                if top { 0x336699 } else { 0x996633 },
+            );
+            top = !top;
+            while source.try_frame().is_some() {}
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        let motion_grabs = source.captures() - before;
+        assert!(
+            motion_grabs >= 40,
+            "full-screen motion only grabbed {motion_grabs} frames in 2 s"
+        );
+        assert!(
+            motion_grabs > static_grabs * 10,
+            "motion grabbed {motion_grabs}, static only {static_grabs}"
+        );
         source.stop();
         handle.join().unwrap();
     }
