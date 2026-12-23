@@ -3135,6 +3135,201 @@ mod tests {
         testutil::cleanup(&dir_b);
     }
 
+    /// Task rk3o step 6: with a dead control URL the host still serves a real
+    /// LAN session quickly (measured against 2 s), and when a real loopback
+    /// Headscale appears on that same URL the mesh listener comes up by itself -
+    /// no restart, the supervisor's retry picks it up. Runs in the re-exec'd run
+    /// so the owner CA is in SSL_CERT_FILE before the process starts.
+    #[cfg(feature = "integration")]
+    #[test]
+    fn dead_control_url_then_headscale_appears() {
+        let Some(work) = std::env::var_os(MESH_WORK_ENV) else {
+            return; // the parent re-execs; the real run happens in the child
+        };
+        let work = PathBuf::from(work);
+        // Serialize against the loopback-Headscale gate so the two runs do not
+        // start Headscale at the same time and starve each other.
+        let _serial = crate::mesh::TSNET_SERIAL
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let tls = work.join("tls");
+        let dead_port: u16 = MESH_CONTROL_PORT + 10;
+        let dead_url = format!("https://127.0.0.1:{dead_port}");
+        // The URL is dead: bind the port, drop the listener, nothing answers.
+        {
+            let probe = std::net::TcpListener::bind(format!("127.0.0.1:{dead_port}")).unwrap();
+            drop(probe);
+        }
+
+        let dir = work.join("dead-host");
+        std::fs::create_dir_all(&dir).unwrap();
+        let host = rhydesk_identity::Identity::generate();
+        let host_key = host.public_key();
+        let host_keys = rhydesk_transport::StaticKeys::generate();
+        let viewer = rhydesk_identity::Identity::generate();
+        let peer = rhydesk_identity::Identity::generate();
+        let grants = rhydesk_directory::GrantStore::open(&dir).unwrap();
+        grants
+            .issue(
+                *host.device_id(),
+                *viewer.device_id(),
+                "Road laptop",
+                view_and_control(),
+                None,
+            )
+            .unwrap();
+        grants
+            .issue(
+                *host.device_id(),
+                *peer.device_id(),
+                "Peer laptop",
+                view_and_control(),
+                None,
+            )
+            .unwrap();
+        let queue = Arc::new(crate::source::FrameQueue::new());
+        let ui = Arc::new(FixedHostUi::new(ConsentDecision::approved(
+            view_and_control(),
+        )));
+        let (hub, lan_addr) = spawn_hub(
+            &dir,
+            host,
+            &host_keys,
+            ui,
+            Arc::clone(&queue) as Arc<dyn crate::source::FrameSource>,
+            Arc::new(crate::source::NoopInputSink),
+        );
+        // The supervisor starts on the dead URL with no invite: the mesh stays
+        // off until an invite arrives (the control channel's join wakes it).
+        let control = crate::mesh::spawn(
+            hub.clone(),
+            dir.clone(),
+            MESH_DESK_PORT,
+            "dead-host".to_string(),
+            None,
+        );
+
+        // (a) A real client completes a LAN session while the mesh is down,
+        // measured against 2 s: the boot and the LAN never wait for the mesh.
+        let started = Instant::now();
+        let (mut session, consent) = establish(
+            &lan_addr,
+            &viewer,
+            host_key,
+            host_keys.public(),
+            &["view", "control"],
+        )
+        .expect("the LAN session must establish while the mesh is down");
+        assert!(consent.is_approved());
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "the LAN session took {elapsed:?} with the mesh down, must be under 2 s"
+        );
+        let _ = session.close();
+
+        // (b) A real loopback Headscale appears on the dead URL. The supervisor's
+        // retry joins it and the mesh listener comes up by itself.
+        let owner_dir = work.join("dead-owner");
+        std::fs::create_dir_all(&owner_dir).unwrap();
+        let mut config =
+            rhydesk_mesh::config::OwnerConfig::new(dead_url.clone(), owner_dir.clone());
+        config.listen_addr = format!("127.0.0.1:{dead_port}");
+        config.grpc_listen_addr = format!("127.0.0.1:{}", dead_port + 1);
+        std::fs::write(
+            owner_dir.join("config.yaml"),
+            rhydesk_mesh::config::render_headscale_config(&config),
+        )
+        .unwrap();
+        std::fs::write(
+            owner_dir.join("policy.hujson"),
+            format!(
+                concat!(
+                    "{{\n  \"acls\": [\n",
+                    "    {{\n      \"action\": \"accept\",\n      \"proto\": \"tcp\",\n",
+                    "      \"src\": [\"mesh-dead@\"],\n      \"dst\": [\"mesh-peer@:{port}\"]\n    }},\n",
+                    "    {{\n      \"action\": \"accept\",\n      \"proto\": \"tcp\",\n",
+                    "      \"src\": [\"mesh-peer@\"],\n      \"dst\": [\"mesh-dead@:{port}\"]\n    }}\n",
+                    "  ]\n}}\n"
+                ),
+                port = MESH_DESK_PORT
+            ),
+        )
+        .unwrap();
+        std::fs::copy(tls.join("cert.pem"), owner_dir.join("cert.pem")).unwrap();
+        std::fs::copy(tls.join("key.pem"), owner_dir.join("key.pem")).unwrap();
+
+        let headscale = mesh_headscale_binary();
+        let config_path = owner_dir.join("config.yaml");
+        let mut owner = rhydesk_mesh::spawn_pinned(&headscale, &config_path)
+            .expect("the loopback Headscale must start on the dead URL");
+        mesh_wait_ready(&headscale, &config_path);
+        let key_dead = mesh_preauth_key(&headscale, &config_path, "mesh-dead");
+        let key_peer = mesh_preauth_key(&headscale, &config_path, "mesh-peer");
+
+        // Hand the invite to the supervisor; it retries and the mesh comes up.
+        let (reply_tx, reply_rx) = std::sync::mpsc::channel();
+        control.join(&dead_url, &key_dead, Some(reply_tx));
+        let outcome = reply_rx
+            .recv_timeout(Duration::from_secs(90))
+            .expect("the join must report an outcome once Headscale appears");
+        let address = match outcome {
+            crate::mesh::MeshOutcome::Joined(addr) => addr,
+            other => panic!("the join must succeed once Headscale appears, got {other:?}"),
+        };
+
+        // A peer joins the same mesh and dials the dead host over it: the mesh
+        // listener the supervisor brought up answers, and a frame arrives.
+        let dir_peer = work.join("dead-peer");
+        std::fs::create_dir_all(&dir_peer).unwrap();
+        let run_peer =
+            crate::mesh::join(&dir_peer, &dead_url, &key_peer, "mesh-peer", MESH_DESK_PORT)
+                .expect("the peer must join the mesh");
+        queue.push(crate::protocol::Frame::new(
+            0,
+            0,
+            640,
+            480,
+            vec![0x5A; 40_000],
+        ));
+        let mut stream = None;
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while stream.is_none() {
+            assert!(
+                Instant::now() < deadline,
+                "the peer must dial the dead host over the mesh"
+            );
+            match run_peer
+                .node
+                .dial_tcp(&format!("{address}:{MESH_DESK_PORT}"))
+            {
+                Ok(s) => stream = Some(s),
+                Err(_) => std::thread::sleep(Duration::from_millis(500)),
+            }
+        }
+        let (mut mesh_session, mesh_consent) = establish_on(
+            stream.unwrap(),
+            &peer,
+            host_key,
+            host_keys.public(),
+            &["view", "control"],
+        )
+        .expect("the session over the mesh must establish");
+        assert!(mesh_consent.is_approved());
+        let frame = receive_frame(&mut mesh_session, 30);
+        assert_eq!(
+            frame.seq, 0,
+            "the frame must arrive over the mesh the supervisor brought up"
+        );
+
+        owner.kill().unwrap();
+        owner.wait().unwrap();
+        hub.stop();
+        testutil::cleanup(&dir);
+        testutil::cleanup(&dir_peer);
+        testutil::cleanup(&owner_dir);
+    }
+
     /// Receive one complete frame, waiting up to `seconds` for it.
     #[cfg(feature = "integration")]
     fn receive_frame(session: &mut Session<TcpStream>, seconds: u64) -> Frame {
