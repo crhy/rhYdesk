@@ -56,6 +56,18 @@ $versionLine = Select-String -Path Cargo.toml -Pattern '^version = "([^"]+)"' | 
 if (-not $versionLine) { throw "no workspace version in Cargo.toml" }
 $version = $versionLine.Matches[0].Groups[1].Value
 
+# The app shows its own version and the commit it was built from (task rk4),
+# the same defines package-linux.sh passes: the pubspec version for the app,
+# the short commit for both (the daemon embeds it through its build.rs).
+$appVersionLine = Select-String -Path app\pubspec.yaml -Pattern '^version: (\S+)' | Select-Object -First 1
+if (-not $appVersionLine) { throw "no version in app\pubspec.yaml" }
+$appVersion = $appVersionLine.Matches[0].Groups[1].Value
+$commit = "unknown"
+try {
+    $commitOut = git rev-parse --short HEAD
+    if ($LASTEXITCODE -eq 0 -and $commitOut) { $commit = $commitOut.Trim() }
+} catch { }
+
 $out = Join-Path $repoRoot "build\release"
 $stage = Join-Path $out "stage"
 Remove-Item -Recurse -Force $out -ErrorAction SilentlyContinue
@@ -71,7 +83,7 @@ foreach ($f in @("target\release\rhydesk.exe", "target\release\rhydeskd.exe", "t
 Write-Host "== building the Flutter Windows bundle =="
 Push-Location "app"
 try {
-    & $Flutter build windows
+    & $Flutter build windows "--dart-define=RHYDESK_VERSION=$appVersion" "--dart-define=RHYDESK_COMMIT=$commit"
 } finally {
     Pop-Location
 }

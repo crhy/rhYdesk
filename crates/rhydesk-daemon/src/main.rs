@@ -89,6 +89,10 @@ fn run(args: &[String]) -> Result<(), DaemonError> {
                 print_usage();
                 return Ok(());
             }
+            "--version" => {
+                println!("{}", rhydesk_daemon::version_line());
+                return Ok(());
+            }
             other => return Err(DaemonError::Argument(format!("unknown option: {other}"))),
         }
         index += 1;
@@ -284,6 +288,7 @@ fn print_usage() {
 
 usage:
   rhydeskd [--port N] [--ui-port N] [--data-dir DIR]
+  rhydeskd --version
 
 {supervise}Listens for one controller at a time; every new session asks for consent
 (Deny / View only / Allow control, no answer within 60 s denies). The desktop
