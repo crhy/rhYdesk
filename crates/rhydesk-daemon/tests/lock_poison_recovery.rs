@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 use rhydesk_daemon::consent::{ConsentDecision, ConsentRequest};
 use rhydesk_daemon::control::{spawn, AppHostUi, UiCommand};
 use rhydesk_daemon::hub::DaemonHub;
+use rhydesk_daemon::mesh::MeshControl;
 use rhydesk_daemon::protocol::Frame;
 use rhydesk_daemon::source::{FrameQueue, FrameSource};
 use rhydesk_daemon::ui::HostUi;
@@ -84,7 +85,7 @@ fn cleanup(dir: &Path) {
 fn a_panicking_holder_poisons_the_control_channel_locks_and_the_next_ask_recovers() {
     let dir = temp_dir("lock-poison-control");
     let hub = DaemonHub::new(Identity::generate(), StaticKeys::generate(), dir.clone());
-    let server = spawn(0, hub).unwrap();
+    let server = spawn(0, hub, MeshControl::inert()).unwrap();
     let fallback = Arc::new(RecordingFallback {
         asked: AtomicUsize::new(0),
         decision: ConsentDecision::denied("fallback"),

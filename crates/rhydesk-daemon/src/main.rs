@@ -168,7 +168,7 @@ fn run(args: &[String]) -> Result<(), DaemonError> {
         (Some(server), key) => Some((server, key.unwrap_or_default())),
         (None, _) => None,
     };
-    let _mesh = rhydesk_daemon::mesh::spawn(
+    let mesh = rhydesk_daemon::mesh::spawn(
         hub.clone(),
         mesh_dir.clone(),
         port,
@@ -176,7 +176,7 @@ fn run(args: &[String]) -> Result<(), DaemonError> {
         pending_invite,
     );
 
-    let control = match spawn(ui_port, hub.clone()) {
+    let control = match spawn(ui_port, hub.clone(), mesh) {
         Ok(server) => Some(server),
         Err(error) => {
             eprintln!("cannot open the app control port {ui_port} ({error}); using the local UI");

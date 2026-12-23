@@ -22,7 +22,7 @@
 
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -233,12 +233,14 @@ pub fn listen(dir: &Path, port: u16) -> Result<Option<MeshRun>, MeshError> {
 }
 
 /// The handle to a running mesh supervisor: hand it to whoever drives the mesh
-/// (the control channel, task rk3n step 4) to ask for a (re)join, and to read
-/// how many attempts have failed.
+/// (the control channel, task rk3n step 4) to ask for a (re)join or a leave,
+/// and to read how many attempts have failed.
+#[derive(Clone)]
 pub struct MeshControl {
     pending: Arc<Mutex<Option<(String, String)>>>,
     wake: mpsc::Sender<()>,
     attempts: Arc<AtomicUsize>,
+    leave: Arc<AtomicBool>,
 }
 
 impl MeshControl {
@@ -251,18 +253,49 @@ impl MeshControl {
         let _ = self.wake.send(());
     }
 
+    /// Ask the supervisor to leave: the listener closes, the record and the
+    /// node's state are dropped, and a fresh invite enrolls the machine again.
+    pub fn leave(&self) {
+        self.leave.store(true, Ordering::Relaxed);
+        let _ = self.wake.send(());
+    }
+
     /// How many mesh attempts have failed so far.
     pub fn attempts(&self) -> usize {
         self.attempts.load(Ordering::Relaxed)
+    }
+
+    /// The pending invite, for tests watching the control channel's effect.
+    pub fn pending(&self) -> Option<(String, String)> {
+        self.pending.lock().ok().and_then(|pending| pending.clone())
+    }
+
+    /// Whether a leave was requested, for tests watching the control channel.
+    pub fn left(&self) -> bool {
+        self.leave.load(Ordering::Relaxed)
+    }
+
+    /// A handle with no supervisor behind it: [`Self::join`] and [`Self::leave`]
+    /// are inert. Tests that only drive the control channel use it.
+    pub fn inert() -> Self {
+        let (wake_tx, _wake_rx) = mpsc::channel();
+        MeshControl {
+            pending: Arc::new(Mutex::new(None)),
+            wake: wake_tx,
+            attempts: Arc::new(AtomicUsize::new(0)),
+            leave: Arc::new(AtomicBool::new(false)),
+        }
     }
 }
 
 /// Start the mesh on its own thread (task rk3n step 2): the daemon's boot
 /// never waits for it. With a record the node resumes on its stored server;
-/// without one and with a pending invite it joins with it; without either,
-/// nothing runs and the thread ends. A failed attempt is retried with growing
-/// pauses ([`RETRY_START`] doubling up to [`RETRY_MAX`]) until it works, and a
-/// successful run's sessions are handed to the hub.
+/// without one and with a pending invite it joins with it; without either the
+/// mesh stays off until an invite arrives. A failed attempt is retried with
+/// growing pauses ([`RETRY_START`] doubling up to [`RETRY_MAX`]) until it works,
+/// and a successful run's sessions are handed to the hub. The supervisor keeps
+/// running so a [`MeshControl::join`] or [`MeshControl::leave`] from the control
+/// channel takes effect without a restart (task rk3n step 4).
 pub fn spawn(
     hub: DaemonHub,
     dir: PathBuf,
@@ -273,14 +306,29 @@ pub fn spawn(
     let pending = Arc::new(Mutex::new(pending));
     let (wake_tx, wake_rx) = mpsc::channel();
     let attempts = Arc::new(AtomicUsize::new(0));
+    let leave = Arc::new(AtomicBool::new(false));
     let control = MeshControl {
         pending: Arc::clone(&pending),
         wake: wake_tx,
         attempts: Arc::clone(&attempts),
+        leave: Arc::clone(&leave),
     };
     thread::spawn(move || {
         let mut backoff = RETRY_START;
+        // The running mesh, kept so a leave can close it: the node lives here.
+        let mut current: Option<(MeshMember, Node)> = None;
         loop {
+            // A leave closes the listener and drops the record: start fresh.
+            if leave.swap(false, Ordering::Relaxed) {
+                current = None; // dropping the run drops the node, closing the listener
+                crate::mesh::leave(&dir);
+                backoff = RETRY_START;
+            }
+            if current.is_some() {
+                // The mesh is up: wait for a wake (a new invite or a leave).
+                let _ = wake_rx.recv();
+                continue;
+            }
             // One attempt on its own thread: a blackhole control server can
             // hang tsnet's bring-up forever, and the supervisor must stay able
             // to answer a wake and keep retrying.
@@ -316,11 +364,12 @@ pub fn spawn(
                     } = run;
                     hub.set_mesh_listener(sessions);
                     println!("rhydeskd answers mesh members at {}", member.address);
-                    // The node lives as long as the daemon does.
-                    std::mem::forget(node);
-                    return;
+                    current = Some((member, node));
                 }
-                Ok(None) => return, // no record and no invite: the mesh is off
+                Ok(None) => {
+                    // No record and no invite: the mesh is off until one arrives.
+                    let _ = wake_rx.recv();
+                }
                 Err(error) => {
                     attempts.fetch_add(1, Ordering::Relaxed);
                     eprintln!(

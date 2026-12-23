@@ -80,6 +80,17 @@ pub enum UiCommand {
     },
     /// Close the active session now (the strip's "Stop sharing").
     StopSharing,
+    /// Join the owner's mesh with this invite, without restarting the daemon
+    /// (task rk3n step 4): the running supervisor spends the key and listens.
+    MeshJoin {
+        /// The owner's login server.
+        server: String,
+        /// The single-use invite key, spent here and never stored.
+        key: String,
+    },
+    /// Leave the mesh (task rk3n step 4): the listener closes and the record
+    /// is dropped, so a fresh invite enrols this machine from scratch.
+    MeshLeave,
 }
 
 /// The connected desktop app: the write half of its loopback connection.
@@ -115,18 +126,24 @@ pub struct ControlServer {
 /// Bind the loopback control port and serve it on its own thread: one app at
 /// a time (the newest connection wins), bounded lines, and `stop_sharing`
 /// closing the active session through the hub.
-pub fn spawn(port: u16, hub: DaemonHub) -> Result<ControlServer, crate::DaemonError> {
+pub fn spawn(
+    port: u16,
+    hub: DaemonHub,
+    mesh: crate::mesh::MeshControl,
+) -> Result<ControlServer, crate::DaemonError> {
     let listener = TcpListener::bind(("127.0.0.1", port))?;
     let addr = listener.local_addr()?;
     let channel = UiChannel::default();
     let thread_hub = hub.clone();
     let thread_channel = channel.clone();
+    let thread_mesh = mesh;
     std::thread::spawn(move || {
         for stream in listener.incoming() {
             let Ok(stream) = stream else { continue };
             let hub = thread_hub.clone();
             let channel = thread_channel.clone();
-            std::thread::spawn(move || serve_connection(stream, hub, channel));
+            let mesh = thread_mesh.clone();
+            std::thread::spawn(move || serve_connection(stream, hub, channel, mesh));
         }
     });
     Ok(ControlServer { addr, channel })
@@ -230,7 +247,12 @@ fn write_event(client: &AppClient, event: &UiEvent) -> Result<(), crate::DaemonE
 /// Serve one app connection until it ends: the newest connection wins the
 /// slot, answers route to the pending consent wait, and `stop_sharing`
 /// closes the active session.
-fn serve_connection(stream: TcpStream, hub: DaemonHub, channel: UiChannel) {
+fn serve_connection(
+    stream: TcpStream,
+    hub: DaemonHub,
+    channel: UiChannel,
+    mesh: crate::mesh::MeshControl,
+) {
     stream.set_nonblocking(false).ok();
     let Ok(write) = stream.try_clone() else {
         return;
@@ -252,6 +274,8 @@ fn serve_connection(stream: TcpStream, hub: DaemonHub, channel: UiChannel) {
                 }
             }
             Ok(UiCommand::StopSharing) => hub.stop_active(),
+            Ok(UiCommand::MeshJoin { server, key }) => mesh.join(&server, &key),
+            Ok(UiCommand::MeshLeave) => mesh.leave(),
             // A malformed line is ignored: the connection stays usable.
             Err(_) => {}
         }
@@ -399,7 +423,7 @@ mod tests {
     fn the_app_answers_the_consent_prompt() {
         let dir = testutil::temp_dir("control-answer");
         let hub = hub_in(&dir);
-        let server = spawn(0, hub.clone()).unwrap();
+        let server = spawn(0, hub.clone(), crate::mesh::MeshControl::inert()).unwrap();
         let fallback = Arc::new(RecordingFallback::new(ConsentDecision::denied("fallback")));
         let ui = AppHostUi::with_timeout(
             server.channel.clone(),
@@ -448,7 +472,7 @@ mod tests {
     fn the_app_can_deny_and_choose_view_only() {
         let dir = testutil::temp_dir("control-deny");
         let hub = hub_in(&dir);
-        let server = spawn(0, hub.clone()).unwrap();
+        let server = spawn(0, hub.clone(), crate::mesh::MeshControl::inert()).unwrap();
         let fallback = Arc::new(RecordingFallback::new(ConsentDecision::approved(
             ScopeFlags::VIEW,
         )));
@@ -502,7 +526,7 @@ mod tests {
         // deny, and the fallback must not have been asked (task rd12 rule).
         let dir = testutil::temp_dir("control-timeout");
         let hub = hub_in(&dir);
-        let server = spawn(0, hub.clone()).unwrap();
+        let server = spawn(0, hub.clone(), crate::mesh::MeshControl::inert()).unwrap();
         let fallback = Arc::new(RecordingFallback::new(ConsentDecision::approved(
             ScopeFlags::VIEW,
         )));
@@ -529,7 +553,7 @@ mod tests {
     fn without_an_app_the_fallback_ui_takes_over() {
         let dir = testutil::temp_dir("control-fallback");
         let hub = hub_in(&dir);
-        let server = spawn(0, hub.clone()).unwrap();
+        let server = spawn(0, hub.clone(), crate::mesh::MeshControl::inert()).unwrap();
         let fallback = Arc::new(RecordingFallback::new(ConsentDecision::approved(
             ScopeFlags::VIEW,
         )));
@@ -555,7 +579,7 @@ mod tests {
     fn the_strip_goes_to_the_app_and_stop_sharing_closes_the_session() {
         let dir = testutil::temp_dir("control-strip");
         let hub = hub_in(&dir);
-        let server = spawn(0, hub.clone()).unwrap();
+        let server = spawn(0, hub.clone(), crate::mesh::MeshControl::inert()).unwrap();
         let fallback = Arc::new(RecordingFallback::new(ConsentDecision::denied("fallback")));
         let ui = AppHostUi::new(
             server.channel.clone(),
@@ -609,7 +633,7 @@ mod tests {
         // the cap drops the connection instead of filling memory.
         let dir = testutil::temp_dir("control-oversized");
         let hub = hub_in(&dir);
-        let server = spawn(0, hub.clone()).unwrap();
+        let server = spawn(0, hub.clone(), crate::mesh::MeshControl::inert()).unwrap();
 
         let mut app = TcpStream::connect(server.addr).unwrap();
         let payload = vec![b'x'; MAX_LINE_BYTES + 1024];
@@ -632,7 +656,7 @@ mod tests {
     fn the_control_channel_recovers_poisoned_slot_pending_and_writer_locks() {
         let dir = testutil::temp_dir("control-poison");
         let hub = hub_in(&dir);
-        let server = spawn(0, hub.clone()).unwrap();
+        let server = spawn(0, hub.clone(), crate::mesh::MeshControl::inert()).unwrap();
         let fallback = Arc::new(RecordingFallback::new(ConsentDecision::denied("fallback")));
         let ui = AppHostUi::with_timeout(
             server.channel.clone(),
@@ -676,6 +700,46 @@ mod tests {
             fallback.asked.load(Ordering::Relaxed),
             0,
             "a connected app must not fall back to the stopgap UI"
+        );
+
+        testutil::cleanup(&dir);
+    }
+
+    /// Task rk3n step 4: a join or a leave sent over the control channel reaches
+    /// the running mesh supervisor, so the daemon takes effect without a restart.
+    #[test]
+    fn a_mesh_join_and_leave_over_the_control_channel_reach_the_supervisor() {
+        let dir = testutil::temp_dir("control-mesh");
+        let hub = hub_in(&dir);
+        let mesh = crate::mesh::MeshControl::inert();
+        let server = spawn(0, hub.clone(), mesh.clone()).unwrap();
+        let (mut app, _reader) = app_connection(&server);
+
+        send(
+            &mut app,
+            &UiCommand::MeshJoin {
+                server: "https://mesh.example".to_string(),
+                key: "invite-key".to_string(),
+            },
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while mesh.pending().is_none() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            mesh.pending(),
+            Some(("https://mesh.example".to_string(), "invite-key".to_string())),
+            "the join command must reach the mesh supervisor"
+        );
+
+        send(&mut app, &UiCommand::MeshLeave);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !mesh.left() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            mesh.left(),
+            "the leave command must reach the mesh supervisor"
         );
 
         testutil::cleanup(&dir);

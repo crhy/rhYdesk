@@ -15,14 +15,43 @@ use rhydesk_daemon::mesh;
 
 use crate::CliError;
 
+/// Write one command to a running daemon's control channel. `None` when no
+/// daemon is listening (the CLI then acts on its own).
+fn send_to_daemon(command: &rhydesk_daemon::control::UiCommand) -> Option<()> {
+    use std::net::TcpStream;
+    let addr =
+        std::net::SocketAddr::from(([127, 0, 0, 1], rhydesk_daemon::control::DEFAULT_UI_PORT));
+    let mut stream = TcpStream::connect(addr).ok()?;
+    let mut line = serde_json::to_string(command).ok()?;
+    line.push('\n');
+    stream.write_all(line.as_bytes()).ok()?;
+    stream.flush().ok()?;
+    Some(())
+}
+
 /// Run `rhydesk mesh join <login-server> <key>`: join the owner's mesh for one
-/// invite and print the tailnet address this machine now answers on.
+/// invite. A running daemon takes the join over its control channel (task rk3n
+/// step 4), so no second node runs beside the daemon's; only without a daemon
+/// does the CLI join itself and print the address.
 pub fn run_mesh_join(
     data_dir: &Path,
     login_server: &str,
     auth_key: &str,
     out: &mut impl Write,
 ) -> Result<(), CliError> {
+    if send_to_daemon(&rhydesk_daemon::control::UiCommand::MeshJoin {
+        server: login_server.to_string(),
+        key: auth_key.to_string(),
+    })
+    .is_some()
+    {
+        writeln!(
+            out,
+            "join requested; the running daemon is joining the mesh"
+        )?;
+        out.flush()?;
+        return Ok(());
+    }
     let run = mesh::join(
         data_dir,
         login_server,
@@ -57,8 +86,15 @@ pub fn run_mesh_status(data_dir: &Path, out: &mut impl Write) -> Result<(), CliE
 }
 
 /// Run `rhydesk mesh leave`: drop the membership and the node's state, so a
-/// fresh invite enrols this machine from scratch.
+/// fresh invite enrols this machine from scratch. A running daemon takes the
+/// leave over its control channel (task rk3n step 4) and closes its listener;
+/// only without a daemon does the CLI drop the record itself.
 pub fn run_mesh_leave(data_dir: &Path, out: &mut impl Write) -> Result<(), CliError> {
+    if send_to_daemon(&rhydesk_daemon::control::UiCommand::MeshLeave).is_some() {
+        writeln!(out, "left the mesh; the running daemon closed its listener")?;
+        out.flush()?;
+        return Ok(());
+    }
     match mesh::load(data_dir) {
         Some(member) => {
             mesh::leave(data_dir);
