@@ -1,0 +1,840 @@
+//! End-to-end performance harness for the rhYdesk pipeline (issue #31): a real
+//! daemon hub on a private host Xvfb, a raw X11 viewer window on a private
+//! viewer Xvfb and one loopback session between them. It times typed input from
+//! the controller to the pixel it produces on the viewer's display, then times
+//! the frames delivered while the host screen moves, and prints one
+//! [performance-results.csv](../../../docs/performance-results.csv) row.
+//! Nothing here touches a real computer: both displays are private Xvfb servers
+//! and the link is 127.0.0.1. The numbers describe this harness only; the
+//! TailRemote pairing, the optical timing and the WAN conditions in
+//! [docs/PERFORMANCE.md](../../../docs/PERFORMANCE.md) still need a real host.
+
+use std::collections::VecDeque;
+use std::ffi::CString;
+use std::net::{SocketAddr, TcpStream};
+use std::os::raw;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use rhydesk_daemon::consent::{ConsentDecision, ConsentRequest};
+use rhydesk_daemon::desktop::{
+    DesktopFrameSource, DesktopInputSink, VIDEO_BITRATE_KBPS, VIDEO_INTERVAL,
+};
+use rhydesk_daemon::hub::DaemonHub;
+use rhydesk_daemon::protocol::{
+    hex_encode, message_kind, read_bounded, write_bounded, ConsentResult, FrameAssembler, Hello,
+    HelloAck, InputEvent, SessionRequest, HELLO_MAX_BYTES, HELLO_VERSION, KIND_CONSENT,
+    KIND_ENDPOINTS, KIND_FRAME, KIND_INPUT, KIND_REQUEST,
+};
+use rhydesk_daemon::ui::HostUi;
+use rhydesk_directory::{GrantStore, ScopeFlag, ScopeFlags};
+use rhydesk_identity::{Identity, VerifyingKey};
+use rhydesk_session::xvfb::{
+    fill_rect, init_x_threads, lookup_string, next_event, pending, x_access, TestConn, TestWindow,
+    Xvfb, KEY_PRESS,
+};
+use rhydesk_session::{Decoder, VideoCodec};
+use rhydesk_transport::{connect, Session, SessionConfig, StaticKeys, TransportError};
+
+/// The scope every run grants and requests.
+fn scope() -> ScopeFlags {
+    ScopeFlags::from_flags([ScopeFlag::View, ScopeFlag::Control])
+}
+
+/// The host display the Xvfb servers provide, as the capture reports it.
+const HOST_WIDTH: i32 = 1024;
+const HOST_HEIGHT: i32 = 768;
+
+/// Where the typing markers go: a grid clear of the host's focused test window
+/// at (40, 40), so a probe pixel reads the marker and not the window.
+const MARKER_X: i32 = 400;
+const MARKER_Y: i32 = 300;
+const MARKER_STEP: i32 = 60;
+const MARKER_SIZE: i32 = 40;
+const MARKER_COLUMNS: usize = 8;
+const RED: u32 = 0xFF0000;
+
+/// The moving block of the motion phase, below the marker grid.
+const MOTION_Y: i32 = 600;
+const MOTION_SIZE: i32 = 80;
+const MOTION_STEP_MS: u64 = 30;
+/// A gap between delivered frames longer than this is a freeze.
+const FREEZE_GAP: Duration = Duration::from_millis(250);
+
+/// ZPixmap image format (Xlib.h).
+const ZPIXMAP: raw::c_int = 2;
+/// AllPlanes (Xlib.h): every plane of the drawable.
+const ALL_PLANES: raw::c_ulong = !0;
+
+/// `XImage` (Xlib.h), declared as the viewer declares it: the layout fields the
+/// harness reads. `funcs` is an opaque block of Xlib function pointers.
+#[repr(C)]
+struct XImage {
+    width: raw::c_int,
+    height: raw::c_int,
+    xoffset: raw::c_int,
+    format: raw::c_int,
+    data: *mut raw::c_char,
+    byte_order: raw::c_int,
+    bitmap_unit: raw::c_int,
+    bitmap_bit_order: raw::c_int,
+    bitmap_pad: raw::c_int,
+    depth: raw::c_int,
+    bytes_per_line: raw::c_int,
+    bits_per_pixel: raw::c_int,
+    red_mask: raw::c_ulong,
+    green_mask: raw::c_ulong,
+    blue_mask: raw::c_ulong,
+    obdata: *mut raw::c_void,
+    funcs: [usize; 6],
+}
+
+#[link(name = "X11")]
+extern "C" {
+    fn XOpenDisplay(name: *const raw::c_char) -> *mut raw::c_void;
+    fn XCloseDisplay(dpy: *mut raw::c_void) -> raw::c_int;
+    fn XDefaultScreen(dpy: *mut raw::c_void) -> raw::c_int;
+    fn XDefaultDepth(dpy: *mut raw::c_void, screen: raw::c_int) -> raw::c_int;
+    fn XDefaultVisual(dpy: *mut raw::c_void, screen: raw::c_int) -> *mut raw::c_void;
+    fn XDefaultRootWindow(dpy: *mut raw::c_void) -> u64;
+    #[allow(clippy::too_many_arguments)]
+    fn XCreateSimpleWindow(
+        dpy: *mut raw::c_void,
+        parent: u64,
+        x: raw::c_int,
+        y: raw::c_int,
+        width: raw::c_uint,
+        height: raw::c_uint,
+        border_width: raw::c_uint,
+        border: raw::c_ulong,
+        background: raw::c_ulong,
+    ) -> u64;
+    fn XMapWindow(dpy: *mut raw::c_void, window: u64) -> raw::c_int;
+    fn XResizeWindow(
+        dpy: *mut raw::c_void,
+        window: u64,
+        width: raw::c_uint,
+        height: raw::c_uint,
+    ) -> raw::c_int;
+    #[allow(clippy::too_many_arguments)]
+    fn XCreateGC(
+        dpy: *mut raw::c_void,
+        drawable: u64,
+        mask: raw::c_ulong,
+        values: *mut raw::c_void,
+    ) -> *mut raw::c_void;
+    #[allow(clippy::too_many_arguments)]
+    fn XCreateImage(
+        dpy: *mut raw::c_void,
+        visual: *mut raw::c_void,
+        depth: raw::c_uint,
+        format: raw::c_int,
+        offset: raw::c_int,
+        data: *mut raw::c_char,
+        width: raw::c_uint,
+        height: raw::c_uint,
+        bitmap_pad: raw::c_int,
+        bytes_per_line: raw::c_int,
+    ) -> *mut XImage;
+    #[allow(clippy::too_many_arguments)]
+    fn XPutImage(
+        dpy: *mut raw::c_void,
+        drawable: u64,
+        gc: *mut raw::c_void,
+        image: *mut XImage,
+        src_x: raw::c_int,
+        src_y: raw::c_int,
+        dest_x: raw::c_int,
+        dest_y: raw::c_int,
+        width: raw::c_uint,
+        height: raw::c_uint,
+    ) -> raw::c_int;
+    fn XFlush(dpy: *mut raw::c_void) -> raw::c_int;
+    #[allow(clippy::too_many_arguments)]
+    fn XGetImage(
+        dpy: *mut raw::c_void,
+        drawable: u64,
+        x: raw::c_int,
+        y: raw::c_int,
+        width: raw::c_uint,
+        height: raw::c_uint,
+        plane_mask: raw::c_ulong,
+        format: raw::c_int,
+    ) -> *mut XImage;
+    fn XDestroyImage(image: *mut XImage) -> raw::c_int;
+}
+
+/// The controller's answer to the consent prompt: always the requested scope.
+struct FixedDecisionUi {
+    decision: ConsentDecision,
+}
+
+impl HostUi for FixedDecisionUi {
+    fn ask_consent(&self, _request: &ConsentRequest) -> ConsentDecision {
+        self.decision.clone()
+    }
+
+    fn show_strip(&self, _name: &str, _scope: &[String]) {}
+
+    fn hide_strip(&self) {}
+}
+
+/// A viewer window moved to its own thread: Xlib is single-threaded per
+/// connection, and only that thread ever touches the window.
+struct SendViewerWindow(ViewerWindow);
+
+/// A host test connection moved to the app thread: only that thread touches it.
+struct SendTestConn(TestConn);
+
+// SAFETY: the connection is only ever used by the one thread it is moved into,
+// so the raw X11 pointer never crosses threads.
+unsafe impl Send for SendTestConn {}
+
+// SAFETY: the window is only ever used by the one thread it is moved into, so
+// the raw X11 pointers never cross threads.
+unsafe impl Send for SendViewerWindow {}
+
+/// One frame the viewer decoded and put on its display.
+struct Delivered {
+    at: Instant,
+    bytes: usize,
+}
+
+/// The viewer window: a raw X11 window sized to the first frame, blitting the
+/// decoded BGRA bytes straight into an XImage of the server's default visual.
+/// As in the shipped viewer, `XCreateImage` is handed the harness's own buffer
+/// and the XImage is never destroyed, because destroying it would free pixels
+/// the harness still owns.
+struct ViewerWindow {
+    dpy: *mut raw::c_void,
+    visual: *mut raw::c_void,
+    window: u64,
+    gc: *mut raw::c_void,
+    image: *mut XImage,
+    buffer: Vec<u8>,
+    width: u32,
+    height: u32,
+    mapped: bool,
+}
+
+impl ViewerWindow {
+    /// Open a window on `display`; `None` when no display answers or its visual
+    /// is not 24-bit truecolor.
+    fn open(display: &str) -> Option<ViewerWindow> {
+        init_x_threads();
+        let name = CString::new(display).ok()?;
+        // SAFETY: name is a live CString owned by this scope; XOpenDisplay
+        // copies the name and returns null when it cannot reach the display.
+        let dpy = unsafe { XOpenDisplay(name.as_ptr()) };
+        if dpy.is_null() {
+            return None;
+        }
+        // SAFETY: dpy is non-null here.
+        let screen = unsafe { XDefaultScreen(dpy) };
+        // SAFETY: dpy and screen are valid.
+        if unsafe { XDefaultDepth(dpy, screen) } != 24 {
+            // SAFETY: dpy is non-null.
+            unsafe { XCloseDisplay(dpy) };
+            return None;
+        }
+        // SAFETY: dpy and screen are valid.
+        let visual = unsafe { XDefaultVisual(dpy, screen) };
+        // SAFETY: dpy is valid; the root window belongs to this display.
+        let root = unsafe { XDefaultRootWindow(dpy) };
+        // SAFETY: dpy and root are valid; the window is created at 1x1.
+        let window = unsafe { XCreateSimpleWindow(dpy, root, 0, 0, 1, 1, 0, 0, 0) };
+        // SAFETY: dpy and window are valid; the mask is zero, so nothing is
+        // selected and the window only ever receives blits.
+        let gc = unsafe { XCreateGC(dpy, window, 0, std::ptr::null_mut()) };
+        Some(ViewerWindow {
+            dpy,
+            visual,
+            window,
+            gc,
+            image: std::ptr::null_mut(),
+            buffer: Vec::new(),
+            width: 0,
+            height: 0,
+            mapped: false,
+        })
+    }
+
+    /// Size the window and image to `width` x `height` and put the pixels.
+    fn put_bgra(&mut self, bgra: &[u8], width: u32, height: u32) {
+        let bytes = width as usize * height as usize * 4;
+        if bgra.len() != bytes {
+            return;
+        }
+        if self.image.is_null() || width != self.width || height != self.height {
+            self.recreate(width, height);
+        }
+        if self.image.is_null() {
+            return;
+        }
+        if !self.mapped {
+            // SAFETY: dpy and window are valid; an unmapped window discards the
+            // blit, so the first frame must land on a mapped window.
+            unsafe { XMapWindow(self.dpy, self.window) };
+            self.mapped = true;
+        }
+        self.buffer.copy_from_slice(bgra);
+        // SAFETY: dpy, window, gc and image are valid; the image reads the
+        // buffer this window owns.
+        unsafe {
+            XPutImage(
+                self.dpy,
+                self.window,
+                self.gc,
+                self.image,
+                0,
+                0,
+                0,
+                0,
+                width,
+                height,
+            );
+            XFlush(self.dpy);
+        }
+    }
+
+    /// Whether the pixel at (`x`, `y`) is red: the marker the host painted for
+    /// one keystroke, after VP8 compression, decoding and the blit.
+    fn probe_red(&self, x: i32, y: i32) -> bool {
+        // SAFETY: dpy and window are valid; a one-pixel image is requested at
+        // (x, y), so the returned image holds exactly one pixel.
+        let image = unsafe { XGetImage(self.dpy, self.window, x, y, 1, 1, ALL_PLANES, ZPIXMAP) };
+        if image.is_null() {
+            return false;
+        }
+        // SAFETY: image is non-null; its single pixel sits at offset 0 and BGRA
+        // order puts blue at byte 0, green at 1 and red at 2.
+        let (blue, green, red) = unsafe {
+            let data = (*image).data as *const u8;
+            (*data, *data.add(1), *data.add(2))
+        };
+        // SAFETY: the image XGetImage returned is Xlib-owned, so destroying it
+        // frees the buffer it allocated.
+        unsafe { XDestroyImage(image) };
+        red > 128 && green < 128 && blue < 128
+    }
+
+    /// Recreate the XImage for a new frame size and resize the window. The old
+    /// XImage struct is intentionally leaked: `XDestroyImage` would free the
+    /// pixel buffer the harness owns.
+    fn recreate(&mut self, width: u32, height: u32) {
+        self.buffer.resize(width as usize * height as usize * 4, 0);
+        // SAFETY: dpy and visual are valid; the buffer outlives the image.
+        let image = unsafe {
+            XCreateImage(
+                self.dpy,
+                self.visual,
+                24,
+                ZPIXMAP,
+                0,
+                self.buffer.as_mut_ptr() as *mut raw::c_char,
+                width,
+                height,
+                32,
+                raw::c_int::try_from(width as usize * 4).unwrap_or(0),
+            )
+        };
+        if image.is_null() {
+            return;
+        }
+        self.image = image;
+        self.width = width;
+        self.height = height;
+        // SAFETY: dpy and window are valid; the window matches the image.
+        unsafe { XResizeWindow(self.dpy, self.window, width, height) };
+    }
+}
+
+/// The host's side of the workload: the focused window receives the injected
+/// keys, and every keystroke paints one red marker so the viewer has a pixel to
+/// wait for. During the motion phase a white block moves across the screen.
+fn host_app(
+    conn: SendTestConn,
+    done: Arc<AtomicBool>,
+    motion: Arc<AtomicBool>,
+    markers: Arc<AtomicU32>,
+) {
+    let mut last_motion = Instant::now();
+    let mut tick: u32 = 0;
+    while !done.load(Ordering::Relaxed) {
+        while pending(&conn.0) {
+            let event = next_event(&conn.0);
+            if event.event_type() != KEY_PRESS {
+                continue;
+            }
+            let (text, _) = lookup_string(&event);
+            if text.is_empty() {
+                continue;
+            }
+            let index =
+                usize::try_from(markers.fetch_add(1, Ordering::Relaxed)).unwrap_or(usize::MAX);
+            let x = MARKER_X + i32::try_from(index % MARKER_COLUMNS).unwrap_or(0) * MARKER_STEP;
+            let y = MARKER_Y + i32::try_from(index / MARKER_COLUMNS).unwrap_or(0) * MARKER_STEP;
+            fill_rect(&conn.0, x, y, MARKER_SIZE as u32, MARKER_SIZE as u32, RED);
+        }
+        if motion.load(Ordering::Relaxed)
+            && last_motion.elapsed() >= Duration::from_millis(MOTION_STEP_MS)
+        {
+            last_motion = Instant::now();
+            let travel = HOST_WIDTH - MOTION_SIZE;
+            let x = i32::try_from((tick * 37) % travel.unsigned_abs()).unwrap_or(0);
+            fill_rect(
+                &conn.0,
+                x,
+                MOTION_Y,
+                MOTION_SIZE as u32,
+                MOTION_SIZE as u32,
+                0xFF_FFFF,
+            );
+            tick = tick.wrapping_add(1);
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+/// The viewer's side of the run: send the queued keystrokes, decode what
+/// arrives, blit it, and note when the marker for a keystroke appears.
+fn viewer_loop(
+    mut session: Session<TcpStream>,
+    mut window: SendViewerWindow,
+    probes: Vec<(i32, i32)>,
+    queue: Arc<Mutex<VecDeque<Instant>>>,
+    seen: Arc<Mutex<Vec<Instant>>>,
+    stop: Arc<AtomicBool>,
+) -> (Vec<Delivered>, Vec<Instant>) {
+    let mut assembler = FrameAssembler::new();
+    let mut decoder = Decoder::vp8().expect("the vp8 decoder opens");
+    let mut message = Vec::new();
+    let mut delivered = Vec::new();
+    let mut sent = Vec::new();
+    let mut next_probe = 0usize;
+    session
+        .set_read_timeout(Some(Duration::from_millis(2)))
+        .expect("the read timeout sets");
+
+    while !stop.load(Ordering::Relaxed) {
+        // Queued input leaves immediately, so its timestamp is the moment the
+        // controller handed it to the session.
+        while sent.len() < probes.len() {
+            let Some(started) = queue.lock().expect("the queue locks").pop_front() else {
+                break;
+            };
+            let mut encoded = vec![KIND_INPUT];
+            encoded.extend_from_slice(
+                &serde_json::to_vec(&InputEvent::Text { text: "a".into() })
+                    .expect("the event serializes"),
+            );
+            session.send(&encoded).expect("the input is sent");
+            sent.push(started);
+        }
+
+        match session.recv(&mut message) {
+            Ok(()) => {
+                if message_kind(&message).expect("the kind byte") != KIND_FRAME {
+                    continue;
+                }
+                let Some(frame) = assembler.feed(&message).expect("the frame assembles") else {
+                    continue;
+                };
+                // A frame whose reference keyframe was dropped from the host's
+                // queue cannot be decoded; skip it and wait for the next one.
+                let Ok(decoded) = decoder.decode(&frame.bytes) else {
+                    continue;
+                };
+                let Some(screen) = decoded.last() else {
+                    continue;
+                };
+                window
+                    .0
+                    .put_bgra(&screen.to_bgra(), screen.width, screen.height);
+                delivered.push(Delivered {
+                    at: Instant::now(),
+                    bytes: frame.bytes.len(),
+                });
+                if next_probe < probes.len()
+                    && window
+                        .0
+                        .probe_red(probes[next_probe].0, probes[next_probe].1)
+                {
+                    seen.lock()
+                        .expect("the seen log locks")
+                        .push(Instant::now());
+                    next_probe += 1;
+                }
+            }
+            Err(TransportError::Io(error)) if error.kind() == std::io::ErrorKind::WouldBlock => {}
+            Err(_) => break,
+        }
+    }
+    (delivered, sent)
+}
+
+/// Connect, hello, handshake and request consent; returns the live session.
+fn establish(
+    addr: SocketAddr,
+    controller: &Identity,
+    host_key: &[u8; 32],
+    host_static: &[u8; 32],
+) -> Session<TcpStream> {
+    let mut stream = TcpStream::connect(addr).expect("the daemon listens");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(30)))
+        .expect("the read timeout sets");
+
+    let hello = Hello {
+        v: HELLO_VERSION,
+        public_key: hex_encode(controller.public_key().as_bytes()),
+    };
+    write_bounded(
+        &mut stream,
+        &serde_json::to_vec(&hello).expect("the hello serializes"),
+        HELLO_MAX_BYTES,
+    )
+    .expect("the hello is written");
+    let ack_bytes = read_bounded(&mut stream, HELLO_MAX_BYTES).expect("the ack is read");
+    let ack: HelloAck = serde_json::from_slice(&ack_bytes).expect("the ack parses");
+    assert!(ack.is_ok(), "the hello was refused: {:?}", ack.reason);
+
+    let pinned = VerifyingKey::from_bytes(host_key).expect("the host key is valid");
+    let mut session = connect(
+        controller,
+        &StaticKeys::generate(),
+        &SessionConfig::new(pinned).with_remote_static_key(host_static),
+        stream,
+    )
+    .expect("the handshake succeeds");
+
+    let names = vec!["view".to_string(), "control".to_string()];
+    let mut request = vec![KIND_REQUEST];
+    request.extend_from_slice(
+        &serde_json::to_vec(&SessionRequest::new(&names)).expect("the request serializes"),
+    );
+    session.send(&request).expect("the request is sent");
+
+    let mut buffer = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        match session.recv(&mut buffer) {
+            Ok(()) => {
+                // The host may offer endpoint hints right after the handshake;
+                // they are not the consent result.
+                if message_kind(&buffer).expect("the kind byte") == KIND_ENDPOINTS {
+                    continue;
+                }
+                break;
+            }
+            Err(TransportError::Io(error)) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                assert!(
+                    Instant::now() < deadline,
+                    "no consent decision arrived within 10 s"
+                );
+            }
+            Err(error) => panic!("the consent recv failed: {error}"),
+        }
+    }
+    assert_eq!(message_kind(&buffer).expect("the kind byte"), KIND_CONSENT);
+    let result: ConsentResult = serde_json::from_slice(&buffer[1..]).expect("the consent parses");
+    assert!(
+        result.is_approved(),
+        "consent was denied: {:?}",
+        result.reason
+    );
+    session
+}
+
+/// Nearest-rank percentile of a sorted list.
+fn percentile(sorted: &[Duration], fraction: f64) -> Duration {
+    if sorted.is_empty() {
+        return Duration::ZERO;
+    }
+    let rank = (fraction * sorted.len() as f64).ceil() as usize;
+    sorted[rank.clamp(1, sorted.len()) - 1]
+}
+
+fn env_number(name: &str, default: usize) -> usize {
+    std::env::var(name)
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(default)
+}
+
+fn env_secs(name: &str, default: u64) -> u64 {
+    std::env::var(name)
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(default)
+}
+
+/// Typed text reaches a pixel on the viewer's display, and motion keeps the
+/// viewer fed: the whole chain - input injection, capture, encode, loopback
+/// transport, decode and blit - measured end to end under Xvfb.
+#[test]
+fn typed_input_reaches_a_displayed_pixel_and_motion_keeps_up_under_xvfb() {
+    let _access = x_access();
+    let Some(host_xvfb) = Xvfb::start_unlocked() else {
+        eprintln!("skipping: Xvfb not available");
+        return;
+    };
+    let Some(viewer_xvfb) = Xvfb::start_unlocked() else {
+        eprintln!("skipping: Xvfb not available");
+        return;
+    };
+
+    static COUNTER: AtomicUsize = AtomicUsize::new(0);
+    let dir = std::env::temp_dir().join(format!(
+        "rhydesk-perf-{}-{}",
+        std::process::id(),
+        COUNTER.fetch_add(1, Ordering::Relaxed)
+    ));
+    std::fs::create_dir_all(&dir).expect("the temp dir is created");
+
+    let host = Identity::generate();
+    let host_key = *host.public_key().as_bytes();
+    let static_keys = StaticKeys::generate();
+    let host_static = *static_keys.public();
+    let controller = Identity::generate();
+
+    GrantStore::open(&dir)
+        .expect("the grant store opens")
+        .issue(
+            *host.device_id(),
+            *controller.device_id(),
+            "Performance harness",
+            scope(),
+            None,
+        )
+        .expect("the grant is issued");
+
+    let host_conn =
+        SendTestConn(TestConn::open(&host_xvfb.display).expect("the host display answers"));
+    let _host_window = TestWindow::new(&host_conn.0);
+    let window =
+        SendViewerWindow(ViewerWindow::open(&viewer_xvfb.display).expect("the viewer opens"));
+
+    let source = Arc::new(DesktopFrameSource::new());
+    let sink =
+        Arc::new(DesktopInputSink::open(Some(&host_xvfb.display)).expect("the input sink opens"));
+    let ui = Arc::new(FixedDecisionUi {
+        decision: ConsentDecision::approved(scope()),
+    });
+
+    let hub = DaemonHub::new(host, static_keys, dir.clone());
+    let listener = DaemonHub::bind(0).expect("the hub binds");
+    let addr = listener.local_addr().expect("the address is known");
+    let hub_source = Arc::clone(&source);
+    let hub_clone = hub.clone();
+    let hub_thread = std::thread::spawn(move || {
+        let _ = hub_clone.run(listener, ui, hub_source, sink);
+    });
+
+    let done = Arc::new(AtomicBool::new(false));
+    let motion = Arc::new(AtomicBool::new(false));
+    let markers = Arc::new(AtomicU32::new(0));
+    let app_done = Arc::clone(&done);
+    let app_motion = Arc::clone(&motion);
+    let app_markers = Arc::clone(&markers);
+    let app_thread =
+        std::thread::spawn(move || host_app(host_conn, app_done, app_motion, app_markers));
+
+    let capture = source
+        .start(
+            Some(&host_xvfb.display),
+            VideoCodec::Vp8,
+            VIDEO_INTERVAL,
+            VIDEO_BITRATE_KBPS,
+        )
+        .expect("the capture thread starts");
+
+    let session = establish(addr, &controller, &host_key, &host_static);
+
+    let samples = env_number("RHYDESK_PERF_SAMPLES", 24);
+    let probes: Vec<(i32, i32)> = (0..samples)
+        .map(|index| {
+            (
+                MARKER_X
+                    + i32::try_from(index % MARKER_COLUMNS).unwrap_or(0) * MARKER_STEP
+                    + MARKER_SIZE / 2,
+                MARKER_Y
+                    + i32::try_from(index / MARKER_COLUMNS).unwrap_or(0) * MARKER_STEP
+                    + MARKER_SIZE / 2,
+            )
+        })
+        .collect();
+
+    let queue: Arc<Mutex<VecDeque<Instant>>> = Arc::new(Mutex::new(VecDeque::new()));
+    let seen: Arc<Mutex<Vec<Instant>>> = Arc::new(Mutex::new(Vec::new()));
+    let viewer_stop = Arc::new(AtomicBool::new(false));
+    let viewer_queue = Arc::clone(&queue);
+    let viewer_seen = Arc::clone(&seen);
+    let viewer_stop_thread = Arc::clone(&viewer_stop);
+    let viewer_thread = std::thread::spawn(move || {
+        viewer_loop(
+            session,
+            window,
+            probes,
+            viewer_queue,
+            viewer_seen,
+            viewer_stop_thread,
+        )
+    });
+
+    // The typing phase: one keystroke every 30 ms, timestamped where the
+    // controller hands it to the session.
+    for _ in 0..samples {
+        queue
+            .lock()
+            .expect("the queue locks")
+            .push_back(Instant::now());
+        std::thread::sleep(Duration::from_millis(30));
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while seen.lock().expect("the seen log locks").len() < samples {
+        assert!(
+            Instant::now() < deadline,
+            "only {} of {samples} keystrokes reached a displayed pixel",
+            seen.lock().expect("the seen log locks").len()
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    // The motion phase: the host paints a moving block and the viewer must keep
+    // blitting what arrives.
+    let motion_started = Instant::now();
+    motion.store(true, Ordering::Relaxed);
+    let motion_ms = env_secs("RHYDESK_PERF_MOTION_MS", 3000);
+    while motion_started.elapsed() < Duration::from_millis(motion_ms) {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    motion.store(false, Ordering::Relaxed);
+    let motion_secs = motion_started.elapsed().as_secs_f64();
+
+    viewer_stop.store(true, Ordering::Relaxed);
+    let (delivered, sent) = viewer_thread.join().expect("the viewer thread ends");
+
+    let mut latencies: Vec<Duration> = sent
+        .iter()
+        .zip(seen.lock().expect("the seen log locks").iter())
+        .map(|(start, arrived)| arrived.saturating_duration_since(*start))
+        .collect();
+    latencies.sort_unstable();
+
+    let motion_frames: Vec<&Delivered> = delivered
+        .iter()
+        .filter(|frame| frame.at >= motion_started)
+        .collect();
+    let fps = if motion_secs > 0.0 {
+        motion_frames.len() as f64 / motion_secs
+    } else {
+        0.0
+    };
+    let mut gaps: Vec<Duration> = motion_frames
+        .windows(2)
+        .map(|pair| pair[1].at.saturating_duration_since(pair[0].at))
+        .collect();
+    gaps.sort_unstable();
+    let freezes = gaps.iter().filter(|gap| **gap > FREEZE_GAP).count();
+    let wire_bytes: usize = delivered.iter().map(|frame| frame.bytes).sum();
+    let dropped = source.dropped();
+    let p50_ms = percentile(&latencies, 0.50).as_millis();
+    let p95_ms = percentile(&latencies, 0.95).as_millis();
+    let p99_ms = percentile(&latencies, 0.99).as_millis();
+    let gap95_ms = percentile(&gaps, 0.95).as_millis();
+    let gap99_ms = percentile(&gaps, 0.99).as_millis();
+    let frames = motion_frames.len();
+
+    eprintln!(
+        "input p50 {p50_ms} ms, p95 {p95_ms} ms, p99 {p99_ms} ms over {samples} keystrokes; \
+         motion {fps:.1} fps over {frames} frames; gaps p95 {gap95_ms} ms, p99 {gap99_ms} ms; \
+         {freezes} freezes over {} ms; {wire_bytes} wire bytes; {dropped} dropped",
+        FREEZE_GAP.as_millis()
+    );
+    let row = [
+        "xd31-loopback".to_string(),
+        String::new(),
+        "rhYdesk".into(),
+        String::new(),
+        "linux-xvfb".into(),
+        "linux-xvfb".into(),
+        "loopback".into(),
+        "typing-then-motion".into(),
+        "loopback".into(),
+        HOST_WIDTH.to_string(),
+        HOST_HEIGHT.to_string(),
+        String::new(),
+        String::new(),
+        "0".into(),
+        "0".into(),
+        format!("{motion_secs:.1}"),
+        samples.to_string(),
+        p50_ms.to_string(),
+        p95_ms.to_string(),
+        p99_ms.to_string(),
+        format!("{fps:.1}"),
+        dropped.to_string(),
+        gap95_ms.to_string(),
+        gap99_ms.to_string(),
+        freezes.to_string(),
+        String::new(),
+        String::new(),
+        String::new(),
+        String::new(),
+        wire_bytes.to_string(),
+        String::new(),
+        String::new(),
+        String::new(),
+        String::new(),
+        String::new(),
+        String::new(),
+        String::new(),
+        String::new(),
+        String::new(),
+        String::new(),
+        "loopback xvfb harness; no TailRemote pair".into(),
+    ];
+    eprintln!("{}", row.join(","));
+
+    assert!(
+        !latencies.is_empty(),
+        "no keystroke was timestamped on the viewer"
+    );
+    // Measured bounds, not guesses: four runs on a loaded machine gave p95
+    // 77-88 ms, 30.2 fps and no freeze, so the assertions sit well above them.
+    assert!(
+        latencies
+            .iter()
+            .all(|latency| *latency < Duration::from_millis(400)),
+        "a keystroke took longer than 400 ms to reach the display"
+    );
+    assert!(
+        fps >= 15.0,
+        "only {fps:.1} frames per second reached the display"
+    );
+    assert!(
+        freezes <= 2,
+        "{freezes} freezes over {FREEZE_GAP:?} during motion"
+    );
+
+    // End every thread: the viewer thread closed the session, so wait for the
+    // hub to notice, then stop it and the capture.
+    let hub_deadline = Instant::now() + Duration::from_secs(5);
+    while hub.active_device().is_some() {
+        assert!(
+            Instant::now() < hub_deadline,
+            "the active session did not end within 5 s"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    hub.stop();
+    source.stop();
+    capture.join().expect("the capture thread ends");
+    hub_thread.join().expect("the hub thread ends");
+    done.store(true, Ordering::Relaxed);
+    app_thread.join().expect("the host app thread ends");
+    let _ = std::fs::remove_dir_all(&dir);
+}
