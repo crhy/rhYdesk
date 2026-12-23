@@ -261,7 +261,10 @@ impl MeshClient for TsnetMeshClient {
     ) -> Result<Ipv4Addr, MeshJoinError> {
         // Already up in this app run: the membership is live, nothing to do.
         if let Some(run) = LIVE_NODE.lock().unwrap().as_ref() {
-            return run.node.ip4().map_err(|error| classify_tsnet_error(&error.0));
+            return run
+                .node
+                .ip4()
+                .map_err(|error| classify_tsnet_error(&error.0));
         }
         // A record means this phone joined before: the node key in the state
         // directory resumes the membership, and the invite's key only matters
@@ -275,7 +278,9 @@ impl MeshClient for TsnetMeshClient {
             rhydesk_daemon::hub::DEFAULT_PORT,
         )
         .map_err(|error| match error {
-            rhydesk_daemon::mesh::MeshError::ControlUnreachable => MeshJoinError::ControlUnreachable,
+            rhydesk_daemon::mesh::MeshError::ControlUnreachable => {
+                MeshJoinError::ControlUnreachable
+            }
             rhydesk_daemon::mesh::MeshError::InviteExpired => MeshJoinError::InviteExpired,
             rhydesk_daemon::mesh::MeshError::Revoked => MeshJoinError::Revoked,
             rhydesk_daemon::mesh::MeshError::Other(detail) => classify_tsnet_error(&detail),
@@ -309,7 +314,9 @@ impl MeshClient for TsnetMeshClient {
                 "the phone is not on the mesh yet",
             )
         })?;
-        run.node.dial_tcp(&addr.to_string()).map_err(io::Error::other)
+        run.node
+            .dial_tcp(&addr.to_string())
+            .map_err(io::Error::other)
     }
 }
 
@@ -364,7 +371,9 @@ pub fn daemon_mesh_join(server: &str, auth_key: &str) -> io::Result<Option<Strin
         Ok(reply.address)
     } else {
         Err(io::Error::other(
-            reply.message.unwrap_or_else(|| "the mesh join failed".to_string()),
+            reply
+                .message
+                .unwrap_or_else(|| "the mesh join failed".to_string()),
         ))
     }
 }
@@ -516,7 +525,9 @@ impl MeshClient for DaemonMeshClient {
             Ok(stream)
         } else {
             Err(io::Error::other(
-                reply.message.unwrap_or_else(|| "the mesh dial failed".to_string()),
+                reply
+                    .message
+                    .unwrap_or_else(|| "the mesh dial failed".to_string()),
             ))
         }
     }
@@ -1272,7 +1283,8 @@ mod tests {
             reader.read_until(b'\n', &mut hello_buf).unwrap();
             let mut buf = Vec::new();
             reader.read_until(b'\n', &mut buf).unwrap();
-            let _command: rhydesk_daemon::control::UiCommand = serde_json::from_slice(&buf).unwrap();
+            let _command: rhydesk_daemon::control::UiCommand =
+                serde_json::from_slice(&buf).unwrap();
             // One write: the ok line and the peer's first bytes behind it.
             let reply = rhydesk_daemon::control::MeshReply::ok(None);
             let mut line = serde_json::to_string(&reply).unwrap();
@@ -1289,7 +1301,9 @@ mod tests {
         let mut stream = mesh
             .dial_tcp(SocketAddr::from((Ipv4Addr::new(100, 64, 0, 7), 21001)))
             .expect("the dial must answer ok");
-        stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
         let mut buf = [0u8; 8];
         match stream.read(&mut buf) {
             Ok(n) => assert_eq!(

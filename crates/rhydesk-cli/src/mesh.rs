@@ -114,7 +114,9 @@ fn mesh_join_with_key(
         // plain-word reason, a success prints the address it joined at.
         if !reply.ok {
             return Err(CliError::Argument(
-                reply.message.unwrap_or_else(|| "the mesh join failed".to_string()),
+                reply
+                    .message
+                    .unwrap_or_else(|| "the mesh join failed".to_string()),
             ));
         }
         match reply.address {
@@ -165,8 +167,12 @@ pub fn run_mesh_status(data_dir: &Path, out: &mut impl Write) -> Result<(), CliE
 /// leave over its control channel (task rk3n step 4) and closes its listener;
 /// only without a daemon does the CLI drop the record itself.
 pub fn run_mesh_leave(data_dir: &Path, out: &mut impl Write) -> Result<(), CliError> {
-    if send_to_daemon(data_dir, daemon_addr(), &rhydesk_daemon::control::UiCommand::MeshLeave)
-        .is_some()
+    if send_to_daemon(
+        data_dir,
+        daemon_addr(),
+        &rhydesk_daemon::control::UiCommand::MeshLeave,
+    )
+    .is_some()
     {
         writeln!(out, "left the mesh; the running daemon closed its listener")?;
         out.flush()?;
@@ -268,7 +274,8 @@ mod tests {
             reader.read_until(b'\n', &mut hello_buf).unwrap();
             let mut buf = Vec::new();
             reader.read_until(b'\n', &mut buf).unwrap();
-            let _command: rhydesk_daemon::control::UiCommand = serde_json::from_slice(&buf).unwrap();
+            let _command: rhydesk_daemon::control::UiCommand =
+                serde_json::from_slice(&buf).unwrap();
             let mut line = serde_json::to_string(&reply).unwrap();
             line.push('\n');
             stream.write_all(line.as_bytes()).unwrap();
@@ -286,8 +293,14 @@ mod tests {
             "100.64.0.7".to_string(),
         )));
         let mut out = Vec::new();
-        mesh_join_with_key(&dir, "https://mesh.example.invalid", "tskey-auth-test", addr, &mut out)
-            .unwrap();
+        mesh_join_with_key(
+            &dir,
+            "https://mesh.example.invalid",
+            "tskey-auth-test",
+            addr,
+            &mut out,
+        )
+        .unwrap();
         let text = String::from_utf8(out).unwrap();
         assert!(
             text.contains("joined the mesh at 100.64.0.7"),
