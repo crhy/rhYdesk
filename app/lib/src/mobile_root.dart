@@ -381,7 +381,7 @@ class MobileComputers extends StatelessWidget {
   Widget build(BuildContext context) {
     return SafeArea(
       child: SingleChildScrollView(
-        padding: const EdgeInsets.all(24),
+        padding: const EdgeInsets.all(16),
         child: RecentComputers(controller: controller, onScan: onScan),
       ),
     );
@@ -631,7 +631,7 @@ class RecentComputers extends StatelessWidget {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        Text('Recent computers', style: Theme.of(context).textTheme.titleMedium),
+        const SectionHeading(text: 'Recent computers'),
         const SizedBox(height: 8),
         if (computers.isEmpty)
           Column(
@@ -701,16 +701,30 @@ class _RecentRow extends StatelessWidget {
     final changed = row.identityChanged;
     return Card(
       margin: const EdgeInsets.only(bottom: 8),
+      color: Theme.of(context).cardColor,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(14),
+        side: BorderSide(color: Theme.of(context).dividerColor),
+      ),
       child: ListTile(
-        leading: Icon(
-          changed ? Icons.warning_amber : Icons.computer,
-          color: changed ? Colors.amber : null,
+        contentPadding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+        horizontalTitleGap: 12,
+        leading: changed
+            ? const Icon(Icons.warning_amber, color: Colors.amber)
+            : DeviceArtwork(platform: row.platform),
+        title: Text(
+          row.alias,
+          style: const TextStyle(fontWeight: FontWeight.w600),
         ),
-        title: Text(row.alias),
         subtitle: changed
-            ? const Text('This computer’s identity changed. Remove it here and '
-                'scan its QR code again.')
-            : Text(controller.describeContact(row)),
+            ? const Text(
+                'This computer’s identity changed. Remove it here and '
+                'scan its QR code again.',
+              )
+            : Text(
+                controller.describeContact(row),
+                style: Theme.of(context).textTheme.bodySmall,
+              ),
         trailing: changed
             ? OutlinedButton(
                 onPressed: () => _confirmForget(context),

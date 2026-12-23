@@ -299,34 +299,41 @@ class _BottomStrip extends StatelessWidget {
         color: Theme.of(context).cardColor,
         border: Border(
           top: BorderSide(
-            color: Theme.of(context).colorScheme.primary.withValues(alpha: 0.35),
+            color: Theme.of(context).colorScheme.primary
+                .withValues(alpha: 0.35),
           ),
         ),
       ),
       padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
       child: Row(
         children: [
-          Flexible(
+          Expanded(
             child: Row(
-              mainAxisSize: MainAxisSize.min,
               children: [
                 Flexible(
-                  child: Text(
-                    machine.displayName,
-                    overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(
-                        fontSize: 14, fontWeight: FontWeight.w600),
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        machine.displayName,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                          fontSize: 14,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                      Text(
+                        machine.fingerprint,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: Theme.of(context).textTheme.bodySmall,
+                      ),
+                    ],
                   ),
                 ),
-                const SizedBox(width: 8),
-                Flexible(
-                  child: Text(
-                    machine.fingerprint,
-                    overflow: TextOverflow.ellipsis,
-                    style: Theme.of(context).textTheme.bodySmall,
-                  ),
-                ),
-                const SizedBox(width: 8),
+                const SizedBox(width: 12),
                 const Text('Incoming'),
                 const SizedBox(width: 8),
                 Switch(
@@ -337,23 +344,34 @@ class _BottomStrip extends StatelessWidget {
             ),
           ),
           const SizedBox(width: 16),
-          SegmentedButton<String>(
-            showSelectedIcon: false,
-            segments: const [
-              ButtonSegment(value: ThemeWords.system, label: Text('System')),
-              ButtonSegment(value: ThemeWords.light, label: Text('Light')),
-              ButtonSegment(value: ThemeWords.dark, label: Text('Dark')),
-            ],
-            selected: {machine.theme},
-            onSelectionChanged: (values) => controller.setTheme(values.first),
-          ),
+          if (MediaQuery.sizeOf(context).width <
+              780 * MediaQuery.textScalerOf(context).scale(14) / 14)
+            PopupMenuButton<String>(
+              tooltip: 'Theme',
+              icon: const Icon(Icons.brightness_6_outlined),
+              initialValue: machine.theme,
+              onSelected: controller.setTheme,
+              itemBuilder: (_) => const [
+                PopupMenuItem(value: ThemeWords.system, child: Text('System')),
+                PopupMenuItem(value: ThemeWords.light, child: Text('Light')),
+                PopupMenuItem(value: ThemeWords.dark, child: Text('Dark')),
+              ],
+            )
+          else
+            SegmentedButton<String>(
+              showSelectedIcon: false,
+              segments: const [
+                ButtonSegment(value: ThemeWords.system, label: Text('System')),
+                ButtonSegment(value: ThemeWords.light, label: Text('Light')),
+                ButtonSegment(value: ThemeWords.dark, label: Text('Dark')),
+              ],
+              selected: {machine.theme},
+              onSelectionChanged: (values) => controller.setTheme(values.first),
+            ),
           const SizedBox(width: 8),
           OutlinedButton(
-            onPressed: () => showShareDialog(
-              context,
-              controller,
-              title: 'Show QR code',
-            ),
+            onPressed: () =>
+                showShareDialog(context, controller, title: 'Show QR code'),
             child: const Text('Show QR code'),
           ),
         ],
@@ -381,11 +399,17 @@ class _DetailsColumn extends StatelessWidget {
     }
     return SizedBox(
       width: 300,
+      height: double.infinity,
       child: Padding(
         padding: const EdgeInsets.all(16),
         child: Card(
           margin: EdgeInsets.zero,
-          child: Padding(
+          color: Theme.of(context).cardColor,
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(14),
+            side: BorderSide(color: Theme.of(context).dividerColor),
+          ),
+          child: SingleChildScrollView(
             padding: const EdgeInsets.all(16),
             child: row == null
                 ? _machineDetails(context)

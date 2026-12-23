@@ -1,5 +1,7 @@
 import 'package:material_ui/material_ui.dart';
 
+export 'device_art.dart';
+
 /// The status word chip (design 01: status in words, accessible labels,
 /// 4.5:1 contrast on the card). The word comes from rhydesk-status through
 /// the backend; only the colour is chosen here. The dot in front (rd45, the
@@ -65,41 +67,13 @@ Color statusColor(BuildContext context, String status) {
     case 'Unreachable':
       return Color(dark ? 0xFF90A4AE : 0xFF455A64);
     case 'Checking':
-      return Color(dark ? 0xFFFFB74D : 0xFF8C6D00);
+      return Color(dark ? 0xFFFFB74D : 0xFF725400);
     default:
       // Identity changed: the record blocks reconnection (design 04).
-      return Color(dark ? 0xFFE57373 : 0xFFB3261E);
+      return Color(dark ? 0xFFFF9994 : 0xFFB3261E);
   }
 }
 
-/// The device artwork: stock platform icons, never screenshots (design 01).
-class DeviceArtwork extends StatelessWidget {
-  const DeviceArtwork({super.key, required this.platform});
-
-  /// The verified platform word from the directory.
-  final String platform;
-
-  @override
-  Widget build(BuildContext context) {
-    final icon = switch (platform.toLowerCase()) {
-      'android' => Icons.smartphone,
-      'windows' => Icons.laptop,
-      _ => Icons.desktop_windows,
-    };
-    final accent = Theme.of(context).colorScheme.primary;
-    return Container(
-      width: 40,
-      height: 40,
-      decoration: BoxDecoration(
-        color: accent.withValues(alpha: 0.14),
-        borderRadius: BorderRadius.circular(12),
-      ),
-      child: Icon(icon, color: accent, size: 22),
-    );
-  }
-}
-
-/// A 22 px semibold heading with the one-sentence direction line (design 01).
 class SectionHeading extends StatelessWidget {
   const SectionHeading({super.key, required this.text, this.subtitle});
 
@@ -122,12 +96,16 @@ class SectionHeading extends StatelessWidget {
         if (subtitle != null)
           Padding(
             padding: const EdgeInsets.only(top: 4),
-            child: Text(subtitle, style: Theme.of(context).textTheme.bodyMedium),
+            child: Text(
+              subtitle,
+              style: Theme.of(context).textTheme.bodyMedium,
+            ),
           ),
       ],
     );
   }
 }
+
 /// The brand wordmark of the current theme (rd45): the Dark lettering on the
 /// dark theme, the Light on the light theme. Rendered from
 /// branding/artwork/ by app/scripts/render-brand-icons.py.
@@ -167,11 +145,7 @@ class BrandMark extends StatelessWidget {
       container: true,
       image: true,
       label: 'rhYdesk',
-      child: Image.asset(
-        'assets/brand/mark.png',
-        width: size,
-        height: size,
-      ),
+      child: Image.asset('assets/brand/mark.png', width: size, height: size),
     );
   }
 }
