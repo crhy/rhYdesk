@@ -171,7 +171,15 @@ public class ClickWin {
             if ($firstRun -le 200) { break }
             Start-Sleep -Milliseconds 400
         }
-        if ($firstRun -gt 200) { Say 'FAIL create identity did not switch the view'; exit 1 }
+        if ($firstRun -gt 200) {
+            # Late re-read: tells a slow switch (the pixels drop after the wait)
+            # from a view that never switched at all.
+            Start-Sleep -Seconds 10
+            $lateRun = Test-FirstRun
+            Say ("FIRST_RUN_PIXELS_LATE=" + $lateRun)
+            Say 'FAIL create identity did not switch the view'
+            exit 1
+        }
     } else {
         Say 'ALREADY_INITIALIZED'
     }

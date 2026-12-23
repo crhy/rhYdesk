@@ -57,17 +57,54 @@ try {
     Add-Type -AssemblyName UIAutomationClient
     Add-Type -AssemblyName UIAutomationTypes
     Add-Type -AssemblyName System.Windows.Forms
+    Add-Type -TypeDefinition @"
+using System;
+using System.Text;
+using System.Runtime.InteropServices;
+public class UiWin {
+    public delegate bool EnumProc(IntPtr h, IntPtr l);
+    [DllImport("user32.dll")] public static extern bool EnumWindows(EnumProc proc, IntPtr l);
+    [DllImport("user32.dll")] public static extern int GetClassName(IntPtr h, StringBuilder s, int n);
+    [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
+    [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
+}
+"@
 
-    function Find-Window([string]$procName) {
+    # The Flutter window keeps MainWindowHandle at 0 (the QR-route script proves
+    # it, which is why it enumerates), so a process's window is found by
+    # enumeration: the app's FLUTTER_RUNNER_WIN32_WINDOW first, then the
+    # process's dialog windows (#32770 - the daemon's consent dialog is a
+    # MessageBoxW owned by rhydeskd), then any other visible window of it.
+    function Find-Hwnd([string]$procName) {
         $deadline = (Get-Date).AddSeconds(30)
         while ((Get-Date) -lt $deadline) {
-            $proc = Get-Process $procName -ErrorAction SilentlyContinue |
-                Where-Object { $_.MainWindowHandle -ne 0 } |
-                Select-Object -First 1
-            if ($proc) { return $proc }
+            $pids = @(Get-Process $procName -ErrorAction SilentlyContinue | ForEach-Object { [uint32]$_.Id })
+            if ($pids.Count -gt 0) {
+                $script:uFlutter = [IntPtr]::Zero
+                $script:uDialog = [IntPtr]::Zero
+                $script:uOther = [IntPtr]::Zero
+                $cb = [UiWin+EnumProc]{
+                    param($h, $l)
+                    $procId = [uint32]0
+                    [void][UiWin]::GetWindowThreadProcessId($h, [ref]$procId)
+                    if ($pids -notcontains $procId) { return $true }
+                    if (-not [UiWin]::IsWindowVisible($h)) { return $true }
+                    $cls = New-Object System.Text.StringBuilder 256
+                    [void][UiWin]::GetClassName($h, $cls, 256)
+                    $c = $cls.ToString()
+                    if ($c -eq 'FLUTTER_RUNNER_WIN32_WINDOW' -and $script:uFlutter -eq [IntPtr]::Zero) { $script:uFlutter = $h }
+                    elseif ($c -eq '#32770' -and $script:uDialog -eq [IntPtr]::Zero) { $script:uDialog = $h }
+                    elseif ($script:uOther -eq [IntPtr]::Zero) { $script:uOther = $h }
+                    return $true
+                }
+                [void][UiWin]::EnumWindows($cb, [IntPtr]::Zero)
+                if ($script:uFlutter -ne [IntPtr]::Zero) { return $script:uFlutter }
+                if ($script:uDialog -ne [IntPtr]::Zero) { return $script:uDialog }
+                if ($script:uOther -ne [IntPtr]::Zero) { return $script:uOther }
+            }
             Start-Sleep -Milliseconds 250
         }
-        return $null
+        return [IntPtr]::Zero
     }
 
     switch ($Action) {
@@ -76,9 +113,9 @@ try {
             # command line; restore them so the UIA search and the marker carry
             # the real button text ("Allow control", "View only").
             $Button = $Button -replace '_', ' '
-            $proc = Find-Window $ProcessName
-            if (-not $proc) { Say "FAIL no window for $ProcessName"; exit 1 }
-            $root = [System.Windows.Automation.AutomationElement]::FromHandle($proc.MainWindowHandle)
+            $hwnd = Find-Hwnd $ProcessName
+            if ($hwnd -eq [IntPtr]::Zero) { Say "FAIL no window for $ProcessName"; exit 1 }
+            $root = [System.Windows.Automation.AutomationElement]::FromHandle($hwnd)
             $condition = New-Object System.Windows.Automation.PropertyCondition(
                 [System.Windows.Automation.AutomationElement]::NameProperty, $Button)
             $found = $null
@@ -103,9 +140,9 @@ try {
             # the click lands, the daemon tears the session down and writes
             # the "session with ... ended" line; both timestamps come off
             # this one clock, so the gap is the real teardown time.
-            $proc = Find-Window 'rhydesk'
-            if (-not $proc) { Say 'FAIL no rhydesk window'; exit 1 }
-            $root = [System.Windows.Automation.AutomationElement]::FromHandle($proc.MainWindowHandle)
+            $hwnd = Find-Hwnd 'rhydesk'
+            if ($hwnd -eq [IntPtr]::Zero) { Say 'FAIL no rhydesk window'; exit 1 }
+            $root = [System.Windows.Automation.AutomationElement]::FromHandle($hwnd)
             $condition = New-Object System.Windows.Automation.PropertyCondition(
                 [System.Windows.Automation.AutomationElement]::NameProperty, 'Stop sharing')
             $stop = $null
@@ -162,9 +199,9 @@ try {
             }
         }
         'read-notepad' {
-            $proc = Find-Window 'notepad'
-            if (-not $proc) { Say 'FAIL no Notepad window'; exit 1 }
-            $root = [System.Windows.Automation.AutomationElement]::FromHandle($proc.MainWindowHandle)
+            $hwnd = Find-Hwnd 'notepad'
+            if ($hwnd -eq [IntPtr]::Zero) { Say 'FAIL no Notepad window'; exit 1 }
+            $root = [System.Windows.Automation.AutomationElement]::FromHandle($hwnd)
             $docCondition = New-Object System.Windows.Automation.PropertyCondition(
                 [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
                 [System.Windows.Automation.ControlType]::Document)
@@ -185,13 +222,13 @@ try {
             Say ("NOTEPAD_TEXT=" + ($value -replace "`r`n", '\n' -replace "`n", '\n'))
         }
         'focus-notepad' {
-            $proc = Find-Window 'notepad'
-            if (-not $proc) { Say 'FAIL no Notepad window'; exit 1 }
+            $hwnd = Find-Hwnd 'notepad'
+            if ($hwnd -eq [IntPtr]::Zero) { Say 'FAIL no Notepad window'; exit 1 }
             Add-Type -Namespace Win32 -Name Foreground -MemberDefinition @'
                 [DllImport("user32.dll")]
                 public static extern bool SetForegroundWindow(IntPtr handle);
 '@
-            [Win32.Foreground]::SetForegroundWindow($proc.MainWindowHandle) | Out-Null
+            [Win32.Foreground]::SetForegroundWindow($hwnd) | Out-Null
             Start-Sleep -Milliseconds 300
             Say 'FOCUSED notepad'
         }
@@ -199,9 +236,9 @@ try {
             # The host strip's connected indicator: "Being viewed by <name>
             # (<scope>)". Poll until it appears (a session must be live), then
             # log it so the gate can prove the announcement.
-            $proc = Find-Window 'rhydesk'
-            if (-not $proc) { Say 'FAIL no rhydesk window'; exit 1 }
-            $root = [System.Windows.Automation.AutomationElement]::FromHandle($proc.MainWindowHandle)
+            $hwnd = Find-Hwnd 'rhydesk'
+            if ($hwnd -eq [IntPtr]::Zero) { Say 'FAIL no rhydesk window'; exit 1 }
+            $root = [System.Windows.Automation.AutomationElement]::FromHandle($hwnd)
             $textCond = New-Object System.Windows.Automation.PropertyCondition(
                 [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
                 [System.Windows.Automation.ControlType]::Text)

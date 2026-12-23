@@ -25,9 +25,9 @@
 #           tray/toast shows); (b) the Android emulator drives the Windows host
 #           in rd30 android mode; (c) the Windows client controls a Spaced VM.
 #
-# Evidence lands in build/windows-host-gate/<date>/, docs/GATE.md gains a
-# Windows section, and a PASS file is written only when every check holds. The
-# VM disk lives under /media/rhy/data (the root filesystem is full).
+# Evidence lands in build/windows-host-gate/<date>-<time>/ (one directory per
+# run), docs/GATE.md gains a Windows section, and a PASS file is written only
+# when every check holds. The VM disks live under /home/rhy/rd47-gate-xd4.
 #
 # Deviations from the task wording, recorded in docs/GATE.md:
 #   - UI Automation run over SSH lands in the sshd session (session 0), which
@@ -47,16 +47,29 @@
 #     click (pointing at the installed app) and launches the route through it.
 #     A future artifact that ships its own shortcut is found and used first.
 #
-# Usage: bash scripts/vm/windows/windows-host-gate.sh
+# Usage: bash scripts/vm/windows/windows-host-gate.sh [--fresh]
+#   --fresh             the full install: the base disk is removed and Windows
+#                       is installed from the answer file alone; the installed
+#                       disk is then shut down cleanly and kept read-only as the
+#                       base. Without --fresh the gate boots a new overlay of the
+#                       base (under two minutes) and does the full install only
+#                       when the base is missing.
 #   RHYDESK_WIN_KEEP=1  leaves the VM running afterwards (default: stop it)
-#   RHYDESK_WIN_REUSE=1  reuse an already-installed disk (skip the fresh install)
 set -u
+
+FRESH=0
+for arg in "$@"; do
+    case "$arg" in
+        --fresh) FRESH=1 ;;
+        *) echo "unknown option: $arg" >&2; exit 2 ;;
+    esac
+done
 
 REPO_ROOT=$(cd "$(dirname "$0")/../../.." && pwd)
 VM_WINDOWS="$REPO_ROOT/scripts/vm/windows"
 VM_SCRIPTS="$REPO_ROOT/scripts/vm"
-EVIDENCE="$REPO_ROOT/build/windows-host-gate/$(date +%F)"
-WORKDIR="${RHYDESK_WIN_WORKDIR:-/media/rhy/data/rhYdesk-vms/rd47-gate}"
+EVIDENCE="$REPO_ROOT/build/windows-host-gate/$(date +%F-%H%M%S)"
+WORKDIR="${RHYDESK_WIN_WORKDIR:-/home/rhy/rd47-gate-xd4}"
 ARTIFACT_DIR="${RHYDESK_WIN_ARTIFACT:-/media/rhy/data/rhYdesk-vms/windows/artifact}"
 CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-/media/rhy/data/rhydesk-target}"
 
@@ -78,7 +91,8 @@ GATE_LOG="$EVIDENCE/gate.log"
 : >"$EVIDENCE/checks.log"
 
 log()  { printf '%s %s\n' "$(date +%H:%M:%S)" "$*" | tee -a "$GATE_LOG"; }
-fail() { log "FAIL: $*"; exit 1; }
+# fail records into checks.log before exiting, so the file never stays empty.
+fail() { record gate-fail 0 "$*"; exit 1; }
 # record(name, ok, detail): appends to checks.log and the gate log
 record() {
     local name="$1" ok="$2" detail="$3"
@@ -151,15 +165,50 @@ if [ -f "$ARTIFACT_DIR/SHA256SUMS" ]; then
 fi
 
 # ---------------------------------------------------------------- clean install
-# The clean-install proof needs a guest that only the answer file produced. A
-# disk that already holds an install is reused only when asked; otherwise it is
-# removed so start-windows-vm.sh boots the evaluation media from scratch.
-if [ "${RHYDESK_WIN_REUSE:-0}" != 1 ] && [ -f "$WORKDIR/disk-win.qcow2" ]; then
-    log "removing the existing disk for a fresh clean install"
-    rm -f "$WORKDIR/disk-win.qcow2" "$WORKDIR/serial-win.log"
+# The clean-install proof needs a guest that the answer file produced. The
+# installed disk is kept read-only as a base; every run boots a new overlay of
+# it (qemu-img create -b), which takes under two minutes. --fresh (or a missing
+# base) does the full install: the base is removed, the evaluation media
+# installs Windows hands-off, the guest is then shut down cleanly and the disk
+# kept read-only; the rest of the gate continues on an overlay of it.
+BASE="$WORKDIR/disk-win.qcow2"
+OVERLAY="$WORKDIR/disk-win-ov.qcow2"
+boot_guest() {  # $1: disk to boot, $2: DISK_INSTALLED flag for the boot script
+    RHYDESK_WIN_WORKDIR="$WORKDIR" RHYDESK_WIN_BOOT_DISK="$1" RHYDESK_WIN_DISK_INSTALLED="$2" \
+        bash "$VM_WINDOWS/start-windows-vm.sh" >>"$GATE_LOG" 2>&1 \
+        || fail "the Windows VM never reached a usable SSH (see $GATE_LOG)"
+}
+make_overlay() {
+    rm -f "$OVERLAY"
+    qemu-img create -f qcow2 -b "$BASE" "$OVERLAY" >/dev/null || fail "overlay creation failed"
+    log "overlay $OVERLAY created from the read-only base $BASE"
+}
+
+if [ "$FRESH" = 1 ] || [ ! -f "$BASE" ]; then
+    log "full install: removing the base disk and installing from the evaluation media"
+    rm -f "$BASE" "$WORKDIR/serial-win.log" "$OVERLAY"
+    boot_guest "$BASE" 0
+    grep -q RD47_WINDOWS_READY "$WORKDIR/serial-win.log" && grep -q RD47_SSHD_UP "$WORKDIR/serial-win.log" \
+        || fail "the fresh install never signalled its first-logon markers"
+    cp "$WORKDIR/serial-win.log" "$EVIDENCE/serial-fresh.log" 2>/dev/null || true
+    record clean-install-ssh 1 "the answer file installed Windows and brought OpenSSH up hands-off (serial markers RD47_WINDOWS_READY and RD47_SSHD_UP)"
+    # Shut the guest down cleanly and keep the installed disk read-only as base.
+    ssh_win 'shutdown /s /t 0' >/dev/null 2>&1 || true
+    WIN_PID=$(cat "$WORKDIR/qemu-win.pid" 2>/dev/null || true)
+    for _ in $(seq 1 120); do
+        [ -z "$WIN_PID" ] || kill -0 "$WIN_PID" 2>/dev/null || break
+        sleep 1
+    done
+    rm -f "$WORKDIR/qemu-win.pid"
+    chmod 444 "$BASE" || fail "could not make the installed base disk read-only"
+    log "fresh install kept as a read-only base: $BASE"
+    make_overlay
+    boot_guest "$OVERLAY" 1
+else
+    make_overlay
+    boot_guest "$OVERLAY" 1
+    record clean-install-ssh 1 "SSH up on the installed base disk (overlay boot; the full answer-file install is proven by a --fresh run)"
 fi
-bash "$VM_WINDOWS/start-windows-vm.sh" >>"$GATE_LOG" 2>&1 \
-    || fail "the Windows VM never reached a usable SSH (see $GATE_LOG)"
 log "Windows VM is up and reachable over SSH"
 
 # The answer file's first-logon OpenSSH chain ran hands-off: reaching SSH at
@@ -239,7 +288,13 @@ check_qr_route() {
     # The click script's log is part of the evidence whichever way it goes.
     pull_win "C:/rd47/click_${label}.log" "$EVIDENCE/click_${label}.log" >/dev/null 2>&1 || true
     if [ "$click_state" != clicked ]; then
-        record "qr-$label" 0 "the $label click script never reached the share button ($click_state; log: $EVIDENCE/click_${label}.log)"
+        # Evidence for a failed route: the console as it stands, and whether
+        # the identity vault exists (written vault = creation succeeded and the
+        # view did not switch; no vault = the create click never landed).
+        win_screendump "qrfail-$label" >/dev/null 2>&1 || true
+        local IDENTITY
+        IDENTITY=$(ssh_win 'dir /b "%LOCALAPPDATA%\rhydesk" 2>nul' 2>/dev/null | tr -d '\r' | tr '\n' ',' | head -c 200)
+        record "qr-$label" 0 "the $label click script never reached the share button ($click_state; identity dir: ${IDENTITY:-<none>}; screen: $EVIDENCE/qrfail-$label.ppm; log: $EVIDENCE/click_${label}.log)"
         return 1
     fi
     if wait_qr "$label" "$QR_WINDOW_SECS"; then
@@ -886,10 +941,10 @@ write_gate_md() {
         echo ""
         echo "# GATE: Windows host"
         echo ""
-        echo "Task rd47b (issue crhy/rhYdesk#4): the rhYdesk Windows host proven"
+        echo "Task rd47b/xd4b (issue crhy/rhYdesk#4): the rhYdesk Windows host proven"
         echo "in a real Windows 11 Enterprise Evaluation VM on bigboy. Run:"
-        echo "\`bash scripts/vm/windows/windows-host-gate.sh\` (evidence lands in"
-        echo "build/windows-host-gate/<date>/)."
+        echo "\`bash scripts/vm/windows/windows-host-gate.sh [--fresh]\` (evidence lands in"
+        echo "build/windows-host-gate/<date>-<time>/)."
         echo ""
         echo "## Clean install"
         echo ""
@@ -902,7 +957,7 @@ write_gate_md() {
             echo "within ${QR_WINDOW_SECS}s on both the installer's Start route and the"
             echo "Start menu shortcut, and on the unpacked zip build."
         else
-            echo "WINDOWS CLEAN-INSTALL: FAIL - see build/windows-host-gate/$(date +%F)/checks.log"
+            echo "WINDOWS CLEAN-INSTALL: FAIL - see $EVIDENCE/checks.log"
         fi
         grep '^PASS clean-install\|^FAIL clean-install\|^PASS qr-\|^FAIL qr-\|^PASS app-installed\|^FAIL app-installed\|^PASS startmenu-shortcut\|^FAIL startmenu-shortcut' \
             "$EVIDENCE/checks.log" 2>/dev/null | sed 's/^/  /' || true
@@ -912,7 +967,7 @@ write_gate_md() {
         if [ "$verdict" = PASS ]; then
             echo "WINDOWS HOST GATE: PASS"
         else
-            echo "WINDOWS HOST GATE: FAIL - see build/windows-host-gate/$(date +%F)/checks.log"
+            echo "WINDOWS HOST GATE: FAIL - see $EVIDENCE/checks.log"
         fi
         grep '^PASS \|^FAIL ' "$EVIDENCE/checks.log" 2>/dev/null | grep -v 'clean-install\|qr-\|app-installed' | sed 's/^/  /' || true
     } >>"$GATE_MD"

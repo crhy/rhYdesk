@@ -17,14 +17,17 @@
 # post-install reboots continue from the disk and never re-enter winpe.
 #
 # Idempotent: a live VM is reused; the disk survives a re-run. Env:
-# RHYDESK_WIN_WORKDIR (default /media/rhy/data/rhYdesk-vms/rd47-gate),
+# RHYDESK_WIN_WORKDIR (default /home/rhy/rd47-gate-xd4),
+# RHYDESK_WIN_BOOT_DISK (disk to boot; default $WORKDIR/disk-win.qcow2),
+# RHYDESK_WIN_DISK_INSTALLED (1 = skip the first-logon marker wait),
 # RHYDESK_WIN_ISO, RHYDESK_WIN_SSH_PORT (default 2280),
 # RHYDESK_WIN_LAN_PORT (default 24445), KEEP_RUNNING=1 leaves the VM up.
 set -u
 
 REPO_ROOT=$(cd "$(dirname "$0")/../../.." && pwd)
 VM_WINDOWS="$REPO_ROOT/scripts/vm/windows"
-WORKDIR="${RHYDESK_WIN_WORKDIR:-/media/rhy/data/rhYdesk-vms/rd47-gate}"
+WORKDIR="${RHYDESK_WIN_WORKDIR:-/home/rhy/rd47-gate-xd4}"
+BOOT_DISK="${RHYDESK_WIN_BOOT_DISK:-$WORKDIR/disk-win.qcow2}"
 WIN_ISO="${RHYDESK_WIN_ISO:-/media/rhy/data/rhYdesk-vms/windows/win11-enterprise-eval-enus.iso}"
 SWTPM="${RHYDESK_SWTPM:-/media/rhy/data/rhYdesk-vms/windows/swtpm-install/bin/swtpm}"
 SSH_PORT="${RHYDESK_WIN_SSH_PORT:-2280}"
@@ -60,6 +63,12 @@ log "seed floppy: $SEED"
 # (CMD_SET_DATAFD), so swtpm runs with a ctrl socket only -- no --server --
 # and the chardev below points at that ctrl socket. A stale socket from a
 # previous run would confuse QEMU, so any leftover state is removed first.
+# A stale swtpm from a previous run keeps its state dir and pid; kill it so the
+# new one binds cleanly.
+if [ -f "$WORKDIR/swtpm.pid" ] && kill -0 "$(cat "$WORKDIR/swtpm.pid")" 2>/dev/null; then
+    kill "$(cat "$WORKDIR/swtpm.pid")" 2>/dev/null || true
+    sleep 0.5
+fi
 rm -f "$WORKDIR/swtpm-ctrl.sock"
 rm -rf "$WORKDIR/swtpm-tpm"
 mkdir -p "$WORKDIR/swtpm-tpm"
@@ -75,13 +84,14 @@ done
 [ -S "$WORKDIR/swtpm-ctrl.sock" ] || die "swtpm socket never appeared"
 log "swtpm TPM 2.0 listening on $WORKDIR/swtpm-ctrl.sock"
 
-[ -f "$WORKDIR/disk-win.qcow2" ] || qemu-img create -f qcow2 "$WORKDIR/disk-win.qcow2" "$DISK_SIZE" >/dev/null \
+[ -f "$BOOT_DISK" ] || qemu-img create -f qcow2 "$BOOT_DISK" "$DISK_SIZE" >/dev/null \
     || die "qcow2 creation failed"
 # A disk that already holds an installed Windows boots straight toward sshd;
 # the first-logon markers below only fire on a fresh install's first logon,
-# so a re-run against an installed disk skips that wait.
-DISK_INSTALLED=0
-if [ "$(stat -c%s "$WORKDIR/disk-win.qcow2" 2>/dev/null || echo 0)" -gt 4194304 ]; then
+# so a re-run against an installed disk skips that wait. An overlay of an
+# installed base is small on its own, so the caller states its installed state.
+DISK_INSTALLED="${RHYDESK_WIN_DISK_INSTALLED:-0}"
+if [ "$DISK_INSTALLED" != 1 ] && [ "$(stat -c%s "$BOOT_DISK" 2>/dev/null || echo 0)" -gt 4194304 ]; then
     DISK_INSTALLED=1
     log "disk already holds an installed Windows; skipping the first-logon marker wait"
 fi
@@ -96,7 +106,7 @@ rm -f "$WORKDIR/serial-win.log"
 qemu-system-x86_64 -enable-kvm -cpu host -m "$VM_RAM_MB" -smp 4 \
     -vga std -display none \
     -cdrom "$WIN_ISO" -boot order=cd \
-    -drive file="$WORKDIR/disk-win.qcow2",format=qcow2,if=none,id=winroot \
+    -drive file="$BOOT_DISK",format=qcow2,if=none,id=winroot \
     -device ich9-ahci,id=sata \
     -device ide-hd,bus=sata.0,drive=winroot \
     -drive file="$SEED",format=raw,if=floppy \
@@ -149,5 +159,5 @@ for _ in $(seq 1 120); do
     sleep 2
 done
 sshpass -p "Rd47-gate-Passw0rd" ssh -p "$SSH_PORT" $SSH_OPTS rd47@127.0.0.1 'exit 0' >/dev/null 2>&1 \
-    || die "ssh on 127.0.0.1:$SSH_PORT never answered (if the disk holds a partial install, delete $WORKDIR/disk-win.qcow2 and re-run for a clean one)"
+    || die "ssh on 127.0.0.1:$SSH_PORT never answered (if the disk holds a partial install, delete $BOOT_DISK and re-run for a clean one)"
 log "SSH is up: sshpass -p <password> ssh -p $SSH_PORT rd47@127.0.0.1"
