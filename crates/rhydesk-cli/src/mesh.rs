@@ -23,8 +23,15 @@ pub fn run_mesh_join(
     auth_key: &str,
     out: &mut impl Write,
 ) -> Result<(), CliError> {
-    let member = mesh::join(data_dir, login_server, auth_key, &crate::local_hostname())
-        .map_err(|error| CliError::Argument(error.to_string()))?;
+    let run = mesh::join(
+        data_dir,
+        login_server,
+        auth_key,
+        &crate::local_hostname(),
+        rhydesk_daemon::hub::DEFAULT_PORT,
+    )
+    .map_err(|error| CliError::Argument(error.to_string()))?;
+    let member = run.member;
     writeln!(out, "joined the mesh at {}", member.address)?;
     writeln!(out, "server: {}", member.login_server)?;
     out.flush()?;

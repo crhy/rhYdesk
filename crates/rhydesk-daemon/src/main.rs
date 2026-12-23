@@ -162,25 +162,19 @@ fn run(args: &[String]) -> Result<(), DaemonError> {
     // the owner's own Headscale once; after that the daemon resumes on its
     // stored server with no key, and the sessions its members dial arrive on
     // this same hub, with the same consent. Nothing runs without a record.
-    if let Some(server) = mesh_server.clone() {
-        match rhydesk_daemon::mesh::join(
-            &mesh_dir,
-            &server,
-            mesh_key.as_deref().unwrap_or(""),
-            &mesh_hostname(),
-        ) {
-            Ok(member) => println!("rhydeskd joined the mesh at {}", member.address),
-            Err(error) => eprintln!("the mesh join failed ({error}); listening on the LAN alone"),
-        }
-    }
-    match rhydesk_daemon::mesh::listen(&mesh_dir, port) {
-        Ok(Some((receiver, address))) => {
-            hub.set_mesh_listener(receiver);
-            println!("rhydeskd answers mesh members at {address}");
-        }
-        Ok(None) => {}
-        Err(error) => eprintln!("the mesh listener did not start ({error})"),
-    }
+    // Boot never waits for it (task rk3n step 2): the mesh runs on its own
+    // thread and a failed attempt is retried with growing pauses.
+    let pending_invite = match (mesh_server.clone(), mesh_key.clone()) {
+        (Some(server), key) => Some((server, key.unwrap_or_default())),
+        (None, _) => None,
+    };
+    let _mesh = rhydesk_daemon::mesh::spawn(
+        hub.clone(),
+        mesh_dir.clone(),
+        port,
+        mesh_hostname(),
+        pending_invite,
+    );
 
     let control = match spawn(ui_port, hub.clone()) {
         Ok(server) => Some(server),

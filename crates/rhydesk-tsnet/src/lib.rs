@@ -25,8 +25,10 @@
 //! three exports that hand rhYdesk a real Winsock socket over a loopback pair
 //! inside the process, and this crate wraps those instead.
 
+#[cfg(all(has_libtailscale, windows))]
+use std::ffi::c_longlong;
 #[cfg(has_libtailscale)]
-use std::ffi::{c_int, c_longlong, CStr, CString};
+use std::ffi::{c_int, CStr, CString};
 use std::net::{Ipv4Addr, TcpStream};
 #[cfg(all(has_libtailscale, unix))]
 use std::os::fd::FromRawFd;
@@ -48,7 +50,9 @@ use thiserror::Error;
 /// Winsock socket over a loopback pair instead (task rk3m).
 #[cfg(has_libtailscale)]
 mod ffi {
-    use std::ffi::{c_char, c_int, c_longlong};
+    #[cfg(windows)]
+    use std::ffi::c_longlong;
+    use std::ffi::{c_char, c_int};
 
     extern "C" {
         pub fn TsnetNewServer() -> c_int;

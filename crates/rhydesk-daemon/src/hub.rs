@@ -2969,13 +2969,12 @@ mod tests {
             Arc::clone(&queue_a) as Arc<dyn crate::source::FrameSource>,
             Arc::new(crate::source::NoopInputSink),
         );
-        let member_a = crate::mesh::join(&dir_a, &control_url, &key_a, "mesh-a")
+        // Join brings the node up and its listener with it (task rk3n step 3):
+        // one node per state directory, no second one on the same state.
+        let run_a = crate::mesh::join(&dir_a, &control_url, &key_a, "mesh-a", MESH_DESK_PORT)
             .expect("host A must join the owner's mesh");
-        let (rx_a, _address_a) = crate::mesh::listen(&dir_a, MESH_DESK_PORT)
-            .expect("host A's mesh listener must start")
-            .expect("the membership record must exist after the join");
-        hub_a.set_mesh_listener(rx_a);
-        let address_a = member_a.address;
+        hub_a.set_mesh_listener(run_a.sessions);
+        let address_a = run_a.member.address;
 
         // Host B: the second machine, joined the same way. Its hub is up so a
         // dial to it would be answered; here it is the peer that dials A.
@@ -2994,11 +2993,9 @@ mod tests {
             Arc::new(crate::source::NullFrameSource),
             Arc::new(crate::source::NoopInputSink),
         );
-        let member_b = crate::mesh::join(&dir_b, &control_url, &key_b, "mesh-b")
+        let run_b = crate::mesh::join(&dir_b, &control_url, &key_b, "mesh-b", MESH_DESK_PORT)
             .expect("host B must join the owner's mesh");
-        let (_rx_b, _address_b) = crate::mesh::listen(&dir_b, MESH_DESK_PORT)
-            .expect("host B's mesh listener must start")
-            .expect("the membership record must exist after the join");
+        let member_b = run_b.member.clone();
 
         // The viewer: a third machine on the mesh, dialing host A's tailnet
         // address and running the same handshake the LAN path runs.
