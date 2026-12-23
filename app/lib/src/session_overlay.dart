@@ -640,7 +640,7 @@ class _ViewingScreenState extends State<_ViewingScreen> {
         ? const Center(
             child: Text(
               'Waiting for the first frame…',
-              style: TextStyle(color: Colors.white70),
+              style: TextStyle(color: Colors.white70, fontSize: 14),
             ),
           )
         : FrameArea(

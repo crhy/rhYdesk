@@ -30,7 +30,7 @@ class FullscreenToast extends StatelessWidget {
         padding: EdgeInsets.symmetric(horizontal: 16, vertical: 10),
         child: Text(
           'Move to the top edge for controls - F11 leaves full screen',
-          style: TextStyle(color: Colors.white),
+          style: TextStyle(color: Colors.white, fontSize: 14),
         ),
       ),
     );
@@ -518,8 +518,7 @@ class ClipboardChip extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final background =
-        on ? const Color(0xFF79c4ff) : const Color(0x24FFFFFF);
+    final background = on ? const Color(0xFF79c4ff) : const Color(0x24FFFFFF);
     final foreground = on ? const Color(0xFF06121f) : Colors.white;
     final chip = Container(
       padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 3),

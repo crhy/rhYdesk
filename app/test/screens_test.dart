@@ -11,6 +11,8 @@ import 'package:rhydesk/src/controller.dart';
 import 'package:rhydesk/src/fake_backend.dart';
 import 'package:rhydesk/src/native/api.dart';
 
+import 'golden_fonts.dart';
+
 /// Screenshots of both themes at 1x and 2x (task rd14 step 4): the golden
 /// images live in docs/screens and are regenerated with --update-goldens.
 const int nowSecs = 1700000000;
@@ -56,6 +58,9 @@ Controller screenshot(String theme) {
 }
 
 void main() {
+  // The real fonts the goldens must show (task rd45b); without this every
+  // glyph is an Ahem box.
+  setUpAll(loadGoldenFonts);
   for (final theme in ['light', 'dark']) {
     for (final scale in ['1x', '2x']) {
       final dpr = scale == '2x' ? 2.0 : 1.0;
