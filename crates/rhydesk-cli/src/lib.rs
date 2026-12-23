@@ -162,6 +162,23 @@ pub fn local_hostname() -> String {
         .unwrap_or_else(|| "rhYdesk".to_string())
 }
 
+/// The name this install sends for itself when it pairs (issue #16): the
+/// display name its first run chose, else the hostname. `add` labels the
+/// claimant with it, so the host shows a name a person picked instead of a
+/// hostname like "bigboy".
+pub fn claimant_name(data_dir: &Path) -> String {
+    installed_name(data_dir).unwrap_or_else(local_hostname)
+}
+
+/// The display name in this install's `machine.json` - the record the app's
+/// first run writes - when the file is there and carries a usable name. A
+/// record that cannot be read is no reason to fail a pairing.
+fn installed_name(data_dir: &Path) -> Option<String> {
+    let contents = fs::read(data_dir.join("machine.json")).ok()?;
+    let record: serde_json::Value = serde_json::from_slice(&contents).ok()?;
+    rhydesk_directory::validate_name(record.get("display_name")?.as_str()?).ok()
+}
+
 /// Lowercase hex display.
 pub(crate) fn hex_encode(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";

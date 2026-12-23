@@ -198,7 +198,8 @@ or the CLI; the CLI names are the ones the gate uses.
    "Show QR code". The invitation is single-use and expires in five minutes.
 3. **The client claims.** On Road: `rhydesk add "<qr-text>"` (or `--words "..."` for a protected envelope,
    `--discover` to find the host on the LAN, `--host ip:port` when neither works; `--name` labels the claimant —
-   Road itself — as the host will see it, while `share --name` is the host's own name). In the app: Add computer,
+   Road itself — as the host will see it, while `share --name` is the host's own name, and without `--name` the
+   claimant is labelled with the display name its first run chose). In the app: Add computer,
    then scan or paste.
 4. **Verify and approve.** Road contacts Studio and proves possession of its key; both machines print the
    same five-word phrase - compare them in person. Studio approves (View only or Allow control) and picks the

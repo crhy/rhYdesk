@@ -2,13 +2,13 @@
 //! No third-party CLI framework; the verbs are few and the flags are fixed.
 
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use rhydesk_cli::{
-    data_dir, local_hostname, run_access, run_add, run_connect, run_init, run_list, run_receipt,
-    run_revoke, run_route_add, run_route_list, run_route_remove, run_share, run_status,
-    run_unattended, AddOptions, CliError, ConnectOptions, ReceiptOptions, ShareOptions,
+    claimant_name, data_dir, local_hostname, run_access, run_add, run_connect, run_init, run_list,
+    run_receipt, run_revoke, run_route_add, run_route_list, run_route_remove, run_share,
+    run_status, run_unattended, AddOptions, CliError, ConnectOptions, ReceiptOptions, ShareOptions,
     StatusOptions, UnattendedChange, DEFAULT_PORT, DEFAULT_TIMEOUT_SECS,
 };
 
@@ -118,12 +118,12 @@ fn run(args: &[String]) -> Result<(), CliError> {
                 }
                 let (qr, words): (String, Option<String>) = serde_json::from_slice(&input)
                     .map_err(|_| CliError::Argument("invalid invitation input".into()))?;
-                let mut options = parse_add_args(&[])?;
+                let mut options = parse_add_args(&data_dir, &[])?;
                 options.qr = Some(qr);
                 options.words = words;
                 options
             } else {
-                parse_add_args(&args[1..])?
+                parse_add_args(&data_dir, &args[1..])?
             };
             run_add(&data_dir, &options, &mut stdout)
         }
@@ -195,13 +195,14 @@ fn parse_share_args(args: &[String]) -> Result<ShareOptions, CliError> {
     })
 }
 
-/// Parse `add` flags and the optional positional QR text.
-fn parse_add_args(args: &[String]) -> Result<AddOptions, CliError> {
+/// Parse `add` flags and the optional positional QR text. Without `--name` the
+/// claimant is labelled with the name its install chose (issue #16).
+fn parse_add_args(data_dir: &Path, args: &[String]) -> Result<AddOptions, CliError> {
     let mut qr = None;
     let mut words = None;
     let mut host = None;
     let mut discover = false;
-    let mut name = local_hostname();
+    let mut name = claimant_name(data_dir);
     let mut index = 0;
     while index < args.len() {
         let arg = args[index].as_str();
@@ -399,6 +400,7 @@ usage:
   rhydesk add <qr-text> [--discover] [--host ip:port] [--name NAME]
   rhydesk add <protected-qr> --words "..." [--discover] [--host ip:port] [--name NAME]
                                                 --name labels this machine (the claimant), as the host will see it
+                                                without --name the claimant is labelled with the name this install chose at first run
   rhydesk connect <name> [--host ip:port] [--port N] [--save-frame PATH]
                                                 open a session with a paired computer
   rhydesk route add <name> <endpoint>            add a manual route: ip:port, [ipv6]:port or a DNS name

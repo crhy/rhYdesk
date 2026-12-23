@@ -338,6 +338,53 @@ fn pair_both_ends_show_the_same_phrase_and_list_each_other() {
 }
 
 #[test]
+fn the_host_labels_the_claimant_with_the_name_its_machine_record_chose() {
+    // Issue #16: `add` without --name used to send the hostname, so the host
+    // labelled the claimant "bigboy". The install's machine.json carries the
+    // display name first run chose, and that is what the claimant sends.
+    let host_dir = TempDir::new("label-host");
+    let client_dir = TempDir::new("label-client");
+    run_ok(host_dir.path(), &["init"]);
+    run_ok(client_dir.path(), &["init"]);
+    fs::write(
+        client_dir.path().join("rhydesk").join("machine.json"),
+        br#"{"version":1,"display_name":"Road laptop","incoming_enabled":true,"theme":"system"}"#,
+    )
+    .unwrap();
+
+    let mut host = start_share(host_dir.path(), "Studio", false);
+    let port = listen_port(&host.read_until("listening on "));
+    let qr = qr_text(&host.read_until("qr: "));
+    let host_arg = format!("127.0.0.1:{port}");
+
+    let mut client = spawn(
+        client_dir.path(),
+        &["add", qr.as_str(), "--host", host_arg.as_str()],
+    );
+
+    let host_phrase = phrase_of(&host.read_until("verification phrase: "));
+    let client_phrase = phrase_of(&client.read_until("verification phrase: "));
+    assert_eq!(
+        host_phrase, client_phrase,
+        "both ends must show the same phrase"
+    );
+
+    host.write_line("y\n");
+    let approved = host.read_until("approved ");
+    assert!(
+        approved.contains("Road laptop"),
+        "the host must label the claimant with its machine name: {approved}"
+    );
+
+    let (_stdout, stderr, ok) = client.wait_output();
+    assert!(ok, "the client must succeed: {stderr}");
+    host.kill();
+
+    let access = run_ok(host_dir.path(), &["access"]);
+    assert!(access.contains("Road laptop"), "{access}");
+}
+
+#[test]
 fn protected_words_round_trip_and_wrong_words_leave_the_invitation_usable() {
     let host_dir = TempDir::new("words-host");
     let client_dir = TempDir::new("words-client");
