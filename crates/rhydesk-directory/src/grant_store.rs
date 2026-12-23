@@ -16,7 +16,7 @@ use rhydesk_identity::DeviceId;
 use thiserror::Error;
 
 use crate::access::AccessFile;
-use crate::grant::{Grant, ScopeFlags};
+use crate::grant::{Grant, ScopeFlag, ScopeFlags};
 use crate::store::{access_version_supported, read_json, write_json, StoreError, FORMAT_VERSION};
 
 /// File name of the inbound list inside the directory folder.
@@ -38,6 +38,9 @@ pub enum GrantStoreError {
     /// An unattended approval was refused; the reason names the rule.
     #[error("{0}")]
     Unattended(String),
+    /// A scope change was refused; the reason names the rule.
+    #[error("{0}")]
+    Scope(String),
 }
 
 /// The one writer of `access.json` (design section 06, task rd21).
@@ -202,6 +205,67 @@ impl GrantStore {
                     grant.unattended_until = Some(until);
                     true
                 }
+            }
+        })?;
+        match refusal {
+            Some(error) => Err(error),
+            None => Ok(generation),
+        }
+    }
+
+    /// Switch clipboard text on (`true`) or off (`false`) for an
+    /// already-approved `subject` (issue #20): the owner can allow clipboard
+    /// for a device approved for view/control without re-prompting. Enabling
+    /// needs a live grant - revoked or expired access is refused. Turning the
+    /// flag to where it already is changes nothing and is not written. `now` is
+    /// the caller's clock, so tests never sleep.
+    pub fn set_clipboard(
+        &self,
+        subject: &DeviceId,
+        enabled: bool,
+        now: u64,
+    ) -> Result<u64, GrantStoreError> {
+        let expected = self.generation();
+        let mut refusal: Option<GrantStoreError> = None;
+        let generation = self.compare_and_swap(expected, |grants| {
+            let Some(grant) = grants.iter_mut().find(|grant| grant.subject == *subject) else {
+                refusal = Some(GrantStoreError::Scope(format!(
+                    "device {subject} has no access grant"
+                )));
+                return false;
+            };
+            if enabled {
+                if grant.revoked {
+                    refusal = Some(GrantStoreError::Scope(format!(
+                        "cannot allow clipboard for {subject}: its access is revoked"
+                    )));
+                    return false;
+                }
+                if grant.expiry.is_some_and(|expiry| now >= expiry) {
+                    refusal = Some(GrantStoreError::Scope(format!(
+                        "cannot allow clipboard for {subject}: its access has expired"
+                    )));
+                    return false;
+                }
+                if grant.scope.has(ScopeFlag::Clipboard) {
+                    return false;
+                }
+                let mut flags = grant.scope.flags();
+                flags.push(ScopeFlag::Clipboard);
+                grant.scope = ScopeFlags::from_flags(flags);
+                true
+            } else {
+                if !grant.scope.has(ScopeFlag::Clipboard) {
+                    return false;
+                }
+                grant.scope = ScopeFlags::from_flags(
+                    grant
+                        .scope
+                        .flags()
+                        .into_iter()
+                        .filter(|flag| *flag != ScopeFlag::Clipboard),
+                );
+                true
             }
         })?;
         match refusal {
@@ -398,6 +462,91 @@ mod tests {
             read_access(&dir).get(&road).unwrap().unattended_until(),
             None
         );
+        testutil::cleanup(&dir);
+    }
+
+    #[test]
+    fn set_clipboard_switches_the_flag_on_an_approved_device_and_back() {
+        let dir = testutil::temp_dir("grant-clipboard");
+        let store = GrantStore::open(&dir).unwrap();
+        let (host, road) = (device_id(9), device_id(1));
+        store
+            .issue(
+                host,
+                road,
+                "Road",
+                ScopeFlags::from_flags([ScopeFlag::View, ScopeFlag::Control]),
+                None,
+            )
+            .unwrap();
+        assert!(!read_access(&dir)
+            .get(&road)
+            .unwrap()
+            .scope()
+            .has(ScopeFlag::Clipboard));
+
+        store.set_clipboard(&road, true, 1_000).unwrap();
+        let scope = read_access(&dir).get(&road).unwrap().scope();
+        assert!(scope.has(ScopeFlag::Clipboard));
+        assert!(scope.has(ScopeFlag::View));
+        assert!(scope.has(ScopeFlag::Control));
+
+        // Turning it on again changes nothing and keeps the generation.
+        let generation = store.generation();
+        store.set_clipboard(&road, true, 1_000).unwrap();
+        assert_eq!(store.generation(), generation);
+
+        store.set_clipboard(&road, false, 1_000).unwrap();
+        assert!(!read_access(&dir)
+            .get(&road)
+            .unwrap()
+            .scope()
+            .has(ScopeFlag::Clipboard));
+        // Turning it off again is quiet too.
+        let generation = store.generation();
+        store.set_clipboard(&road, false, 1_000).unwrap();
+        assert_eq!(store.generation(), generation);
+        testutil::cleanup(&dir);
+    }
+
+    #[test]
+    fn set_clipboard_is_refused_for_missing_revoked_and_expired_grants() {
+        let dir = testutil::temp_dir("grant-clipboard-refusal");
+        let store = GrantStore::open(&dir).unwrap();
+        let (host, road, other) = (device_id(9), device_id(1), device_id(2));
+        assert!(matches!(
+            store.set_clipboard(&other, true, 1_000),
+            Err(GrantStoreError::Scope(_))
+        ));
+
+        store
+            .issue(
+                host,
+                road,
+                "Road",
+                ScopeFlags::from_flags([ScopeFlag::View, ScopeFlag::Control]),
+                Some(5_000),
+            )
+            .unwrap();
+        // An expired grant is refused on the injected clock.
+        assert!(matches!(
+            store.set_clipboard(&road, true, 5_000),
+            Err(GrantStoreError::Scope(_))
+        ));
+        // A live grant is allowed.
+        store.set_clipboard(&road, true, 4_000).unwrap();
+        assert!(read_access(&dir)
+            .get(&road)
+            .unwrap()
+            .scope()
+            .has(ScopeFlag::Clipboard));
+
+        // Revoking drops the clipboard flag's usefulness: enabling is refused.
+        store.revoke(&road).unwrap();
+        assert!(matches!(
+            store.set_clipboard(&road, true, 4_000),
+            Err(GrantStoreError::Scope(_))
+        ));
         testutil::cleanup(&dir);
     }
 

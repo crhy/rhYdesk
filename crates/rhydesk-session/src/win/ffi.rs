@@ -184,6 +184,10 @@ extern "system" {
     pub fn IsClipboardFormatAvailable(format: u32) -> BOOL;
     pub fn GetClipboardData(format: u32) -> *mut raw::c_void;
     pub fn SetClipboardData(format: u32, handle: *mut raw::c_void) -> *mut raw::c_void;
+    /// Register a named clipboard format and return its id (winuser.h). The
+    /// name is a NUL-terminated UTF-16 string; a name already registered keeps
+    /// its id, so repeated calls are safe.
+    pub fn RegisterClipboardFormatW(name: *const u16) -> u32;
 }
 
 #[link(name = "kernel32")]

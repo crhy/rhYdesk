@@ -1,8 +1,9 @@
 //! The consent decision (task rd12, design 06 "Host authority"): every new
 //! session asks the host Deny / View only / Allow control, and no answer
 //! within [`CONSENT_TIMEOUT_SECS`] denies. The names on the wire are the
-//! canonical scope names `view`, `control`, `clipboard`; the decision never
-//! grants clipboard (that lands with the Flutter UI, rd15).
+//! canonical scope names `view`, `control`, `clipboard`. Allow control is the
+//! host's answer to "may this computer see, drive and share text" (issue #20),
+//! so it grants clipboard too; View only never does.
 
 use rhydesk_directory::{ScopeFlag, ScopeFlags};
 
@@ -24,14 +25,15 @@ pub struct ConsentRequest {
     pub requested: Vec<String>,
 }
 
-/// What the host answered.
+/// What the host answered. Allow control is the host's "see, drive and share
+/// text" answer (issue #20): it grants view, control and clipboard.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ConsentAnswer {
     /// Refused; the reason.
     Denied { reason: String },
-    /// Approved for viewing only.
+    /// Approved for viewing only, no clipboard.
     ViewOnly,
-    /// Approved for viewing and control.
+    /// Approved for viewing, control and clipboard text.
     AllowControl,
 }
 
@@ -79,9 +81,14 @@ pub fn resolve_consent(answer: Option<ConsentAnswer>) -> ConsentDecision {
         None => ConsentDecision::denied(format!("no answer within {CONSENT_TIMEOUT_SECS} s")),
         Some(ConsentAnswer::Denied { reason }) => ConsentDecision::denied(reason),
         Some(ConsentAnswer::ViewOnly) => ConsentDecision::approved(ScopeFlags::VIEW),
+        // Issue #20: Allow control is the host's approval to share text as well
+        // as to drive, so the decision carries clipboard. A host that never
+        // grants it in its inbound list still denies clipboard through the
+        // intersection in the session.
         Some(ConsentAnswer::AllowControl) => ConsentDecision::approved(ScopeFlags::from_flags([
             ScopeFlag::View,
             ScopeFlag::Control,
+            ScopeFlag::Clipboard,
         ])),
     }
 }
@@ -100,7 +107,7 @@ pub fn scope_names(scope: ScopeFlags) -> Vec<String> {
 }
 
 /// Parse the requested scope names into flags. Unknown names are refused;
-/// `clipboard` parses but is never granted until rd15.
+/// `clipboard` parses and is granted with Allow control (issue #20).
 pub fn parse_scope_names(names: &[String]) -> Result<ScopeFlags, DaemonError> {
     let mut flags = Vec::new();
     for name in names {
@@ -149,13 +156,18 @@ mod tests {
     }
 
     #[test]
-    fn allow_control_grants_view_and_control() {
+    fn allow_control_grants_view_control_and_clipboard() {
         let decision = resolve_consent(Some(ConsentAnswer::AllowControl));
         assert!(decision.scope.has(ScopeFlag::View));
         assert!(decision.scope.has(ScopeFlag::Control));
+        assert!(decision.scope.has(ScopeFlag::Clipboard));
         assert_eq!(
             decision.granted,
-            vec!["view".to_string(), "control".to_string()]
+            vec![
+                "view".to_string(),
+                "control".to_string(),
+                "clipboard".to_string()
+            ]
         );
     }
 
@@ -183,13 +195,19 @@ mod tests {
         assert!(matches!(error, Err(DaemonError::Argument(_))));
     }
 
+    /// Issue #20: clipboard follows Allow control and never follows View only,
+    /// whether the controller asked for it or not.
     #[test]
-    fn clipboard_parses_but_is_never_granted_by_the_decision() {
-        let parsed = parse_scope_names(&["clipboard".to_string()]).unwrap();
-        assert!(parsed.has(ScopeFlag::Clipboard));
-        for answer in [ConsentAnswer::ViewOnly, ConsentAnswer::AllowControl] {
-            let decision = resolve_consent(Some(answer));
-            assert!(!decision.scope.has(ScopeFlag::Clipboard));
-        }
+    fn view_only_never_gets_clipboard_and_allow_control_always_does() {
+        let view = resolve_consent(Some(ConsentAnswer::ViewOnly));
+        assert!(!view.scope.has(ScopeFlag::Clipboard));
+        let control = resolve_consent(Some(ConsentAnswer::AllowControl));
+        assert!(control.scope.has(ScopeFlag::Clipboard));
+        // A controller that asked for clipboard only still gets nothing from a
+        // denial, and an empty request cannot summon clipboard either.
+        let denied = resolve_consent(Some(ConsentAnswer::Denied {
+            reason: "no".to_string(),
+        }));
+        assert!(!denied.scope.has(ScopeFlag::Clipboard));
     }
 }

@@ -1,6 +1,8 @@
 package dev.rhydesk.rhydesk
 
 import android.Manifest
+import android.content.ClipDescription
+import android.content.ClipboardManager
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
@@ -12,6 +14,7 @@ import io.flutter.plugin.common.MethodChannel
 class MainActivity : FlutterActivity() {
     private val storageChannel = "rhydesk/storage"
     private val permissionsChannel = "rhydesk/permissions"
+    private val clipboardChannel = "rhydesk/clipboard"
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
@@ -53,6 +56,21 @@ class MainActivity : FlutterActivity() {
                             )
                             startActivity(intent)
                             result.success(true)
+                        }
+                        else -> result.notImplemented()
+                    }
+                }
+                val clipboardManager = getSystemService(ClipboardManager::class.java)
+                MethodChannel(messenger, clipboardChannel).setMethodCallHandler { call, result ->
+                    when (call.method) {
+                        "isSensitive" -> {
+                            // The phone's clipboard can be marked sensitive by the
+                            // app that put it there (a password manager, say). The
+                            // controller asks before sending clipboard text to the
+                            // host; sensitive text stays on the phone.
+                            val sensitive = clipboardManager?.primaryClipDescription?.extras
+                                ?.getBoolean(ClipDescription.EXTRA_IS_SENSITIVE) ?: false
+                            result.success(sensitive)
                         }
                         else -> result.notImplemented()
                     }

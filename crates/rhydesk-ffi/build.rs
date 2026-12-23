@@ -55,6 +55,8 @@ fn main() {
     let manifest_dir = std::env::var("CARGO_MANIFEST_DIR").unwrap_or_default();
     let dir = Path::new(&manifest_dir).join("../../build/tsnet").join(abi);
     let so = dir.join("libtailscale.so");
+    // The library may be built after this crate was: link again when it appears.
+    println!("cargo:rerun-if-changed={}", so.display());
     if !so.is_file() {
         println!(
             "cargo:warning=rhydesk-ffi: {} is missing; run scripts/build-tsnet.sh first",

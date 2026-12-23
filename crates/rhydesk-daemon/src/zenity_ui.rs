@@ -70,17 +70,26 @@ impl ZenityHostUi {
 
     /// The consent dialog: the three answers as labelled zenity buttons and
     /// the bounded window, so the request and the 60 s rule travel with it.
+    /// When the controller asked for clipboard, the text says in plain words
+    /// what Allow control also shares (issue #20).
     fn consent_args(&self, request: &ConsentRequest) -> Vec<String> {
+        let mut text = format!(
+            "Allow {} ({}) to connect?\nScope requested: {}\n",
+            request.name,
+            request.fingerprint,
+            request.requested.join(", "),
+        );
+        if request.requested.iter().any(|name| name == "clipboard") {
+            text.push_str("\nAllow control also lets this computer copy and paste text here.\n");
+        }
+        text.push_str(&format!(
+            "\nNo answer within {} s denies.",
+            self.timeout.as_secs()
+        ));
         vec![
             "--question".to_string(),
             "--title=rhYdesk - consent".to_string(),
-            format!(
-                "--text=Allow {} ({}) to connect?\nScope requested: {}\n\nNo answer within {} s denies.",
-                request.name,
-                request.fingerprint,
-                request.requested.join(", "),
-                self.timeout.as_secs(),
-            ),
+            format!("--text={text}"),
             "--extra-button=View only".to_string(),
             "--ok-label=Allow control".to_string(),
             "--cancel-label=Deny".to_string(),
@@ -307,7 +316,52 @@ mod tests {
     }
 
     #[test]
-    fn the_zenity_allow_button_grants_view_and_control() {
+    fn the_consent_prompt_explains_the_clipboard_in_plain_words() {
+        // Issue #20: when the controller asked for clipboard, the prompt says
+        // in plain words what Allow control also shares; a request without it
+        // gets no clipboard line.
+        let dir = testutil::temp_dir("zenity-clipboard-text");
+        let args_file = dir.join("args.txt");
+        let fake = fake_zenity(
+            &dir,
+            &format!("printf '%s\\n' \"$@\" > '{}'\nexit 0", args_file.display()),
+        );
+        let ui = ui_with(&fake, Duration::from_secs(5));
+        let request = ConsentRequest {
+            name: "Road laptop".to_string(),
+            fingerprint: "aaaa".to_string(),
+            requested: vec![
+                "view".to_string(),
+                "control".to_string(),
+                "clipboard".to_string(),
+            ],
+        };
+        let decision = ui.ask_consent(&request);
+        assert!(!decision.is_denied());
+        let args = std::fs::read_to_string(&args_file).unwrap();
+        assert!(args.contains("copy and paste text"));
+        assert!(args.contains("clipboard"));
+
+        // Without clipboard in the request, the plain-words line is absent.
+        let plain = ConsentRequest {
+            name: "Studio".to_string(),
+            fingerprint: "bbbb".to_string(),
+            requested: vec!["view".to_string(), "control".to_string()],
+        };
+        let args_file2 = dir.join("args2.txt");
+        let fake2 = fake_zenity(
+            &dir,
+            &format!("printf '%s\\n' \"$@\" > '{}'\nexit 0", args_file2.display()),
+        );
+        let ui2 = ui_with(&fake2, Duration::from_secs(5));
+        let _ = ui2.ask_consent(&plain);
+        let args2 = std::fs::read_to_string(&args_file2).unwrap();
+        assert!(!args2.contains("copy and paste text"));
+        testutil::cleanup(&dir);
+    }
+
+    #[test]
+    fn the_zenity_allow_button_grants_view_control_and_clipboard() {
         let dir = testutil::temp_dir("zenity-allow");
         let fake = fake_zenity(&dir, "exit 0");
         let ui = ui_with(&fake, Duration::from_secs(5));
@@ -315,7 +369,11 @@ mod tests {
         assert!(!decision.is_denied());
         assert_eq!(
             decision.granted,
-            vec!["view".to_string(), "control".to_string()]
+            vec![
+                "view".to_string(),
+                "control".to_string(),
+                "clipboard".to_string()
+            ]
         );
         testutil::cleanup(&dir);
     }

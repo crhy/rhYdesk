@@ -529,6 +529,25 @@ pub(crate) fn set_unattended_in(
     Ok(())
 }
 
+/// Switch clipboard text on or off for one already-approved controller
+/// (issue #20): the owner can allow clipboard for a device approved for
+/// view/control without re-prompting. The app's Access tab offers this as a
+/// switch; a denied or missing grant is refused by the store.
+#[frb(sync)]
+pub fn set_clipboard(device_id: &str, enabled: bool) -> Result<(), FfiError> {
+    set_clipboard_in(&machine::data_dir()?, device_id, enabled)
+}
+
+/// Switch clipboard against an explicit directory (tests).
+pub(crate) fn set_clipboard_in(dir: &Path, device_id: &str, enabled: bool) -> Result<(), FfiError> {
+    let id = parse_device_id(device_id)?;
+    let store = GrantStore::open(dir).map_err(FfiError::new)?;
+    store
+        .set_clipboard(&id, enabled, now_unix_secs())
+        .map_err(FfiError::new)?;
+    Ok(())
+}
+
 /// "Share this computer": issue a fresh invitation (design 03). `protected`
 /// seals it into an envelope and returns the twelve words separately.
 #[frb(sync)]
@@ -1098,6 +1117,40 @@ mod tests {
         set_unattended_in(&dir, &word, None).unwrap();
         assert_eq!(list_access_in(&dir).unwrap()[0].unattended_until_secs, None);
         set_unattended_in(&dir, &word, None).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn clipboard_is_switched_on_and_off_per_device() {
+        // Issue #20: the owner switches clipboard for an already-approved
+        // device; the Access list reflects it and a missing grant is refused.
+        let dir = temp_dir("clipboard");
+        complete_first_run_in(&dir, "Road").unwrap();
+        let issuer = Identity::generate();
+        let subject = Identity::generate();
+        GrantStore::open(&dir)
+            .unwrap()
+            .issue(
+                *issuer.device_id(),
+                *subject.device_id(),
+                "Studio PC",
+                rhydesk_directory::ScopeFlags::from_flags([ScopeFlag::View, ScopeFlag::Control]),
+                None,
+            )
+            .unwrap();
+        let word = subject.device_id().to_string();
+        assert!(!list_access_in(&dir).unwrap()[0]
+            .scopes
+            .contains(&"Clipboard".to_string()));
+        assert!(set_clipboard_in(&dir, "not-an-id", true).is_err());
+        set_clipboard_in(&dir, &word, true).unwrap();
+        assert!(list_access_in(&dir).unwrap()[0]
+            .scopes
+            .contains(&"Clipboard".to_string()));
+        set_clipboard_in(&dir, &word, false).unwrap();
+        assert!(!list_access_in(&dir).unwrap()[0]
+            .scopes
+            .contains(&"Clipboard".to_string()));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

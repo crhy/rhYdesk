@@ -4,6 +4,8 @@
 //! release proof lives in the hub tests; this file proves the signal path that
 //! production takes on a desktop host.
 
+#![cfg(unix)]
+
 use std::time::Duration;
 
 use rhydesk_daemon::hub::DaemonHub;

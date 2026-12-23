@@ -35,6 +35,12 @@ class FakeBackend implements Backend {
   /// This machine's record, null before first run.
   MachineInfo? machine;
 
+  /// Whether the viewer's clipboard sharing is on (task rk3b, issue #20).
+  bool clipboardOn = false;
+
+  /// The newest text the host copied, for the phone (task rk3b step 4).
+  String? remoteClipboard;
+
   /// The sign-in startup registration (issue #7); tests set it directly to
   /// drive the details column, and [setStartupEnabled] keeps it current.
   StartupStatus startup;
@@ -257,6 +263,25 @@ class FakeBackend implements Backend {
     );
   }
 
+  @override
+  void setClipboard(String deviceId, bool enabled) {
+    final index = _access.indexWhere((row) => row.subject == deviceId);
+    if (index < 0) return;
+    final row = _access[index];
+    final scopes = enabled
+        ? {...row.scopes, "clipboard"}.toList()
+        : row.scopes.where((s) => s != "clipboard").toList();
+    _access[index] = AccessRow(
+      subject: row.subject,
+      subjectName: row.subjectName,
+      fingerprint: row.fingerprint,
+      scopes: scopes,
+      expiresAtSecs: row.expiresAtSecs,
+      revoked: row.revoked,
+      unattendedUntilSecs: row.unattendedUntilSecs,
+    );
+  }
+
   void _markRevoked(String deviceId) {
     final index = _access.indexWhere((row) => row.subject == deviceId);
     if (index < 0) return;
@@ -326,6 +351,23 @@ class FakeBackend implements Backend {
 
   @override
   void sessionText({required String text}) => spawned.add(['text', text]);
+
+  @override
+  void sessionClipboardSet({required bool enabled}) {
+    clipboardOn = enabled;
+    spawned.add(['clipboard-set', '$enabled']);
+  }
+
+  @override
+  String? sessionClipboardTakeRemote() {
+    final text = remoteClipboard;
+    remoteClipboard = null;
+    return text;
+  }
+
+  @override
+  void sessionClipboardSendLocal({required String text}) =>
+      spawned.add(['clipboard-send', text]);
 
   @override
   void disconnectSession() {

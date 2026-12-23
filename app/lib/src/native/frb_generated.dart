@@ -173,6 +173,12 @@ abstract class RustLibApi extends BaseApi {
 
   void crateSessionSessionText({required String text});
 
+  void crateSessionSessionClipboardSet({required bool enabled});
+
+  String? crateSessionSessionClipboardTakeRemote();
+
+  void crateSessionSessionClipboardSendLocal({required String text});
+
   void crateApiSetAndroidDataDir({required String path});
 
   void crateApiSetIncomingEnabled({required bool enabled});
@@ -186,6 +192,8 @@ abstract class RustLibApi extends BaseApi {
   void crateApiSetTheme({required String theme});
 
   void crateApiSetUnattended({required String deviceId, int? days});
+
+  void crateApiSetClipboard({required String deviceId, required bool enabled});
 
   InvitationInfo crateApiShareComputer({required bool protected});
 
@@ -1264,6 +1272,76 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       const TaskConstMeta(debugName: "session_text", argNames: ["text"]);
 
   @override
+  void crateSessionSessionClipboardSet({required bool enabled}) {
+    return handler.executeSync(
+      SyncTask(
+        callFfi: () {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_bool(enabled, serializer);
+          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 81)!;
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_unit,
+          decodeErrorData: sse_decode_ffi_error,
+        ),
+        constMeta: kCrateSessionSessionClipboardSetConstMeta,
+        argValues: [enabled],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateSessionSessionClipboardSetConstMeta => const TaskConstMeta(
+    debugName: "session_clipboard_set",
+    argNames: ["enabled"],
+  );
+
+  @override
+  String? crateSessionSessionClipboardTakeRemote() {
+    return handler.executeSync(
+      SyncTask(
+        callFfi: () {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 82)!;
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_opt_String,
+          decodeErrorData: sse_decode_ffi_error,
+        ),
+        constMeta: kCrateSessionSessionClipboardTakeRemoteConstMeta,
+        argValues: [],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateSessionSessionClipboardTakeRemoteConstMeta =>
+      const TaskConstMeta(debugName: "session_clipboard_take_remote", argNames: []);
+
+  @override
+  void crateSessionSessionClipboardSendLocal({required String text}) {
+    return handler.executeSync(
+      SyncTask(
+        callFfi: () {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_String(text, serializer);
+          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 83)!;
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_unit,
+          decodeErrorData: sse_decode_ffi_error,
+        ),
+        constMeta: kCrateSessionSessionClipboardSendLocalConstMeta,
+        argValues: [text],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateSessionSessionClipboardSendLocalConstMeta =>
+      const TaskConstMeta(debugName: "session_clipboard_send_local", argNames: ["text"]);
+
+  @override
   void crateApiSetAndroidDataDir({required String path}) {
     return handler.executeSync(
       SyncTask(
@@ -1437,6 +1515,32 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   TaskConstMeta get kCrateApiSetUnattendedConstMeta => const TaskConstMeta(
     debugName: "set_unattended",
     argNames: ["deviceId", "days"],
+  );
+
+  @override
+  void crateApiSetClipboard({required String deviceId, required bool enabled}) {
+    return handler.executeSync(
+      SyncTask(
+        callFfi: () {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_String(deviceId, serializer);
+          sse_encode_bool(enabled, serializer);
+          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 80)!;
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_unit,
+          decodeErrorData: sse_decode_ffi_error,
+        ),
+        constMeta: kCrateApiSetClipboardConstMeta,
+        argValues: [deviceId, enabled],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiSetClipboardConstMeta => const TaskConstMeta(
+    debugName: "set_clipboard",
+    argNames: ["deviceId", "enabled"],
   );
 
   @override
@@ -2652,8 +2756,8 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   SessionState dco_decode_session_state(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     final arr = raw as List<dynamic>;
-    if (arr.length != 7)
-      throw Exception('unexpected arr length: expect 7 but see ${arr.length}');
+    if (arr.length != 9)
+      throw Exception('unexpected arr length: expect 9 but see ${arr.length}');
     return SessionState(
       phase: dco_decode_String(arr[0]),
       alias: dco_decode_opt_String(arr[1]),
@@ -2661,7 +2765,9 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       route: dco_decode_opt_String(arr[3]),
       granted: dco_decode_list_String(arr[4]),
       control: dco_decode_bool(arr[5]),
-      error: dco_decode_opt_String(arr[6]),
+      clipboard: dco_decode_bool(arr[6]),
+      clipboardNote: dco_decode_opt_String(arr[7]),
+      error: dco_decode_opt_String(arr[8]),
     );
   }
 
@@ -3406,6 +3512,8 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     var var_route = sse_decode_opt_String(deserializer);
     var var_granted = sse_decode_list_String(deserializer);
     var var_control = sse_decode_bool(deserializer);
+    var var_clipboard = sse_decode_bool(deserializer);
+    var var_clipboardNote = sse_decode_opt_String(deserializer);
     var var_error = sse_decode_opt_String(deserializer);
     return SessionState(
       phase: var_phase,
@@ -3414,6 +3522,8 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       route: var_route,
       granted: var_granted,
       control: var_control,
+      clipboard: var_clipboard,
+      clipboardNote: var_clipboardNote,
       error: var_error,
     );
   }
@@ -4071,6 +4181,8 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     sse_encode_opt_String(self.route, serializer);
     sse_encode_list_String(self.granted, serializer);
     sse_encode_bool(self.control, serializer);
+    sse_encode_bool(self.clipboard, serializer);
+    sse_encode_opt_String(self.clipboardNote, serializer);
     sse_encode_opt_String(self.error, serializer);
   }
 
