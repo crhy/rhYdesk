@@ -400,48 +400,61 @@ class _DetailsColumn extends StatelessWidget {
     final machine = controller.machine;
     if (machine == null) return const SizedBox.shrink();
     final startup = controller.startup;
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        Text(
-          machine.displayName,
-          style: const TextStyle(fontSize: 18, fontWeight: FontWeight.w600),
-        ),
-        const SizedBox(height: 8),
-        Text('Fingerprint: ${machine.fingerprint}'),
-        Text('Device ID: ${machine.deviceId}'),
-        Text('Incoming: ${machine.incomingEnabled ? 'on' : 'off'}'),
-        if (startup != null) ...[
+    // The startup helper lines can outgrow an 800 px-tall window, so the
+    // machine-details column scrolls instead of overflowing.
+    return SingleChildScrollView(
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(
+            machine.displayName,
+            style: const TextStyle(fontSize: 18, fontWeight: FontWeight.w600),
+          ),
           const SizedBox(height: 8),
-          Row(
-            children: [
-              Switch(
-                value: startup.enabled,
-                onChanged: controller.setStartupEnabled,
-              ),
-              const SizedBox(width: 8),
-              const Flexible(
-                child: Text(
-                  'Start at sign-in',
-                  overflow: TextOverflow.ellipsis,
+          Text('Fingerprint: ${machine.fingerprint}'),
+          Text('Device ID: ${machine.deviceId}'),
+          Text('Incoming: ${machine.incomingEnabled ? 'on' : 'off'}'),
+          if (startup != null) ...[
+            const SizedBox(height: 8),
+            Row(
+              children: [
+                Switch(
+                  value: startup.enabled,
+                  onChanged: controller.setStartupEnabled,
                 ),
-              ),
-            ],
-          ),
-          Text(
-            startup.registered
-                ? 'Registered: ${startup.mechanism}.'
-                : 'Not registered yet.',
-            style: Theme.of(context).textTheme.bodySmall,
-          ),
-          if (startup.note != null)
-            Text(startup.note!, style: Theme.of(context).textTheme.bodySmall),
-          Text(
-            'Requires you to sign in; access before sign-in is not included.',
-            style: Theme.of(context).textTheme.bodySmall,
-          ),
-        ],
-        const SizedBox(height: 8),
+                const SizedBox(width: 8),
+                const Flexible(
+                  child: Text(
+                    'Start at sign-in',
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                ),
+              ],
+            ),
+            Text(
+              'Run the host in the background after you sign in. Your '
+              'incoming-connection and approval settings still apply.',
+              style: Theme.of(context).textTheme.bodySmall,
+            ),
+            Text(
+              'Turning this off does not end the current session; Stop '
+              'sharing in the host strip ends it now.',
+              style: Theme.of(context).textTheme.bodySmall,
+            ),
+            Text(
+              startup.registered
+                  ? 'Registered: ${startup.mechanism}.'
+                  : 'Not registered yet.',
+              style: Theme.of(context).textTheme.bodySmall,
+            ),
+            if (startup.note != null)
+              Text(startup.note!, style: Theme.of(context).textTheme.bodySmall),
+            Text(
+              'Requires you to sign in; access before sign-in is not included.',
+              style: Theme.of(context).textTheme.bodySmall,
+            ),
+          ],
+          const SizedBox(height: 8),
           Row(
             children: [
               Switch(
@@ -457,11 +470,12 @@ class _DetailsColumn extends StatelessWidget {
               ),
             ],
           ),
-        Text(
-          'Announces every session on the desktop; the indicator never turns off.',
-          style: Theme.of(context).textTheme.bodySmall,
-        ),
-      ],
+          Text(
+            'Announces every session on the desktop; the indicator never turns off.',
+            style: Theme.of(context).textTheme.bodySmall,
+          ),
+        ],
+      ),
     );
   }
 
