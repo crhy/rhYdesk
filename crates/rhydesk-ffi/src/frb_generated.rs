@@ -2562,12 +2562,10 @@ impl SseDecode for crate::session::FrameDelivery {
         let mut var_seq = <u64>::sse_decode(deserializer);
         let mut var_width = <u32>::sse_decode(deserializer);
         let mut var_height = <u32>::sse_decode(deserializer);
-        let mut var_bgra = <Vec<u8>>::sse_decode(deserializer);
         return crate::session::FrameDelivery {
             seq: var_seq,
             width: var_width,
             height: var_height,
-            bgra: var_bgra,
         };
     }
 }
@@ -3391,7 +3389,6 @@ impl flutter_rust_bridge::IntoDart for crate::session::FrameDelivery {
             self.seq.into_into_dart().into_dart(),
             self.width.into_into_dart().into_dart(),
             self.height.into_into_dart().into_dart(),
-            self.bgra.into_into_dart().into_dart(),
         ]
         .into_dart()
     }
@@ -3877,7 +3874,6 @@ impl SseEncode for crate::session::FrameDelivery {
         <u64>::sse_encode(self.seq, serializer);
         <u32>::sse_encode(self.width, serializer);
         <u32>::sse_encode(self.height, serializer);
-        <Vec<u8>>::sse_encode(self.bgra, serializer);
     }
 }
 
@@ -3897,6 +3893,7 @@ impl SseEncode for crate::session::FrameSlot {
     fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
         <Option<crate::session::FrameDelivery>>::sse_encode(self.latest, serializer);
         <Vec<u8>>::sse_encode(self.lent, serializer);
+        <Vec<u8>>::sse_encode(self.spare, serializer);
     }
 }
 

@@ -624,17 +624,13 @@ fn bgra_to_i420(bgra: &[u8], width: usize, height: usize, layout: &I420Layout, o
 }
 
 /// Convert packed I420 into `out` as packed BGRA, reusing `out`'s buffer: it
-/// is cleared and resized to the frame size without zeroing, because the
-/// conversion below writes every byte (issue #36: the viewer converts every
-/// changed frame into the buffer a previous lend freed, not a fresh
-/// allocation).
+/// is resized to the frame size, which only zeroes freshly allocated memory -
+/// a reused buffer of the right size is left untouched (issue #36: the viewer
+/// converts every changed frame into the buffer a previous lend freed, not a
+/// fresh allocation).
 pub fn i420_to_bgra_into(yuv: &[u8], width: u32, height: u32, out: &mut Vec<u8>) {
     let len = width as usize * height as usize * 4;
-    out.clear();
-    out.reserve(len);
-    // SAFETY: i420_to_bgra writes every byte of the buffer - one RGBA per
-    // pixel, alpha included - so the uninitialized tail is never read.
-    unsafe { out.set_len(len) };
+    out.resize(len, 0);
     i420_to_bgra(yuv, width as usize, height as usize, out);
 }
 

@@ -29,7 +29,7 @@ use rhydesk_core::protocol::{
 use rhydesk_core::CoreError;
 use rhydesk_directory::Computers;
 use rhydesk_identity::{Identity, Vault, VaultError};
-use rhydesk_session::{DecodedFrame, StreamCodec, VideoDecoder};
+use rhydesk_session::{i420_to_bgra_into, DecodedFrame, StreamCodec, VideoDecoder};
 use rhydesk_transport::{StaticKeys, TransportError};
 use zeroize::Zeroize;
 
@@ -114,12 +114,13 @@ pub struct FrameImage {
     pub len: u64,
 }
 
-/// One frame waiting to be delivered to the app.
+/// One frame waiting to be delivered to the app: its pixels sit in the
+/// slot's spare buffer until the lend (issue #36), so the delivery names
+/// only what the app needs to wrap them.
 pub(crate) struct FrameDelivery {
     pub(crate) seq: u64,
     pub(crate) width: u32,
     pub(crate) height: u32,
-    pub(crate) bgra: Vec<u8>,
 }
 
 /// The newest frame for the app: each stored frame is delivered once, and a
@@ -132,8 +133,8 @@ pub(crate) struct FrameSlot {
     pub(crate) latest: Option<FrameDelivery>,
     /// The pixels last lent to the app; kept alive until the next lend.
     pub(crate) lent: Vec<u8>,
-    /// The buffer the next conversion writes into: the loan that ended at the
-    /// last lend, reused once its size fits (issue #36).
+    /// The converted pixels waiting for the next lend: the loan that ended
+    /// there becomes the next conversion's buffer (issue #36).
     pub(crate) spare: Vec<u8>,
 }
 
@@ -142,7 +143,7 @@ impl FrameSlot {
     /// and its buffer becomes the next conversion's spare.
     pub(crate) fn lend(&mut self) -> Option<FrameImage> {
         let frame = self.latest.take()?;
-        self.spare = std::mem::replace(&mut self.lent, frame.bgra);
+        std::mem::swap(&mut self.lent, &mut self.spare);
         Some(FrameImage {
             seq: frame.seq,
             width: frame.width,
@@ -658,12 +659,11 @@ impl ShownFrame {
 fn store_frame(shown: &ShownFrame, seq: u32, frames: &Arc<Mutex<FrameSlot>>) {
     let (width, height) = shown.size;
     let mut slot = frames.lock().unwrap();
-    rhydesk_session::i420_to_bgra_into(&shown.yuv, width, height, &mut slot.spare);
+    i420_to_bgra_into(&shown.yuv, width, height, &mut slot.spare);
     slot.latest = Some(FrameDelivery {
         seq: u64::from(seq),
         width,
         height,
-        bgra: std::mem::take(&mut slot.spare),
     });
 }
 
@@ -861,22 +861,25 @@ mod tests {
 
     #[test]
     fn a_lent_frame_stays_valid_until_the_next_take() {
-        let delivery = |seq: u64, level: u8| FrameDelivery {
+        let delivery = |seq: u64| FrameDelivery {
             seq,
             width: 2,
             height: 1,
-            bgra: vec![level; 8],
         };
         let mut slot = FrameSlot::default();
         assert!(slot.lend().is_none(), "nothing to lend yet");
-        slot.latest = Some(delivery(1, 10));
+        // The pump stores a frame by converting into the spare, then lends.
+        slot.spare = vec![10; 8];
+        slot.latest = Some(delivery(1));
         let first = slot.lend().expect("the first frame");
         assert_eq!(
             (first.seq, first.width, first.height, first.len),
             (1, 2, 1, 8)
         );
-        // The pump stores a newer frame: the loaned pixels are untouched.
-        slot.latest = Some(delivery(2, 20));
+        // The pump stores a newer frame into the freed loan: the loaned
+        // pixels are untouched.
+        slot.spare = vec![20; 8];
+        slot.latest = Some(delivery(2));
         assert_eq!(slot.lent.as_ptr() as u64, first.address);
         assert_eq!(slot.lent, vec![10; 8]);
         // No new frame: nothing is lent and the old loan stays put.
