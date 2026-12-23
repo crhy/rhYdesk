@@ -3,6 +3,7 @@ import 'dart:ui' as ui;
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/scheduler.dart';
+import 'package:flutter/services.dart';
 
 import 'backend.dart';
 import 'native/api.dart';
@@ -159,6 +160,9 @@ class Controller extends ChangeNotifier {
   int _shownTicket = 0;
   bool _disposed = false;
   String? _sessionTarget;
+  // Whether the viewer's clipboard sharing is on during a session (task rk3b,
+  // issue #20); the host's grant decides whether it can run at all.
+  bool _sessionClipboardOn = true;
   DateTime? _shareDeadline;
   DateTime? _consentShownAt;
   BigInt? _lastConsentId;
@@ -237,6 +241,10 @@ class Controller extends ChangeNotifier {
   /// The name being connected to, kept while the session is live so the
   /// screen can label Connecting and Waiting before the peer's alias lands.
   String? get sessionTarget => _sessionTarget;
+
+  /// Whether the viewer's clipboard sharing is on during a session (task rk3b,
+  /// issue #20); effective only when the host granted clipboard.
+  bool get sessionClipboardOn => _sessionClipboardOn;
 
   /// "Expires in …" for the open share window; null when not applicable.
   String? get shareCountdown {
@@ -389,6 +397,15 @@ class Controller extends ChangeNotifier {
   void setClipboard(String deviceId, bool enabled) => _apply(() {
     backend.setClipboard(deviceId, enabled);
   });
+
+  /// Switch the viewer's own clipboard sharing on or off during a session
+  /// (task rk3b, issue #20): starts or stops the clipboard worker for this
+  /// viewer. The host's grant ([session]) decides whether it can run.
+  void setSessionClipboard(bool enabled) {
+    _sessionClipboardOn = enabled;
+    backend.sessionClipboardSet(enabled: enabled);
+    notifyListeners();
+  }
 
   /// "Share this computer" / "Show QR code" (design 03): open the share
   /// window, restarting it only when none is open or the last one is spent
@@ -802,6 +819,12 @@ class Controller extends ChangeNotifier {
   Timer? _statusTimer;
   Timer? _viewTimer;
   Duration? _viewPeriod;
+  // The clipboard pump (task rk3b, issue #20): while a session is viewing, a
+  // slower timer moves text between the host and the phone's clipboard.
+  static const Duration _clipboardPoll = Duration(milliseconds: 500);
+  Timer? _clipboardTimer;
+  String? _lastSentClipboard;
+  static const MethodChannel _clipboardChannel = MethodChannel('rhydesk/clipboard');
 
   // The viewer's pacing record (issue #32): what the display-paced fetch did
   // with the frames the engine offered, counted by sequence number.
@@ -831,6 +854,8 @@ class Controller extends ChangeNotifier {
       _viewTimer?.cancel();
       _viewTimer = null;
       _viewPeriod = null;
+      _clipboardTimer?.cancel();
+      _clipboardTimer = null;
       return;
     }
     _statusTimer ??= Timer.periodic(_slowPoll, (_) => _poll());
@@ -838,6 +863,8 @@ class Controller extends ChangeNotifier {
       _viewTimer?.cancel();
       _viewTimer = null;
       _viewPeriod = null;
+      _clipboardTimer?.cancel();
+      _clipboardTimer = null;
       return;
     }
     // The viewing fetch runs once per display refresh, not on a fixed 16 ms
@@ -849,6 +876,30 @@ class Controller extends ChangeNotifier {
       _viewPeriod = period;
     }
     _viewTimer ??= Timer.periodic(period, (_) => _pollView());
+    _clipboardTimer ??= Timer.periodic(_clipboardPoll, (_) => _pollClipboard());
+  }
+
+  /// Move clipboard text between the host and the phone while a session is
+  /// viewing (task rk3b, issue #20): text the host copied lands on the phone's
+  /// clipboard; text the phone copied while it is in front rides to the host,
+  /// unless Android marks it sensitive.
+  void _pollClipboard() {
+    final remote = backend.sessionClipboardTakeRemote();
+    if (remote != null && remote.isNotEmpty) {
+      Clipboard.setData(ClipboardData(text: remote));
+    }
+    if (SchedulerBinding.instance.lifecycleState != AppLifecycleState.resumed) {
+      return;
+    }
+    Clipboard.getData(Clipboard.kTextPlain).then((clip) {
+      final text = clip?.text;
+      if (text == null || text.isEmpty || text == _lastSentClipboard) return;
+      _clipboardChannel.invokeMethod<bool>('isSensitive').then((sensitive) {
+        if (sensitive ?? false) return;
+        backend.sessionClipboardSendLocal(text: text);
+        _lastSentClipboard = text;
+      }).catchError((_) {});
+    }).catchError((_) {});
   }
 
   double _displayRefreshRate() {
@@ -1080,6 +1131,7 @@ class Controller extends ChangeNotifier {
     _disposed = true;
     _statusTimer?.cancel();
     _viewTimer?.cancel();
+    _clipboardTimer?.cancel();
     _picture?.dispose();
     _picture = null;
     super.dispose();

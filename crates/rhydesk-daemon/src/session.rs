@@ -32,10 +32,11 @@ use crate::consent::{parse_scope_names, scope_names, ConsentDecision, ConsentReq
 use crate::hub::DaemonHub;
 use crate::notify::SessionMode;
 use crate::protocol::{
-    clipboard_message, clipboard_text, endpoint_hints, hex_decode, message_kind, read_bounded,
-    write_bounded, ConsentResult, EndpointList, Frame, Hello, HelloAck, InputEvent, SessionRequest,
-    ENDPOINTS_MAX_BYTES, HELLO_MAX_BYTES, HELLO_VERSION, KIND_CLIPBOARD, KIND_CONSENT,
-    KIND_ENDPOINTS, KIND_FRAME, KIND_INPUT, KIND_KEYFRAME, KIND_REQUEST,
+    clipboard_messages, clipboard_payload, endpoint_hints, hex_decode, message_kind, read_bounded,
+    write_bounded, ClipboardReassembler, ConsentResult, EndpointList, Frame, Hello, HelloAck,
+    InputEvent, SessionRequest, ENDPOINTS_MAX_BYTES, HELLO_MAX_BYTES, HELLO_VERSION,
+    KIND_CLIPBOARD, KIND_CONSENT, KIND_ENDPOINTS, KIND_FRAME, KIND_INPUT, KIND_KEYFRAME,
+    KIND_REQUEST,
 };
 use crate::source::{FrameSource, FrameWakeSender, InputSink, PumpWake};
 use crate::ui::HostUi;
@@ -465,6 +466,9 @@ fn pump(
 ) -> Result<(), DaemonError> {
     let mut message = Vec::new();
     let mut first_pass = true;
+    // Task rk3b step 6: a copy over the single-message bound arrives as
+    // several chunked messages; the reassembler collects them into one text.
+    let mut clipboard_reassembler = ClipboardReassembler::default();
     // Whether the session held Control on the pass before this one, so a grant
     // that narrows to view only is noticed the moment it lands (issue #37).
     let mut held_control = false;
@@ -554,10 +558,16 @@ fn pump(
                         }
                         // Issue #20: the peer copied text. It goes to the host
                         // clipboard through the worker, never onto the pump's
-                        // own thread; a session without clipboard drops it.
+                        // own thread; a session without clipboard drops it. A
+                        // copy over the single-message bound arrives as several
+                        // chunks (task rk3b step 6): the reassembler collects
+                        // them, and the complete text is pasted once.
                         KIND_CLIPBOARD => {
                             if let Some(worker) = clipboard.as_ref() {
-                                worker.set_remote(clipboard_text(&message)?);
+                                let payload = clipboard_payload(&message)?;
+                                if let Some(text) = clipboard_reassembler.push(payload) {
+                                    worker.set_remote(text);
+                                }
                             }
                         }
                         KIND_REQUEST => {
@@ -657,12 +667,15 @@ fn transport_fault(stop_rx: &mpsc::Receiver<()>, error: TransportError) -> Resul
     }
 }
 
-/// Send one clipboard text to the controller (issue #20). The text is bounded
-/// by [`CLIPBOARD_TEXT_MAX_BYTES`] in the framing itself, so an oversized copy
-/// never reaches the peer; the worker already keeps those local.
+/// Send one copied text to the controller (issue #20, task rk3b step 6): text
+/// that fits one message rides it as before, a larger one rides several chunked
+/// messages up to the 1 MB total. An old peer takes the chunks as separate
+/// texts (last wins) - not a silent loss; copies over the total stay local at
+/// the worker, which flags them for the session bar.
 fn send_clipboard(session: &mut Session<TcpStream>, text: &str) -> Result<(), DaemonError> {
-    let message = clipboard_message(text)?;
-    session.send(&message)?;
+    for message in clipboard_messages(text)? {
+        session.send(&message)?;
+    }
     Ok(())
 }
 

@@ -323,6 +323,171 @@ pub fn clipboard_text(message: &[u8]) -> Result<String, CoreError> {
         .map_err(|_| CoreError::Protocol("clipboard text is not UTF-8".into()))
 }
 
+/// First payload byte of a chunked clipboard message (task rk3b step 6): a
+/// text over [`CLIPBOARD_TEXT_MAX_BYTES`] rides several [`KIND_CLIPBOARD`]
+/// messages, each headed with this marker, the chunk's sequence and the total.
+/// A single-message text never starts with it, so a receiver tells the two
+/// apart by the first payload byte alone.
+const CLIPBOARD_CHUNK_MARK: u8 = 0x01;
+
+/// Chunk header: marker, sequence (u16 BE) and total (u16 BE).
+const CLIPBOARD_CHUNK_HEADER: usize = 1 + 2 + 2;
+
+/// Largest text body one chunked [`KIND_CLIPBOARD`] message carries: the
+/// single-message bound minus the chunk header.
+pub const CLIPBOARD_CHUNK_BODY_MAX: usize = CLIPBOARD_TEXT_MAX_BYTES - CLIPBOARD_CHUNK_HEADER;
+
+/// Largest clipboard text a session moves in all (task rk3b step 6): several
+/// chunked messages, up to this. Beyond it the sender says so in the session
+/// bar instead of dropping the text silently.
+pub const CLIPBOARD_TOTAL_MAX_BYTES: usize = 1 << 20;
+
+/// Most chunks one chunked clipboard send may have: the total bound over the
+/// smallest chunk body, so reassembly is bounded (AGENTS.md).
+pub const MAX_CLIPBOARD_CHUNKS: usize =
+    CLIPBOARD_TOTAL_MAX_BYTES.div_ceil(CLIPBOARD_CHUNK_BODY_MAX);
+
+/// One side's copied text as the [`KIND_CLIPBOARD`] messages that carry it
+/// (task rk3b step 6, issue #20): text that fits one message rides it raw as
+/// before - an old peer takes it as-is - and a larger text is split into
+/// chunked messages, up to [`CLIPBOARD_TOTAL_MAX_BYTES`] in all. Text beyond
+/// the total bound is refused, so the session bar can say so.
+pub fn clipboard_messages(text: &str) -> Result<Vec<Vec<u8>>, CoreError> {
+    let bytes = text.as_bytes();
+    if bytes.len() > CLIPBOARD_TOTAL_MAX_BYTES {
+        return Err(CoreError::Argument(format!(
+            "clipboard text exceeds {CLIPBOARD_TOTAL_MAX_BYTES} bytes"
+        )));
+    }
+    let chunked =
+        bytes.len() > CLIPBOARD_CHUNK_BODY_MAX || bytes.first() == Some(&CLIPBOARD_CHUNK_MARK);
+    if !chunked {
+        return Ok(vec![clipboard_message(text)?]);
+    }
+    // Chunks split on character boundaries, so every chunk is valid UTF-8 on
+    // its own and the reassembled text is too.
+    let mut chunks: Vec<Vec<u8>> = Vec::new();
+    let mut current: Vec<u8> = Vec::new();
+    for ch in text.chars() {
+        let mut buf = [0u8; 4];
+        let encoded = ch.encode_utf8(&mut buf);
+        if !current.is_empty() && current.len() + encoded.len() > CLIPBOARD_CHUNK_BODY_MAX {
+            chunks.push(std::mem::take(&mut current));
+        }
+        current.extend_from_slice(encoded.as_bytes());
+    }
+    if !current.is_empty() {
+        chunks.push(current);
+    }
+    let total = chunks.len();
+    debug_assert!(total <= MAX_CLIPBOARD_CHUNKS);
+    let mut messages = Vec::with_capacity(total);
+    for (seq, chunk) in chunks.into_iter().enumerate() {
+        let mut message = Vec::with_capacity(CLIPBOARD_CHUNK_HEADER + 1 + chunk.len());
+        message.push(KIND_CLIPBOARD);
+        message.push(CLIPBOARD_CHUNK_MARK);
+        message.extend_from_slice(&(seq as u16).to_be_bytes());
+        message.extend_from_slice(&(total as u16).to_be_bytes());
+        message.extend_from_slice(&chunk);
+        messages.push(message);
+    }
+    Ok(messages)
+}
+
+/// One [`KIND_CLIPBOARD`] payload parsed: its text and its place in a chunked
+/// send (task rk3b step 6). A single-message text is `seq` 0 of `total` 1; a
+/// chunked message carries its sequence and the send's chunk count. Bounded
+/// before parsing (AGENTS.md): the payload fits one transport message and the
+/// chunk count fits [`MAX_CLIPBOARD_CHUNKS`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClipboardPayload<'a> {
+    /// This message's text bytes, checked as UTF-8.
+    pub text: &'a str,
+    /// The chunk's sequence in its send (0 for a single message).
+    pub seq: u16,
+    /// The send's chunk count (1 for a single message).
+    pub total: u16,
+}
+
+/// Parse one [`KIND_CLIPBOARD`] message into its [`ClipboardPayload`]: the
+/// first payload byte tells a chunked message from a single one. Bounded and
+/// checked as UTF-8 before it is used.
+pub fn clipboard_payload(message: &[u8]) -> Result<ClipboardPayload<'_>, CoreError> {
+    let bytes = message
+        .get(1..)
+        .ok_or_else(|| CoreError::Protocol("an empty clipboard message".into()))?;
+    if bytes.len() > CLIPBOARD_TEXT_MAX_BYTES {
+        return Err(CoreError::Protocol(format!(
+            "clipboard text exceeds {CLIPBOARD_TEXT_MAX_BYTES} bytes"
+        )));
+    }
+    if bytes.first() == Some(&CLIPBOARD_CHUNK_MARK) {
+        if bytes.len() < CLIPBOARD_CHUNK_HEADER {
+            return Err(CoreError::Protocol("a short clipboard chunk".into()));
+        }
+        let seq = u16::from_be_bytes([bytes[1], bytes[2]]);
+        let total = u16::from_be_bytes([bytes[3], bytes[4]]);
+        if total == 0 || usize::from(total) > MAX_CLIPBOARD_CHUNKS {
+            return Err(CoreError::Protocol(
+                "a clipboard chunk count is out of range".into(),
+            ));
+        }
+        let text = std::str::from_utf8(&bytes[CLIPBOARD_CHUNK_HEADER..])
+            .map_err(|_| CoreError::Protocol("clipboard text is not UTF-8".into()))?;
+        Ok(ClipboardPayload { text, seq, total })
+    } else {
+        let text = std::str::from_utf8(bytes)
+            .map_err(|_| CoreError::Protocol("clipboard text is not UTF-8".into()))?;
+        Ok(ClipboardPayload {
+            text,
+            seq: 0,
+            total: 1,
+        })
+    }
+}
+
+/// Reassembles the chunks of one chunked clipboard send (task rk3b step 6):
+/// chunks ride the stream in order, so a chunk whose sequence does not follow
+/// the buffered ones means a new send (or a lost chunk) - what was buffered is
+/// dropped and the new chunk starts the reassembly. Bounded by
+/// [`MAX_CLIPBOARD_CHUNKS`], so the buffer never grows without bound.
+#[derive(Default)]
+pub struct ClipboardReassembler {
+    parts: Vec<String>,
+    total: u16,
+    next: u16,
+}
+
+impl ClipboardReassembler {
+    /// Push one parsed payload; yields the complete text once the last chunk
+    /// of a send lands. A single-message text is complete at once.
+    pub fn push(&mut self, payload: ClipboardPayload<'_>) -> Option<String> {
+        if payload.total == 1 {
+            self.parts.clear();
+            self.total = 0;
+            self.next = 0;
+            return Some(payload.text.to_string());
+        }
+        if payload.seq != self.next || payload.total != self.total {
+            // A new send, or a chunk whose predecessors are gone: start over.
+            self.parts.clear();
+            self.parts.push(payload.text.to_string());
+            self.total = payload.total;
+            self.next = payload.seq.wrapping_add(1);
+            return None;
+        }
+        self.parts.push(payload.text.to_string());
+        self.next = self.next.wrapping_add(1);
+        if self.parts.len() == usize::from(payload.total) {
+            let text = std::mem::take(&mut self.parts).concat();
+            self.total = 0;
+            self.next = 0;
+            return Some(text);
+        }
+        None
+    }
+}
+
 /// The host's reachable addresses, offered once right after the handshake
 /// (design 04): concrete dialable `host:port` strings at the daemon's port,
 /// never a wildcard. The controller learns a changed address only through a
@@ -1100,5 +1265,94 @@ mod tests {
         assert!(clipboard_text(&[KIND_CLIPBOARD]).unwrap().is_empty());
         assert!(clipboard_text(b"").is_err());
         assert!(clipboard_text(&[KIND_CLIPBOARD, 0xFF]).is_err());
+    }
+
+    /// Task rk3b step 6: a text over the single-message bound rides several
+    /// [`KIND_CLIPBOARD`] messages and reassembles into the whole text - a copy
+    /// over 60 KB no longer vanishes silently.
+    #[test]
+    fn a_large_text_rides_several_messages_and_reassembles() {
+        let text = "café ✓ 日本語\n".repeat(4000); // over 60 KB, under 1 MB
+        assert!(text.len() > CLIPBOARD_TEXT_MAX_BYTES);
+        let messages = clipboard_messages(&text).unwrap();
+        assert!(
+            messages.len() >= 2,
+            "the text is split into several messages"
+        );
+        let mut reassembler = ClipboardReassembler::default();
+        let mut complete = None;
+        for message in &messages {
+            assert_eq!(message[0], KIND_CLIPBOARD);
+            assert!(message.len() <= CLIPBOARD_TEXT_MAX_BYTES + 1);
+            let payload = clipboard_payload(message).unwrap();
+            assert!(payload.total >= 2);
+            if let Some(full) = reassembler.push(payload) {
+                complete = Some(full);
+            }
+        }
+        assert_eq!(complete.as_deref(), Some(text.as_str()));
+    }
+
+    /// A text that fits one message still rides it raw (an old peer takes it
+    /// as-is) and the reassembler passes it through at once.
+    #[test]
+    fn a_small_text_rides_one_message_unchanged() {
+        let text = "small copy";
+        let messages = clipboard_messages(text).unwrap();
+        assert_eq!(messages.len(), 1);
+        assert_eq!(clipboard_text(&messages[0]).unwrap(), text);
+        let mut reassembler = ClipboardReassembler::default();
+        assert_eq!(
+            reassembler
+                .push(clipboard_payload(&messages[0]).unwrap())
+                .as_deref(),
+            Some(text)
+        );
+    }
+
+    /// The total bound is the sender's: beyond 1 MB the messages are refused,
+    /// so the session can say so in the session bar instead of dropping.
+    #[test]
+    fn text_over_the_total_bound_is_refused() {
+        let huge = "x".repeat(CLIPBOARD_TOTAL_MAX_BYTES + 1);
+        assert!(clipboard_messages(&huge).is_err());
+        let at_bound = "x".repeat(CLIPBOARD_TOTAL_MAX_BYTES);
+        let messages = clipboard_messages(&at_bound).unwrap();
+        assert!(messages.len() <= MAX_CLIPBOARD_CHUNKS);
+        let mut reassembler = ClipboardReassembler::default();
+        let mut complete = None;
+        for message in &messages {
+            if let Some(full) = reassembler.push(clipboard_payload(message).unwrap()) {
+                complete = Some(full);
+            }
+        }
+        assert_eq!(complete.map(|text| text.len()), Some(at_bound.len()));
+    }
+
+    /// A chunk whose predecessors are gone (a lost chunk or a new send) drops
+    /// what was buffered and starts over with the new chunk: the reassembly is
+    /// bounded and never mixes two sends.
+    #[test]
+    fn a_lost_chunk_starts_the_reassembly_over() {
+        let text = "z".repeat(CLIPBOARD_CHUNK_BODY_MAX * 2 + 10);
+        let messages = clipboard_messages(&text).unwrap();
+        let payloads: Vec<_> = messages
+            .iter()
+            .map(|message| clipboard_payload(message).unwrap())
+            .collect();
+        let mut reassembler = ClipboardReassembler::default();
+        assert!(reassembler.push(payloads[0].clone()).is_none());
+        // Chunk 2 arrives while chunk 1 is missing: the buffer is dropped and
+        // chunk 2 starts a new reassembly.
+        assert!(reassembler.push(payloads[2].clone()).is_none());
+        // The next send's chunks complete it: chunk 0's sequence does not
+        // follow, so it starts over, and the send completes whole.
+        let mut complete = None;
+        for payload in &payloads {
+            if let Some(full) = reassembler.push(payload.clone()) {
+                complete = Some(full);
+            }
+        }
+        assert_eq!(complete.as_deref(), Some(text.as_str()));
     }
 }

@@ -42,7 +42,8 @@ pub use flows::{
 };
 pub use machine::{MachineConfig, ThemeChoice};
 pub use session::{
-    disconnect_session, session_button, session_frame, session_key, session_pointer_move,
+    disconnect_session, session_button, session_clipboard_send_local, session_clipboard_set,
+    session_clipboard_take_remote, session_frame, session_key, session_pointer_move,
     session_scroll, session_status, session_text, FrameImage, SessionState,
 };
 pub use startup::{set_startup_enabled, startup_status, StartupStatus};

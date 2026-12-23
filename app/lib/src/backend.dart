@@ -127,6 +127,21 @@ abstract class Backend {
   /// Send text, bounded before send as the wire enforces (task rd26).
   void sessionText({required String text});
 
+  /// Switch the viewer's clipboard sharing on or off during a session
+  /// (task rk3b, issue #20): starts or stops the clipboard worker for this
+  /// viewer. The host's grant ([SessionState.clipboard]) decides whether it
+  /// can run at all.
+  void sessionClipboardSet({required bool enabled});
+
+  /// The newest text the host copied, for the phone to put on its own
+  /// clipboard while the app is in front (task rk3b step 4); null when there
+  /// is none. On desktop the worker puts host text on the X11 clipboard itself.
+  String? sessionClipboardTakeRemote();
+
+  /// The text the phone copied while the app is in front, for the host
+  /// (task rk3b step 4). Text over the 1 MB total is noted, not sent.
+  void sessionClipboardSendLocal({required String text});
+
   /// One clear Disconnect: end the session now (task rd26).
   void disconnectSession();
 

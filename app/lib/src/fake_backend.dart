@@ -35,6 +35,12 @@ class FakeBackend implements Backend {
   /// This machine's record, null before first run.
   MachineInfo? machine;
 
+  /// Whether the viewer's clipboard sharing is on (task rk3b, issue #20).
+  bool clipboardOn = false;
+
+  /// The newest text the host copied, for the phone (task rk3b step 4).
+  String? remoteClipboard;
+
   /// The sign-in startup registration (issue #7); tests set it directly to
   /// drive the details column, and [setStartupEnabled] keeps it current.
   StartupStatus startup;
@@ -345,6 +351,23 @@ class FakeBackend implements Backend {
 
   @override
   void sessionText({required String text}) => spawned.add(['text', text]);
+
+  @override
+  void sessionClipboardSet({required bool enabled}) {
+    clipboardOn = enabled;
+    spawned.add(['clipboard-set', '$enabled']);
+  }
+
+  @override
+  String? sessionClipboardTakeRemote() {
+    final text = remoteClipboard;
+    remoteClipboard = null;
+    return text;
+  }
+
+  @override
+  void sessionClipboardSendLocal({required String text}) =>
+      spawned.add(['clipboard-send', text]);
 
   @override
   void disconnectSession() {

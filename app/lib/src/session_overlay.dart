@@ -537,11 +537,10 @@ class _ViewingScreenState extends State<_ViewingScreen> {
     final bar = _SessionBar(
       name: name,
       session: session,
-      clipboardOn: session.clipboard,
+      clipboardOn: session.clipboard && controller.sessionClipboardOn,
       onToggleClipboard: () => _barAction(() {
-        final target = controller.sessionTarget;
-        if (target != null && session.control) {
-          controller.setClipboard(target, !session.clipboard);
+        if (session.clipboard) {
+          controller.setSessionClipboard(!controller.sessionClipboardOn);
         }
       }),
       live: frame != null,
@@ -848,6 +847,10 @@ class _SessionBar extends StatelessWidget {
                               controlling: controlling,
                               onTap: onToggleClipboard,
                             ),
+                            if (session.clipboardNote != null) ...[
+                              const SizedBox(width: 6),
+                              _ClipboardNote(note: session.clipboardNote!),
+                            ],
                             const SizedBox(width: 6),
                             _StreamDot(live: live),
                           ],
@@ -1177,6 +1180,35 @@ class _ClipboardChip extends StatelessWidget {
         onTap: onTap,
         borderRadius: BorderRadius.circular(8),
         child: chip,
+      ),
+    );
+  }
+}
+
+/// A short note beside the clipboard chip: why the last clipboard move did not
+/// happen (the text was too large for the wire, or the phone's clipboard was
+/// marked sensitive). It is transient state from the session, not a setting.
+class _ClipboardNote extends StatelessWidget {
+  const _ClipboardNote({required this.note});
+
+  final String note;
+
+  @override
+  Widget build(BuildContext context) {
+    return Semantics(
+      label: 'Clipboard: $note',
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 3),
+        decoration: BoxDecoration(
+          color: const Color(0x24FFFFFF),
+          borderRadius: BorderRadius.circular(8),
+        ),
+        child: Text(
+          note,
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+          style: const TextStyle(color: Colors.white, fontSize: 11),
+        ),
       ),
     );
   }

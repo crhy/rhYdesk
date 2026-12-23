@@ -17,23 +17,33 @@
 use std::collections::VecDeque;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use flutter_rust_bridge::frb;
 use rhydesk_core::client::{establish_with_dial, ClientOptions, ConnectPhase, Established};
 use rhydesk_core::protocol::{
-    message_kind, FrameAssembler, InputEvent, MouseButton, CODEC_H264, CODEC_VP8, CODEC_VP9,
-    INPUT_TEXT_MAX_BYTES, KIND_FRAME, KIND_INPUT, KIND_KEYFRAME,
+    clipboard_messages, clipboard_payload, message_kind, ClipboardReassembler, FrameAssembler,
+    InputEvent, MouseButton, CLIPBOARD_TOTAL_MAX_BYTES, CODEC_H264, CODEC_VP8, CODEC_VP9,
+    INPUT_TEXT_MAX_BYTES, KIND_CLIPBOARD, KIND_FRAME, KIND_INPUT, KIND_KEYFRAME,
 };
 use rhydesk_core::CoreError;
 use rhydesk_directory::Computers;
 use rhydesk_identity::{Identity, Vault, VaultError};
+#[cfg(any(target_os = "windows", all(unix, not(target_os = "android"))))]
+use rhydesk_session::ClipboardSync;
 use rhydesk_session::{i420_to_bgra_into, DecodedFrame, StreamCodec, VideoDecoder};
 use rhydesk_transport::{StaticKeys, TransportError};
 use zeroize::Zeroize;
 
 use crate::api::FfiError;
+
+/// The short note the session bar shows when a copy is too large to sync (task
+/// rk3b step 6): text over [`CLIPBOARD_TOTAL_MAX_BYTES`] rides several chunked
+/// messages up to that total; beyond it the copy stays local and the bar says
+/// so instead of the text vanishing silently.
+const CLIPBOARD_TOO_LARGE_NOTE: &str = "clipboard text is too large to sync";
 
 /// The session is not running (task rd26).
 pub const SESSION_PHASE_IDLE: &str = "idle";
@@ -79,6 +89,9 @@ pub struct SessionState {
     /// Whether the grant includes clipboard text (issue #20): the session bar
     /// shows the clipboard switch from this.
     pub clipboard: bool,
+    /// A short note for the session bar (task rk3b step 6): set when a local
+    /// copy is too large to sync, so the text does not vanish silently.
+    pub clipboard_note: Option<String>,
     /// The last failure, when the flow failed.
     pub error: Option<String>,
 }
@@ -93,6 +106,7 @@ impl Default for SessionState {
             granted: Vec::new(),
             control: false,
             clipboard: false,
+            clipboard_note: None,
             error: None,
         }
     }
@@ -188,12 +202,45 @@ impl InputQueue {
     }
 }
 
+/// The session's clipboard plumbing (task rk3b, issue #20). On desktop it owns
+/// the [`ClipboardSync`] worker that polls the viewer's desktop clipboard, puts
+/// the host's text on it and reports local copies to the pump. On Android there
+/// is no worker - the phone's clipboard belongs to the app - so text the host
+/// copied waits in [`ClipboardHandle::remote`] for the app to take, and the
+/// phone's copies ride [`ClipboardHandle::local_tx`] to the pump. `enabled` is
+/// the session-bar switch (task rk3b step 3); `granted` is the host's grant.
+pub(crate) struct ClipboardHandle {
+    #[cfg(any(target_os = "windows", all(unix, not(target_os = "android"))))]
+    worker: Option<ClipboardSync>,
+    remote: Arc<Mutex<Option<String>>>,
+    local_tx: Sender<String>,
+    local_rx: Receiver<String>,
+    enabled: Arc<AtomicBool>,
+    granted: Arc<AtomicBool>,
+}
+
+impl ClipboardHandle {
+    fn new() -> Self {
+        let (local_tx, local_rx) = std::sync::mpsc::channel();
+        Self {
+            #[cfg(any(target_os = "windows", all(unix, not(target_os = "android"))))]
+            worker: None,
+            remote: Arc::new(Mutex::new(None)),
+            local_tx,
+            local_rx,
+            enabled: Arc::new(AtomicBool::new(false)),
+            granted: Arc::new(AtomicBool::new(false)),
+        }
+    }
+}
+
 /// A spawned session: its state, the frame slot, the input queue, the
-/// cancel flag and the thread handle.
+/// clipboard handle, the cancel flag and the thread handle.
 struct SessionRun {
     state: Arc<Mutex<SessionState>>,
     frames: Arc<Mutex<FrameSlot>>,
     inputs: Arc<Mutex<InputQueue>>,
+    clipboard: Arc<Mutex<ClipboardHandle>>,
     cancel: Arc<AtomicBool>,
     handle: Option<std::thread::JoinHandle<()>>,
 }
@@ -244,11 +291,13 @@ pub(crate) fn start_session_in(dir: &Path, name: &str) -> Result<SessionState, F
     let frames = Arc::new(Mutex::new(FrameSlot::default()));
     let cancel = Arc::new(AtomicBool::new(false));
     let inputs = Arc::new(Mutex::new(InputQueue::new()));
-    let (thread_state, thread_frames, thread_cancel, thread_inputs) = (
+    let clipboard = Arc::new(Mutex::new(ClipboardHandle::new()));
+    let (thread_state, thread_frames, thread_cancel, thread_inputs, thread_clipboard) = (
         Arc::clone(&state),
         Arc::clone(&frames),
         Arc::clone(&cancel),
         Arc::clone(&inputs),
+        Arc::clone(&clipboard),
     );
     let prepared = SessionInputs {
         name: name.to_string(),
@@ -268,6 +317,7 @@ pub(crate) fn start_session_in(dir: &Path, name: &str) -> Result<SessionState, F
             thread_frames,
             thread_cancel,
             thread_inputs,
+            thread_clipboard,
         );
         // A session cancelled and still winding down must not clear the
         // replacement session's flag (task rd54).
@@ -280,6 +330,7 @@ pub(crate) fn start_session_in(dir: &Path, name: &str) -> Result<SessionState, F
         state,
         frames,
         inputs,
+        clipboard,
         cancel,
         handle: Some(handle),
     });
@@ -304,6 +355,7 @@ fn run_session(
     frames: Arc<Mutex<FrameSlot>>,
     cancel: Arc<AtomicBool>,
     inputs_queue: Arc<Mutex<InputQueue>>,
+    clipboard: Arc<Mutex<ClipboardHandle>>,
 ) {
     let SessionInputs {
         name,
@@ -357,7 +409,7 @@ fn run_session(
         let _ = established.session.close();
         return;
     }
-    set_viewing(&state, &established);
+    set_viewing(&state, &established, &clipboard);
     // A short read budget wakes the loop while the host is quiet so queued
     // input is delivered (task rd26).
     if established
@@ -369,7 +421,14 @@ fn run_session(
         return;
     }
     loop {
-        match pump(&mut established, &frames, &cancel, &inputs_queue) {
+        match pump(
+            &mut established,
+            &frames,
+            &cancel,
+            &inputs_queue,
+            &state,
+            &clipboard,
+        ) {
             PumpOutcome::Cancelled => {
                 let _ = established.session.close();
                 break;
@@ -391,6 +450,7 @@ fn run_session(
                     &state,
                     &cancel,
                     &inputs_queue,
+                    &clipboard,
                 ) {
                     Reconnect::Resumed(next) => established = *next,
                     Reconnect::Ended(error) => {
@@ -441,6 +501,7 @@ enum Reconnect {
 /// reconnecting while this tries, and the progress callback is inert so the
 /// app keeps showing the reconnecting state. A final refusal ends the session
 /// at once; otherwise the bounded budget is spent and the last error stands.
+#[allow(clippy::too_many_arguments)]
 fn reconnect(
     computers: &mut Computers,
     identity: &Identity,
@@ -449,6 +510,7 @@ fn reconnect(
     state: &Arc<Mutex<SessionState>>,
     cancel: &AtomicBool,
     inputs_queue: &Arc<Mutex<InputQueue>>,
+    clipboard: &Arc<Mutex<ClipboardHandle>>,
 ) -> Reconnect {
     let mut last_error = None;
     for _attempt in 0..RECONNECT_ATTEMPTS {
@@ -475,7 +537,7 @@ fn reconnect(
                     )));
                 }
                 inputs_queue.lock().unwrap().drain();
-                set_viewing(state, &established);
+                set_viewing(state, &established, clipboard);
                 return Reconnect::Resumed(Box::new(established));
             }
             Err(error) => {
@@ -512,8 +574,14 @@ fn sleep_slices(delay: Duration, cancel: &AtomicBool) -> bool {
 
 /// Record the viewing state (task rd26, refreshed by rd28): the grant is
 /// taken fresh from the establishment, so a reconnect that re-consents with
-/// different scopes updates what the app may do.
-fn set_viewing(state: &Arc<Mutex<SessionState>>, established: &Established) {
+/// different scopes updates what the app may do. Task rk3b: when the grant
+/// carries clipboard, the session's clipboard worker starts (desktop) or the
+/// switch is on (Android), and the session-bar switch defaults to the grant.
+fn set_viewing(
+    state: &Arc<Mutex<SessionState>>,
+    established: &Established,
+    clipboard: &Arc<Mutex<ClipboardHandle>>,
+) {
     let mut current = state.lock().unwrap();
     if current.phase == SESSION_PHASE_IDLE {
         return;
@@ -525,6 +593,20 @@ fn set_viewing(state: &Arc<Mutex<SessionState>>, established: &Established) {
     current.granted = established.granted.clone();
     current.control = established.control;
     current.clipboard = established.clipboard;
+    drop(current);
+    let mut handle = clipboard.lock().unwrap();
+    handle
+        .granted
+        .store(established.clipboard, Ordering::Relaxed);
+    handle
+        .enabled
+        .store(established.clipboard, Ordering::Relaxed);
+    #[cfg(any(target_os = "windows", all(unix, not(target_os = "android"))))]
+    if established.clipboard && handle.worker.is_none() {
+        // The worker polls the viewer's own display (`$DISPLAY`); it never
+        // blocks the session pump, which only takes reported copies from it.
+        handle.worker = Some(ClipboardSync::start(None));
+    }
 }
 
 /// Record the reconnecting state (task rd28): a dropped session keeps the
@@ -553,12 +635,17 @@ fn pump(
     frames: &Arc<Mutex<FrameSlot>>,
     cancel: &Arc<AtomicBool>,
     inputs_queue: &Arc<Mutex<InputQueue>>,
+    state: &Arc<Mutex<SessionState>>,
+    clipboard: &Arc<Mutex<ClipboardHandle>>,
 ) -> PumpOutcome {
     let mut assembler = FrameAssembler::new();
     let mut decoder: Option<VideoDecoder> = None;
     let mut codec = 0u8;
     let mut buffer = Vec::new();
     let mut shown = ShownFrame::default();
+    // Task rk3b step 6: a copy over the single-message bound arrives as several
+    // chunks; the reassembler collects them into one text.
+    let mut clipboard_reassembler = ClipboardReassembler::default();
     // The last input this pump sent: the first frame after it is the round
     // trip the viewer can measure (task rd54).
     let mut last_input_sent: Option<Instant> = None;
@@ -585,12 +672,77 @@ fn pump(
                 last_input_sent = Some(Instant::now());
             }
         }
+        // Task rk3b / issue #20: a local copy leaves for the host while the
+        // session holds the clipboard. Desktop: the worker's reported change.
+        // Android: the phone's copy the app sent. Text over the single-message
+        // bound rides several chunked messages up to the 1 MB total (step 6); a
+        // copy over the total stays local and the session bar is noted. The
+        // take is non-blocking, so video and input are never held up by it.
+        {
+            let mut handle = clipboard.lock().unwrap();
+            #[cfg(any(target_os = "windows", all(unix, not(target_os = "android"))))]
+            if handle.enabled.load(Ordering::Relaxed) {
+                if let Some(worker) = handle.worker.as_mut() {
+                    if let Some(text) = worker.take_local_change() {
+                        for message in clipboard_messages(&text).unwrap_or_default() {
+                            if let Err(error) = established.session.send(&message) {
+                                return PumpOutcome::Failed(error);
+                            }
+                        }
+                    }
+                    if worker.take_too_large() {
+                        note_too_large(state);
+                    }
+                }
+            }
+            if handle.enabled.load(Ordering::Relaxed) {
+                while let Ok(text) = handle.local_rx.try_recv() {
+                    if text.len() > CLIPBOARD_TOTAL_MAX_BYTES {
+                        note_too_large(state);
+                        continue;
+                    }
+                    for message in clipboard_messages(&text).unwrap_or_default() {
+                        if let Err(error) = established.session.send(&message) {
+                            return PumpOutcome::Failed(error);
+                        }
+                    }
+                }
+            }
+        }
         match established.session.recv(&mut buffer) {
             Ok(()) => {
                 let kind = match message_kind(&buffer) {
                     Ok(kind) => kind,
                     Err(_) => continue,
                 };
+                if kind == KIND_CLIPBOARD {
+                    // Issue #20 / task rk3b: the host copied text. Desktop: the
+                    // worker puts it on the viewer's clipboard. Android: it waits
+                    // in the slot for the app to take. A chunked send (step 6) is
+                    // reassembled, and the complete text is delivered once.
+                    if let Ok(payload) = clipboard_payload(&buffer) {
+                        if let Some(text) = clipboard_reassembler.push(payload) {
+                            #[cfg(any(
+                                target_os = "windows",
+                                all(unix, not(target_os = "android"))
+                            ))]
+                            {
+                                let mut handle = clipboard.lock().unwrap();
+                                if let Some(worker) = handle.worker.as_mut() {
+                                    worker.set_remote(text);
+                                }
+                            }
+                            #[cfg(not(any(
+                                target_os = "windows",
+                                all(unix, not(target_os = "android"))
+                            )))]
+                            {
+                                *clipboard.lock().unwrap().remote.lock().unwrap() = Some(text);
+                            }
+                        }
+                    }
+                    continue;
+                }
                 if kind != KIND_FRAME {
                     // Endpoint hints and other in-session messages are not frames.
                     continue;
@@ -715,6 +867,15 @@ fn fail(state: &Arc<Mutex<SessionState>>, error: impl std::fmt::Display) {
     current.error = Some(error.to_string());
 }
 
+/// Note in the state that a local copy is too large to sync (task rk3b step
+/// 6), so the session bar can say so instead of the text vanishing silently.
+fn note_too_large(state: &Arc<Mutex<SessionState>>) {
+    let mut current = state.lock().unwrap();
+    if current.phase != SESSION_PHASE_IDLE {
+        current.clipboard_note = Some(CLIPBOARD_TOO_LARGE_NOTE.to_string());
+    }
+}
+
 /// The session state (task rd26): the app polls this for the
 /// Connecting -> Waiting for host approval -> Viewing flow.
 #[frb(sync)]
@@ -806,6 +967,89 @@ pub fn session_text(text: &str) -> Result<(), FfiError> {
     send_input(InputEvent::Text {
         text: text.to_string(),
     })
+}
+
+/// The session-bar clipboard switch (task rk3b step 3): stops or starts this
+/// viewer's clipboard worker during the session. On desktop the worker owns the
+/// X11 selection (stopping frees it); on Android the switch gates what the app
+/// does with the phone's clipboard. Refused when the session is not live.
+#[frb(sync)]
+pub fn session_clipboard_set(enabled: bool) -> Result<(), FfiError> {
+    let run = SESSION_RUN.lock().unwrap();
+    let run = run
+        .as_ref()
+        .ok_or_else(|| FfiError::new("no session is running"))?;
+    {
+        let mut current = run.state.lock().unwrap();
+        if current.phase != SESSION_PHASE_VIEWING {
+            return Err(FfiError::new("the session is not live"));
+        }
+        let granted = run
+            .clipboard
+            .lock()
+            .unwrap()
+            .granted
+            .load(Ordering::Relaxed);
+        current.clipboard = enabled && granted;
+    }
+    let mut handle = run.clipboard.lock().unwrap();
+    handle.enabled.store(enabled, Ordering::Relaxed);
+    #[cfg(any(target_os = "windows", all(unix, not(target_os = "android"))))]
+    if enabled && handle.granted.load(Ordering::Relaxed) {
+        if handle.worker.is_none() {
+            handle.worker = Some(ClipboardSync::start(None));
+        }
+    } else {
+        // Dropping the worker stops it and frees the selection it owns.
+        handle.worker = None;
+    }
+    Ok(())
+}
+
+/// Android (task rk3b step 4): text the host copied, for the app to put on the
+/// phone's clipboard while it is in front. Pops the newest; `None` when there
+/// is none. On desktop the worker puts host text on the X11 clipboard itself,
+/// so this is normally unused there.
+#[frb(sync)]
+pub fn session_clipboard_take_remote() -> Result<Option<String>, FfiError> {
+    let run = SESSION_RUN.lock().unwrap();
+    let Some(run) = run.as_ref() else {
+        return Ok(None);
+    };
+    let taken = run.clipboard.lock().unwrap().remote.lock().unwrap().take();
+    Ok(taken)
+}
+
+/// Android (task rk3b step 4): the phone copied text while the app is in front.
+/// It rides the session to the host; text over the 1 MB total stays local and
+/// the session bar is noted. Refused when the session is not live or the
+/// clipboard switch is off.
+#[frb(sync)]
+pub fn session_clipboard_send_local(text: &str) -> Result<(), FfiError> {
+    let run = SESSION_RUN.lock().unwrap();
+    let run = run
+        .as_ref()
+        .ok_or_else(|| FfiError::new("no session is running"))?;
+    {
+        let current = run.state.lock().unwrap();
+        if current.phase != SESSION_PHASE_VIEWING {
+            return Err(FfiError::new("the session is not live"));
+        }
+        if !current.clipboard {
+            return Err(FfiError::new("clipboard is off for this session"));
+        }
+    }
+    if text.len() > CLIPBOARD_TOTAL_MAX_BYTES {
+        note_too_large(&run.state);
+        return Ok(());
+    }
+    let _ = run
+        .clipboard
+        .lock()
+        .unwrap()
+        .local_tx
+        .send(text.to_string());
+    Ok(())
 }
 
 /// One pointer coordinate, bounded to the wire's u16 (task rd26).
@@ -1614,6 +1858,168 @@ mod tests {
 
         // Exactly two host connections: the refusal spent no further attempts.
         assert_eq!(connections.load(Ordering::Relaxed), 2);
+
+        disconnect_session().unwrap();
+        assert_eq!(session_status().unwrap().phase, SESSION_PHASE_IDLE);
+        host.join().unwrap();
+        cleanup(&dir);
+    }
+
+    /// A fake host that also runs the clipboard both ways (task rk3b step 5):
+    /// it grants `scopes`, sends one frame, pushes `host_text` to the app as
+    /// chunked [`KIND_CLIPBOARD`] messages, and reassembles the app's local copy
+    /// from the chunks it receives, reporting each complete text on `text_seen`.
+    #[cfg(unix)]
+    fn fake_clipboard_host(
+        host_identity: Identity,
+        host_keys: StaticKeys,
+        scopes: Vec<String>,
+        frame: Vec<u8>,
+        host_text: String,
+        text_seen: mpsc::Sender<String>,
+    ) -> (std::net::SocketAddr, std::thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_millis(50)))
+                .unwrap();
+            let hello_bytes = read_bounded(&mut stream, HELLO_MAX_BYTES).unwrap();
+            let hello: Hello = serde_json::from_slice(&hello_bytes).unwrap();
+            assert_eq!(hello.v, HELLO_VERSION);
+            let key_bytes: [u8; 32] = hex_decode(&hello.public_key).unwrap().try_into().unwrap();
+            let verifying_key = VerifyingKey::from_bytes(&key_bytes).unwrap();
+            write_bounded(
+                &mut stream,
+                &serde_json::to_vec(&HelloAck::ok()).unwrap(),
+                HELLO_MAX_BYTES,
+            )
+            .unwrap();
+            let mut session = accept(
+                &host_identity,
+                &host_keys,
+                &SessionConfig::new(verifying_key),
+                stream,
+            )
+            .unwrap();
+            let mut buffer = Vec::new();
+            let deadline = Instant::now() + TEST_DEADLINE;
+            loop {
+                match session.recv(&mut buffer) {
+                    Ok(()) => break,
+                    Err(TransportError::Io(error))
+                        if error.kind() == std::io::ErrorKind::WouldBlock =>
+                    {
+                        assert!(
+                            Instant::now() < deadline,
+                            "timed out waiting for the controller's request"
+                        );
+                    }
+                    Err(other) => panic!("the host session failed: {other}"),
+                }
+            }
+            assert_eq!(message_kind(&buffer).unwrap(), KIND_REQUEST);
+            let mut message = vec![KIND_CONSENT];
+            message
+                .extend_from_slice(&serde_json::to_vec(&ConsentResult::approved(&scopes)).unwrap());
+            session.send(&message).unwrap();
+            session.send(&frame).unwrap();
+            // Host -> app: the text a program on the host's desktop copied.
+            for chunk in clipboard_messages(&host_text).unwrap() {
+                session.send(&chunk).unwrap();
+            }
+            // App -> host: reassemble the app's local copy from its chunks.
+            let mut reassembler = ClipboardReassembler::default();
+            let deadline = Instant::now() + TEST_DEADLINE;
+            loop {
+                match session.recv(&mut buffer) {
+                    Ok(()) => {
+                        if message_kind(&buffer).unwrap() == KIND_CLIPBOARD {
+                            let payload = clipboard_payload(&buffer).unwrap();
+                            if let Some(text) = reassembler.push(payload) {
+                                let _ = text_seen.send(text);
+                            }
+                        }
+                    }
+                    Err(TransportError::Closed) => break,
+                    Err(TransportError::Io(error))
+                        if error.kind() == std::io::ErrorKind::WouldBlock =>
+                    {
+                        assert!(
+                            Instant::now() < deadline,
+                            "timed out waiting for the session to end"
+                        );
+                    }
+                    Err(other) => panic!("the host session failed: {other}"),
+                }
+            }
+        });
+        (format!("127.0.0.1:{port}").parse().unwrap(), handle)
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn clipboard_text_pastes_both_ways_through_the_app_session() {
+        // task rk3b step 5 / issue #20: text the phone copied rides the session
+        // to the host in chunks, and text the host copied lands on the viewer's
+        // clipboard, through the real in-app session on two private Xvfbs.
+        use rhydesk_session::{
+            xvfb::{x_access, Xvfb},
+            ClipboardGrant, SessionClipboard,
+        };
+        let _access = x_access();
+        let Some(app_xvfb) = Xvfb::start_unlocked() else {
+            eprintln!("skipping: Xvfb not available");
+            return;
+        };
+        let _lock = run_lock();
+        // The app's clipboard worker polls `$DISPLAY`; point it at the app Xvfb.
+        std::env::set_var("DISPLAY", &app_xvfb.display);
+        let dir = temp_dir("clipboard-e2e");
+        crate::api::complete_first_run_in(&dir, "Phone").unwrap();
+
+        let host_identity = Identity::generate();
+        let host_keys = StaticKeys::generate();
+        let host_public = *host_identity.public_key().as_bytes();
+        let host_static = *host_keys.public();
+        let host_device = DeviceId::from_public_key(&host_public);
+        let (text_tx, text_rx) = mpsc::channel();
+        let (host_addr, host) = fake_clipboard_host(
+            host_identity,
+            host_keys,
+            vec![
+                "view".to_string(),
+                "control".to_string(),
+                "clipboard".to_string(),
+            ],
+            test_frame(1),
+            "from host".to_string(),
+            text_tx,
+        );
+        pair_host(&dir, host_device, host_public, host_static, host_addr);
+
+        let state = start_session_in(&dir, "Road").unwrap();
+        assert_eq!(state.phase, SESSION_PHASE_CONNECTING);
+        spin_until("the session reaches viewing", || {
+            session_status().unwrap().phase == SESSION_PHASE_VIEWING
+        });
+        let viewing = session_status().unwrap();
+        assert!(viewing.clipboard, "the host did not grant clipboard");
+        session_clipboard_set(true).unwrap();
+
+        // App -> host: the text the phone copied rides the session in chunks.
+        session_clipboard_send_local("café ✓ 日本語\nsecond line 🎉").unwrap();
+        let received = spin_until_value("the app's text on the host", || text_rx.try_recv().ok());
+        assert_eq!(received, "café ✓ 日本語\nsecond line 🎉");
+
+        // Host -> app: the text the host copied lands on the viewer's clipboard.
+        let mut viewer_clip =
+            SessionClipboard::new(Some(&app_xvfb.display), ClipboardGrant::Granted);
+        let pasted = spin_until_value("the host's text on the viewer clipboard", || {
+            viewer_clip.get_text().ok().flatten()
+        });
+        assert_eq!(pasted, "from host");
 
         disconnect_session().unwrap();
         assert_eq!(session_status().unwrap().phase, SESSION_PHASE_IDLE);

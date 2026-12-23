@@ -1288,6 +1288,95 @@ fn wire__crate__session__session_text_impl(
         },
     )
 }
+fn wire__crate__session__session_clipboard_set_impl(
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) -> flutter_rust_bridge::for_generated::WireSyncRust2DartSse {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_sync::<flutter_rust_bridge::for_generated::SseCodec, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "session_clipboard_set",
+            port: None,
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Sync,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_enabled = <bool>::sse_decode(&mut deserializer);
+            deserializer.end();
+            transform_result_sse::<_, crate::api::FfiError>((move || {
+                let output_ok = crate::session::session_clipboard_set(api_enabled)?;
+                std::result::Result::Ok(output_ok)
+            })())
+        },
+    )
+}
+fn wire__crate__session__session_clipboard_take_remote_impl(
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) -> flutter_rust_bridge::for_generated::WireSyncRust2DartSse {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_sync::<flutter_rust_bridge::for_generated::SseCodec, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "session_clipboard_take_remote",
+            port: None,
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Sync,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            deserializer.end();
+            transform_result_sse::<_, crate::api::FfiError>((move || {
+                let output_ok = crate::session::session_clipboard_take_remote()?;
+                std::result::Result::Ok(output_ok)
+            })())
+        },
+    )
+}
+fn wire__crate__session__session_clipboard_send_local_impl(
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) -> flutter_rust_bridge::for_generated::WireSyncRust2DartSse {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_sync::<flutter_rust_bridge::for_generated::SseCodec, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "session_clipboard_send_local",
+            port: None,
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Sync,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_text = <String>::sse_decode(&mut deserializer);
+            deserializer.end();
+            transform_result_sse::<_, crate::api::FfiError>((move || {
+                let output_ok = crate::session::session_clipboard_send_local(&api_text)?;
+                std::result::Result::Ok(output_ok)
+            })())
+        },
+    )
+}
 fn wire__crate__api__set_android_data_dir_impl(
     ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
     rust_vec_len_: i32,
@@ -3022,6 +3111,7 @@ impl SseDecode for crate::session::SessionState {
         let mut var_granted = <Vec<String>>::sse_decode(deserializer);
         let mut var_control = <bool>::sse_decode(deserializer);
         let mut var_clipboard = <bool>::sse_decode(deserializer);
+        let mut var_clipboardNote = <Option<String>>::sse_decode(deserializer);
         let mut var_error = <Option<String>>::sse_decode(deserializer);
         return crate::session::SessionState {
             phase: var_phase,
@@ -3031,6 +3121,7 @@ impl SseDecode for crate::session::SessionState {
             granted: var_granted,
             control: var_control,
             clipboard: var_clipboard,
+            clipboard_note: var_clipboardNote,
             error: var_error,
         };
     }
@@ -3303,6 +3394,9 @@ fn pde_ffi_dispatcher_sync_impl(
         78 => wire__crate__wallet__wallet_send_impl(ptr, rust_vec_len, data_len),
         79 => wire__crate__wallet__wallet_wipe_impl(ptr, rust_vec_len, data_len),
         80 => wire__crate__api__set_clipboard_impl(ptr, rust_vec_len, data_len),
+        81 => wire__crate__session__session_clipboard_set_impl(ptr, rust_vec_len, data_len),
+        82 => wire__crate__session__session_clipboard_take_remote_impl(ptr, rust_vec_len, data_len),
+        83 => wire__crate__session__session_clipboard_send_local_impl(ptr, rust_vec_len, data_len),
         _ => unreachable!(),
     }
 }
@@ -3657,6 +3751,7 @@ impl flutter_rust_bridge::IntoDart for crate::session::SessionState {
             self.granted.into_into_dart().into_dart(),
             self.control.into_into_dart().into_dart(),
             self.clipboard.into_into_dart().into_dart(),
+            self.clipboard_note.into_into_dart().into_dart(),
             self.error.into_into_dart().into_dart(),
         ]
         .into_dart()
@@ -4231,6 +4326,7 @@ impl SseEncode for crate::session::SessionState {
         <Vec<String>>::sse_encode(self.granted, serializer);
         <bool>::sse_encode(self.control, serializer);
         <bool>::sse_encode(self.clipboard, serializer);
+        <Option<String>>::sse_encode(self.clipboard_note, serializer);
         <Option<String>>::sse_encode(self.error, serializer);
     }
 }

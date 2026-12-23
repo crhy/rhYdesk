@@ -32,8 +32,9 @@ use std::path::Path;
 use std::ptr;
 
 use rhydesk_daemon::protocol::{
-    clipboard_message, clipboard_text, message_kind, FrameAssembler, InputEvent, MouseButton,
-    CODEC_H264, CODEC_VP8, CODEC_VP9, KIND_CLIPBOARD, KIND_FRAME, KIND_INPUT,
+    clipboard_messages, clipboard_payload, message_kind, ClipboardReassembler, FrameAssembler,
+    InputEvent, MouseButton, CODEC_H264, CODEC_VP8, CODEC_VP9, KIND_CLIPBOARD, KIND_FRAME,
+    KIND_INPUT,
 };
 use rhydesk_session::{ClipboardSync, DecodedFrame, StreamCodec, VideoDecoder, PUMP_INTERVAL};
 use rhydesk_transport::{Session, TransportError};
@@ -551,6 +552,9 @@ impl Window {
         // A clipboard session polls at the clipboard's own rate so a local copy
         // is noticed; without one the loop waits forever, as before.
         let worker = clipboard.then(|| ClipboardSync::start(self.display_name.clone()));
+        // Task rk3b step 6: a copy over the single-message bound arrives as
+        // several chunks; the reassembler collects them into one text.
+        let mut clipboard_reassembler = ClipboardReassembler::default();
         let wait_ms: raw::c_int = if worker.is_some() {
             PUMP_INTERVAL.as_millis() as raw::c_int
         } else {
@@ -571,10 +575,12 @@ impl Window {
 
         loop {
             // A copy on this computer leaves for the peer while the session
-            // holds clipboard.
+            // holds clipboard: one message when it fits, several chunked ones
+            // up to the 1 MB total when it does not (task rk3b step 6).
             if let Some(text) = worker.as_ref().and_then(ClipboardSync::take_local_change) {
-                let encoded = clipboard_message(&text)?;
-                session.send(&encoded)?;
+                for encoded in clipboard_messages(&text)? {
+                    session.send(&encoded)?;
+                }
             }
 
             // Drain any events already buffered so input leaves immediately.
@@ -631,10 +637,15 @@ impl Window {
                     Ok(()) => {
                         // Issue #20: the host copied text. It goes on this
                         // computer's clipboard through the worker, so a paste
-                        // here uses it before the next poll.
+                        // here uses it before the next poll. A copy over the
+                        // single-message bound arrives as several chunks (task
+                        // rk3b step 6); the reassembler collects them.
                         if message_kind(&message).map_err(session_error)? == KIND_CLIPBOARD {
                             if let Some(worker) = worker.as_ref() {
-                                worker.set_remote(clipboard_text(&message)?);
+                                let payload = clipboard_payload(&message).map_err(session_error)?;
+                                if let Some(text) = clipboard_reassembler.push(payload) {
+                                    worker.set_remote(text);
+                                }
                             }
                             continue;
                         }

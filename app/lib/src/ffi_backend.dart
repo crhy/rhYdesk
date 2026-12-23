@@ -177,6 +177,17 @@ class FfiBackend implements Backend {
       session.sessionText(text: text);
 
   @override
+  void sessionClipboardSet({required bool enabled}) =>
+      session.sessionClipboardSet(enabled: enabled);
+
+  @override
+  String? sessionClipboardTakeRemote() => session.sessionClipboardTakeRemote();
+
+  @override
+  void sessionClipboardSendLocal({required String text}) =>
+      session.sessionClipboardSendLocal(text: text);
+
+  @override
   void disconnectSession() => session.disconnectSession();
 
   @override

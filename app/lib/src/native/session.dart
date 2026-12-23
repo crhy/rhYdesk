@@ -45,6 +45,22 @@ void sessionKey({required int keysym, required bool down}) =>
 void sessionText({required String text}) =>
     RustLib.instance.api.crateSessionSessionText(text: text);
 
+/// Switch the viewer's clipboard sharing on or off during a session
+/// (task rk3b, issue #20): starts or stops the clipboard worker for this
+/// viewer. The host's grant decides whether it can run at all.
+void sessionClipboardSet({required bool enabled}) =>
+    RustLib.instance.api.crateSessionSessionClipboardSet(enabled: enabled);
+
+/// The newest text the host copied, for the phone to put on its own clipboard
+/// while the app is in front (task rk3b step 4); null when there is none.
+String? sessionClipboardTakeRemote() =>
+    RustLib.instance.api.crateSessionSessionClipboardTakeRemote();
+
+/// The text the phone copied while the app is in front, for the host
+/// (task rk3b step 4). Text over the 1 MB total is noted, not sent.
+void sessionClipboardSendLocal({required String text}) =>
+    RustLib.instance.api.crateSessionSessionClipboardSendLocal(text: text);
+
 /// End the session (task rd26): one clear Disconnect. The session thread
 /// notices the flag and closes the session on its own; joining here could
 /// block on a handshake, so the handle is detached and the run is dropped.
@@ -179,6 +195,10 @@ class SessionState {
   /// shows the clipboard switch from this.
   final bool clipboard;
 
+  /// A short note for the session bar (task rk3b step 6): set when a local
+  /// copy is too large to sync, so the text does not vanish silently.
+  final String? clipboardNote;
+
   /// The last failure, when the flow failed.
   final String? error;
 
@@ -190,6 +210,7 @@ class SessionState {
     required this.granted,
     required this.control,
     this.clipboard = false,
+    this.clipboardNote,
     this.error,
   });
 
@@ -205,6 +226,7 @@ class SessionState {
       granted.hashCode ^
       control.hashCode ^
       clipboard.hashCode ^
+      clipboardNote.hashCode ^
       error.hashCode;
 
   @override
@@ -219,5 +241,6 @@ class SessionState {
           granted == other.granted &&
           control == other.control &&
           clipboard == other.clipboard &&
+          clipboardNote == other.clipboardNote &&
           error == other.error;
 }
