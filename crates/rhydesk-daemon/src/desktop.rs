@@ -31,6 +31,7 @@ use rhydesk_session::{
     VideoEncoder,
 };
 
+use crate::lock::lock_state;
 use crate::protocol::{
     Frame, InputEvent, MouseButton, SessionRequest, CODEC_H264, CODEC_VP8, CODEC_VP9,
 };
@@ -410,7 +411,7 @@ impl DesktopFrameSource {
     /// does this for a running source. Tests with an injected clock seed it too,
     /// so the pacing falls from and recovers to a known base (issue #2).
     pub fn seed(&self, bitrate_kbps: u32) {
-        let mut queue = self.queue.lock().unwrap();
+        let mut queue = lock_state(&self.queue, "frame queue");
         queue.base_bitrate_kbps = bitrate_kbps;
         queue.bitrate_kbps = bitrate_kbps;
     }
@@ -431,7 +432,7 @@ impl DesktopFrameSource {
     fn push_when(&self, frame: Frame, wanted: impl FnOnce() -> bool) {
         let now = self.clock.now();
         let (dropped, resync, aged) = {
-            let mut queue = self.queue.lock().unwrap();
+            let mut queue = lock_state(&self.queue, "frame queue");
             if !wanted() {
                 return;
             }
@@ -439,7 +440,7 @@ impl DesktopFrameSource {
         };
         if dropped > 0 {
             self.dropped.fetch_add(dropped, Ordering::Relaxed);
-            let mut ages = self.ages.lock().unwrap();
+            let mut ages = lock_state(&self.ages, "frame ages");
             for age in aged {
                 ages.record(age);
             }
@@ -448,12 +449,12 @@ impl DesktopFrameSource {
             self.keyframes.fetch_add(1, Ordering::Relaxed);
             self.resync.store(true, Ordering::Relaxed);
         }
-        self.wake.lock().unwrap().notify();
+        lock_state(&self.wake, "frame waker").notify();
     }
 
     /// What the queue's age asks the capture thread to encode (issue #34).
     pub fn pacing(&self) -> Pacing {
-        let queue = self.queue.lock().unwrap();
+        let queue = lock_state(&self.queue, "frame queue");
         Pacing {
             factor: queue.pace_factor,
             bitrate_kbps: queue.bitrate_kbps,
@@ -469,7 +470,7 @@ impl DesktopFrameSource {
     /// it as overload next to a frame whose work outlasted its period
     /// (issue #33).
     pub fn queue_pressure(&self) -> bool {
-        self.queue.lock().unwrap().pace_factor > 1000
+        lock_state(&self.queue, "frame queue").pace_factor > 1000
     }
 
     /// The size the attached viewer advertised (issue #33); (0, 0) when it
@@ -516,12 +517,12 @@ impl DesktopFrameSource {
 
     /// What the producer reports about its queue (issue #34).
     pub fn stats(&self) -> VideoStats {
-        let queue = self.queue.lock().unwrap();
+        let queue = lock_state(&self.queue, "frame queue");
         VideoStats {
             queued: queue.frames.len(),
             dropped: self.dropped.load(Ordering::Relaxed),
             keyframes: self.keyframes.load(Ordering::Relaxed),
-            age_p95_ms: self.ages.lock().unwrap().p95_ms(),
+            age_p95_ms: lock_state(&self.ages, "frame ages").p95_ms(),
             bitrate_kbps: queue.bitrate_kbps,
             pace_factor: queue.pace_factor,
         }
@@ -752,13 +753,11 @@ impl EncoderSettings {
 
 impl FrameSource for DesktopFrameSource {
     fn try_frame(&self) -> Option<Frame> {
-        let (frame, captured) = self.queue.lock().unwrap().frames.pop_front()?;
+        let (frame, captured) = lock_state(&self.queue, "frame queue").frames.pop_front()?;
         // The unsent age (issue #34): how long this frame waited in the queue
         // before the pump took it. Bounded: the last AGE_SAMPLES of them.
         let waited = self.clock.now().saturating_duration_since(captured);
-        self.ages
-            .lock()
-            .unwrap()
+        lock_state(&self.ages, "frame ages")
             .record(u64::try_from(waited.as_millis()).unwrap_or(u64::MAX));
         // The last frame's queue wait on its own (issue #33), next to the
         // capture, conversion and encode stages.
@@ -778,12 +777,12 @@ impl FrameSource for DesktopFrameSource {
         // Frames queued before this viewer are stale and start mid-GOP; after
         // a detach nobody will read them. Either way drop them (and a new
         // stream begins on a fresh keyframe).
-        self.queue.lock().unwrap().frames.clear();
-        self.wake.lock().unwrap().set(wake);
+        lock_state(&self.queue, "frame queue").frames.clear();
+        lock_state(&self.wake, "frame waker").set(wake);
     }
 
     fn serve_wake(&self) {
-        self.wake.lock().unwrap().served();
+        lock_state(&self.wake, "frame waker").served();
     }
 
     /// The viewer asked for a keyframe (issue #17): flag a resync, which the
@@ -1062,7 +1061,7 @@ impl DesktopInputSink {
 
 impl InputSink for DesktopInputSink {
     fn apply(&self, event: &InputEvent) {
-        let mut input = self.input.lock().unwrap();
+        let mut input = lock_state(&self.input, "input controller");
         let result = match event {
             InputEvent::PointerMove { x, y } => input.move_to(i32::from(*x), i32::from(*y)),
             InputEvent::Button { button, down } => {
@@ -1096,7 +1095,7 @@ impl InputSink for DesktopInputSink {
     }
 
     fn release_all(&self) {
-        if let Err(error) = self.input.lock().unwrap().release_all() {
+        if let Err(error) = lock_state(&self.input, "input controller").release_all() {
             eprintln!("release-all failed: {error}");
         }
     }
@@ -1105,6 +1104,7 @@ impl InputSink for DesktopInputSink {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::lock::poison;
 
     // The end-to-end host tests drive a private Xvfb and read X events; there
     // is no X server on Windows to drive.
@@ -1481,5 +1481,63 @@ mod tests {
             }
         }
         assert_eq!(typed, "Hi");
+    }
+
+    /// Issue #9: a panicking holder poisons the frame source's state locks;
+    /// the next pusher recovers them and the frame still streams.
+    #[test]
+    fn the_frame_source_recovers_poisoned_queue_ages_and_wake_locks() {
+        let source = DesktopFrameSource::new();
+        poison(&source.queue);
+        poison(&source.ages);
+        poison(&source.wake);
+
+        source.push(Frame::new(0, 0, 640, 480, vec![1]));
+        assert_eq!(source.stats().queued, 1);
+        let frame = source.try_frame().expect("the frame comes back");
+        assert_eq!(frame.seq, 0);
+        source.serve_wake();
+        assert_eq!(source.pacing().factor, 1000);
+
+        // Detaching clears the queue through the same recovered locks.
+        source.set_wake(None);
+        assert_eq!(source.stats().queued, 0);
+    }
+
+    /// Issue #9: a panicking holder poisons the input controller's lock; the
+    /// next injection recovers it and the keys still land in the focused window.
+    #[cfg(unix)]
+    #[test]
+    fn the_input_sink_recovers_a_poisoned_input_lock_and_still_injects() {
+        let _access = x_access();
+        let Some(xvfb) = Xvfb::start_unlocked() else {
+            eprintln!("skipping: Xvfb not available");
+            return;
+        };
+        let conn = TestConn::open(&xvfb.display).expect("the host display answers");
+        let window = TestWindow::new(&conn);
+        let sink = DesktopInputSink::open(Some(&xvfb.display)).expect("the input sink opens");
+
+        poison(&sink.input);
+        sink.apply(&InputEvent::Text { text: "Hi".into() });
+
+        // 'H' is Shift + 'h': Shift press, 'h' press, 'h' release, Shift
+        // release, then 'i' press and release - six events, two text presses.
+        let mut typed = String::new();
+        for _ in 0..6 {
+            let ev = next_event(&conn);
+            if ev.event_type() == KEY_PRESS {
+                assert_eq!(
+                    ev.key().window,
+                    window.window,
+                    "the key went to the test window"
+                );
+                let (text, _keysym) = lookup_string(&ev);
+                typed.push_str(&text);
+            }
+        }
+        assert_eq!(typed, "Hi");
+        // The release-all path takes the same recovered lock.
+        sink.release_all();
     }
 }

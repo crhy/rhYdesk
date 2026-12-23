@@ -27,6 +27,7 @@ use crate::consent::{
     resolve_consent, ConsentAnswer, ConsentDecision, ConsentRequest, CONSENT_TIMEOUT_SECS,
 };
 use crate::hub::DaemonHub;
+use crate::lock::lock_state;
 use crate::ui::HostUi;
 
 /// The loopback TCP port the control channel listens on by default: the share
@@ -83,12 +84,12 @@ pub enum UiCommand {
 
 /// The connected desktop app: the write half of its loopback connection.
 #[derive(Clone)]
-struct AppClient {
-    write: Arc<Mutex<TcpStream>>,
+pub struct AppClient {
+    pub write: Arc<Mutex<TcpStream>>,
 }
 
 /// The consent request currently waiting for an answer.
-struct PendingConsent {
+pub struct PendingConsent {
     id: u64,
     answer: mpsc::Sender<Option<ConsentAnswer>>,
 }
@@ -97,8 +98,8 @@ struct PendingConsent {
 /// pending consent wait. Clone it to hand to the serve thread and the UI.
 #[derive(Clone, Default)]
 pub struct UiChannel {
-    client: Arc<Mutex<Option<AppClient>>>,
-    pending: Arc<Mutex<Option<PendingConsent>>>,
+    pub client: Arc<Mutex<Option<AppClient>>>,
+    pub pending: Arc<Mutex<Option<PendingConsent>>>,
     next_id: Arc<AtomicU64>,
 }
 
@@ -161,14 +162,15 @@ impl AppHostUi {
 
 impl HostUi for AppHostUi {
     fn ask_consent(&self, request: &ConsentRequest) -> ConsentDecision {
-        let client = self.channel.client.lock().unwrap().clone();
+        let client = lock_state(&self.channel.client, "control channel client").clone();
         let Some(client) = client else {
             return self.fallback.ask_consent(request);
         };
 
         let id = self.channel.next_id.fetch_add(1, Ordering::Relaxed) + 1;
         let (tx, rx) = mpsc::channel();
-        *self.channel.pending.lock().unwrap() = Some(PendingConsent { id, answer: tx });
+        *lock_state(&self.channel.pending, "pending consent") =
+            Some(PendingConsent { id, answer: tx });
         let event = UiEvent::Consent {
             id,
             name: request.name.clone(),
@@ -178,13 +180,13 @@ impl HostUi for AppHostUi {
         };
         if write_event(&client, &event).is_err() {
             // The app died mid-request: drop it and let the fallback ask.
-            self.channel.client.lock().unwrap().take();
+            lock_state(&self.channel.client, "control channel client").take();
             return self.fallback.ask_consent(request);
         }
 
         // The same rule as every other UI: no answer within the window denies.
         let answer = rx.recv_timeout(self.timeout).ok().flatten();
-        self.channel.pending.lock().unwrap().take();
+        lock_state(&self.channel.pending, "pending consent").take();
         resolve_consent(answer)
     }
 
@@ -208,7 +210,7 @@ impl HostUi for AppHostUi {
 /// Write one event to the connected app; false when none is connected or the
 /// write failed.
 fn send_to_app(channel: &UiChannel, event: &UiEvent) -> bool {
-    let client = match channel.client.lock().unwrap().clone() {
+    let client = match lock_state(&channel.client, "control channel client").clone() {
         Some(client) => client,
         None => return false,
     };
@@ -217,7 +219,7 @@ fn send_to_app(channel: &UiChannel, event: &UiEvent) -> bool {
 
 /// Write one bounded, newline-terminated JSON event.
 fn write_event(client: &AppClient, event: &UiEvent) -> Result<(), crate::DaemonError> {
-    let mut guard = client.write.lock().unwrap();
+    let mut guard = lock_state(&client.write, "app event writer");
     let mut line = serde_json::to_string(event)?;
     line.push('\n');
     guard.write_all(line.as_bytes())?;
@@ -234,7 +236,7 @@ fn serve_connection(stream: TcpStream, hub: DaemonHub, channel: UiChannel) {
         return;
     };
     let write = Arc::new(Mutex::new(write));
-    *channel.client.lock().unwrap() = Some(AppClient {
+    *lock_state(&channel.client, "control channel client") = Some(AppClient {
         write: Arc::clone(&write),
     });
 
@@ -242,7 +244,7 @@ fn serve_connection(stream: TcpStream, hub: DaemonHub, channel: UiChannel) {
     while let Some(line) = read_bounded_line(&mut reader) {
         match serde_json::from_str::<UiCommand>(line.trim()) {
             Ok(UiCommand::Answer { id, answer }) => {
-                let mut pending = channel.pending.lock().unwrap();
+                let mut pending = lock_state(&channel.pending, "pending consent");
                 if let Some(waiting) = pending.as_mut() {
                     if waiting.id == id {
                         let _ = waiting.answer.send(Some(answer_to_consent(&answer)));
@@ -256,7 +258,7 @@ fn serve_connection(stream: TcpStream, hub: DaemonHub, channel: UiChannel) {
     }
 
     // The app disconnected: drop the slot when it is still this connection.
-    let mut slot = channel.client.lock().unwrap();
+    let mut slot = lock_state(&channel.client, "control channel client");
     if let Some(current) = slot.as_ref() {
         if Arc::ptr_eq(&current.write, &write) {
             *slot = None;
@@ -304,6 +306,7 @@ fn read_bounded_line(reader: &mut BufReader<TcpStream>) -> Option<String> {
 mod tests {
     use super::*;
     use crate::consent::ConsentDecision;
+    use crate::lock::poison;
     use crate::testutil;
     use crate::ui::HostUi;
     use rhydesk_directory::{ScopeFlag, ScopeFlags};
@@ -617,6 +620,62 @@ mod tests {
         assert!(
             matches!(read, Ok(0) | Err(_)),
             "the overlong line must drop the connection, got {read:?}"
+        );
+
+        testutil::cleanup(&dir);
+    }
+
+    /// Issue #9: a panicking holder poisons the channel's state locks; the
+    /// next ask recovers the slot, the pending wait and the writer, and the
+    /// consent still routes through the connected app instead of the fallback.
+    #[test]
+    fn the_control_channel_recovers_poisoned_slot_pending_and_writer_locks() {
+        let dir = testutil::temp_dir("control-poison");
+        let hub = hub_in(&dir);
+        let server = spawn(0, hub.clone()).unwrap();
+        let fallback = Arc::new(RecordingFallback::new(ConsentDecision::denied("fallback")));
+        let ui = AppHostUi::with_timeout(
+            server.channel.clone(),
+            Arc::clone(&fallback) as Arc<dyn HostUi>,
+            Duration::from_secs(5),
+        );
+
+        let (mut app, mut reader) = app_connection(&server);
+        // Poison the slot, the pending wait and the writer the way a
+        // panicking holder leaves them: the app stays registered, so the
+        // recovery must use the connected app, not the fallback.
+        let write = Arc::clone(
+            &server
+                .channel
+                .client
+                .lock()
+                .unwrap()
+                .as_ref()
+                .expect("the app is connected")
+                .write,
+        );
+        poison(&server.channel.client);
+        poison(&server.channel.pending);
+        poison(&write);
+
+        let worker = std::thread::spawn(move || ui.ask_consent(&consent_request()));
+        let event = read_event(&mut reader);
+        assert!(matches!(event, UiEvent::Consent { id: 1, .. }));
+        send(
+            &mut app,
+            &UiCommand::Answer {
+                id: 1,
+                answer: "view".to_string(),
+            },
+        );
+
+        let decision = worker.join().unwrap();
+        assert!(!decision.is_denied());
+        assert!(decision.scope.has(ScopeFlag::View));
+        assert_eq!(
+            fallback.asked.load(Ordering::Relaxed),
+            0,
+            "a connected app must not fall back to the stopgap UI"
         );
 
         testutil::cleanup(&dir);

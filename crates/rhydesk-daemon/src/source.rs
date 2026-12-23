@@ -13,6 +13,7 @@ use std::sync::Mutex;
 
 use rhydesk_transport::TransportError;
 
+use crate::lock::lock_state;
 use crate::protocol::{Frame, InputEvent};
 
 /// What wakes the session pump (task rd33, issue #6): the frame producer
@@ -139,8 +140,8 @@ impl InputSink for NoopInputSink {
 /// (task rd33).
 #[derive(Default)]
 pub struct FrameQueue {
-    frames: Mutex<VecDeque<Frame>>,
-    wake: Mutex<FrameWaker>,
+    pub frames: Mutex<VecDeque<Frame>>,
+    pub wake: Mutex<FrameWaker>,
 }
 
 impl FrameQueue {
@@ -151,22 +152,22 @@ impl FrameQueue {
 
     /// Queue one frame to stream and wake the attached pump (task rd33).
     pub fn push(&self, frame: Frame) {
-        self.frames.lock().unwrap().push_back(frame);
-        self.wake.lock().unwrap().notify();
+        lock_state(&self.frames, "frame queue").push_back(frame);
+        lock_state(&self.wake, "frame waker").notify();
     }
 }
 
 impl FrameSource for FrameQueue {
     fn try_frame(&self) -> Option<Frame> {
-        self.frames.lock().unwrap().pop_front()
+        lock_state(&self.frames, "frame queue").pop_front()
     }
 
     fn set_wake(&self, wake: Option<FrameWakeSender>) {
-        self.wake.lock().unwrap().set(wake);
+        lock_state(&self.wake, "frame waker").set(wake);
     }
 
     fn serve_wake(&self) {
-        self.wake.lock().unwrap().served();
+        lock_state(&self.wake, "frame waker").served();
     }
 }
 
@@ -185,28 +186,29 @@ impl RecordingSink {
 
     /// How many events were applied so far.
     pub fn len(&self) -> usize {
-        self.events.lock().unwrap().len()
+        lock_state(&self.events, "recorded events").len()
     }
 
     /// Whether nothing was applied.
     pub fn is_empty(&self) -> bool {
-        self.events.lock().unwrap().is_empty()
+        lock_state(&self.events, "recorded events").is_empty()
     }
 }
 
 impl InputSink for RecordingSink {
     fn apply(&self, event: &InputEvent) {
-        self.events.lock().unwrap().push(event.clone());
+        lock_state(&self.events, "recorded events").push(event.clone());
     }
 
     fn release_all(&self) {
-        *self.released.lock().unwrap() += 1;
+        *lock_state(&self.released, "release count") += 1;
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::lock::poison;
 
     #[test]
     fn the_null_source_never_streams_and_the_null_sink_applies_nothing() {
@@ -234,6 +236,28 @@ mod tests {
             down: true,
         });
         assert_eq!(sink.len(), 2);
+        assert!(!sink.is_empty());
+        sink.release_all();
+        assert_eq!(*sink.released.lock().unwrap(), 1);
+    }
+
+    /// Issue #9: a panicking holder poisons the queue and recorder locks; the
+    /// next push and apply recover them and the frames and events still move.
+    #[test]
+    fn the_frame_queue_and_recorder_recover_poisoned_locks() {
+        let queue = FrameQueue::new();
+        poison(&queue.frames);
+        poison(&queue.wake);
+        queue.push(Frame::new(0, 0, 1, 1, vec![1]));
+        assert_eq!(queue.try_frame().unwrap().seq, 0);
+        queue.set_wake(None);
+        queue.serve_wake();
+
+        let sink = RecordingSink::new();
+        poison(&sink.events);
+        poison(&sink.released);
+        sink.apply(&InputEvent::PointerMove { x: 1, y: 2 });
+        assert_eq!(sink.len(), 1);
         assert!(!sink.is_empty());
         sink.release_all();
         assert_eq!(*sink.released.lock().unwrap(), 1);

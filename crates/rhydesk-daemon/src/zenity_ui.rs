@@ -27,6 +27,7 @@ use std::time::Duration;
 use crate::consent::{
     resolve_consent, ConsentAnswer, ConsentDecision, ConsentRequest, CONSENT_TIMEOUT_SECS,
 };
+use crate::lock::lock_state;
 use crate::ui::HostUi;
 
 /// The grace past the consent window before a wedged zenity is killed: the
@@ -42,7 +43,7 @@ pub struct ZenityHostUi {
     binary: PathBuf,
     stop: Arc<dyn Fn() + Send + Sync>,
     timeout: Duration,
-    strip: Mutex<Option<Child>>,
+    pub strip: Mutex<Option<Child>>,
 }
 
 impl ZenityHostUi {
@@ -194,7 +195,7 @@ impl HostUi for ZenityHostUi {
                 stop();
             }
         });
-        *self.strip.lock().unwrap() = Some(child);
+        *lock_state(&self.strip, "host strip") = Some(child);
     }
 
     fn hide_strip(&self) {
@@ -205,7 +206,7 @@ impl HostUi for ZenityHostUi {
 /// Close the strip dialog when one is showing: kill it and reap it, so
 /// neither the window nor the process leaks.
 fn close_strip(strip: &Mutex<Option<Child>>) {
-    if let Some(mut child) = strip.lock().unwrap().take() {
+    if let Some(mut child) = lock_state(strip, "host strip").take() {
         let _ = child.kill();
         let _ = child.wait();
     }
@@ -220,6 +221,7 @@ fn close_strip(strip: &Mutex<Option<Child>>) {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    use crate::lock::poison;
     use crate::testutil;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Instant;
@@ -408,5 +410,30 @@ mod tests {
             Duration::from_secs(5),
         );
         ui.hide_strip();
+    }
+
+    /// Issue #9: a panicking holder poisons the strip lock; hiding recovers
+    /// it and kills the strip child it was holding.
+    #[test]
+    fn the_host_ui_recovers_a_poisoned_strip_lock_and_kills_the_child() {
+        let ui = ZenityHostUi::with_binary("/bin/sh", noop_stop(), Duration::from_secs(5));
+        let child = Command::new("/bin/sh")
+            .arg("-c")
+            .arg("sleep 30")
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        *ui.strip.lock().unwrap() = Some(child);
+        poison(&ui.strip);
+        ui.hide_strip();
+
+        // The recovered child was killed and reaped: its /proc entry is gone.
+        let proc_path = format!("/proc/{pid}");
+        let proc = std::path::Path::new(&proc_path);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while proc.exists() {
+            assert!(Instant::now() < deadline, "the strip child must be reaped");
+            std::thread::yield_now();
+        }
     }
 }
