@@ -10,6 +10,7 @@ import 'native/flows.dart';
 import 'native/session.dart';
 import 'native/startup.dart';
 import 'native/wallet.dart';
+import 'phone_clipboard.dart';
 
 /// The share window phases the Rust FFI reports (flows.rs `PHASE_*` words).
 abstract final class SharePhase {
@@ -103,13 +104,22 @@ class Controller extends ChangeNotifier {
     required this.backend,
     DateTime Function()? clock,
     double Function()? refreshRate,
-  }) : _clock = clock ?? DateTime.now {
+    PhoneClipboard? phoneClipboard,
+  }) : _clock = clock ?? DateTime.now,
+       _phoneClipboard =
+           phoneClipboard ??
+           (defaultTargetPlatform == TargetPlatform.android
+               ? PhoneClipboard()
+               : null) {
     _refreshRate = refreshRate;
   }
 
   /// The bridge every operation goes through.
   final Backend backend;
   final DateTime Function() _clock;
+
+  /// The phone's clipboard; null on a computer.
+  final PhoneClipboard? _phoneClipboard;
 
   /// The display's refresh rate, injected for tests (issue #32); null reads it
   /// from the scheduler's platform dispatcher at each pace change.
@@ -159,6 +169,9 @@ class Controller extends ChangeNotifier {
   int _shownTicket = 0;
   bool _disposed = false;
   String? _sessionTarget;
+  // Whether the viewer's clipboard sharing is on during a session (task rk3b,
+  // issue #20); the host's grant decides whether it can run at all.
+  bool _sessionClipboardOn = true;
   DateTime? _shareDeadline;
   DateTime? _consentShownAt;
   BigInt? _lastConsentId;
@@ -237,6 +250,10 @@ class Controller extends ChangeNotifier {
   /// The name being connected to, kept while the session is live so the
   /// screen can label Connecting and Waiting before the peer's alias lands.
   String? get sessionTarget => _sessionTarget;
+
+  /// Whether the viewer's clipboard sharing is on during a session (task rk3b,
+  /// issue #20); effective only when the host granted clipboard.
+  bool get sessionClipboardOn => _sessionClipboardOn;
 
   /// "Expires in …" for the open share window; null when not applicable.
   String? get shareCountdown {
@@ -382,6 +399,22 @@ class Controller extends ChangeNotifier {
   void setUnattended(String deviceId, int? days) => _apply(() {
     backend.setUnattended(deviceId, days);
   });
+
+  /// Switch clipboard text sharing on or off for one already-approved
+  /// controller (issue #20): the owner can allow clipboard for a device
+  /// approved for view/control without re-prompting.
+  void setClipboard(String deviceId, bool enabled) => _apply(() {
+    backend.setClipboard(deviceId, enabled);
+  });
+
+  /// Switch the viewer's own clipboard sharing on or off during a session
+  /// (task rk3b, issue #20): starts or stops the clipboard worker for this
+  /// viewer. The host's grant ([session]) decides whether it can run.
+  void setSessionClipboard(bool enabled) {
+    _sessionClipboardOn = enabled;
+    backend.sessionClipboardSet(enabled: enabled);
+    notifyListeners();
+  }
 
   /// "Share this computer" / "Show QR code" (design 03): open the share
   /// window, restarting it only when none is open or the last one is spent
@@ -534,6 +567,9 @@ class Controller extends ChangeNotifier {
   /// `name` instead of spawning the CLI's X11 viewer. The session runs in
   /// process; the app polls its state for the flow.
   void connectComputer(String name) => _apply(() {
+    // A new session shares the clipboard as far as the host allows.
+    _sessionClipboardOn = true;
+    _phoneClipboard?.reset();
     _sessionTarget = name;
     _session = backend.connectComputer(name);
   });
@@ -795,6 +831,10 @@ class Controller extends ChangeNotifier {
   Timer? _statusTimer;
   Timer? _viewTimer;
   Duration? _viewPeriod;
+  // The clipboard pump (task rk3b, issue #20): while a session is viewing, a
+  // slower timer moves text between the host and the phone's clipboard.
+  static const Duration _clipboardPoll = Duration(milliseconds: 500);
+  Timer? _clipboardTimer;
 
   // The viewer's pacing record (issue #32): what the display-paced fetch did
   // with the frames the engine offered, counted by sequence number.
@@ -824,6 +864,8 @@ class Controller extends ChangeNotifier {
       _viewTimer?.cancel();
       _viewTimer = null;
       _viewPeriod = null;
+      _clipboardTimer?.cancel();
+      _clipboardTimer = null;
       return;
     }
     _statusTimer ??= Timer.periodic(_slowPoll, (_) => _poll());
@@ -831,6 +873,8 @@ class Controller extends ChangeNotifier {
       _viewTimer?.cancel();
       _viewTimer = null;
       _viewPeriod = null;
+      _clipboardTimer?.cancel();
+      _clipboardTimer = null;
       return;
     }
     // The viewing fetch runs once per display refresh, not on a fixed 16 ms
@@ -842,6 +886,31 @@ class Controller extends ChangeNotifier {
       _viewPeriod = period;
     }
     _viewTimer ??= Timer.periodic(period, (_) => _pollView());
+    final phone = _phoneClipboard;
+    if (phone != null) {
+      _clipboardTimer ??= Timer.periodic(
+        _clipboardPoll,
+        (_) => _pollClipboard(phone),
+      );
+    }
+  }
+
+  /// Move clipboard text between the host and the phone (issue #20). On a
+  /// computer the session's own worker does this.
+  void _pollClipboard(PhoneClipboard phone) {
+    if (!_sessionClipboardOn || !(_session?.clipboard ?? false)) {
+      phone.reset();
+      return;
+    }
+    unawaited(
+      phone.exchange(
+        fromHost: backend.sessionClipboardTakeRemote(),
+        inFront:
+            SchedulerBinding.instance.lifecycleState ==
+            AppLifecycleState.resumed,
+        send: (text) => backend.sessionClipboardSendLocal(text: text),
+      ),
+    );
   }
 
   double _displayRefreshRate() {
@@ -1073,6 +1142,7 @@ class Controller extends ChangeNotifier {
     _disposed = true;
     _statusTimer?.cancel();
     _viewTimer?.cancel();
+    _clipboardTimer?.cancel();
     _picture?.dispose();
     _picture = null;
     super.dispose();

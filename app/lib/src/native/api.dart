@@ -113,6 +113,12 @@ List<String> revokeAllAccess() =>
 void setUnattended({required String deviceId, int? days}) =>
     RustLib.instance.api.crateApiSetUnattended(deviceId: deviceId, days: days);
 
+/// Switch clipboard text sharing on or off for one already-approved controller
+/// (issue #20). The owner can grant clipboard to a device approved for
+/// view/control without re-prompting.
+void setClipboard({required String deviceId, required bool enabled}) =>
+    RustLib.instance.api.crateApiSetClipboard(deviceId: deviceId, enabled: enabled);
+
 /// "Share this computer": issue a fresh invitation (design 03). `protected`
 /// seals it into an envelope and returns the twelve words separately.
 InvitationInfo shareComputer({required bool protected}) =>

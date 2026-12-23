@@ -125,10 +125,25 @@ pub struct ShmSegmentInfo {
 pub type XErrorHandler =
     Option<unsafe extern "C" fn(dpy: *mut Display, event: *mut raw::c_void) -> raw::c_int>;
 
+/// An Xlib connection-loss handler (`XIOErrorHandler`, Xlib.h). Xlib calls it
+/// when the server connection dies; the return value is ignored.
+pub type XIOErrorHandler = Option<unsafe extern "C" fn(dpy: *mut Display) -> raw::c_int>;
+
+/// The per-display handler Xlib runs after the connection-loss handler; the
+/// default one calls `exit(1)`. `user_data` is passed through untouched.
+pub type XIOErrorExitHandler =
+    Option<unsafe extern "C" fn(dpy: *mut Display, user_data: *mut raw::c_void)>;
+
 #[link(name = "X11")]
 extern "C" {
     pub fn XInitThreads() -> raw::c_int;
     pub fn XSetErrorHandler(handler: XErrorHandler) -> XErrorHandler;
+    pub fn XSetIOErrorHandler(handler: XIOErrorHandler) -> XIOErrorHandler;
+    pub fn XSetIOErrorExitHandler(
+        dpy: *mut Display,
+        handler: XIOErrorExitHandler,
+        user_data: *mut raw::c_void,
+    );
     pub fn XOpenDisplay(name: *const raw::c_char) -> *mut Display;
     pub fn XCloseDisplay(dpy: *mut Display) -> raw::c_int;
     pub fn XDefaultScreen(dpy: *mut Display) -> raw::c_int;

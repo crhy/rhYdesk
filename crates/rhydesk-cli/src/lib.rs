@@ -26,9 +26,10 @@ mod host;
 mod status;
 // The window viewer draws decoded frames on X11; Android is a controller only,
 // Windows has no X display (its host is the app), and the app shows frames in
-// its own session screen.
+// its own session screen. Public so the end-to-end clipboard test drives the
+// same viewer the CLI runs.
 #[cfg(all(unix, not(target_os = "android")))]
-mod viewer;
+pub mod viewer;
 
 pub use rhydesk_core::messages;
 pub use rhydesk_core::preface;

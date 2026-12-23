@@ -100,11 +100,17 @@ impl Backend {
     }
 
     /// Read the clipboard as text. `Ok(None)` means the desktop holds no
-    /// CF_UNICODETEXT text for this session to serve.
+    /// CF_UNICODETEXT text for this session to serve, or the desktop marks the
+    /// clipboard as a password manager's excluded payload (issue #20).
     pub(crate) fn get_text(&mut self) -> Result<Option<String>> {
-        with_clipboard("OpenClipboard", || match handle_of_clipboard()? {
-            Some(handle) => read_locked_text(handle),
-            None => Ok(None),
+        with_clipboard("OpenClipboard", || {
+            if password_manager_excluded() {
+                return Ok(None);
+            }
+            match handle_of_clipboard()? {
+                Some(handle) => read_locked_text(handle),
+                None => Ok(None),
+            }
         })
     }
 
@@ -134,6 +140,23 @@ impl Backend {
             Ok(())
         });
     }
+}
+
+/// Whether the desktop marks the clipboard as a password manager's excluded
+/// payload (issue #20): a password manager sets the
+/// `ExcludeClipboardContentFromMonitorProcessing` format alongside its text,
+/// and a session must not copy it. The caller holds the open clipboard.
+fn password_manager_excluded() -> bool {
+    let name: Vec<u16> = "ExcludeClipboardContentFromMonitorProcessing"
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    // SAFETY: `name` is a NUL-terminated UTF-16 string that lives for the call;
+    // RegisterClipboardFormatW copies the name and returns its format id.
+    let format = unsafe { ffi::RegisterClipboardFormatW(name.as_ptr()) };
+    // SAFETY: the clipboard is open for this task and the format check reads
+    // its format list, which nothing else can change while it is open.
+    unsafe { ffi::IsClipboardFormatAvailable(format) != 0 }
 }
 
 /// The clipboard's CF_UNICODETEXT handle, or `None` when the desktop holds no
@@ -232,6 +255,50 @@ mod tests {
             assert_eq!(
                 clip.get_text().unwrap().as_deref(),
                 Some("rhYdesk clipboard ✓ café"),
+            );
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn a_password_manager_excluded_clipboard_is_skipped() {
+        // Issue #20: a password manager marks its clipboard with the
+        // ExcludeClipboardContentFromMonitorProcessing format; the session must
+        // not copy it, so a reader sees no text.
+        desktop("clipboard exclude", || {
+            let mut clip = session(ClipboardGrant::Granted);
+            clip.set_text("hunter2")?;
+            with_clipboard("OpenClipboard", || {
+                // SAFETY: the clipboard is open for this task and EmptyClipboard
+                // drops the previous owner's data.
+                if unsafe { ffi::EmptyClipboard() } == 0 {
+                    return Err(backend_error("EmptyClipboard"));
+                }
+                let name: Vec<u16> = "ExcludeClipboardContentFromMonitorProcessing"
+                    .encode_utf16()
+                    .chain(std::iter::once(0))
+                    .collect();
+                // SAFETY: `name` is a NUL-terminated UTF-16 string that lives
+                // for the call; RegisterClipboardFormatW returns its format id.
+                let format = unsafe { ffi::RegisterClipboardFormatW(name.as_ptr()) };
+                // SAFETY: a GMEM_MOVEABLE block of the clipboard's own size,
+                // handed to SetClipboardData which takes ownership on success.
+                let handle = unsafe { ffi::GlobalAlloc(ffi::GMEM_MOVEABLE, 2) };
+                if handle.is_null() {
+                    return Err(backend_error("GlobalAlloc"));
+                }
+                if unsafe { ffi::SetClipboardData(format, handle).is_null() } {
+                    unsafe {
+                        ffi::GlobalFree(handle);
+                    }
+                    return Err(backend_error("SetClipboardData"));
+                }
+                Ok(())
+            })?;
+            assert_eq!(
+                clip.get_text().unwrap(),
+                None,
+                "a password manager's excluded clipboard is skipped"
             );
             Ok(())
         });

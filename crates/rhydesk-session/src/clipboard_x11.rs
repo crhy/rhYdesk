@@ -74,8 +74,26 @@ impl Backend {
         if owner == 0 {
             return Ok(None);
         }
+        // Issue #20 / task rk3b: a password manager marks its clipboard two
+        // ways - the hint property on the owner window (the old shape) and the
+        // hint as a selection target, which is what KeePassXC and KDE offer:
+        // converting the clipboard to `x-kde-passwordManagerHint` returns
+        // `secret`. Either means the clipboard holds a password: skip it. The
+        // target ask is bounded by HINT_TIMEOUT, so a slow or silent owner
+        // holds the worker no more than that and the text request proceeds.
+        if password_manager_hint(conn, owner) {
+            return Ok(None);
+        }
+        let hint = convert_and_read(conn, self.text.as_deref(), conn.hint_target, HINT_TIMEOUT)?;
+        if hint
+            .as_deref()
+            .map(|value| !value.trim().is_empty())
+            .unwrap_or(false)
+        {
+            return Ok(None);
+        }
         for target in [conn.utf8, conn.text_target, conn.string_target] {
-            let result = request_text(conn, self.text.as_deref(), target)?;
+            let result = convert_and_read(conn, self.text.as_deref(), target, PUMP_TIMEOUT)?;
             if result.is_some() {
                 return Ok(result);
             }
@@ -113,6 +131,10 @@ impl Drop for Backend {
 
 /// How long `get_text` waits for a selection response before giving up.
 const PUMP_TIMEOUT: Duration = Duration::from_millis(1500);
+/// How long the password-manager hint ask (issue #20, task rk3b step 5) waits
+/// for the owner's answer: a slow or silent owner holds the worker no more
+/// than this, and the text request proceeds without the hint.
+const HINT_TIMEOUT: Duration = Duration::from_millis(200);
 /// One `poll` slice inside the pump (bounded I/O wait, never a blind sleep).
 const POLL_SLICE_MS: raw::c_int = 25;
 
@@ -123,6 +145,7 @@ struct Conn {
     utf8: ffi::Atom,
     text_target: ffi::Atom,
     string_target: ffi::Atom,
+    hint_target: ffi::Atom,
 }
 
 impl Conn {
@@ -138,6 +161,7 @@ impl Conn {
         let utf8 = intern(dpy, "UTF8_STRING");
         let text_target = intern(dpy, "TEXT");
         let string_target = intern(dpy, "STRING");
+        let hint_target = intern(dpy, "x-kde-passwordManagerHint");
         Ok(Self {
             dpy,
             window,
@@ -145,6 +169,7 @@ impl Conn {
             utf8,
             text_target,
             string_target,
+            hint_target,
         })
     }
 }
@@ -168,8 +193,29 @@ fn intern(dpy: *mut ffi::Display, name: &str) -> ffi::Atom {
     unsafe { ffi::XInternAtom(dpy, c.as_ptr(), 0) }
 }
 
-/// Ask the selection owner for `target` and pump events until the answer.
-fn request_text(conn: &mut Conn, text: Option<&[u8]>, target: ffi::Atom) -> Result<Option<String>> {
+/// Whether the selection owner `owner` is a password manager: KDE sets
+/// `x-kde-passwordManagerHint` on the owner window, naming the manager. A
+/// clipboard carrying it holds a password the session must not copy
+/// (issue #20). Absent, empty or unreadable means "not a password manager".
+fn password_manager_hint(conn: &Conn, owner: ffi::Window) -> bool {
+    let hint = intern(conn.dpy, "x-kde-passwordManagerHint");
+    match read_property(conn, hint, owner) {
+        Ok(Some(text)) => !text.trim().is_empty(),
+        Ok(None) | Err(_) => false,
+    }
+}
+
+/// Ask the selection owner for `target` and pump events until the answer or
+/// `timeout`. Returns the converted property's text; `Ok(None)` on no owner
+/// answer, an empty property, or the timeout. A notify for another target - a
+/// late answer to an earlier request - is skipped, never mistaken for this
+/// request's answer.
+fn convert_and_read(
+    conn: &mut Conn,
+    text: Option<&[u8]>,
+    target: ffi::Atom,
+    timeout: Duration,
+) -> Result<Option<String>> {
     // SAFETY: conn.dpy is live; the selection, target atoms and window all
     // belong to this connection (Conn::open created them), so the conversion
     // request is well-formed.
@@ -184,7 +230,7 @@ fn request_text(conn: &mut Conn, text: Option<&[u8]>, target: ffi::Atom) -> Resu
         );
         ffi::XFlush(conn.dpy);
     }
-    let deadline = Instant::now() + PUMP_TIMEOUT;
+    let deadline = Instant::now() + timeout;
     loop {
         if Instant::now() >= deadline {
             return Ok(None);
@@ -224,6 +270,10 @@ fn request_text(conn: &mut Conn, text: Option<&[u8]>, target: ffi::Atom) -> Resu
                 // above, so buf holds a SelectionNotify; the reference borrows
                 // the caller's buffer, which lives for the whole loop body.
                 let notify = unsafe { &*(buf.as_ptr() as *const ffi::SelectionEvent) };
+                if notify.target != target || notify.selection != conn.clipboard {
+                    // An earlier request's late answer: not this one's.
+                    continue;
+                }
                 if notify.property != 0 {
                     return read_property(conn, notify.property, notify.requestor);
                 }
@@ -363,9 +413,157 @@ mod tests {
     use super::*;
     use crate::clipboard::{ClipboardGrant, SessionClipboard};
     use crate::xvfb::{self, TestConn};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
 
     // The X11 backend through the portable seam: the grant gate is the
     // seam's, the display behaviour is this module's.
+
+    /// A raw selection owner on its own connection: owns CLIPBOARD, answers
+    /// UTF8_STRING with `hunter2` and `x-kde-passwordManagerHint` with
+    /// `secret`. `ready` is set once ownership is claimed (so the reader never
+    /// races ahead of it), `stop` ends the serve loop so the test joins the
+    /// thread. `slow_hint` delays the hint answer past the reader's
+    /// [`HINT_TIMEOUT`]. The owner thread is inside Xlib on its own display
+    /// while the reader pumps on its own - the same shape as the session's
+    /// clipboard worker thread in the end-to-end tests.
+    fn spawn_password_owner(
+        display: String,
+        slow_hint: bool,
+    ) -> (
+        std::thread::JoinHandle<()>,
+        Arc<AtomicBool>,
+        Arc<AtomicBool>,
+    ) {
+        let stop = Arc::new(AtomicBool::new(false));
+        let ready = Arc::new(AtomicBool::new(false));
+        let flag = stop.clone();
+        let seen = ready.clone();
+        let handle = std::thread::spawn(move || {
+            let Some(conn) = TestConn::open(&display) else {
+                return;
+            };
+            let root = unsafe { ffi::XDefaultRootWindow(conn.dpy) };
+            let window = unsafe { ffi::XCreateSimpleWindow(conn.dpy, root, 0, 0, 1, 1, 0, 0, 0) };
+            let clipboard = intern(conn.dpy, "CLIPBOARD");
+            let utf8 = intern(conn.dpy, "UTF8_STRING");
+            let hint = intern(conn.dpy, "x-kde-passwordManagerHint");
+            unsafe {
+                ffi::XSetSelectionOwner(conn.dpy, clipboard, window, ffi::CURRENT_TIME);
+                ffi::XFlush(conn.dpy);
+            }
+            seen.store(true, Ordering::Relaxed);
+            while !flag.load(Ordering::Relaxed) {
+                let fd = unsafe { ffi::XConnectionNumber(conn.dpy) };
+                let mut pf = ffi::PollFd {
+                    fd,
+                    events: ffi::POLLIN,
+                    revents: 0,
+                };
+                let ready_now = unsafe { ffi::poll(&mut pf, 1, 25) };
+                if ready_now < 0 {
+                    break;
+                }
+                if ready_now == 0 {
+                    continue;
+                }
+                while unsafe { ffi::XPending(conn.dpy) } > 0 {
+                    let mut buf = [0u64; 24];
+                    // SAFETY: conn.dpy is the owner thread's live connection
+                    // and `buf.as_mut_ptr()` points to a local [u64; 24]
+                    // buffer - an XEvent's size - that lives for the call.
+                    unsafe {
+                        ffi::XNextEvent(conn.dpy, buf.as_mut_ptr() as *mut raw::c_void);
+                    }
+                    let event_type = unsafe { *(buf.as_ptr() as *const raw::c_int) };
+                    if event_type != ffi::SELECTION_REQUEST {
+                        continue;
+                    }
+                    // SAFETY: event_type was just checked to be
+                    // SELECTION_REQUEST, so buf holds a SelectionRequestEvent;
+                    // the reference borrows the caller's buffer, which lives
+                    // for the whole loop body.
+                    let req = unsafe { &*(buf.as_ptr() as *const ffi::SelectionRequestEvent) };
+                    let (value, target) = if req.target == hint {
+                        if slow_hint {
+                            std::thread::sleep(Duration::from_millis(500));
+                        }
+                        (b"secret".as_slice(), hint)
+                    } else if req.target == utf8 {
+                        (b"hunter2".as_slice(), utf8)
+                    } else {
+                        let notify = ffi::SelectionEvent::selection_notify(
+                            conn.dpy,
+                            req.requestor,
+                            req.selection,
+                            req.target,
+                            0,
+                            ffi::CURRENT_TIME,
+                        );
+                        unsafe {
+                            ffi::XSendEvent(
+                                conn.dpy,
+                                req.requestor,
+                                0,
+                                0,
+                                &notify as *const ffi::SelectionEvent as *mut raw::c_void,
+                            );
+                            ffi::XFlush(conn.dpy);
+                        }
+                        continue;
+                    };
+                    let property = if req.property != 0 {
+                        req.property
+                    } else {
+                        target
+                    };
+                    unsafe {
+                        ffi::XChangeProperty(
+                            conn.dpy,
+                            req.requestor,
+                            property,
+                            req.target,
+                            8,
+                            ffi::PROP_MODE_REPLACE,
+                            value.as_ptr() as *const raw::c_uchar,
+                            value.len() as raw::c_int,
+                        );
+                    }
+                    let notify = ffi::SelectionEvent::selection_notify(
+                        conn.dpy,
+                        req.requestor,
+                        req.selection,
+                        req.target,
+                        property,
+                        ffi::CURRENT_TIME,
+                    );
+                    unsafe {
+                        ffi::XSendEvent(
+                            conn.dpy,
+                            req.requestor,
+                            0,
+                            0,
+                            &notify as *const ffi::SelectionEvent as *mut raw::c_void,
+                        );
+                        ffi::XFlush(conn.dpy);
+                    }
+                }
+            }
+        });
+        (handle, stop, ready)
+    }
+
+    /// Wait (bounded spin) until the owner claims the selection, so the
+    /// reader never races ahead of ownership and passes vacuously.
+    fn wait_for_owner(ready: &AtomicBool) {
+        for _ in 0..200_000 {
+            if ready.load(Ordering::Relaxed) {
+                return;
+            }
+            std::thread::yield_now();
+        }
+        panic!("the owner never claimed the selection");
+    }
 
     #[test]
     fn an_unopenable_display_is_reported() {
@@ -392,6 +590,91 @@ mod tests {
             clip.get_text().unwrap().as_deref(),
             Some("rhYdesk clipboard ✓ café"),
         );
+    }
+
+    #[test]
+    fn a_password_manager_hint_property_clipboard_is_skipped() {
+        // Issue #20, old shape: a clipboard a password manager owns is marked
+        // with `x-kde-passwordManagerHint` on its owner window; the session
+        // must not copy it, so a reader sees no text.
+        let Some(xserver) = xvfb::Xvfb::start() else {
+            eprintln!("skipping: Xvfb not available");
+            return;
+        };
+        let mut owner = SessionClipboard::new(Some(&xserver.display), ClipboardGrant::Granted);
+        owner.set_text("hunter2").unwrap();
+
+        let conn = TestConn::open(&xserver.display).unwrap();
+        // SAFETY: conn.dpy is TestConn's live connection and the atoms are
+        // interned on the same display just below.
+        let clipboard = intern(conn.dpy, "CLIPBOARD");
+        let hint = intern(conn.dpy, "x-kde-passwordManagerHint");
+        let string_type = intern(conn.dpy, "STRING");
+        let owner_window = unsafe { ffi::XGetSelectionOwner(conn.dpy, clipboard) };
+        assert_ne!(owner_window, 0, "the owner session holds the selection");
+        let value = b"keepassxc";
+        unsafe {
+            ffi::XChangeProperty(
+                conn.dpy,
+                owner_window,
+                hint,
+                string_type,
+                8,
+                1, // PropModeReplace
+                value.as_ptr(),
+                value.len() as raw::c_int,
+            );
+            ffi::XFlush(conn.dpy);
+        }
+
+        let mut reader = SessionClipboard::new(Some(&xserver.display), ClipboardGrant::Granted);
+        assert_eq!(
+            reader.get_text().unwrap(),
+            None,
+            "a password manager's clipboard is skipped"
+        );
+    }
+
+    #[test]
+    fn a_password_manager_hint_target_clipboard_is_skipped() {
+        // Issue #20 / task rk3b step 5, current shape (KeePassXC, KDE): the
+        // owner answers a conversion to `x-kde-passwordManagerHint` with
+        // `secret`. The clipboard holds a password, so the reader sees no text.
+        let Some(xserver) = xvfb::Xvfb::start() else {
+            eprintln!("skipping: Xvfb not available");
+            return;
+        };
+        let (owner, stop, ready) = spawn_password_owner(xserver.display.clone(), false);
+        wait_for_owner(&ready);
+        let mut reader = SessionClipboard::new(Some(&xserver.display), ClipboardGrant::Granted);
+        assert_eq!(
+            reader.get_text().unwrap(),
+            None,
+            "a password manager answers the hint target: the clipboard is a password and is skipped"
+        );
+        stop.store(true, Ordering::Relaxed);
+        owner.join().unwrap();
+    }
+
+    #[test]
+    fn a_slow_hint_answer_does_not_stall_the_reader() {
+        // The hint ask is capped at HINT_TIMEOUT: an owner that answers the
+        // hint late (past the cap) must not hold the worker - the text request
+        // proceeds without the hint and the text still arrives.
+        let Some(xserver) = xvfb::Xvfb::start() else {
+            eprintln!("skipping: Xvfb not available");
+            return;
+        };
+        let (owner, stop, ready) = spawn_password_owner(xserver.display.clone(), true);
+        wait_for_owner(&ready);
+        let mut reader = SessionClipboard::new(Some(&xserver.display), ClipboardGrant::Granted);
+        assert_eq!(
+            reader.get_text().unwrap().as_deref(),
+            Some("hunter2"),
+            "the hint answer is capped at HINT_TIMEOUT; the text request proceeds without it"
+        );
+        stop.store(true, Ordering::Relaxed);
+        owner.join().unwrap();
     }
 
     #[test]

@@ -120,6 +120,10 @@ class FfiBackend implements Backend {
       api.setUnattended(deviceId: deviceId, days: days);
 
   @override
+  void setClipboard(String deviceId, bool enabled) =>
+      api.setClipboard(deviceId: deviceId, enabled: enabled);
+
+  @override
   InvitationInfo shareComputer({required bool protected}) =>
       api.shareComputer(protected: protected);
 
@@ -171,6 +175,17 @@ class FfiBackend implements Backend {
   @override
   void sessionText({required String text}) =>
       session.sessionText(text: text);
+
+  @override
+  void sessionClipboardSet({required bool enabled}) =>
+      session.sessionClipboardSet(enabled: enabled);
+
+  @override
+  String? sessionClipboardTakeRemote() => session.sessionClipboardTakeRemote();
+
+  @override
+  void sessionClipboardSendLocal({required String text}) =>
+      session.sessionClipboardSendLocal(text: text);
 
   @override
   void disconnectSession() => session.disconnectSession();
