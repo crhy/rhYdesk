@@ -189,7 +189,7 @@ cat >"$OUT" <<XML
                 </SynchronousCommand>
                 <SynchronousCommand wcm:action="add">
                     <Order>2</Order>
-                    <CommandLine>powershell -NoProfile -ExecutionPolicy Bypass -File A:\RD47SET.PS1</CommandLine>
+                    <CommandLine>cmd /c "echo RD47_STEP_ORDER2&gt;COM1 &amp; powershell -NoProfile -ExecutionPolicy Bypass -File A:\RD47SET.PS1"</CommandLine>
                     <Description>Run the OpenSSH install script that rides on the seed floppy</Description>
                 </SynchronousCommand>
                 <SynchronousCommand wcm:action="add">
@@ -221,10 +221,23 @@ cat >"$PS1_OUT" <<PS1
 #     they are deleted and one RD47sshd allow rule for sshd.exe is added.
 \$ErrorActionPreference = 'Stop'
 Start-Transcript -Path C:\rd47\firstlogon.log
+echo RD47_STEP_CHAIN_START > COM1
 try {
+    # slirp hands the guest its DHCP DNS; if that resolver blackholes, curl
+    # hangs before a single byte. Point the live adapter at public DNS first
+    # (slirp NATs it out through the host), keeping the slirp one as backup.
+    \$if = Get-NetAdapter | Where-Object Status -eq 'Up' | Select-Object -First 1
+    if (\$if) { Set-DnsClientServerAddress -InterfaceIndex \$if.InterfaceIndex -ServerAddresses '1.1.1.1','10.0.2.3' }
     \$url = 'https://github.com/PowerShell/Win32-OpenSSH/releases/download/10.4.0.0p1-Preview/OpenSSH-Win64.zip'
-    curl.exe -L --fail -o C:\rd47\openssh.zip \$url
-    if (\$LASTEXITCODE -ne 0) { throw "curl exit \$LASTEXITCODE" }
+    echo RD47_STEP_CURL_START > COM1
+    \$ok = \$false
+    for (\$a = 1; \$a -le 2 -and -not \$ok; \$a++) {
+        curl.exe -L --fail --connect-timeout 20 --max-time 240 -o C:\rd47\openssh.zip \$url
+        if (\$LASTEXITCODE -eq 0) { \$ok = \$true }
+    }
+    if (-not \$ok) {
+        Invoke-WebRequest -UseBasicParsing -TimeoutSec 240 -Uri \$url -OutFile C:\rd47\openssh.zip
+    }
     echo RD47_STEP_CURL_OK > COM1
     Expand-Archive -Path C:\rd47\openssh.zip -DestinationPath C:\rd47\ossh -Force
     Move-Item -Path C:\rd47\ossh\OpenSSH-Win64 -Destination 'C:\Program Files\OpenSSH'
