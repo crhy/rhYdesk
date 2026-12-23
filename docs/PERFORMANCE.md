@@ -27,6 +27,17 @@ for run in 1 2 3; do
 done
 ```
 
+### Loopback harness
+
+[crates/rhydesk-cli/tests/perf_input_to_display.rs](../crates/rhydesk-cli/tests/perf_input_to_display.rs) measures the whole chain on one machine: a real daemon hub on a private host Xvfb, a raw X11 viewer window on a private viewer Xvfb and one loopback session between them. A keystroke is timestamped where the controller hands it to the session; the run waits until the marker that keystroke painted is the red pixel the viewer blitted, then repeats for 24 keystrokes and 3 seconds of moving block. It reports input p50/p95/p99, delivered frames per second, gap p95/p99, freezes over 250 ms, wire bytes and host queue drops, and prints one [CSV](performance-results.csv) row.
+
+```sh
+RHYDESK_REQUIRE_XVFB=1 cargo test -p rhydesk-cli \
+  typed_input_reaches_a_displayed_pixel_and_motion_keeps_up_under_xvfb -- --nocapture
+```
+
+At cb1f7c9 on a Ryzen 7 7800X3D with rustc 1.99.1 and libvpx12, four runs under a load average of 7-9 gave input p50 44-50 ms, p95 77-88 ms and p99 81-95 ms, 30.2 delivered fps over 91 frames, gap p95 42-43 ms, no freeze and 85-90 kB of wire bytes. Capture is VP8 at 33 ms and 2,000 kbps, the display is 1024x768 and the route is 127.0.0.1, so these numbers bound what the application adds; they are not comparable with the vendor's 53.22 fps at 2560x1440 over 240 ms.
+
 ### Competitor reference
 
 [TailRemote's own WAN report](https://tailremote.com/blog/fastest-remote-desktop-benchmark) gives **53.22 displayed fps** at 2560×1440 over a 240 ms round trip, with zero reported freezes. Its [TailRTC comparison](https://github.com/LewisOrton/tailremote/tree/b75aa6816339f813523d1e7cfd919dca2cec2ce3) measures a different part of the pipeline. Comparing either number directly with our encoder throughput would give a misleading result. Use the vendor report to choose workloads and rerun both products on the same equipment.
