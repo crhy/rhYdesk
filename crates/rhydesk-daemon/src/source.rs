@@ -90,10 +90,12 @@ pub trait FrameSource: Send + Sync {
     /// default does nothing, for sources that never queue.
     fn serve_wake(&self) {}
 
-    /// Tell the source which codecs the attached viewer decodes (its session
-    /// request), before the pump attaches. A source that can encode more than
-    /// one codec picks the best the viewer takes; the default ignores it.
-    fn set_viewer_codecs(&self, _request: &crate::protocol::SessionRequest) {}
+    /// Tell the source what the attached viewer asked for - the codecs it
+    /// decodes, and its display's rate and size (its session request) - before
+    /// the pump attaches. A source that can encode more than one codec or cap
+    /// its capture rate picks the best within what the viewer takes; the
+    /// default ignores it.
+    fn set_viewer_request(&self, _request: &crate::protocol::SessionRequest) {}
 }
 
 /// Where granted input events are applied on the host.

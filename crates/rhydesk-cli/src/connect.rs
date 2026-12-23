@@ -59,10 +59,21 @@ pub fn run_connect(
         &mut computers,
         &identity,
         &keys,
-        &ClientOptions {
-            name: options.name.clone(),
-            host: options.host,
-            port: options.port,
+        // Issue #33: advertise this machine's display rate and size so the
+        // host can pace its capture; best effort, absent when it does not say.
+        &{
+            #[cfg(all(unix, not(target_os = "android")))]
+            let display = rhydesk_session::display_info(None);
+            #[cfg(not(all(unix, not(target_os = "android"))))]
+            let display = None;
+            ClientOptions {
+                name: options.name.clone(),
+                host: options.host,
+                port: options.port,
+                rate_hz: display.map(|(rate, _, _)| rate),
+                width: display.map(|(_, width, _)| width),
+                height: display.map(|(_, _, height)| height),
+            }
         },
         // The CLI prints nothing while connecting; the phases are for the
         // app's session screen, which drives the flow through the FFI bridge.

@@ -47,6 +47,12 @@ pub struct ClientOptions {
     pub host: Option<SocketAddr>,
     /// Daemon port override; otherwise the daemon's default.
     pub port: Option<u16>,
+    /// The viewer's display refresh in Hz (issue #33), advertised to the host
+    /// so it can cap its capture; `None` keeps the host's default schedule.
+    pub rate_hz: Option<u16>,
+    /// The viewer's display size in pixels, advertised with the rate.
+    pub width: Option<u32>,
+    pub height: Option<u32>,
 }
 
 /// What [`establish`] is doing right now, so the caller can show progress while
@@ -179,12 +185,16 @@ pub fn establish_with_dial(
     computers.add_route(&record.device_id(), &addr.to_string())?;
     computers.note_authenticated(&record.device_id())?;
 
-    // Request view and control inside the session.
+    // Request view and control inside the session, advertising the viewer's
+    // display rate and size (issue #33) so the host caps its capture to what
+    // the viewer can present; absent preferences keep the host's default.
     let scope = vec!["view".to_string(), "control".to_string()];
+    let mut request_json = SessionRequest::with_viewer_codecs(&scope);
+    request_json.rate_hz = options.rate_hz;
+    request_json.width = options.width;
+    request_json.height = options.height;
     let mut request = vec![KIND_REQUEST];
-    request.extend_from_slice(&serde_json::to_vec(&SessionRequest::with_viewer_codecs(
-        &scope,
-    ))?);
+    request.extend_from_slice(&serde_json::to_vec(&request_json)?);
     session.send(&request)?;
     progress(ConnectPhase::WaitingForApproval);
 
@@ -476,6 +486,9 @@ mod tests {
             name: "Road".into(),
             host: Some(addr("10.9.0.1:22000")),
             port: None,
+            rate_hz: None,
+            width: None,
+            height: None,
         };
         assert_eq!(
             connect_candidates(&record, &options).unwrap(),
@@ -491,6 +504,9 @@ mod tests {
             name: "Road".into(),
             host: Some(addr("10.9.0.1:22000")),
             port: Some(3000),
+            rate_hz: None,
+            width: None,
+            height: None,
         };
         let candidates = connect_candidates(&record, &options).unwrap();
         assert!(candidates.contains(&addr("10.0.0.5:3000")));
@@ -501,6 +517,9 @@ mod tests {
             name: "Road".into(),
             host: None,
             port: None,
+            rate_hz: None,
+            width: None,
+            height: None,
         };
         assert_eq!(
             connect_candidates(&record, &options).unwrap(),
@@ -538,6 +557,9 @@ mod tests {
             name: "Road".into(),
             host: None,
             port: None,
+            rate_hz: None,
+            width: None,
+            height: None,
         };
         assert_eq!(
             connect_candidates(&record, &options).unwrap(),
@@ -549,6 +571,9 @@ mod tests {
             name: "Road".into(),
             host: Some(addr("10.9.0.1:22000")),
             port: None,
+            rate_hz: None,
+            width: None,
+            height: None,
         };
         assert_eq!(
             connect_candidates(&record, &options).unwrap(),
@@ -629,6 +654,9 @@ mod tests {
             name: "Road".into(),
             host: None,
             port: None,
+            rate_hz: None,
+            width: None,
+            height: None,
         };
         assert!(matches!(
             connect_candidates(&record, &options),
@@ -743,6 +771,9 @@ mod tests {
                 name: "Road".into(),
                 host: None,
                 port: None,
+                rate_hz: None,
+                width: None,
+                height: None,
             },
             &mut |phase| phases.push(phase),
         )
@@ -791,6 +822,9 @@ mod tests {
                 name: "Road".into(),
                 host: None,
                 port: None,
+                rate_hz: None,
+                width: None,
+                height: None,
             },
             &mut |phase| phases.push(phase),
         ) {

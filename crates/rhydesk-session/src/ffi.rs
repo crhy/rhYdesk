@@ -259,6 +259,75 @@ extern "C" {
     ) -> raw::c_int;
 }
 
+// XRandr (X11/extensions/Xrandr.h, libXrandr-dev): the refresh-rate probe a
+// viewer advertises to the host (issue #33) and the host caps its capture by.
+// The rate comes from the active Crtc's mode: dotClock / (hTotal * vTotal).
+#[repr(C)]
+pub struct XRRScreenResources {
+    pub timestamp: raw::c_ulong,
+    pub config_timestamp: raw::c_ulong,
+    pub ncrtc: raw::c_int,
+    pub crtc: *mut raw::c_ulong,
+    pub noutput: raw::c_int,
+    pub outputs: *mut raw::c_ulong,
+    pub nmode: raw::c_int,
+    pub modes: *mut XRRModeInfo,
+}
+
+#[repr(C)]
+pub struct XRRModeInfo {
+    pub id: raw::c_ulong,
+    pub width: raw::c_uint,
+    pub height: raw::c_uint,
+    pub dot_clock: raw::c_ulong,
+    pub h_sync_start: raw::c_uint,
+    pub h_sync_end: raw::c_uint,
+    pub h_total: raw::c_uint,
+    pub h_skew: raw::c_uint,
+    pub v_sync_start: raw::c_uint,
+    pub v_sync_end: raw::c_uint,
+    pub v_total: raw::c_uint,
+    pub name: *mut raw::c_char,
+    pub name_length: raw::c_uint,
+    pub mode_flags: raw::c_ulong,
+}
+
+#[repr(C)]
+pub struct XRRCrtcInfo {
+    pub timestamp: raw::c_ulong,
+    pub x: raw::c_int,
+    pub y: raw::c_int,
+    pub width: raw::c_uint,
+    pub height: raw::c_uint,
+    pub mode: raw::c_ulong,
+    pub rotation: raw::c_int,
+    pub noutput: raw::c_int,
+    pub outputs: *mut raw::c_ulong,
+    pub rotations: raw::c_int,
+    pub npossible: raw::c_int,
+    pub possible: *mut raw::c_ulong,
+}
+
+#[link(name = "Xrandr")]
+extern "C" {
+    pub fn XRRQueryExtension(
+        dpy: *mut Display,
+        event_base: *mut raw::c_int,
+        error_base: *mut raw::c_int,
+    ) -> raw::c_int;
+    pub fn XRRGetScreenResourcesCurrent(
+        dpy: *mut Display,
+        window: Window,
+    ) -> *mut XRRScreenResources;
+    pub fn XRRFreeScreenResources(resources: *mut XRRScreenResources);
+    pub fn XRRGetCrtcInfo(
+        dpy: *mut Display,
+        resources: *mut XRRScreenResources,
+        crtc: raw::c_ulong,
+    ) -> *mut XRRCrtcInfo;
+    pub fn XRRFreeCrtcInfo(info: *mut XRRCrtcInfo);
+}
+
 // System V shared memory (sys/shm.h): the segment behind the XShm attach.
 extern "C" {
     pub fn shmget(key: raw::c_int, size: usize, shmflg: raw::c_int) -> raw::c_int;

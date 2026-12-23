@@ -27,6 +27,7 @@ use crate::{Result, SessionError};
 use std::os::raw;
 use std::ptr;
 use std::slice;
+use std::time::{Duration, Instant};
 
 /// I420 plane stride alignment, as RustDesk uses it (vpx_img_alloc callers).
 const STRIDE_ALIGN: raw::c_uint = 64;
@@ -313,6 +314,17 @@ impl Encoder {
     /// Encode one BGRA frame (4 bytes per pixel, byte order B, G, R, A) and
     /// return every packet the encoder emitted.
     pub fn encode(&mut self, pts_ms: i64, bgra: &[u8]) -> Result<Vec<Packet>> {
+        Ok(self.encode_timed(pts_ms, bgra)?.0)
+    }
+
+    /// Encode one BGRA frame, timing the BGRA→I420 conversion and the codec
+    /// pass separately (issue #33): the daemon paces capture on the grab plus
+    /// these two, so a slow stage is visible on its own.
+    pub fn encode_timed(
+        &mut self,
+        pts_ms: i64,
+        bgra: &[u8],
+    ) -> Result<(Vec<Packet>, Duration, Duration)> {
         let need = self.width as usize * self.height as usize * 4;
         if bgra.len() < need {
             return Err(SessionError::Backend(format!(
@@ -320,6 +332,7 @@ impl Encoder {
                 bgra.len()
             )));
         }
+        let convert_started = Instant::now();
         bgra_to_i420(
             bgra,
             self.width as usize,
@@ -327,6 +340,8 @@ impl Encoder {
             &self.layout,
             &mut self.yuv,
         );
+        let convert = convert_started.elapsed();
+        let codec_started = Instant::now();
         unsafe {
             // SAFETY: self.image is a local vpx_image_t owned by this Encoder;
             // the data pointer is the head of self.yuv - a Vec<u8> sized to the
@@ -363,7 +378,8 @@ impl Encoder {
             },
             "vpx_codec_encode",
         )?;
-        collect_packets(&mut self.ctx)
+        let packets = collect_packets(&mut self.ctx)?;
+        Ok((packets, convert, codec_started.elapsed()))
     }
 
     /// Make the next frame a keyframe, so a viewer that joins or lost a frame

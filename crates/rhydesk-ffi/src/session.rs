@@ -295,10 +295,19 @@ fn run_session(
         keys,
         mut computers,
     } = inputs;
+    // Issue #33: advertise this machine's display rate and size so the host
+    // can pace its capture; best effort, absent when the display does not say.
+    #[cfg(all(unix, not(target_os = "android")))]
+    let display = rhydesk_session::display_info(None);
+    #[cfg(not(all(unix, not(target_os = "android"))))]
+    let display = None;
     let options = ClientOptions {
         name,
         host: None,
         port: None,
+        rate_hz: display.map(|(rate, _, _)| rate),
+        width: display.map(|(_, width, _)| width),
+        height: display.map(|(_, _, height)| height),
     };
     let mut progress = |phase: ConnectPhase| {
         let mut current = state.lock().unwrap();

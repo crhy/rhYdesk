@@ -21,7 +21,7 @@
 //! transport loss.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -121,6 +121,10 @@ pub const VIDEO_INTERVAL: Duration = Duration::from_millis(33);
 /// second. GPU encoding costs ~2 ms a 1080p frame, and the shorter interval
 /// halves the wait between a change on screen and its capture.
 pub const VIDEO_INTERVAL_H264: Duration = Duration::from_millis(16);
+
+/// The highest rate the host captures at, whatever the viewer negotiates
+/// (issue #33): 60 and 120 Hz are the negotiated targets.
+const MAX_CAPTURE_HZ: u16 = 120;
 
 /// The target video bitrate in kbps for the libvpx software encoder (CBR).
 pub const VIDEO_BITRATE_KBPS: u32 = 2000;
@@ -334,6 +338,33 @@ pub struct DesktopFrameSource {
     h264_wanted: AtomicBool,
     /// NVENC failed to open on this host once; do not retry every session.
     nvenc_failed: AtomicBool,
+    /// The capture rate the attached viewer negotiated, in Hz (issue #33);
+    /// 0 means it advertised nothing and the default schedule runs.
+    wanted_rate_hz: AtomicU16,
+    /// The size the attached viewer advertised (issue #33); 0 means unknown.
+    viewer_width: AtomicU32,
+    viewer_height: AtomicU32,
+    /// The last measured stage times in microseconds (issue #33): the screen
+    /// grab, the BGRA→I420 conversion, the codec pass, and how long the last
+    /// frame waited in the queue before the session pump took it.
+    last_capture_us: AtomicU64,
+    last_convert_us: AtomicU64,
+    last_encode_us: AtomicU64,
+    last_queue_us: AtomicU64,
+}
+
+/// The last measured stage times of the capture pipeline, in microseconds
+/// (issue #33): grab, conversion, codec pass and queue wait, each on its own.
+#[derive(Clone, Copy, Debug)]
+pub struct StageMicros {
+    /// How long the last screen grab took.
+    pub capture: u64,
+    /// How long the last BGRA→I420 conversion took.
+    pub convert: u64,
+    /// How long the last codec pass took.
+    pub encode: u64,
+    /// How long the last frame waited in the queue before the pump took it.
+    pub queue: u64,
 }
 
 impl Default for DesktopFrameSource {
@@ -350,6 +381,13 @@ impl Default for DesktopFrameSource {
             resync: AtomicBool::new(false),
             h264_wanted: AtomicBool::new(false),
             nvenc_failed: AtomicBool::new(false),
+            wanted_rate_hz: AtomicU16::new(0),
+            viewer_width: AtomicU32::new(0),
+            viewer_height: AtomicU32::new(0),
+            last_capture_us: AtomicU64::new(0),
+            last_convert_us: AtomicU64::new(0),
+            last_encode_us: AtomicU64::new(0),
+            last_queue_us: AtomicU64::new(0),
         }
     }
 }
@@ -426,6 +464,55 @@ impl DesktopFrameSource {
         self.dropped.load(Ordering::Relaxed)
     }
 
+    /// Whether the queue's age asks for less video: the capture pacer counts
+    /// it as overload next to a frame whose work outlasted its period
+    /// (issue #33).
+    pub fn queue_pressure(&self) -> bool {
+        self.queue.lock().unwrap().pace_factor > 1000
+    }
+
+    /// The size the attached viewer advertised (issue #33); (0, 0) when it
+    /// advertised nothing.
+    pub fn viewer_size(&self) -> (u32, u32) {
+        (
+            self.viewer_width.load(Ordering::Relaxed),
+            self.viewer_height.load(Ordering::Relaxed),
+        )
+    }
+
+    /// The capture rate the viewer negotiated, capped at [`MAX_CAPTURE_HZ`];
+    /// 0 when the viewer advertised nothing and the default schedule runs.
+    pub fn negotiated_ceiling_hz(&self) -> u16 {
+        let rate = self.wanted_rate_hz.load(Ordering::Relaxed);
+        rate.min(MAX_CAPTURE_HZ)
+    }
+
+    /// The last measured stage times of the capture pipeline (issue #33).
+    pub fn stage_micros(&self) -> StageMicros {
+        StageMicros {
+            capture: self.last_capture_us.load(Ordering::Relaxed),
+            convert: self.last_convert_us.load(Ordering::Relaxed),
+            encode: self.last_encode_us.load(Ordering::Relaxed),
+            queue: self.last_queue_us.load(Ordering::Relaxed),
+        }
+    }
+
+    /// Record one frame's stage times (issue #33), each on its own.
+    fn record_stages(&self, timings: &CaptureTimings) {
+        self.last_capture_us.store(
+            u64::try_from(timings.capture.as_micros()).unwrap_or(u64::MAX),
+            Ordering::Relaxed,
+        );
+        self.last_convert_us.store(
+            u64::try_from(timings.convert.as_micros()).unwrap_or(u64::MAX),
+            Ordering::Relaxed,
+        );
+        self.last_encode_us.store(
+            u64::try_from(timings.encode.as_micros()).unwrap_or(u64::MAX),
+            Ordering::Relaxed,
+        );
+    }
+
     /// What the producer reports about its queue (issue #34).
     pub fn stats(&self) -> VideoStats {
         let queue = self.queue.lock().unwrap();
@@ -474,10 +561,13 @@ impl DesktopFrameSource {
             // The bitrate the encoder currently carries, so the pacing reopens
             // it only when the queue's age asks for a different one.
             let mut applied_bitrate = bitrate_kbps;
+            // The negotiated capture rate (issue #33): ceiling 0 keeps the
+            // default schedule until a viewer advertises a rate.
+            let mut pacer = CapturePacer::new(0, interval);
             while !source.stopped.load(Ordering::Relaxed) {
                 let started = Instant::now();
                 if !source.viewing.load(Ordering::Relaxed) {
-                    std::thread::sleep(interval);
+                    std::thread::sleep(pacer.period());
                     continue;
                 }
                 if source.resync.swap(false, Ordering::Relaxed) {
@@ -505,9 +595,30 @@ impl DesktopFrameSource {
                     }
                     applied_bitrate = pacing.bitrate_kbps;
                 }
+                // Issue #33: cap the capture rate on what the viewer asked
+                // for and on the screen's own refresh; 0 means the default
+                // schedule, whose period follows the codec.
+                let mut ceiling = source.negotiated_ceiling_hz();
+                if let Some(refresh) = worker.source_refresh_hz {
+                    ceiling = ceiling.min(refresh);
+                }
+                if ceiling != pacer.ceiling {
+                    pacer.set_ceiling(ceiling);
+                }
+                if ceiling == 0 {
+                    pacer.set_default_period(match worker.encoder.codec() {
+                        StreamCodec::H264 => VIDEO_INTERVAL_H264,
+                        _ => interval,
+                    });
+                }
                 match worker.next_packets() {
-                    Ok(packets) => {
+                    Ok((packets, timings)) => {
                         retry = CAPTURE_RETRY_MIN;
+                        source.record_stages(&timings);
+                        // Issue #33: the pipeline's work for this frame, and
+                        // whether the queue's age says the producer outran the
+                        // link.
+                        pacer.observe(timings.total(), source.queue_pressure());
                         let codec_byte = codec_byte(worker.encoder.codec());
                         for packet in packets {
                             source.push_if_viewing(Frame::with_codec(
@@ -549,16 +660,15 @@ impl DesktopFrameSource {
                         continue;
                     }
                 }
-                let base = match worker.encoder.codec() {
-                    StreamCodec::H264 => VIDEO_INTERVAL_H264,
-                    _ => interval,
-                };
-                // A growing queue stretches the capture interval too, so the
-                // producer slows down before the queue overflows (issue #34).
-                let pace = base * pacing.factor / 1000;
-                let elapsed = started.elapsed();
-                if elapsed < pace {
-                    std::thread::sleep(pace - elapsed);
+                // Deadline pacing (issue #33): the next capture is one period
+                // after this one started, so work that outlasted the period
+                // misses its deadline instead of catching up in a burst. A
+                // growing queue stretches the period too (issue #34).
+                let period = pacer.period() * pacing.factor / 1000;
+                let deadline = started + period;
+                let now = Instant::now();
+                if deadline > now {
+                    std::thread::sleep(deadline - now);
                 }
             }
             // Drain the encoder so the last frames are not lost on stop.
@@ -644,15 +754,17 @@ impl FrameSource for DesktopFrameSource {
         let (frame, captured) = self.queue.lock().unwrap().frames.pop_front()?;
         // The unsent age (issue #34): how long this frame waited in the queue
         // before the pump took it. Bounded: the last AGE_SAMPLES of them.
-        let millis = self
-            .clock
-            .now()
-            .saturating_duration_since(captured)
-            .as_millis();
+        let waited = self.clock.now().saturating_duration_since(captured);
         self.ages
             .lock()
             .unwrap()
-            .record(u64::try_from(millis).unwrap_or(u64::MAX));
+            .record(u64::try_from(waited.as_millis()).unwrap_or(u64::MAX));
+        // The last frame's queue wait on its own (issue #33), next to the
+        // capture, conversion and encode stages.
+        self.last_queue_us.store(
+            u64::try_from(waited.as_micros()).unwrap_or(u64::MAX),
+            Ordering::Relaxed,
+        );
         Some(frame)
     }
 
@@ -673,9 +785,17 @@ impl FrameSource for DesktopFrameSource {
         self.wake.lock().unwrap().served();
     }
 
-    fn set_viewer_codecs(&self, request: &SessionRequest) {
+    fn set_viewer_request(&self, request: &SessionRequest) {
         self.h264_wanted
             .store(request.accepts(CODEC_H264), Ordering::Relaxed);
+        // Issue #33: the viewer advertises its display's rate and size; the
+        // capture thread caps its rate on them (0 means it advertised nothing).
+        self.wanted_rate_hz
+            .store(request.desired_rate_hz().unwrap_or(0), Ordering::Relaxed);
+        self.viewer_width
+            .store(request.width.unwrap_or(0), Ordering::Relaxed);
+        self.viewer_height
+            .store(request.height.unwrap_or(0), Ordering::Relaxed);
     }
 }
 
@@ -688,6 +808,9 @@ struct CaptureWorker {
     encoder: VideoEncoder,
     width: u32,
     height: u32,
+    /// The screen's refresh rate in Hz (issue #33), best effort: `None` when
+    /// the display does not say. The capture rate is capped on it.
+    source_refresh_hz: Option<u16>,
 }
 
 /// The first and the longest wait between attempts to reopen a screen that
@@ -722,18 +845,195 @@ impl CaptureWorker {
                 VideoEncoder::software(VideoCodec::Vp9, width, height, settings.software_kbps)?
             }
         };
+        let source_refresh_hz = {
+            #[cfg(unix)]
+            {
+                capturer.refresh_hz()
+            }
+            #[cfg(windows)]
+            {
+                None
+            }
+        };
         Ok(Self {
             capturer,
             encoder,
             width,
             height,
+            source_refresh_hz,
         })
     }
 
-    /// Grab one screen frame and encode it into video packets.
-    fn next_packets(&mut self) -> Result<Vec<Packet>, DaemonError> {
+    /// Grab one screen frame and encode it into video packets, timing the
+    /// grab, the conversion and the codec pass separately (issue #33).
+    fn next_packets(&mut self) -> Result<(Vec<Packet>, CaptureTimings), DaemonError> {
+        let capture_started = Instant::now();
         let frame = self.capturer.frame()?;
-        Ok(self.encoder.encode(frame.pts_ms as i64, frame.data)?)
+        let capture = capture_started.elapsed();
+        let (packets, convert, encode) =
+            self.encoder.encode_timed(frame.pts_ms as i64, frame.data)?;
+        Ok((
+            packets,
+            CaptureTimings {
+                capture,
+                convert,
+                encode,
+            },
+        ))
+    }
+}
+
+/// One frame's stage times of the capture pipeline (issue #33): the screen
+/// grab, the BGRA→I420 conversion and the codec pass, each on its own.
+struct CaptureTimings {
+    capture: Duration,
+    convert: Duration,
+    encode: Duration,
+}
+
+impl CaptureTimings {
+    /// The whole pipeline's work for one frame.
+    fn total(&self) -> Duration {
+        self.capture + self.convert + self.encode
+    }
+}
+
+/// The capture rates the pacer steps between, highest first (issue #33): the
+/// negotiated rate starts at the highest step at or below the ceiling, and
+/// hysteresis walks it down under overload and back up on sustained headroom.
+const RATE_LADDER: [u16; 4] = [120, 90, 60, 30];
+
+/// Consecutive overloaded frames (work outlasting the period, or the queue's
+/// age asking for less) before the rate steps down one rung (issue #33).
+const OVERLOAD_STREAK: u32 = 4;
+
+/// Consecutive frames with clear headroom (work under half the period) before
+/// the rate steps back up one rung, never past the ceiling (issue #33).
+const HEADROOM_STREAK: u32 = 120;
+
+/// The negotiated capture rate and its hysteresis (issue #33): a ceiling of 0
+/// keeps the default schedule (the codec's base interval) and never steps; a
+/// negotiated ceiling starts at the highest [`RATE_LADDER`] rung at or below
+/// it, steps down after [`OVERLOAD_STREAK`] overloaded frames and back up
+/// after [`HEADROOM_STREAK`] frames with headroom, never past the ceiling.
+struct CapturePacer {
+    ceiling: u16,
+    rate: u16,
+    default_period: Duration,
+    overload_streak: u32,
+    headroom_streak: u32,
+}
+
+impl CapturePacer {
+    /// A pacer at `ceiling`: 0 keeps the default schedule; a rate starts at
+    /// the highest rung at or below it.
+    fn new(ceiling: u16, default_period: Duration) -> Self {
+        Self {
+            ceiling,
+            rate: Self::rate_for(ceiling),
+            default_period,
+            overload_streak: 0,
+            headroom_streak: 0,
+        }
+    }
+
+    /// The rate a ceiling starts at: the highest [`RATE_LADDER`] rung at or
+    /// below it, the ceiling itself when it is below the lowest rung, and 0
+    /// for the default schedule.
+    fn rate_for(ceiling: u16) -> u16 {
+        if ceiling == 0 {
+            0
+        } else {
+            // The ladder runs highest first: the first rung at or below the
+            // ceiling is the highest one.
+            RATE_LADDER
+                .iter()
+                .find(|rung| **rung <= ceiling)
+                .copied()
+                .unwrap_or(ceiling)
+        }
+    }
+
+    /// The period one frame gets at the current rate (issue #33): fractional,
+    /// `1 s / rate`, so 60 Hz is 16.67 ms and 120 Hz 8.33 ms - not a rounded
+    /// interval. The default schedule keeps its configured period.
+    fn period(&self) -> Duration {
+        if self.ceiling == 0 {
+            self.default_period
+        } else {
+            Duration::from_nanos(1_000_000_000 / u64::from(self.rate))
+        }
+    }
+
+    /// Move to a negotiated ceiling (issue #33): 0 restores the default
+    /// schedule; a rate starts at the highest rung at or below it (the rate
+    /// itself when it is below the lowest rung). Streaks restart.
+    fn set_ceiling(&mut self, ceiling: u16) {
+        if ceiling == self.ceiling {
+            return;
+        }
+        self.ceiling = ceiling;
+        self.overload_streak = 0;
+        self.headroom_streak = 0;
+        self.rate = Self::rate_for(ceiling);
+    }
+
+    /// The period the default schedule uses for the current codec (issue
+    /// #33): only read while the ceiling is 0.
+    fn set_default_period(&mut self, period: Duration) {
+        self.default_period = period;
+    }
+
+    /// Watch one frame's work and the queue's age (issue #33): work that
+    /// outlasted the period, or a queue asking for less, is overload and steps
+    /// the rate down after [`OVERLOAD_STREAK`] of them; clear headroom steps
+    /// it back up after [`HEADROOM_STREAK`], never past the ceiling.
+    fn observe(&mut self, work: Duration, pressure: bool) {
+        if self.ceiling == 0 {
+            return;
+        }
+        let period = self.period();
+        if pressure || work >= period {
+            self.headroom_streak = 0;
+            self.overload_streak += 1;
+            if self.overload_streak >= OVERLOAD_STREAK {
+                self.lower_rate();
+                self.overload_streak = 0;
+            }
+        } else if work * 2 < period {
+            self.overload_streak = 0;
+            self.headroom_streak += 1;
+            if self.headroom_streak >= HEADROOM_STREAK {
+                self.higher_rate();
+                self.headroom_streak = 0;
+            }
+        } else {
+            self.overload_streak = 0;
+            self.headroom_streak = 0;
+        }
+    }
+
+    /// Step down one [`RATE_LADDER`] rung (issue #33); a rate below the lowest
+    /// rung halves instead, so an odd negotiated rate can still slow down.
+    fn lower_rate(&mut self) {
+        // The ladder runs highest first: the first rung below the current rate
+        // is the next one down.
+        self.rate = RATE_LADDER
+            .iter()
+            .find(|rung| **rung < self.rate)
+            .copied()
+            .unwrap_or_else(|| self.rate.saturating_sub(self.rate / 2).max(1));
+    }
+
+    /// Step up one [`RATE_LADDER`] rung toward the ceiling (issue #33); a rate
+    /// above the highest rung climbs by one, stopped by the ceiling.
+    fn higher_rate(&mut self) {
+        self.rate = RATE_LADDER
+            .iter()
+            .find(|rung| **rung > self.rate)
+            .copied()
+            .unwrap_or(self.rate + 1)
+            .min(self.ceiling);
     }
 }
 
@@ -857,6 +1157,100 @@ mod tests {
         let source = DesktopFrameSource::with_clock(Arc::clone(&clock) as Arc<dyn Clock>);
         source.seed(bitrate_kbps);
         (clock, source)
+    }
+
+    /// Issue #33: the negotiated period is the exact fraction of a second -
+    /// 60 Hz is 16.67 ms and 120 Hz 8.33 ms, not a rounded interval.
+    #[test]
+    fn the_negotiated_period_is_the_exact_fraction_of_a_second() {
+        let mut pacer = CapturePacer::new(60, VIDEO_INTERVAL);
+        assert_eq!(pacer.period(), Duration::from_nanos(16_666_666));
+        pacer.set_ceiling(120);
+        assert_eq!(pacer.period(), Duration::from_nanos(8_333_333));
+        pacer.set_ceiling(90);
+        assert_eq!(pacer.period(), Duration::from_nanos(11_111_111));
+        pacer.set_ceiling(30);
+        assert_eq!(pacer.period(), Duration::from_nanos(33_333_333));
+    }
+
+    /// Issue #33: work that outlasts the period steps the rate down the ladder
+    /// after [`OVERLOAD_STREAK`] frames, never below the lowest rung.
+    #[test]
+    fn an_overloaded_encoder_steps_the_rate_down_to_the_floor() {
+        let mut pacer = CapturePacer::new(120, VIDEO_INTERVAL);
+        assert_eq!(pacer.rate, 120);
+        // A 20 ms pipeline at 120 Hz (8.3 ms period) misses every deadline.
+        for _ in 0..OVERLOAD_STREAK {
+            pacer.observe(Duration::from_millis(20), false);
+        }
+        assert_eq!(pacer.rate, 90);
+        for _ in 0..OVERLOAD_STREAK {
+            pacer.observe(Duration::from_millis(20), false);
+        }
+        assert_eq!(pacer.rate, 60);
+        for _ in 0..OVERLOAD_STREAK {
+            pacer.observe(Duration::from_millis(20), false);
+        }
+        assert_eq!(pacer.rate, 30);
+        // The floor holds: at 30 Hz the 20 ms work fits the period, and more
+        // overload cannot go below the lowest rung.
+        for _ in 0..(OVERLOAD_STREAK * 4) {
+            pacer.observe(Duration::from_millis(20), false);
+        }
+        assert_eq!(pacer.rate, 30);
+    }
+
+    /// Issue #33: sustained headroom steps the rate back up toward the ceiling,
+    /// never past it.
+    #[test]
+    fn sustained_headroom_restores_the_rate_up_to_the_ceiling() {
+        let mut pacer = CapturePacer::new(120, VIDEO_INTERVAL);
+        for _ in 0..OVERLOAD_STREAK {
+            pacer.observe(Duration::from_millis(20), false);
+        }
+        assert_eq!(pacer.rate, 90);
+        // Clear headroom at 90 Hz (period 11.1 ms): work under half of it.
+        for _ in 0..HEADROOM_STREAK {
+            pacer.observe(Duration::from_millis(4), false);
+        }
+        assert_eq!(pacer.rate, 120, "headroom restored the rate to the ceiling");
+        for _ in 0..HEADROOM_STREAK {
+            pacer.observe(Duration::from_millis(4), false);
+        }
+        assert_eq!(pacer.rate, 120, "the ceiling caps the rate");
+    }
+
+    /// Issue #33: a viewer that asked for 60 caps the rate there, even with
+    /// headroom to spare.
+    #[test]
+    fn a_constrained_viewer_never_captures_faster_than_it_asked() {
+        let mut pacer = CapturePacer::new(60, VIDEO_INTERVAL);
+        assert_eq!(pacer.rate, 60);
+        for _ in 0..(HEADROOM_STREAK * 2) {
+            pacer.observe(Duration::from_millis(1), false);
+        }
+        assert_eq!(pacer.rate, 60);
+    }
+
+    /// Issue #33: with no negotiated rate the default schedule runs and never
+    /// steps, whatever the work or the queue says.
+    #[test]
+    fn the_default_schedule_never_steps() {
+        let mut pacer = CapturePacer::new(0, VIDEO_INTERVAL);
+        for _ in 0..(OVERLOAD_STREAK + HEADROOM_STREAK * 2) {
+            pacer.observe(Duration::from_millis(50), true);
+        }
+        assert_eq!(pacer.period(), VIDEO_INTERVAL);
+    }
+
+    /// Issue #33: the queue's age asking for less video counts as overload.
+    #[test]
+    fn queue_pressure_counts_as_overload() {
+        let mut pacer = CapturePacer::new(120, VIDEO_INTERVAL);
+        for _ in 0..OVERLOAD_STREAK {
+            pacer.observe(Duration::ZERO, true);
+        }
+        assert_eq!(pacer.rate, 90);
     }
 
     #[test]

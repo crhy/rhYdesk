@@ -80,6 +80,10 @@ pub const CODEC_H264: u8 = 3;
 /// Most codec bytes a session request may list (bounded untrusted input).
 pub const MAX_REQUEST_CODECS: usize = 8;
 
+/// The highest viewer display rate a session request may advertise in Hz
+/// (issue #33, bounded untrusted input): anything above is treated as this.
+pub const MAX_VIEWER_RATE_HZ: u16 = 240;
+
 /// The codecs this build's viewer decodes, best first, as sent in a
 /// [`SessionRequest`]. Desktop builds decode H.264 (openh264); the Android
 /// controller is built without it for now.
@@ -175,14 +179,28 @@ pub struct SessionRequest {
     /// viewers need hosts from the same release; the formats are not frozen.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub codecs: Vec<u8>,
+    /// The viewer's display refresh in Hz (issue #33): the rate the viewer
+    /// presents frames at, which the host caps its capture by. Absent (an
+    /// older viewer) means the host keeps its default schedule.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rate_hz: Option<u16>,
+    /// The viewer's display size in pixels, advertised with the rate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub width: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub height: Option<u32>,
 }
 
 impl SessionRequest {
-    /// A request for the named scopes, with no codec list (VP8/VP9 only).
+    /// A request for the named scopes, with no codec list (VP8/VP9 only) and
+    /// no display preferences.
     pub fn new(scope: &[String]) -> Self {
         Self {
             scope: scope.to_vec(),
             codecs: Vec::new(),
+            rate_hz: None,
+            width: None,
+            height: None,
         }
     }
 
@@ -192,6 +210,9 @@ impl SessionRequest {
         Self {
             scope: scope.to_vec(),
             codecs: viewer_codecs().to_vec(),
+            rate_hz: None,
+            width: None,
+            height: None,
         }
     }
 
@@ -205,6 +226,15 @@ impl SessionRequest {
             return codec == CODEC_VP8 || codec == CODEC_VP9;
         }
         self.codecs.contains(&codec)
+    }
+
+    /// The capture rate the viewer asked for (issue #33), bounded: `None`
+    /// when the viewer advertised no rate or an unusable one, else its rate
+    /// clamped to 1..=[`MAX_VIEWER_RATE_HZ`].
+    pub fn desired_rate_hz(&self) -> Option<u16> {
+        self.rate_hz
+            .filter(|rate| *rate > 0)
+            .map(|rate| rate.min(MAX_VIEWER_RATE_HZ))
     }
 }
 
@@ -675,9 +705,50 @@ mod tests {
         let flood = SessionRequest {
             scope: vec!["view".into()],
             codecs: vec![CODEC_H264; MAX_REQUEST_CODECS + 1],
+            rate_hz: None,
+            width: None,
+            height: None,
         };
         assert!(!flood.accepts(CODEC_H264), "an oversized list is ignored");
         assert!(flood.accepts(CODEC_VP9));
+    }
+
+    #[test]
+    fn a_session_request_advertises_the_viewer_rate_and_size() {
+        // Issue #33: the rate and size are optional; an older viewer sends
+        // neither and the wire form is exactly what it was before.
+        let old: SessionRequest = serde_json::from_str(r#"{"scope":["view"]}"#).unwrap();
+        assert_eq!(old.rate_hz, None);
+        assert_eq!(old.width, None);
+        assert_eq!(old.height, None);
+        assert_eq!(old.desired_rate_hz(), None);
+
+        let request = SessionRequest {
+            scope: vec!["view".into()],
+            codecs: vec![CODEC_H264],
+            rate_hz: Some(120),
+            width: Some(2560),
+            height: Some(1440),
+        };
+        let json = serde_json::to_string(&request).unwrap();
+        let round: SessionRequest = serde_json::from_str(&json).unwrap();
+        assert_eq!(round.rate_hz, Some(120));
+        assert_eq!(round.width, Some(2560));
+        assert_eq!(round.height, Some(1440));
+        assert_eq!(round.desired_rate_hz(), Some(120));
+
+        // The bounds on untrusted input: zero is no preference, and a rate
+        // above the cap is treated as the cap.
+        let zero = SessionRequest {
+            rate_hz: Some(0),
+            ..SessionRequest::new(&["view".into()])
+        };
+        assert_eq!(zero.desired_rate_hz(), None);
+        let wild = SessionRequest {
+            rate_hz: Some(u16::MAX),
+            ..SessionRequest::new(&["view".into()])
+        };
+        assert_eq!(wild.desired_rate_hz(), Some(MAX_VIEWER_RATE_HZ));
     }
     use std::io::Cursor;
 

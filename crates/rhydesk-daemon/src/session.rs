@@ -188,7 +188,7 @@ pub fn handle_connection(
     watch.set_read_timeout(None)?;
     let (wake_tx, wake_rx) = mpsc::channel();
     // The codec follows what this viewer decodes (H.264 on NVENC hosts).
-    source.set_viewer_codecs(&request);
+    source.set_viewer_request(&request);
     source.set_wake(Some(wake_tx.clone()));
     let watcher = std::thread::spawn(move || watch_stream(watch, wake_tx));
 

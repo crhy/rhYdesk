@@ -111,6 +111,26 @@ impl VideoEncoder {
         }
     }
 
+    /// Encode one frame, timing the stages separately (issue #33): the
+    /// software encoder splits its BGRA→I420 conversion from the codec pass;
+    /// NVENC does its row copy inside the encode, so the conversion reads as
+    /// zero and the whole pass as the encode.
+    pub fn encode_timed(
+        &mut self,
+        pts_ms: i64,
+        bgra: &[u8],
+    ) -> Result<(Vec<Packet>, std::time::Duration, std::time::Duration)> {
+        match self {
+            VideoEncoder::Vpx { encoder, .. } => encoder.encode_timed(pts_ms, bgra),
+            #[cfg(target_os = "linux")]
+            VideoEncoder::Nvenc(encoder) => {
+                let started = std::time::Instant::now();
+                let packets = encoder.encode(pts_ms, bgra)?;
+                Ok((packets, std::time::Duration::ZERO, started.elapsed()))
+            }
+        }
+    }
+
     /// Make the next frame a keyframe (libvpx's force-keyframe flag, or an
     /// NVENC forced IDR).
     pub fn request_keyframe(&mut self) {

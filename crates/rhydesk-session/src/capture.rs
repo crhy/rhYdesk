@@ -222,6 +222,15 @@ impl Capturer {
         Ok((width, height))
     }
 
+    /// The screen's refresh rate in Hz through XRandr, best effort (issue
+    /// #33): `None` when the extension is absent, no Crtc is active, or the
+    /// computed rate is implausible. The host caps its capture by it.
+    pub fn refresh_hz(&self) -> Option<u16> {
+        // SAFETY: self.dpy is the live connection this capturer opened and
+        // self.root its root window; both are valid for the XRandr queries.
+        refresh_hz_of(self.dpy, self.root)
+    }
+
     /// Grab the next full-screen frame. The server writes the segment before
     /// the request completes, so the pixels are readable as soon as this
     /// returns (verified against Xvfb). When the screen changed size since
@@ -273,6 +282,99 @@ impl Drop for Capturer {
 
 fn backend_from_os(what: &str) -> SessionError {
     SessionError::Backend(format!("{what}: {}", std::io::Error::last_os_error()))
+}
+
+/// The refresh rate in Hz of the active CRTCs on this display (issue #33):
+/// the rate of each active Crtc's mode, `dotClock / (hTotal * vTotal)`, and
+/// the minimum across them - a safe cap for a multi-monitor root. Best
+/// effort: `None` when XRandr is absent, no Crtc is active, or the rate is
+/// implausible (outside 20-360 Hz).
+fn refresh_hz_of(dpy: *mut ffi::Display, root: ffi::Window) -> Option<u16> {
+    // SAFETY: dpy is a live connection; the extension query writes the two
+    // out-parameters, which are this frame's locals.
+    let mut event_base = 0i32;
+    let mut error_base = 0i32;
+    if unsafe { ffi::XRRQueryExtension(dpy, &mut event_base, &mut error_base) } == 0 {
+        return None;
+    }
+    // SAFETY: dpy is live and root is its root window; the returned resources
+    // are freed below exactly once.
+    let resources = unsafe { ffi::XRRGetScreenResourcesCurrent(dpy, root) };
+    if resources.is_null() {
+        return None;
+    }
+    let mut best: Option<u16> = None;
+    // SAFETY: resources is the structure XRRGetScreenResourcesCurrent just
+    // returned; its arrays are valid for ncrtc/nmode entries, and each
+    // CrtcInfo is freed before the loop moves on.
+    unsafe {
+        let info_list = &*resources;
+        for i in 0..info_list.ncrtc as usize {
+            let crtc = *info_list.crtc.add(i);
+            let crtc_ptr = ffi::XRRGetCrtcInfo(dpy, resources, crtc);
+            if crtc_ptr.is_null() {
+                continue;
+            }
+            let crtc_info = &*crtc_ptr;
+            if crtc_info.mode != 0 && info_list.nmode > 0 && !info_list.modes.is_null() {
+                for m in 0..info_list.nmode as usize {
+                    let mode = &*info_list.modes.add(m);
+                    if mode.id != crtc_info.mode
+                        || mode.h_total == 0
+                        || mode.v_total == 0
+                        || mode.dot_clock == 0
+                    {
+                        continue;
+                    }
+                    let rate = mode.dot_clock as f64 / (mode.h_total as f64 * mode.v_total as f64);
+                    let hz = rate.round() as u64;
+                    if (20..=360).contains(&hz) {
+                        best = Some(best.map_or(hz as u16, |current: u16| current.min(hz as u16)));
+                    }
+                    break;
+                }
+            }
+            ffi::XRRFreeCrtcInfo(crtc_ptr);
+        }
+        ffi::XRRFreeScreenResources(resources);
+    }
+    best
+}
+
+/// The viewer machine's display (issue #33): its refresh rate in Hz and its
+/// root size in pixels, advertised in the session request so the host can cap
+/// its capture. Best effort: `None` when the display cannot be opened, XRandr
+/// is absent, or the refresh is implausible.
+pub fn display_info(display: Option<&str>) -> Option<(u16, u32, u32)> {
+    let dpy = open_display(display).ok()?;
+    // SAFETY: dpy is the live connection open_display just opened; the root,
+    // geometry and refresh queries run against it, and the connection is
+    // closed exactly once here.
+    let (rate, size) = unsafe {
+        let root = ffi::XDefaultRootWindow(dpy);
+        let rate = refresh_hz_of(dpy, root);
+        let mut root_return: ffi::Window = 0;
+        let (mut x, mut y, mut border_width) = (0, 0, 0);
+        let (mut width, mut height, mut depth) = (0u32, 0u32, 0u32);
+        let got = ffi::XGetGeometry(
+            dpy,
+            root,
+            &mut root_return,
+            &mut x,
+            &mut y,
+            &mut width,
+            &mut height,
+            &mut border_width,
+            &mut depth,
+        );
+        let size = (got != 0).then_some((width, height));
+        ffi::XCloseDisplay(dpy);
+        (rate, size)
+    };
+    match (rate, size) {
+        (Some(rate), Some((width, height))) => Some((rate, width, height)),
+        _ => None,
+    }
 }
 
 #[cfg(test)]

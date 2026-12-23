@@ -78,7 +78,7 @@ mod ffi;
 mod vpx;
 
 #[cfg(all(unix, not(target_os = "android")))]
-pub use capture::Capturer;
+pub use capture::{display_info, Capturer};
 #[cfg(any(target_os = "windows", all(unix, not(target_os = "android"))))]
 pub use clipboard::{ClipboardGrant, SessionClipboard};
 pub use codec::{StreamCodec, VideoDecoder, VideoEncoder};
