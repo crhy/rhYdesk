@@ -38,7 +38,7 @@ jobs:
         with:
           components: clippy, rustfmt
       - name: System packages (docs/BUILDING.md)
-        run: sudo apt-get update && sudo apt-get install -y libvpx-dev libx11-dev libxext-dev libxtst-dev libxrandr-dev xvfb
+        run: sudo apt-get update && sudo apt-get install -y libvpx-dev libx11-dev libxext-dev libxtst-dev libxrandr-dev libxdamage-dev xvfb
       - name: cargo fmt --check
         run: cargo fmt --all --check
       - name: cargo clippy
@@ -74,7 +74,7 @@ jobs:
           channel: stable
           cache: true
       - name: System packages
-        run: sudo apt-get update && sudo apt-get install -y libvpx-dev libx11-dev libxext-dev libxtst-dev libxrandr-dev xvfb libgtk-3-dev clang cmake ninja-build
+        run: sudo apt-get update && sudo apt-get install -y libvpx-dev libx11-dev libxext-dev libxtst-dev libxrandr-dev libxdamage-dev xvfb libgtk-3-dev clang cmake ninja-build
       - name: Version (the tag must match on a tag push; a dispatch dry-run uses the workspace version)
         run: |
           ver="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)"

@@ -9,6 +9,12 @@ Android controller ([docs/RELEASE.md](docs/RELEASE.md) lists what works and what
 - A phone that joined the mesh can now reach the pairing it was invited to: the mesh owner opens that one listener
   to that one phone while the pairing runs, and keeps the route only while the phone's grant lives (#29).
 - The mesh owner applies new grants, revocations and expiries within about a second, without a manual reload.
+- A still screen is no longer encoded 30 times a second: once the picture is sharp, one frame a second keeps the
+  connection checked, and any change is sent at once (#35).
+- Input that arrives right after control was taken away is judged by the new rights, however quiet the session was.
+- A still screen is no longer grabbed at all: the X DAMAGE extension on X11 and DXGI Desktop Duplication on Windows
+  report that nothing moved, so an idle host reads no pixels; the pixel comparison stays as the fallback when change
+  tracking is unavailable (#35).
 
 ## test2 refresh - 2026-12-22
 
