@@ -56,15 +56,21 @@ pub fn check_owner_inputs(
         });
     }
 
-    if !data_dir.is_dir() {
+    // The data directory is the owner setup's own doing: it creates the
+    // directory it writes its configuration into, so a fresh install needs
+    // nothing there beforehand (issue #15, "in a few steps"). Only a path
+    // that cannot be a directory is a problem.
+    if data_dir.exists() && !data_dir.is_dir() {
         problems.push(PrereqProblem {
             problem: format!(
-                "{} is missing - the owner setup writes its configuration here",
+                "{} is not a directory - the owner setup writes its configuration here",
                 data_dir.display()
             ),
-            fix: "the owner setup creates it: rhydesk-meshd owner --binary <path> --data-dir <dir> ...".to_string(),
+            fix: "remove that file: the owner setup creates the directory it writes into"
+                .to_string(),
         });
-    } else if public_host.is_none() {
+    }
+    if public_host.is_none() {
         // Loopback mode serves manual TLS material; public mode certifies at
         // start and needs none of these files beforehand.
         for file in ["cert.pem", "key.pem", "noise.key"] {
@@ -176,6 +182,59 @@ mod tests {
         assert!(
             problems.is_empty(),
             "a complete setup must pass: {problems:?}"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A fresh install names no data directory (issue #15, "in a few steps"):
+    /// the owner setup creates the directory it writes its configuration into,
+    /// so the check must not block on one.
+    #[test]
+    fn a_fresh_install_needs_no_data_directory_of_its_own() {
+        let dir = temp_dir("fresh-data-dir");
+        let binary = fake_binary(&dir);
+        let directory = dir.join("rhYdesk-directory");
+        std::fs::create_dir_all(&directory).unwrap();
+        let data_dir = dir.join("fresh-owner");
+        assert!(
+            !data_dir.exists(),
+            "the test needs a data directory that does not exist yet"
+        );
+        let problems = check_owner_inputs(
+            &binary,
+            &data_dir,
+            None,
+            Some("owner.example"),
+            Some(&directory),
+            &pin_of(&binary),
+        );
+        assert!(
+            problems.is_empty(),
+            "the owner setup creates its own data directory: {problems:?}"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_data_directory_path_that_is_a_file_names_its_fix() {
+        let dir = temp_dir("file-data-dir");
+        let (binary, _material, pin) = ready_loopback(&dir);
+        let blocked = dir.join("blocked");
+        std::fs::write(&blocked, b"not a directory").unwrap();
+        let problems = check_owner_inputs(
+            &binary,
+            &blocked,
+            Some("https://owner.example:8443"),
+            None,
+            Some(&dir.join("rhYdesk-directory")),
+            &pin,
+        );
+        assert!(
+            problems
+                .iter()
+                .any(|problem| problem.problem.contains("is not a directory")),
+            "{:?}",
+            problems
         );
         std::fs::remove_dir_all(&dir).unwrap();
     }
