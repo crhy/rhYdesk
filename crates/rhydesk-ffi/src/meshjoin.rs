@@ -17,12 +17,10 @@
 //!   pinned against representative libtailscale strings.
 
 use std::io;
-use std::io::Write;
 use std::net::{Ipv4Addr, SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
@@ -336,20 +334,71 @@ pub fn daemon_running() -> bool {
 }
 
 /// Ask a running daemon to join the owner's mesh with this invite (task rk3n
-/// step 5): the daemon spends the key and listens, so the computer is reachable
-/// as a host over the mesh with no command and no second invitation. The key is
-/// written to the daemon over loopback and never stored here.
-pub fn daemon_mesh_join(server: &str, auth_key: &str) -> io::Result<()> {
+/// step 5) and read its one-line answer back (task rk3o step 5): the daemon
+/// spends the key and listens, so the computer is reachable as a host over the
+/// mesh with no command and no second invitation. The connection opens with the
+/// hello (the machine's token, command role, task rk3o step 1). The key is
+/// written to the daemon over loopback and never stored here. `Ok(Some(address))`
+/// is the tailnet address the daemon joined at.
+pub fn daemon_mesh_join(server: &str, auth_key: &str) -> io::Result<Option<String>> {
     let mut stream = std::net::TcpStream::connect(daemon_control_addr())?;
+    send_daemon_hello(&mut stream)?;
     let command = rhydesk_daemon::control::UiCommand::MeshJoin {
         server: server.to_string(),
         key: auth_key.to_string(),
     };
+    write_daemon_command(&mut stream, &command)?;
+    match read_daemon_reply(&mut stream)? {
+        rhydesk_daemon::control::MeshReply::Ok { address } => Ok(address),
+        rhydesk_daemon::control::MeshReply::Err { message } => Err(io::Error::other(message)),
+    }
+}
+
+/// Send the control-channel hello (task rk3o step 1) on a daemon connection:
+/// the machine's token and the command role, so the daemon accepts the CLI's or
+/// the app's command connection.
+fn send_daemon_hello(stream: &mut std::net::TcpStream) -> io::Result<()> {
+    use std::io::Write;
+    let token = crate::machine::data_dir()
+        .ok()
+        .and_then(|dir| {
+            std::fs::read_to_string(dir.join(rhydesk_daemon::control::CONTROL_TOKEN_FILE)).ok()
+        })
+        .unwrap_or_default();
+    let hello = rhydesk_daemon::control::Hello::Hello {
+        token,
+        role: rhydesk_daemon::control::Role::Command,
+    };
     let mut line =
-        serde_json::to_string(&command).map_err(|error| io::Error::other(error.to_string()))?;
+        serde_json::to_string(&hello).map_err(|error| io::Error::other(error.to_string()))?;
     line.push('\n');
     stream.write_all(line.as_bytes())?;
     stream.flush()
+}
+
+/// Write one command line to a daemon connection.
+fn write_daemon_command(
+    stream: &mut std::net::TcpStream,
+    command: &rhydesk_daemon::control::UiCommand,
+) -> io::Result<()> {
+    use std::io::Write;
+    let mut line =
+        serde_json::to_string(command).map_err(|error| io::Error::other(error.to_string()))?;
+    line.push('\n');
+    stream.write_all(line.as_bytes())?;
+    stream.flush()
+}
+
+/// Read one [`MeshReply`] line from a daemon connection.
+fn read_daemon_reply(
+    stream: &mut std::net::TcpStream,
+) -> io::Result<rhydesk_daemon::control::MeshReply> {
+    use std::io::BufRead;
+    let mut reader = std::io::BufReader::new(stream.try_clone()?);
+    let mut line = String::new();
+    reader.read_line(&mut line)?;
+    serde_json::from_str::<rhydesk_daemon::control::MeshReply>(line.trim())
+        .map_err(|error| io::Error::other(error.to_string()))
 }
 
 /// The daemon's membership record (`mesh-member.json`), the one membership a
@@ -358,6 +407,7 @@ pub fn daemon_mesh_join(server: &str, auth_key: &str) -> io::Result<()> {
 struct DaemonMember {
     #[allow(dead_code)]
     version: u32,
+    #[allow(dead_code)]
     login_server: String,
     address: String,
     #[allow(dead_code)]
@@ -403,40 +453,35 @@ impl MeshClient for DaemonMeshClient {
         if let Some(member) = load_daemon_member(&self.dir) {
             return parse_mesh_address(&member.address);
         }
-        // Not yet joined: ask the running daemon to join with this invite, then
-        // wait for its record to appear (bounded; the daemon retries on its own).
-        daemon_mesh_join(login_server, auth_key)
+        // Not yet joined: ask the running daemon to join with this invite and
+        // read its one-line answer (task rk3o step 5) - no file polling, the
+        // daemon answers when the outcome is known.
+        let address = daemon_mesh_join(login_server, auth_key)
             .map_err(|error| classify_tsnet_error(&error.to_string()))?;
-        let deadline = Instant::now() + Duration::from_secs(10);
-        loop {
-            if let Some(member) = load_daemon_member(&self.dir) {
-                return parse_mesh_address(&member.address);
-            }
-            if Instant::now() >= deadline {
-                return Err(MeshJoinError::ControlUnreachable);
-            }
-            std::thread::sleep(Duration::from_millis(50));
+        match address {
+            Some(address) => parse_mesh_address(&address),
+            None => Err(MeshJoinError::ControlUnreachable),
         }
     }
 
     fn dial_tcp(&self, addr: SocketAddr) -> io::Result<TcpStream> {
-        let member = load_daemon_member(&self.dir).ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::NotConnected,
-                "the computer is not on the mesh yet",
-            )
-        })?;
-        // Resume the daemon's node from its state directory: the same membership
-        // the daemon answers on, no second invite and no second record.
-        let node = rhydesk_tsnet::start(
-            &self.dir.join(rhydesk_daemon::mesh::STATE_DIR_NAME),
-            &member.hostname,
-            &member.login_server,
-            "",
-        )
-        .map_err(|error| io::Error::other(error.0))?;
-        node.dial_tcp(&addr.to_string())
-            .map_err(|error| io::Error::other(error.0))
+        // Dial through the daemon's own node (task rk3o step 4): the daemon
+        // dials with its membership and copies bytes both ways on this
+        // connection, so the app never touches the mesh state. The connection
+        // opens with the hello (command role + token), then the dial command,
+        // then the one-line answer; once it says ok, this stream is the peer.
+        let mut stream = std::net::TcpStream::connect(daemon_control_addr())?;
+        send_daemon_hello(&mut stream)?;
+        write_daemon_command(
+            &mut stream,
+            &rhydesk_daemon::control::UiCommand::MeshDial {
+                addr: addr.to_string(),
+            },
+        )?;
+        match read_daemon_reply(&mut stream)? {
+            rhydesk_daemon::control::MeshReply::Ok { .. } => Ok(stream),
+            rhydesk_daemon::control::MeshReply::Err { message } => Err(io::Error::other(message)),
+        }
     }
 }
 
@@ -1108,19 +1153,26 @@ mod tests {
     /// untouched.
     #[test]
     fn a_computer_with_a_daemon_uses_the_daemons_one_membership() {
-        use std::io::BufRead;
+        use std::io::{BufRead, Write};
 
         let _lock = run_lock();
         let dir = temp_dir("daemon-mesh-computer");
-        // The fake daemon: a control listener that takes the MeshJoin command,
-        // checks it, and then writes the membership record the daemon leaves.
+        // The fake daemon: a control listener that takes the hello (task rk3o
+        // step 1) and the MeshJoin command, checks it, writes the membership
+        // record the daemon leaves, and answers the join in one line (task rk3o
+        // step 5).
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         crate::meshjoin::set_daemon_control_override(Some(addr));
         let dir_c = dir.clone();
         let handle = std::thread::spawn(move || {
             let (stream, _) = listener.accept().unwrap();
-            let mut reader = std::io::BufReader::new(stream);
+            let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
+            let mut writer = stream;
+            let mut hello_buf = Vec::new();
+            reader.read_until(b'\n', &mut hello_buf).unwrap();
+            let _hello: rhydesk_daemon::control::Hello =
+                serde_json::from_slice(&hello_buf).unwrap();
             let mut buf = Vec::new();
             reader.read_until(b'\n', &mut buf).unwrap();
             let command: rhydesk_daemon::control::UiCommand = serde_json::from_slice(&buf).unwrap();
@@ -1133,6 +1185,12 @@ mod tests {
                         br#"{"version":1,"login_server":"https://mesh.example.test:443","address":"100.64.0.7","hostname":"Office PC"}"#,
                     )
                     .unwrap();
+                    let reply =
+                        rhydesk_daemon::control::MeshReply::ok(Some("100.64.0.7".to_string()));
+                    let mut line = serde_json::to_string(&reply).unwrap();
+                    line.push('\n');
+                    writer.write_all(line.as_bytes()).unwrap();
+                    writer.flush().unwrap();
                 }
                 other => panic!("unexpected command: {other:?}"),
             }
