@@ -417,6 +417,9 @@ mod tests {
     use rhydesk_transport::{connect, Session, SessionConfig, StaticKeys, TransportError};
 
     use crate::consent::{ConsentDecision, ConsentRequest};
+    // Only the Xvfb end-to-end tests read the age budget, and there is no X
+    // server on Windows to drive (the same gate the desktop tests use).
+    #[cfg(unix)]
     use crate::desktop::VIDEO_AGE_BUDGET;
     use crate::notify::SessionMode;
     use crate::protocol::{
