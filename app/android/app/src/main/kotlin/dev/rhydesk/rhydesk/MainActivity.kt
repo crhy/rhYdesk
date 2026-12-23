@@ -68,12 +68,8 @@ class MainActivity : FlutterActivity() {
                             // app that put it there (a password manager, say). The
                             // controller asks before sending clipboard text to the
                             // host; sensitive text stays on the phone.
-                            val sensitive = clipboardManager?.primaryClip?.let { clip ->
-                                (0 until clip.itemCount).any { i ->
-                                    clip.getItemAt(i).description.extras
-                                        ?.getBoolean(ClipDescription.EXTRA_IS_SENSITIVE) == true
-                                }
-                            } ?: false
+                            val sensitive = clipboardManager?.primaryClipDescription?.extras
+                                ?.getBoolean(ClipDescription.EXTRA_IS_SENSITIVE) ?: false
                             result.success(sensitive)
                         }
                         else -> result.notImplemented()

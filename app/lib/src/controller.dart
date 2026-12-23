@@ -3,7 +3,6 @@ import 'dart:ui' as ui;
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/scheduler.dart';
-import 'package:flutter/services.dart';
 
 import 'backend.dart';
 import 'native/api.dart';
@@ -11,6 +10,7 @@ import 'native/flows.dart';
 import 'native/session.dart';
 import 'native/startup.dart';
 import 'native/wallet.dart';
+import 'phone_clipboard.dart';
 
 /// The share window phases the Rust FFI reports (flows.rs `PHASE_*` words).
 abstract final class SharePhase {
@@ -104,13 +104,22 @@ class Controller extends ChangeNotifier {
     required this.backend,
     DateTime Function()? clock,
     double Function()? refreshRate,
-  }) : _clock = clock ?? DateTime.now {
+    PhoneClipboard? phoneClipboard,
+  }) : _clock = clock ?? DateTime.now,
+       _phoneClipboard =
+           phoneClipboard ??
+           (defaultTargetPlatform == TargetPlatform.android
+               ? PhoneClipboard()
+               : null) {
     _refreshRate = refreshRate;
   }
 
   /// The bridge every operation goes through.
   final Backend backend;
   final DateTime Function() _clock;
+
+  /// The phone's clipboard; null on a computer.
+  final PhoneClipboard? _phoneClipboard;
 
   /// The display's refresh rate, injected for tests (issue #32); null reads it
   /// from the scheduler's platform dispatcher at each pace change.
@@ -558,6 +567,9 @@ class Controller extends ChangeNotifier {
   /// `name` instead of spawning the CLI's X11 viewer. The session runs in
   /// process; the app polls its state for the flow.
   void connectComputer(String name) => _apply(() {
+    // A new session shares the clipboard as far as the host allows.
+    _sessionClipboardOn = true;
+    _phoneClipboard?.reset();
     _sessionTarget = name;
     _session = backend.connectComputer(name);
   });
@@ -823,8 +835,6 @@ class Controller extends ChangeNotifier {
   // slower timer moves text between the host and the phone's clipboard.
   static const Duration _clipboardPoll = Duration(milliseconds: 500);
   Timer? _clipboardTimer;
-  String? _lastSentClipboard;
-  static const MethodChannel _clipboardChannel = MethodChannel('rhydesk/clipboard');
 
   // The viewer's pacing record (issue #32): what the display-paced fetch did
   // with the frames the engine offered, counted by sequence number.
@@ -876,30 +886,31 @@ class Controller extends ChangeNotifier {
       _viewPeriod = period;
     }
     _viewTimer ??= Timer.periodic(period, (_) => _pollView());
-    _clipboardTimer ??= Timer.periodic(_clipboardPoll, (_) => _pollClipboard());
+    final phone = _phoneClipboard;
+    if (phone != null) {
+      _clipboardTimer ??= Timer.periodic(
+        _clipboardPoll,
+        (_) => _pollClipboard(phone),
+      );
+    }
   }
 
-  /// Move clipboard text between the host and the phone while a session is
-  /// viewing (task rk3b, issue #20): text the host copied lands on the phone's
-  /// clipboard; text the phone copied while it is in front rides to the host,
-  /// unless Android marks it sensitive.
-  void _pollClipboard() {
-    final remote = backend.sessionClipboardTakeRemote();
-    if (remote != null && remote.isNotEmpty) {
-      Clipboard.setData(ClipboardData(text: remote));
-    }
-    if (SchedulerBinding.instance.lifecycleState != AppLifecycleState.resumed) {
+  /// Move clipboard text between the host and the phone (issue #20). On a
+  /// computer the session's own worker does this.
+  void _pollClipboard(PhoneClipboard phone) {
+    if (!_sessionClipboardOn || !(_session?.clipboard ?? false)) {
+      phone.reset();
       return;
     }
-    Clipboard.getData(Clipboard.kTextPlain).then((clip) {
-      final text = clip?.text;
-      if (text == null || text.isEmpty || text == _lastSentClipboard) return;
-      _clipboardChannel.invokeMethod<bool>('isSensitive').then((sensitive) {
-        if (sensitive ?? false) return;
-        backend.sessionClipboardSendLocal(text: text);
-        _lastSentClipboard = text;
-      }).catchError((_) {});
-    }).catchError((_) {});
+    unawaited(
+      phone.exchange(
+        fromHost: backend.sessionClipboardTakeRemote(),
+        inFront:
+            SchedulerBinding.instance.lifecycleState ==
+            AppLifecycleState.resumed,
+        send: (text) => backend.sessionClipboardSendLocal(text: text),
+      ),
+    );
   }
 
   double _displayRefreshRate() {

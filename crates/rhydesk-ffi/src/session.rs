@@ -228,8 +228,25 @@ impl ClipboardHandle {
             remote: Arc::new(Mutex::new(None)),
             local_tx,
             local_rx,
-            enabled: Arc::new(AtomicBool::new(false)),
+            enabled: Arc::new(AtomicBool::new(true)),
             granted: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    /// Whether text may move now: the host granted it and the switch is on.
+    fn active(&self) -> bool {
+        self.granted.load(Ordering::Relaxed) && self.enabled.load(Ordering::Relaxed)
+    }
+
+    /// Start or stop this computer's clipboard worker to match. It polls the
+    /// viewer's own display and never blocks the session pump; dropping it
+    /// frees the selection it owns.
+    fn follow_switch(&mut self) {
+        #[cfg(any(target_os = "windows", all(unix, not(target_os = "android"))))]
+        if !self.active() {
+            self.worker = None;
+        } else if self.worker.is_none() {
+            self.worker = Some(ClipboardSync::start(None));
         }
     }
 }
@@ -602,15 +619,8 @@ fn set_viewing(
     handle
         .granted
         .store(established.clipboard, Ordering::Relaxed);
-    handle
-        .enabled
-        .store(established.clipboard, Ordering::Relaxed);
-    #[cfg(any(target_os = "windows", all(unix, not(target_os = "android"))))]
-    if established.clipboard && handle.worker.is_none() {
-        // The worker polls the viewer's own display (`$DISPLAY`); it never
-        // blocks the session pump, which only takes reported copies from it.
-        handle.worker = Some(ClipboardSync::start(None));
-    }
+    // The session bar's switch is the user's: a reconnect leaves it alone.
+    handle.follow_switch();
 }
 
 /// Record the reconnecting state (task rd28): a dropped session keeps the
@@ -685,9 +695,10 @@ fn pump(
         {
             let mut handle = clipboard.lock().unwrap();
             #[cfg(any(target_os = "windows", all(unix, not(target_os = "android"))))]
-            if handle.enabled.load(Ordering::Relaxed) {
+            if handle.active() {
                 if let Some(worker) = handle.worker.as_mut() {
                     if let Some(text) = worker.take_local_change() {
+                        state.lock().unwrap().clipboard_note = None;
                         for message in clipboard_messages(&text).unwrap_or_default() {
                             if let Err(error) = established.session.send(&message) {
                                 return PumpOutcome::Failed(error);
@@ -699,7 +710,7 @@ fn pump(
                     }
                 }
             }
-            if handle.enabled.load(Ordering::Relaxed) {
+            if handle.active() {
                 while let Ok(text) = handle.local_rx.try_recv() {
                     if text.len() > CLIPBOARD_TOTAL_MAX_BYTES {
                         note_too_large(state);
@@ -725,7 +736,9 @@ fn pump(
                     // in the slot for the app to take. A chunked send (step 6) is
                     // reassembled, and the complete text is delivered once.
                     if let Ok(payload) = clipboard_payload(&buffer) {
-                        if let Some(text) = clipboard_reassembler.push(payload) {
+                        let complete = clipboard_reassembler.push(payload);
+                        let active = clipboard.lock().unwrap().active();
+                        if let Some(text) = complete.filter(|_| active) {
                             #[cfg(any(
                                 target_os = "windows",
                                 all(unix, not(target_os = "android"))
@@ -988,25 +1001,11 @@ pub fn session_clipboard_set(enabled: bool) -> Result<(), FfiError> {
         if current.phase != SESSION_PHASE_VIEWING {
             return Err(FfiError::new("the session is not live"));
         }
-        let granted = run
-            .clipboard
-            .lock()
-            .unwrap()
-            .granted
-            .load(Ordering::Relaxed);
-        current.clipboard = enabled && granted;
+        current.clipboard_note = None;
     }
     let mut handle = run.clipboard.lock().unwrap();
     handle.enabled.store(enabled, Ordering::Relaxed);
-    #[cfg(any(target_os = "windows", all(unix, not(target_os = "android"))))]
-    if enabled && handle.granted.load(Ordering::Relaxed) {
-        if handle.worker.is_none() {
-            handle.worker = Some(ClipboardSync::start(None));
-        }
-    } else {
-        // Dropping the worker stops it and frees the selection it owns.
-        handle.worker = None;
-    }
+    handle.follow_switch();
     Ok(())
 }
 
@@ -1039,14 +1038,15 @@ pub fn session_clipboard_send_local(text: &str) -> Result<(), FfiError> {
         if current.phase != SESSION_PHASE_VIEWING {
             return Err(FfiError::new("the session is not live"));
         }
-        if !current.clipboard {
-            return Err(FfiError::new("clipboard is off for this session"));
-        }
+    }
+    if !run.clipboard.lock().unwrap().active() {
+        return Err(FfiError::new("clipboard is off for this session"));
     }
     if text.len() > CLIPBOARD_TOTAL_MAX_BYTES {
         note_too_large(&run.state);
         return Ok(());
     }
+    run.state.lock().unwrap().clipboard_note = None;
     let _ = run
         .clipboard
         .lock()
