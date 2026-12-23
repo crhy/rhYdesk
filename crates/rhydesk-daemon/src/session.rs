@@ -108,6 +108,15 @@ pub fn handle_connection(
 
     // The bounded plaintext hello: the controller claims its identity key.
     let hello_bytes = read_bounded(&mut stream, HELLO_MAX_BYTES)?;
+    // Online mode (issue #39 step 3): with incoming connections off, nobody
+    // gets in, standing or not. The record is read fresh on every connection,
+    // so it works again the moment the switch is on, without pairing again.
+    if !crate::notify::incoming_setting(hub.data_dir()) {
+        return refuse(
+            &mut stream,
+            "This computer is not accepting connections right now",
+        );
+    }
     let hello: Hello = serde_json::from_slice(&hello_bytes)
         .map_err(|_| DaemonError::Protocol("malformed hello".into()))?;
     if hello.v != HELLO_VERSION {

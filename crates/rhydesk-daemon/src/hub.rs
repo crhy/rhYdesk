@@ -1445,6 +1445,72 @@ mod tests {
     }
 
     #[test]
+    fn incoming_off_refuses_every_connection_until_the_switch_is_on() {
+        // Issue #39 step 3: online mode decides. With incoming connections off
+        // nobody gets in, standing or not; the client reads the message, and it
+        // works again the moment the switch is on, without pairing again.
+        let dir = testutil::temp_dir("incoming-off");
+        let host = Identity::generate();
+        let host_key = host.public_key();
+        let host_keys = StaticKeys::generate();
+        let controller = Identity::generate();
+        let controller_id = *controller.device_id();
+
+        GrantStore::open(&dir)
+            .unwrap()
+            .issue_standing(
+                *host.device_id(),
+                controller_id,
+                "Road laptop",
+                ScopeFlags::VIEW,
+                None,
+                None,
+            )
+            .unwrap();
+        std::fs::write(
+            dir.join("machine.json"),
+            br#"{"version":1,"display_name":"x","incoming_enabled":false,"theme":"system"}"#,
+        )
+        .unwrap();
+
+        let (tx, _rx) = mpsc::channel();
+        let ui = Arc::new(FixedHostUi::new(ConsentDecision::approved(
+            ScopeFlags::VIEW,
+        )));
+        let (hub, addr) = spawn_hub(
+            &dir,
+            host,
+            &host_keys,
+            ui,
+            Arc::new(NullFrameSource),
+            Arc::new(ChannelSink { tx }),
+        );
+
+        let error = match establish(&addr, &controller, host_key, host_keys.public(), &["view"]) {
+            Ok(_) => panic!("the connection must be refused while incoming is off"),
+            Err(error) => error,
+        };
+        assert_eq!(
+            error,
+            "This computer is not accepting connections right now"
+        );
+
+        // The switch on: the same standing grant serves at once, no re-pairing.
+        std::fs::write(
+            dir.join("machine.json"),
+            br#"{"version":1,"display_name":"x","incoming_enabled":true,"theme":"system"}"#,
+        )
+        .unwrap();
+        let (mut session, consent) =
+            establish(&addr, &controller, host_key, host_keys.public(), &["view"]).unwrap();
+        assert!(consent.is_approved());
+
+        let _ = session.close();
+        hub.stop();
+        testutil::cleanup(&dir);
+    }
+
+    #[test]
     fn control_scope_applies_input() {
         let dir = testutil::temp_dir("control");
         let host = Identity::generate();
