@@ -258,6 +258,10 @@ exit /b 0
 sc.exe qc sshd >C:\rd47\sshd-diag.log 2>&1
 sc.exe query sshd >>C:\rd47\sshd-diag.log 2>&1
 "C:\Program Files\OpenSSH\sshd.exe" -t >>C:\rd47\sshd-diag.log 2>&1
+start "" /b "C:\Program Files\OpenSSH\sshd.exe" -d -ddd >>C:\rd47\sshd-run.log 2>&1
+ping -n 6 127.0.0.1 >nul
+taskkill /im sshd.exe /f >nul 2>&1
+for /f "usebackq delims=" %%l in (C:\rd47\sshd-run.log) do >COM1 echo RD47_SSHD_RUN %%l
 for /f "usebackq delims=" %%l in (C:\rd47\sshd-diag.log) do >COM1 echo RD47_SSHD_DIAG %%l
 >COM1 echo RD47_SSHD_DOWN
 exit /b 1
