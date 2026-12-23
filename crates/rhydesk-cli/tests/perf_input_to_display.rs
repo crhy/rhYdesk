@@ -8,6 +8,12 @@
 //! and the link is 127.0.0.1. The numbers describe this harness only; the
 //! TailRemote pairing, the optical timing and the WAN conditions in
 //! [docs/PERFORMANCE.md](../../../docs/PERFORMANCE.md) still need a real host.
+//!
+//! The harness drives two private Xvfb servers and a raw socket option only
+//! Unix has, so it compiles and runs on desktop Unix like the other end-to-end
+//! harnesses (issue #8: the Windows job compiles every test target).
+
+#![cfg(unix)]
 
 use std::collections::VecDeque;
 use std::ffi::CString;
