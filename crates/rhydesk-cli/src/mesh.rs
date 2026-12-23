@@ -11,7 +11,7 @@
 use std::io::Write;
 use std::path::Path;
 
-use rhydesk_daemon::mesh::{self, MeshMember};
+use rhydesk_daemon::mesh;
 
 use crate::CliError;
 
@@ -70,14 +70,10 @@ pub fn run_mesh_leave(data_dir: &Path, out: &mut impl Write) -> Result<(), CliEr
     Ok(())
 }
 
-/// The membership a join leaves behind, for the status verb's caller.
-pub fn member_of(data_dir: &Path) -> Option<MeshMember> {
-    mesh::load(data_dir)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rhydesk_daemon::mesh::MeshMember;
 
     fn temp_dir(name: &str) -> std::path::PathBuf {
         let dir =

@@ -44,7 +44,7 @@ pub use commands::{
 pub use connect::{run_connect, ConnectOptions};
 pub use discovery::{discovered_host, DISCOVER_TIMEOUT};
 pub use host::{run_share, ClaimOutcome, ShareOptions, DEFAULT_PORT, DEFAULT_TIMEOUT_SECS};
-pub use mesh::{member_of, run_mesh_join, run_mesh_leave, run_mesh_status};
+pub use mesh::{run_mesh_join, run_mesh_leave, run_mesh_status};
 pub use rhydesk_core::preface::{read_preface, write_preface, PREFACE_MAX_BYTES};
 pub use rhydesk_core::routes::{
     connect_bounded, interface_addresses, is_mesh_address, usable_interface_addresses,
