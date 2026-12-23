@@ -66,7 +66,10 @@ $osDlls = @(
     "userenv.dll", "ntdll.dll", "ucrtbase.dll",
     "psapi.dll", "rpcrt4.dll", "imm32.dll", "opengl32.dll",
     "uiautomationcore.dll", "oleacc.dll", "propsys.dll",
-    "bcryptprimitives.dll", "mpr.dll"
+    "bcryptprimitives.dll", "mpr.dll",
+    # msvcrt.dll: the legacy CRT every Windows ships; the mingw-built
+    # tailscale.dll (the embedded mesh client, task rk3m) imports it.
+    "msvcrt.dll"
 )
 foreach ($forbidden in @("vcruntime140.dll", "vcruntime140_1.dll", "msvcp140.dll")) {
     if ($osDlls -contains $forbidden) {
@@ -154,6 +157,27 @@ try {
         }
         exit 1
     }
+
+    # The embedded mesh client must really be inside (task rk3m, step 6): the
+    # installer carries tailscale.dll beside the app and the daemon, and the
+    # two binaries that use it import it by name.
+    foreach ($tree in @(
+        [pscustomobject]@{ Label = "zip"; Root = $zipTree },
+        [pscustomobject]@{ Label = "install"; Root = $installDir }
+    )) {
+        foreach ($rel in @("app\tailscale.dll", "bin\tailscale.dll")) {
+            $p = Join-Path $tree.Root $rel
+            if (-not (Test-Path $p)) { throw "the $($tree.Label) tree has no $rel - the mesh client is not inside" }
+        }
+        foreach ($importer in @("bin\rhydeskd.exe", "app\rhydesk_ffi.dll")) {
+            $deps = Get-ImportedDlls (Join-Path $tree.Root $importer)
+            if ($deps -notcontains "tailscale.dll") {
+                throw "$importer in the $($tree.Label) tree does not import tailscale.dll - the embedded mesh client is not wired in"
+            }
+        }
+    }
+    Write-Host "mesh client OK: tailscale.dll ships beside the app and the daemon, and both import it"
+
     Write-Host ""
     Write-Host "DLL closure OK: every import of every exe/dll in both trees ships in the bundle or is an OS DLL"
 } finally {

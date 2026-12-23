@@ -145,6 +145,9 @@ produces a ZIP payload plus, when Inno Setup 6.3+ (`iscc.exe`) is installed, the
   bridge by name and the Windows loader searches the executable's own directory first)
 - `%ProgramFiles%\rhydesk\bin\rhydesk.exe` — the CLI
 - `%ProgramFiles%\rhydesk\bin\rhydeskd.exe` — the host daemon
+- `%ProgramFiles%\rhydesk\tailscale.dll` — the built-in mesh client (21,685,760
+  bytes), beside the app and again in `bin\` beside the daemon, which imports it
+  by name; no Tailscale install, driver or admin panel is needed
 - The CLI lives in `bin\` because it and the app are both named `rhydesk.exe` and cannot share a directory;
   the app finds both programs without depending on the environment variable: `RHYDESK_BIN_DIR`
   first (which the installer sets and broadcasts), then the `bin` directory beside the app
@@ -162,6 +165,8 @@ runtime system-wide, which is why CI never saw the problem, and on a clean PC th
 `scripts/package-windows.ps1` therefore copies the three DLLs from the build machine's
 Visual Studio redist next to every exe (the app's directory and `bin\` - Flutter's
 documented app-local deployment), so the zip and the installer both carry them.
+The mesh client's `tailscale.dll` is copied the same way, and the closure check
+asserts it is present beside the app and the daemon and that both import it.
 `scripts/windows/check-dll-closure.ps1` runs in the bundle job after packaging and is
 the regression proof: on the extracted zip and on a silent install of the setup.exe it
 lists every import of every .exe/.dll with `dumpbin /dependents`, and every imported DLL

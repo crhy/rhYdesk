@@ -158,6 +158,10 @@ impl DaemonHub {
         source: Arc<dyn FrameSource>,
         sink: Arc<dyn InputSink>,
     ) -> Result<(), DaemonError> {
+        // The daemon's own port: a mesh session arrives on a tsnet socketpair
+        // with no local address, so the port is given to each session rather
+        // than read from its stream.
+        let service_port = listener.local_addr()?.port();
         while !self.stop.load(Ordering::Relaxed) {
             self.watch_access();
             self.service_close_request();
@@ -171,9 +175,15 @@ impl DaemonHub {
                     let source = Arc::clone(&source);
                     let sink = Arc::clone(&sink);
                     thread::spawn(move || {
-                        if let Err(error) =
-                            session::handle_connection(stream, peer_addr, hub, ui, source, sink)
-                        {
+                        if let Err(error) = session::handle_connection(
+                            stream,
+                            peer_addr,
+                            service_port,
+                            hub,
+                            ui,
+                            source,
+                            sink,
+                        ) {
                             println!("session from {peer_addr} failed: {error}");
                         }
                     });
@@ -184,6 +194,7 @@ impl DaemonHub {
                     if let Some(stream) = self.take_mesh_session() {
                         self.serve_mesh(
                             stream,
+                            service_port,
                             Arc::clone(&ui),
                             Arc::clone(&source),
                             Arc::clone(&sink),
@@ -232,6 +243,7 @@ impl DaemonHub {
     fn serve_mesh(
         &self,
         stream: TcpStream,
+        service_port: u16,
         ui: Arc<dyn HostUi>,
         source: Arc<dyn FrameSource>,
         sink: Arc<dyn InputSink>,
@@ -244,7 +256,9 @@ impl DaemonHub {
         let sink = Arc::clone(&sink);
         thread::spawn(move || {
             let peer: std::net::SocketAddr = "127.0.0.1:0".parse().unwrap();
-            if let Err(error) = session::handle_connection(stream, peer, hub, ui, source, sink) {
+            if let Err(error) =
+                session::handle_connection(stream, peer, service_port, hub, ui, source, sink)
+            {
                 println!("mesh session failed: {error}");
             }
         });
@@ -597,7 +611,21 @@ mod tests {
         host_static: &[u8; 32],
         scope: &[&str],
     ) -> Result<(Session<TcpStream>, ConsentResult), String> {
-        let mut stream = TcpStream::connect(addr).map_err(|error| error.to_string())?;
+        let stream = TcpStream::connect(addr).map_err(|error| error.to_string())?;
+        establish_on(stream, controller, host_key, host_static, scope)
+    }
+
+    /// The handshake over an already-connected stream (task rk3m): the same
+    /// hello, ack, transport connect, request and consent the LAN path runs,
+    /// so a session established over the mesh tailnet is byte-for-byte the
+    /// same flow.
+    fn establish_on(
+        mut stream: TcpStream,
+        controller: &Identity,
+        host_key: VerifyingKey,
+        host_static: &[u8; 32],
+        scope: &[&str],
+    ) -> Result<(Session<TcpStream>, ConsentResult), String> {
         stream
             .set_read_timeout(Some(Duration::from_secs(30)))
             .map_err(|error| error.to_string())?;
@@ -2810,5 +2838,540 @@ mod tests {
         let _ = setup.session.close();
         setup.hub.stop();
         testutil::cleanup(&dir);
+    }
+
+    // ---- task rk3m step 6: the loopback-Headscale mesh gate ----
+    //
+    // Two hosts and a viewer over the owner's real Headscale on the loopback
+    // interface: join, a session over the mesh, a second host refused at hello
+    // (the mesh authorizes nothing), the owner dies and the live session
+    // survives on its direct path, the owner comes back and a new session
+    // establishes, and a revoke closes it. The test re-execs itself once: the
+    // Go runtime inside libtailscale snapshots the process environment at
+    // startup, so the owner CA must be in SSL_CERT_FILE before the process
+    // starts (the same re-exec the rhydesk-tsnet gate uses).
+
+    /// Marks the re-exec'd run: the work directory travels through it.
+    #[cfg(feature = "integration")]
+    const MESH_WORK_ENV: &str = "RHYDESK_DAEMON_MESH_TEST_WORK";
+    /// The loopback control plane ports, away from the owner PC's real ones.
+    #[cfg(feature = "integration")]
+    const MESH_CONTROL_PORT: u16 = 18453;
+    #[cfg(feature = "integration")]
+    const MESH_GRPC_PORT: u16 = 18454;
+    /// The desk port the ACL admits and both hosts listen on.
+    #[cfg(feature = "integration")]
+    const MESH_DESK_PORT: u16 = 21001;
+
+    #[cfg(feature = "integration")]
+    #[test]
+    fn two_hosts_and_a_viewer_over_the_owner_loopback_headscale() {
+        if let Some(work) = std::env::var_os(MESH_WORK_ENV) {
+            run_mesh_gate(PathBuf::from(work));
+            return;
+        }
+        let work = mesh_work_dir();
+        mesh_generate_tls(&work);
+        mesh_reexec_with_ca(&work);
+    }
+
+    /// The re-exec'd run: the whole gate, in the work directory the first run
+    /// prepared (TLS material included).
+    #[cfg(feature = "integration")]
+    fn run_mesh_gate(work: PathBuf) {
+        let mut guard = MeshGuard {
+            child: None,
+            work: work.clone(),
+        };
+
+        // The owner setup: rhydesk-mesh's loopback configuration on the test
+        // ports, with a test-only ACL for the three test members.
+        let owner_dir = work.join("owner");
+        std::fs::create_dir_all(&owner_dir).unwrap();
+        let mut config = rhydesk_mesh::config::OwnerConfig::new(
+            format!("https://127.0.0.1:{MESH_CONTROL_PORT}"),
+            owner_dir.clone(),
+        );
+        config.listen_addr = format!("127.0.0.1:{MESH_CONTROL_PORT}");
+        config.grpc_listen_addr = format!("127.0.0.1:{MESH_GRPC_PORT}");
+        std::fs::write(
+            owner_dir.join("config.yaml"),
+            rhydesk_mesh::config::render_headscale_config(&config),
+        )
+        .unwrap();
+        std::fs::write(owner_dir.join("policy.hujson"), mesh_policy()).unwrap();
+        let tls = work.join("tls");
+        std::fs::copy(tls.join("cert.pem"), owner_dir.join("cert.pem")).unwrap();
+        std::fs::copy(tls.join("key.pem"), owner_dir.join("key.pem")).unwrap();
+
+        let headscale = mesh_headscale_binary();
+        let config_path = owner_dir.join("config.yaml");
+        guard.child = Some(
+            rhydesk_mesh::spawn_pinned(&headscale, &config_path)
+                .expect("the pinned headscale must start"),
+        );
+        mesh_wait_ready(&headscale, &config_path);
+
+        // One mesh user and one single-use preauth key per member, through the
+        // headscale CLI - the flow the owner PC's invite uses. The keys go
+        // straight into the embedded client and never reach a log.
+        let key_a = mesh_preauth_key(&headscale, &config_path, "mesh-a");
+        let key_b = mesh_preauth_key(&headscale, &config_path, "mesh-b");
+        let key_viewer = mesh_preauth_key(&headscale, &config_path, "mesh-viewer");
+
+        let control_url = format!("https://127.0.0.1:{MESH_CONTROL_PORT}");
+
+        // Host A: joins with the invite, listens on the desk port, and its hub
+        // answers mesh sessions with the same consent as the LAN ones.
+        let dir_a = work.join("host-a");
+        std::fs::create_dir_all(&dir_a).unwrap();
+        let host_a = rhydesk_identity::Identity::generate();
+        let host_a_key = host_a.public_key();
+        let host_a_keys = rhydesk_transport::StaticKeys::generate();
+        let viewer = rhydesk_identity::Identity::generate();
+        rhydesk_directory::GrantStore::open(&dir_a)
+            .unwrap()
+            .issue(
+                *host_a.device_id(),
+                *viewer.device_id(),
+                "Road laptop",
+                view_and_control(),
+                None,
+            )
+            .unwrap();
+        let queue_a = Arc::new(crate::source::FrameQueue::new());
+        let ui_a = Arc::new(FixedHostUi::new(ConsentDecision::approved(
+            view_and_control(),
+        )));
+        let (hub_a, _lan_a) = spawn_hub(
+            &dir_a,
+            host_a,
+            &host_a_keys,
+            ui_a,
+            Arc::clone(&queue_a) as Arc<dyn crate::source::FrameSource>,
+            Arc::new(crate::source::NoopInputSink),
+        );
+        let member_a = crate::mesh::join(&dir_a, &control_url, &key_a, "mesh-a")
+            .expect("host A must join the owner's mesh");
+        let (rx_a, _address_a) = crate::mesh::listen(&dir_a, MESH_DESK_PORT)
+            .expect("host A's mesh listener must start")
+            .expect("the membership record must exist after the join");
+        hub_a.set_mesh_listener(rx_a);
+        let address_a = member_a.address;
+
+        // Host B: the second machine, joined the same way. Its hub is up so a
+        // dial to it would be answered; here it is the peer that dials A.
+        let dir_b = work.join("host-b");
+        std::fs::create_dir_all(&dir_b).unwrap();
+        let host_b = rhydesk_identity::Identity::generate();
+        let host_b_keys = rhydesk_transport::StaticKeys::generate();
+        let ui_b = Arc::new(FixedHostUi::new(ConsentDecision::approved(
+            view_and_control(),
+        )));
+        let (_hub_b, _lan_b) = spawn_hub(
+            &dir_b,
+            host_b,
+            &host_b_keys,
+            ui_b,
+            Arc::new(crate::source::NullFrameSource),
+            Arc::new(crate::source::NoopInputSink),
+        );
+        let member_b = crate::mesh::join(&dir_b, &control_url, &key_b, "mesh-b")
+            .expect("host B must join the owner's mesh");
+        let (_rx_b, _address_b) = crate::mesh::listen(&dir_b, MESH_DESK_PORT)
+            .expect("host B's mesh listener must start")
+            .expect("the membership record must exist after the join");
+
+        // The viewer: a third machine on the mesh, dialing host A's tailnet
+        // address and running the same handshake the LAN path runs.
+        let node_viewer = rhydesk_tsnet::start(
+            &work.join("viewer-state"),
+            "mesh-viewer",
+            &control_url,
+            &key_viewer,
+        )
+        .expect("the viewer must join the owner's mesh");
+        queue_a.push(crate::protocol::Frame::new(
+            0,
+            0,
+            640,
+            480,
+            vec![0x5A; 40_000],
+        ));
+        // Host B reaches A over the mesh first, while no session is active,
+        // and is refused at hello by the grant check: the mesh is transport
+        // only, a tailnet peer holds no authority.
+        let node_b = crate::mesh::node_for(&dir_b, &member_b)
+            .expect("host B's node must come up for the dial");
+        let mut probe = node_b
+            .dial_tcp(&format!("{address_a}:{MESH_DESK_PORT}"))
+            .expect("host B must dial host A over the mesh");
+        probe
+            .set_read_timeout(Some(Duration::from_secs(30)))
+            .unwrap();
+        let stranger = rhydesk_identity::Identity::generate();
+        let hello = crate::protocol::Hello {
+            v: crate::protocol::HELLO_VERSION,
+            public_key: crate::protocol::hex_encode(stranger.public_key().as_bytes()),
+        };
+        writehello(&mut probe, &hello).unwrap();
+        let ack = readack(&mut probe).unwrap();
+        assert!(
+            !ack.is_ok(),
+            "a tailnet peer without a grant must be refused at hello"
+        );
+        let reason = ack.reason.unwrap_or_default();
+        assert!(
+            reason.contains("no access grant"),
+            "the refusal must name the missing grant, got {reason:?}"
+        );
+
+        let stream = node_viewer
+            .dial_tcp(&format!("{address_a}:{MESH_DESK_PORT}"))
+            .expect("the viewer must dial host A over the mesh");
+        let (mut session, consent) = establish_on(
+            stream,
+            &viewer,
+            host_a_key,
+            host_a_keys.public(),
+            &["view", "control"],
+        )
+        .expect("the session over the mesh must establish");
+        assert!(consent.is_approved());
+
+        // The first frame arrives over the mesh.
+        let first = receive_frame(&mut session, 30);
+        assert_eq!(first.seq, 0, "the first frame must arrive over the mesh");
+
+        // The owner dies: the live session survives on its direct path, and a
+        // second frame still arrives. Nothing outside the machine is needed -
+        // both nodes are on this machine, so the path is direct, not relayed.
+        let mut owner = guard.child.take().unwrap();
+        owner.kill().unwrap();
+        owner.wait().unwrap();
+        queue_a.push(crate::protocol::Frame::new(
+            1,
+            33,
+            640,
+            480,
+            vec![0x5A; 40_000],
+        ));
+        let second = receive_frame(&mut session, 30);
+        assert_eq!(
+            second.seq, 1,
+            "the live session must survive the owner's death"
+        );
+
+        // The owner comes back on the same data directory (its database and
+        // noise key persist): a new session establishes again. The nodes
+        // re-register on their own; the dial is retried until the netmaps land.
+        guard.child = Some(
+            rhydesk_mesh::spawn_pinned(&headscale, &config_path)
+                .expect("the pinned headscale must restart"),
+        );
+        mesh_wait_ready(&headscale, &config_path);
+        let _ = session.close();
+        let mut reestablished = None;
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while reestablished.is_none() {
+            assert!(
+                Instant::now() < deadline,
+                "a new session must establish after the owner restarts"
+            );
+            match node_viewer.dial_tcp(&format!("{address_a}:{MESH_DESK_PORT}")) {
+                Ok(stream) => {
+                    match establish_on(
+                        stream,
+                        &viewer,
+                        host_a_key,
+                        host_a_keys.public(),
+                        &["view", "control"],
+                    ) {
+                        Ok((session_again, consent_again)) => {
+                            assert!(consent_again.is_approved());
+                            reestablished = Some(session_again);
+                        }
+                        Err(_) => std::thread::sleep(Duration::from_millis(500)),
+                    }
+                }
+                Err(_) => std::thread::sleep(Duration::from_millis(500)),
+            }
+        }
+        let mut session = reestablished.unwrap();
+
+        // A revoke closes the re-established session at once.
+        hub_a.revoke_now(*viewer.device_id());
+        let mut buffer = Vec::new();
+        let result = session.recv(&mut buffer);
+        assert!(
+            matches!(result, Err(TransportError::Closed)),
+            "revoking must close the re-established session, got {result:?}"
+        );
+
+        hub_a.stop();
+        drop(guard);
+        testutil::cleanup(&dir_a);
+        testutil::cleanup(&dir_b);
+    }
+
+    /// Receive one complete frame, waiting up to `seconds` for it.
+    #[cfg(feature = "integration")]
+    fn receive_frame(session: &mut Session<TcpStream>, seconds: u64) -> Frame {
+        let mut assembler = FrameAssembler::new();
+        let mut buffer = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(seconds);
+        while Instant::now() < deadline {
+            if session.recv(&mut buffer).is_ok() {
+                if let Some(frame) = assembler.feed(&buffer).unwrap() {
+                    return frame;
+                }
+            }
+        }
+        panic!("no frame arrived within {seconds}s");
+    }
+
+    /// The test-only ACL: the viewer and host B may reach host A on the desk
+    /// port, TCP only, both directions.
+    #[cfg(feature = "integration")]
+    fn mesh_policy() -> String {
+        format!(
+            concat!(
+                "{{\n  \"acls\": [\n",
+                "    {{\n      \"action\": \"accept\",\n      \"proto\": \"tcp\",\n",
+                "      \"src\": [\"mesh-viewer@\"],\n      \"dst\": [\"mesh-a@:{port}\"]\n    }},\n",
+                "    {{\n      \"action\": \"accept\",\n      \"proto\": \"tcp\",\n",
+                "      \"src\": [\"mesh-a@\"],\n      \"dst\": [\"mesh-viewer@:{port}\"]\n    }},\n",
+                "    {{\n      \"action\": \"accept\",\n      \"proto\": \"tcp\",\n",
+                "      \"src\": [\"mesh-b@\"],\n      \"dst\": [\"mesh-a@:{port}\"]\n    }},\n",
+                "    {{\n      \"action\": \"accept\",\n      \"proto\": \"tcp\",\n",
+                "      \"src\": [\"mesh-a@\"],\n      \"dst\": [\"mesh-b@:{port}\"]\n    }}\n",
+                "  ]\n}}\n"
+            ),
+            port = MESH_DESK_PORT
+        )
+    }
+
+    /// The work directory for one run: under target/ (the repo's build area,
+    /// never /tmp which is RAM on this machine), unique per run and
+    /// canonicalised so headscale's unix socket path fits the kernel's limit.
+    #[cfg(feature = "integration")]
+    fn mesh_work_dir() -> PathBuf {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/rk3m")
+            .join(format!(
+                "{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir.canonicalize().unwrap()
+    }
+
+    /// The throwaway TLS material: a CA and a server certificate covering
+    /// 127.0.0.1 and localhost, generated with openssl like the VM gate does.
+    #[cfg(feature = "integration")]
+    fn mesh_generate_tls(work: &Path) {
+        let tls = work.join("tls");
+        std::fs::create_dir_all(&tls).unwrap();
+        let path = |name: &str| tls.join(name).to_string_lossy().into_owned();
+        let run = |args: &[&str]| {
+            let status = std::process::Command::new("openssl").args(args).status();
+            assert!(
+                status.map(|s| s.success()).unwrap_or(false),
+                "openssl {args:?} failed - the test needs openssl on PATH"
+            );
+        };
+        run(&[
+            "req",
+            "-x509",
+            "-newkey",
+            "rsa:2048",
+            "-nodes",
+            "-days",
+            "2",
+            "-keyout",
+            &path("ca.key"),
+            "-out",
+            &path("ca.pem"),
+            "-subj",
+            "/CN=rhydesk-mesh-ca",
+        ]);
+        run(&[
+            "req",
+            "-newkey",
+            "rsa:2048",
+            "-nodes",
+            "-keyout",
+            &path("key.pem"),
+            "-out",
+            &path("server.csr"),
+            "-subj",
+            "/CN=127.0.0.1",
+        ]);
+        std::fs::write(
+            tls.join("san.ext"),
+            "subjectAltName=IP:127.0.0.1,DNS:localhost\n",
+        )
+        .unwrap();
+        run(&[
+            "x509",
+            "-req",
+            "-in",
+            &path("server.csr"),
+            "-CA",
+            &path("ca.pem"),
+            "-CAkey",
+            &path("ca.key"),
+            "-CAcreateserial",
+            "-out",
+            &path("cert.pem"),
+            "-days",
+            "2",
+            "-extfile",
+            &path("san.ext"),
+        ]);
+    }
+
+    /// The first run hands the re-exec'd process the work directory and the CA
+    /// in SSL_CERT_FILE at startup, then reports the child's status as ours.
+    #[cfg(feature = "integration")]
+    fn mesh_reexec_with_ca(work: &Path) -> ! {
+        let ca = work.join("tls").join("ca.pem");
+        let exe = std::env::current_exe().expect("the test binary must know its own path");
+        let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+        let status = std::process::Command::new(exe)
+            .args(&args)
+            .env("SSL_CERT_FILE", &ca)
+            .env(MESH_WORK_ENV, work)
+            .status()
+            .expect("the re-exec'd test run must start");
+        std::fs::remove_dir_all(work).ok();
+        std::process::exit(status.code().unwrap_or(1));
+    }
+
+    /// The pinned Headscale binary, fetched (sha256-verified by the script) if
+    /// this checkout does not have it yet.
+    #[cfg(feature = "integration")]
+    fn mesh_headscale_binary() -> PathBuf {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/headscale");
+        let asset = format!(
+            "headscale_{}_linux_amd64",
+            rhydesk_mesh::HEADSCALE_VERSION.trim_start_matches('v')
+        );
+        let binary = dir.join(&asset);
+        if binary.is_file() {
+            return binary;
+        }
+        let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/fetch-headscale.sh");
+        let status = std::process::Command::new("bash")
+            .arg(&script)
+            .arg(&dir)
+            .status()
+            .expect("scripts/fetch-headscale.sh must be runnable");
+        assert!(status.success(), "fetch-headscale.sh failed");
+        assert!(
+            binary.is_file(),
+            "the pinned headscale binary must exist after the fetch"
+        );
+        binary
+    }
+
+    /// Wait until the owner's Headscale answers the CLI (its unix socket up).
+    #[cfg(feature = "integration")]
+    fn mesh_wait_ready(binary: &Path, config: &Path) {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while Instant::now() < deadline {
+            if mesh_probe_cli(binary, config).is_some() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(500));
+        }
+        panic!("the owner's loopback Headscale never became ready");
+    }
+
+    /// The CLI as a readiness probe: `None` until the owner's socket answers.
+    #[cfg(feature = "integration")]
+    fn mesh_probe_cli(binary: &Path, config: &Path) -> Option<()> {
+        let output = std::process::Command::new(binary)
+            .arg("-c")
+            .arg(config)
+            .arg("-o")
+            .arg("json")
+            .arg("users")
+            .arg("list")
+            .output()
+            .ok()?;
+        output.status.success().then_some(())
+    }
+
+    /// One mesh user and one single-use preauth key, like the owner PC's invite.
+    #[cfg(feature = "integration")]
+    fn mesh_preauth_key(binary: &Path, config: &Path, name: &str) -> String {
+        let created = mesh_headscale_cli(binary, config, &["users", "create", name]);
+        let user: serde_json::Value = serde_json::from_str(&created)
+            .unwrap_or_else(|e| panic!("headscale users create ({e}): {created}"));
+        let user_id = user
+            .get("id")
+            .and_then(|v| v.as_u64())
+            .unwrap_or_else(|| panic!("the headscale CLI did not report the user's id: {created}"));
+        let key = mesh_headscale_cli(
+            binary,
+            config,
+            &[
+                "preauthkeys",
+                "create",
+                "--user",
+                &user_id.to_string(),
+                "--expiration",
+                "24h",
+            ],
+        );
+        let key: serde_json::Value = serde_json::from_str(&key)
+            .unwrap_or_else(|e| panic!("headscale preauthkeys create ({e}): {key}"));
+        key.get("key")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| panic!("the headscale CLI did not report the preauth key: {key}"))
+    }
+
+    /// Run the headscale CLI and require success.
+    #[cfg(feature = "integration")]
+    fn mesh_headscale_cli(binary: &Path, config: &Path, args: &[&str]) -> String {
+        let output = std::process::Command::new(binary)
+            .arg("-c")
+            .arg(config)
+            .arg("-o")
+            .arg("json")
+            .args(args)
+            .output()
+            .expect("the headscale CLI must run");
+        assert!(
+            output.status.success(),
+            "headscale {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8_lossy(&output.stdout).into_owned()
+    }
+
+    /// Keeps the headscale child alive until the test ends.
+    #[cfg(feature = "integration")]
+    struct MeshGuard {
+        child: Option<std::process::Child>,
+        work: PathBuf,
+    }
+
+    #[cfg(feature = "integration")]
+    impl Drop for MeshGuard {
+        fn drop(&mut self) {
+            if let Some(child) = &mut self.child {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            let _ = std::fs::remove_dir_all(&self.work);
+        }
     }
 }

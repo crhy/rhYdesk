@@ -2100,6 +2100,7 @@ dependencies = [
  "rhydesk-core",
  "rhydesk-directory",
  "rhydesk-identity",
+ "rhydesk-mesh",
  "rhydesk-session",
  "rhydesk-transport",
  "rhydesk-tsnet",

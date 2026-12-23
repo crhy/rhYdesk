@@ -18,6 +18,12 @@ path = "src/lib.rs"
 # The GTK4 consent prompt and host strip (task rd12 stopgap; the Flutter UI
 # replaces it in rd15). Off by default: building it needs libgtk-4-dev.
 gtk4 = ["dep:gtk4"]
+# The loopback-Headscale mesh gate (task rk3m step 6, tests in hub.rs): two
+# hosts and a viewer over the owner's real Headscale - join, connect, lose the
+# server, reconnect, revoke. Off by default like rhydesk-tsnet's: the ordinary
+# gate stays fast and offline; the test runs where the pinned headscale binary
+# has been fetched (scripts/fetch-headscale.sh) and libtailscale is built.
+integration = []
 
 [dependencies]
 rhydesk-core = { path = "../rhydesk-core" }
@@ -48,3 +54,6 @@ libc = "0.2"
 rhydesk-identity = { path = "../rhydesk-identity" }
 # The poison-recovery integration test writes control-channel commands.
 serde_json = "1"
+# The loopback-Headscale mesh gate (task rk3m): the pinned binary's spawn and
+# the owner configuration the test stands up.
+rhydesk-mesh = { path = "../rhydesk-mesh" }

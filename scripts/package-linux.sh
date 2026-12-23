@@ -120,6 +120,16 @@ if [ -z "$vpx_lib" ] || [ ! -f "$vpx_lib" ]; then
     exit 1
 fi
 install -m 0644 "$vpx_lib" "$bundle/lib/"
+# The embedded mesh client (task rk3m): rhydeskd, the CLI and the app's bridge
+# link libtailscale.so, so the payload carries it beside them. The /usr/bin
+# binaries find it through their $ORIGIN/../lib/rhydesk/lib rpath and the app
+# through $ORIGIN/lib; both land in the one lib/ directory copied below.
+tsnet_so="build/tsnet/x86_64-linux/libtailscale.so"
+if [ ! -f "$tsnet_so" ]; then
+    echo "error: $tsnet_so missing; run scripts/build-tsnet.sh --only x86_64-linux first" >&2
+    exit 1
+fi
+install -m 0644 "$tsnet_so" "$bundle/lib/"
 cp -r "$bundle/lib" "$stage/usr/lib/rhydesk/lib"
 if [ -d "$bundle/data" ]; then
     cp -r "$bundle/data" "$stage/usr/lib/rhydesk/data"
@@ -197,9 +207,10 @@ cat > "$out/INSTALL" <<EOF
 rhYdesk $version - Linux x86_64
 
 This tree is exactly what rhydesk_${deb_version}_amd64.deb installs.
-It bundles its own libvpx (usr/lib/rhydesk/lib/), so it does not depend on
-the system's libvpx SONAME; GTK3 and the X11 libraries still come from the
-system. If a library is missing, install it: on Spaced/Devuan
+It bundles its own libvpx and the embedded mesh client libtailscale.so
+(usr/lib/rhydesk/lib/), so it depends on neither the system's libvpx SONAME
+nor a separate Tailscale install; GTK3 and the X11 libraries still come from
+the system. If a library is missing, install it: on Spaced/Devuan
 
     apt install libgtk-3-0t64 libx11-6 libxext6 libxtst6
 
@@ -225,6 +236,9 @@ Then:
   - the mesh owner (optional, off by default): rhydesk-meshd (on PATH).
     rhydesk-meshd check lists its prerequisites with their fixes; the owner
     setup and the create-vs-join distinction are in docs/MESH.md.
+  - joining a mesh (optional): the daemon and app carry the mesh client, so a
+    member needs no Tailscale install - rhydesk mesh join <server> <key> with
+    the owner's single-use invite enrols this machine (docs/MESH.md).
 
 Running straight from the unpacked tree (no install):
 

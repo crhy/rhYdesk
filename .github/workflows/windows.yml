@@ -42,6 +42,34 @@ permissions:
   contents: read
 
 jobs:
+  # The embedded mesh client for the Windows bundle (task rk3m): tailscale.dll
+  # is built from the pinned libtailscale source with the pinned Go, cross-
+  # compiled with mingw-w64 on Linux (the toolchain the package job's MSVC link
+  # consumes as an import library). The package job stages it into
+  # build\tsnet\x86_64-windows before cargo runs, ships it app-local and proves
+  # the installer carries it (scripts/windows/check-dll-closure.ps1).
+  tsnet-windows:
+    name: Embedded mesh client (tailscale.dll, x86_64-windows)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - name: Install the pinned Go toolchain (go1.27.5, sha256 verified)
+        run: |
+          curl -fL --retry 3 -o "$RUNNER_TEMP/go.tar.gz" \
+            "https://dl.google.com/go/go1.27.5.linux-amd64.tar.gz"
+          echo "174b28eaedab04ef98bf14ee72d24122d14f66fcde618c76028b61d9f88fff91  $RUNNER_TEMP/go.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/go.tar.gz" -C "$RUNNER_TEMP"
+          echo "RHYDESK_GO=$RUNNER_TEMP/go/bin/go" >> "$GITHUB_ENV"
+      - name: Build tailscale.dll with mingw-w64 (the pinned libtailscale source)
+        run: |
+          sudo apt-get update && sudo apt-get install -y gcc-mingw-w64-x86-64
+          export RHYDESK_TSNET_CACHE="$RUNNER_TEMP/rhYdesk-tsnet"
+          bash scripts/build-tsnet.sh --only x86_64-windows
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: rhYdesk-tsnet-windows
+          path: build/tsnet/x86_64-windows/
+
   checks:
     name: Rust checks + Flutter (windows-msvc)
     runs-on: windows-latest
@@ -109,6 +137,11 @@ jobs:
         with:
           channel: stable
           cache: true
+      # libvpx 1.17.0, the version the hand-written bindings were written
+      # against (and the version app/scripts/build-android-libs.sh builds for
+      # Android). vcpkg builds it from source for MSVC; the source tarball it
+      # compiles is checksum-verified here, so a drifted vcpkg registry fails
+      # the job loudly (issue #8, task rd32).
       - name: libvpx 1.17.0 (vcpkg build, source checksum-pinned)
         run: |
           vcpkg install libvpx:x64-windows
@@ -124,6 +157,15 @@ jobs:
           Write-Host "libvpx source verified: $($src.Name) sha512=$sha512"
       - name: Point the session build script at vcpkg's libvpx
         run: echo "RHYDESK_VPX_DIR=C:\vcpkg\installed\x64-windows\lib" >> $env:GITHUB_ENV
+      # The embedded mesh client (task rk3m): tailscale.dll and its import
+      # library, built from the pinned source on Linux (tsnet-windows job).
+      # package-windows.ps1 links against the import library and ships the DLL
+      # app-local; the closure check below proves the installer carries it.
+      - name: Fetch the embedded mesh client (tailscale.dll)
+        uses: actions/download-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: rhYdesk-tsnet-windows
+          path: build/tsnet/x86_64-windows
       - name: Inno Setup
         run: choco install innosetup -y --no-progress
       - name: Package (zip + installer + SHA256SUMS)

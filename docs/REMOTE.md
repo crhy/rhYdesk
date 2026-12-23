@@ -110,8 +110,9 @@ An embedded membership can exist without a system VPN interface.
 A LAN-only invitation cannot reach the host from another network without a
 route. Even with a mesh address, the generated grant policy may block first
 pairing ([#29](https://github.com/crhy/rhYdesk/issues/29)). The owner tool ships
-with the Linux package; the pinned Headscale binary and the Tailscale client are
-separate downloads. See [#30](https://github.com/crhy/rhYdesk/issues/30).
+with the Linux package, and the Tailscale client is built into the package (the
+daemon joins in-process with `rhydesk mesh join`); the pinned Headscale binary is
+a separate download. See [#30](https://github.com/crhy/rhYdesk/issues/30).
 
 ## Away from home in five steps
 
@@ -123,9 +124,9 @@ only DERP region is the owner's embedded one — no third party, no relay fallba
 
 1. **Run the owner in public mode.** The Linux package ships `rhydesk-meshd` and
    `/etc/init.d/headscale` (issue #30); the pinned Headscale binary
-   (`scripts/fetch-headscale.sh`) and the Tailscale client are still separate
-   downloads. On the owner PC, first run the prerequisite check - it names each
-   missing piece and its fix:
+   (`scripts/fetch-headscale.sh`) is still a separate download, while the
+   Tailscale client is built into the package. On the owner PC, first run the
+   prerequisite check - it names each missing piece and its fix:
 
        rhydesk-meshd check --binary /usr/local/sbin/headscale \
            --data-dir /var/lib/rhydesk-mesh --public-host <name> \

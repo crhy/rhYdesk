@@ -50,6 +50,7 @@ const STREAM_TIMEOUT: Duration = Duration::from_millis(500);
 pub fn handle_connection(
     mut stream: TcpStream,
     peer_addr: SocketAddr,
+    service_port: u16,
     hub: DaemonHub,
     ui: Arc<dyn HostUi>,
     source: Arc<dyn FrameSource>,
@@ -107,9 +108,9 @@ pub fn handle_connection(
     let control = stream.try_clone()?;
     let watch = stream.try_clone()?;
     let watch_cut = stream.try_clone()?;
-    // The daemon's own port, captured before accept consumes the stream: the
-    // endpoint hints name concrete addresses at this port.
-    let service_port = stream.local_addr()?.port();
+    // The daemon's own port, given by the caller: a mesh session arrives on a
+    // tsnet socketpair, which has no local address of its own. The endpoint
+    // hints name concrete addresses at this port.
     write_bounded(
         &mut stream,
         &serde_json::to_vec(&HelloAck::ok())?,

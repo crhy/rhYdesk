@@ -88,6 +88,22 @@ jobs:
             echo "dispatch dry-run on $GITHUB_REF_NAME: building version $ver (no tag check)"
           fi
           echo "RHYDESK_VERSION=$ver" >> "$GITHUB_ENV"
+      # The embedded mesh client (task rk3m): the Linux payload carries
+      # libtailscale.so beside the daemon, the CLI and the app's bridge, so the
+      # .deb/tar.gz must build it from the pinned source first. Go is the pinned
+      # go1.27.5 whose tarball sha256 is recorded in docs/design/embedded-mesh.md
+      # (the same install the android job uses).
+      - name: Install the pinned Go toolchain (go1.27.5, sha256 verified)
+        run: |
+          curl -fL --retry 3 -o "$RUNNER_TEMP/go.tar.gz" \
+            "https://dl.google.com/go/go1.27.5.linux-amd64.tar.gz"
+          echo "174b28eaedab04ef98bf14ee72d24122d14f66fcde618c76028b61d9f88fff91  $RUNNER_TEMP/go.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/go.tar.gz" -C "$RUNNER_TEMP"
+          echo "RHYDESK_GO=$RUNNER_TEMP/go/bin/go" >> "$GITHUB_ENV"
+      - name: Build the embedded mesh client (libtailscale) for x86_64-linux
+        run: |
+          export RHYDESK_TSNET_CACHE="$RUNNER_TEMP/rhYdesk-tsnet"
+          bash scripts/build-tsnet.sh --only x86_64-linux
       - name: Package (tar.gz + .deb + SHA256SUMS)
         run: bash scripts/package-linux.sh
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
