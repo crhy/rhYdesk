@@ -179,6 +179,13 @@ pub fn x_error_count() -> u64 {
     X_ERRORS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Xlib's error hook, installed once by [`install_x_error_handler`].
+///
+/// # Safety
+///
+/// Xlib calls this with a live `Display` and an event pointer it owns for the
+/// duration of the call; the handler reads neither (both are `_`) and only
+/// bumps a process-wide atomic counter, so it is safe to call from any thread.
 #[cfg(all(unix, not(target_os = "android")))]
 unsafe extern "C" fn record_x_error(
     _dpy: *mut ffi::Display,

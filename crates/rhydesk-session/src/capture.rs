@@ -290,10 +290,10 @@ fn backend_from_os(what: &str) -> SessionError {
 /// effort: `None` when XRandr is absent, no Crtc is active, or the rate is
 /// implausible (outside 20-360 Hz).
 fn refresh_hz_of(dpy: *mut ffi::Display, root: ffi::Window) -> Option<u16> {
-    // SAFETY: dpy is a live connection; the extension query writes the two
-    // out-parameters, which are this frame's locals.
     let mut event_base = 0i32;
     let mut error_base = 0i32;
+    // SAFETY: dpy is a live connection; the extension query writes the two
+    // out-parameters, which are this frame's locals.
     if unsafe { ffi::XRRQueryExtension(dpy, &mut event_base, &mut error_base) } == 0 {
         return None;
     }

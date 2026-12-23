@@ -332,8 +332,8 @@ impl NvencEncoder {
             )
         };
         let mut driver_version = 0u32;
-        // SAFETY: valid out-pointer to a local.
         nv_check(
+            // SAFETY: valid out-pointer to a local.
             unsafe { max_version(&mut driver_version) },
             "NvEncodeAPIGetMaxSupportedVersion",
         )?;
@@ -351,8 +351,8 @@ impl NvencEncoder {
         // integer/pointer, all of which are valid when zeroed.
         let mut api: nv::NV_ENCODE_API_FUNCTION_LIST = unsafe { std::mem::zeroed() };
         api.version = FUNCTION_LIST_VER;
-        // SAFETY: api is a correctly sized, versioned function list.
         nv_check(
+            // SAFETY: api is a correctly sized, versioned function list.
             unsafe { create_instance(&mut api) },
             "NvEncodeAPICreateInstance",
         )?;
@@ -394,6 +394,7 @@ impl NvencEncoder {
         unsafe { nvcall!(self.nvEncOpenEncodeSessionEx(&mut open, &mut encoder)) }?;
         self.encoder = encoder;
 
+        // SAFETY (zeroed): plain C parameter struct, see open_session.
         let mut preset: nv::NV_ENC_PRESET_CONFIG = unsafe { std::mem::zeroed() };
         preset.version = PRESET_CONFIG_VER;
         preset.presetCfg.version = CONFIG_VER;
@@ -449,6 +450,7 @@ impl NvencEncoder {
         h264.entropyCodingMode =
             nv::_NV_ENC_H264_ENTROPY_CODING_MODE_NV_ENC_H264_ENTROPY_CODING_MODE_CAVLC;
 
+        // SAFETY (zeroed): plain C parameter struct, see open_session.
         let mut init: nv::NV_ENC_INITIALIZE_PARAMS = unsafe { std::mem::zeroed() };
         init.version = INITIALIZE_PARAMS_VER;
         init.encodeGUID = CODEC_H264_GUID;
@@ -471,6 +473,7 @@ impl NvencEncoder {
         init.encodeConfig = ptr::null_mut();
         self.opened = Some(Box::new((init, config)));
 
+        // SAFETY (zeroed): plain C parameter struct, see open_session.
         let mut input: nv::NV_ENC_CREATE_INPUT_BUFFER = unsafe { std::mem::zeroed() };
         input.version = CREATE_INPUT_BUFFER_VER;
         input.width = self.width;
@@ -481,6 +484,7 @@ impl NvencEncoder {
         unsafe { nvcall!(self.nvEncCreateInputBuffer(self.encoder, &mut input)) }?;
         self.input = input.inputBuffer;
 
+        // SAFETY (zeroed): plain C parameter struct, see open_session.
         let mut output: nv::NV_ENC_CREATE_BITSTREAM_BUFFER = unsafe { std::mem::zeroed() };
         output.version = CREATE_BITSTREAM_BUFFER_VER;
         // SAFETY: as above.
@@ -593,6 +597,7 @@ impl NvencEncoder {
         // SAFETY: balances the lock above.
         unsafe { nvcall!(self.nvEncUnlockInputBuffer(self.encoder, self.input)) }?;
 
+        // SAFETY (zeroed): plain C parameter struct, see open_session.
         let mut pic: nv::NV_ENC_PIC_PARAMS = unsafe { std::mem::zeroed() };
         pic.version = PIC_PARAMS_VER;
         pic.inputWidth = self.width;
@@ -611,6 +616,7 @@ impl NvencEncoder {
         // SAFETY: input and output belong to this session; synchronous mode.
         unsafe { nvcall!(self.nvEncEncodePicture(self.encoder, &mut pic)) }?;
 
+        // SAFETY (zeroed): plain C parameter struct, see open_session.
         let mut bits: nv::NV_ENC_LOCK_BITSTREAM = unsafe { std::mem::zeroed() };
         bits.version = LOCK_BITSTREAM_VER;
         bits.outputBitstream = self.output;

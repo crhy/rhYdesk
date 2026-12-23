@@ -471,6 +471,8 @@ impl DuplicationCapture {
             last_mouse_update: 0,
             captured: 0,
         };
+        // SAFETY: device is the live ID3D11Device the caller created; the query
+        // hands back a new reference build releases below.
         let dxgi_device = match unsafe { query_interface(device, &IID_IDXGI_DEVICE) } {
             Some(dxgi_device) => dxgi_device,
             None => {
@@ -528,6 +530,8 @@ impl DuplicationCapture {
             if hr != S_OK || output.is_null() {
                 return Err(failed("IDXGIAdapter::EnumOutputs", hr));
             }
+            // SAFETY: output is the live IDXGIOutput reference EnumOutputs just
+            // returned; the query hands back a new reference this walk owns.
             let output1 = match unsafe { query_interface(output, &IID_IDXGI_OUTPUT1) } {
                 Some(output1) => output1,
                 None => {
@@ -574,6 +578,7 @@ impl DuplicationCapture {
             }
             return Err(failed("IDXGIOutput::GetDesc", hr));
         }
+        // SAFETY: GetDesc above returned S_OK and fully initialised the descriptor.
         let desc = unsafe { desc.assume_init() };
         if desc.attached_to_desktop == 0 {
             unsafe {
@@ -617,6 +622,7 @@ impl DuplicationCapture {
             let get_desc: DuplicationGetDescFn = com_method(duplication, SLOT_DUPLICATION_GET_DESC);
             get_desc(duplication, duplication_desc.as_mut_ptr());
         }
+        // SAFETY: GetDesc above fully initialised the descriptor (it returns no HRESULT).
         let duplication_desc = unsafe { duplication_desc.assume_init() };
         if duplication_desc.rotation != DXGI_MODE_ROTATION_IDENTITY
             || duplication_desc.mode_desc.format != DXGI_FORMAT_B8G8R8A8_UNORM
@@ -718,6 +724,7 @@ impl DuplicationCapture {
         if hr != S_OK || resource.is_null() {
             return Err(failed("IDXGIOutputDuplication::AcquireNextFrame", hr));
         }
+        // SAFETY: AcquireNextFrame above returned S_OK and filled the descriptor.
         let info = unsafe { info.assume_init() };
         let outcome =
             self.copy_desktop_frame(index, duplication, &info, resource, origin_x, origin_y);
@@ -935,6 +942,7 @@ impl DuplicationCapture {
             self.shape_info = None;
             return Err(failed("IDXGIOutputDuplication::GetFramePointerShape", hr));
         }
+        // SAFETY: GetFramePointerShape above returned S_OK and filled shape_info.
         self.shape_info = Some(unsafe { shape_info.assume_init() });
         Ok(())
     }
