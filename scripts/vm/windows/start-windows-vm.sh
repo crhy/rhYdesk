@@ -136,8 +136,8 @@ marker_wait() {  # marker seconds
     return 1
 }
 if [ "$DISK_INSTALLED" -eq 0 ]; then
-    if ! marker_wait RD47_WINDOWS_READY 1800; then
-        log "no RD47_WINDOWS_READY on the serial line within 30 min; last screen:"
+    if ! marker_wait RD47_WINDOWS_READY 2700; then
+        log "no RD47_WINDOWS_READY on the serial line within 45 min; last screen:"
         python3 "$REPO_ROOT/scripts/vm/qmp-screendump.py" "$WORKDIR/qmp-win.sock" "$WORKDIR/screen-fail.ppm" 2>&1 || true
         tail -5 "$WORKDIR/serial-win.log" 2>/dev/null || true
         die "the Windows VM never reached its first logon"
