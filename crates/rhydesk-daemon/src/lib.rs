@@ -29,6 +29,9 @@ pub mod control;
 #[cfg(not(target_os = "android"))]
 pub mod desktop;
 pub mod hub;
+// The daemon's state-lock helper (issue #9): one place recovers a poisoned
+// mutex with a diagnostic, shared by hub, control, desktop, zenity and source.
+mod lock;
 // The host's "someone is connected" announcements (task rd44): the session
 // D-Bus backend is Unix desktop only; the seams themselves are pure std.
 pub mod notify;

@@ -16,7 +16,7 @@ use std::net::{Shutdown, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, SystemTime};
 
@@ -24,6 +24,7 @@ use rhydesk_directory::{Access, AccessError, Clock, Grant, GrantStore, SystemClo
 use rhydesk_identity::{DeviceId, Identity};
 use rhydesk_transport::StaticKeys;
 
+use crate::lock::lock_state;
 use crate::notify::HostNotifier;
 use crate::session;
 use crate::source::{FrameSource, InputSink};
@@ -398,27 +399,6 @@ fn file_mtime(data_dir: &Path) -> Option<SystemTime> {
     std::fs::metadata(data_dir.join(ACCESS_FILE))
         .ok()
         .and_then(|metadata| metadata.modified().ok())
-}
-
-/// Lock one of the hub's state mutexes, recovering from poison with a
-/// diagnostic (issue #9): every lock here holds derived, bounded state, so a
-/// panicking holder must not cascade into a dead daemon where every later
-/// `lock()` panics with no diagnostic. The recovered state is always sound:
-/// `register`/`unregister` only ever write whole `Option<ActiveSession>`
-/// values, a close request is a single `DeviceId`, and a stale `GrantWatch`
-/// is corrected by the tick's reload (its mtime moved) or by the next
-/// `current_grant` re-read. So the next acquirer logs a warn and carries on;
-/// the happy path is unchanged. The poison is then cleared, so the diagnostic
-/// fires once per panic rather than on every later tick.
-fn lock_state<'a, T>(lock: &'a Mutex<T>, what: &str) -> MutexGuard<'a, T> {
-    match lock.lock() {
-        Ok(guard) => guard,
-        Err(poisoned) => {
-            eprintln!("warning: the {what} state lock was poisoned; recovering its state");
-            lock.clear_poison();
-            poisoned.into_inner()
-        }
-    }
 }
 
 #[cfg(test)]
