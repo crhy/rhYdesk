@@ -43,3 +43,5 @@ zbus = { version = "5", features = ["blocking-api"] }
 # The supervisor's integration tests seal a live vault and signal processes.
 libc = "0.2"
 rhydesk-identity = { path = "../rhydesk-identity" }
+# The poison-recovery integration test writes control-channel commands.
+serde_json = "1"
