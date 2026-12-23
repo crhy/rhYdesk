@@ -1,7 +1,7 @@
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart'
-    show BoxFit, Icons, Key, Offset, RawImage, TextField;
+    show BoxFit, FocusManager, Icons, Key, Offset, RawImage, TextField;
 import 'package:rhydesk/src/app.dart';
 import 'package:rhydesk/src/controller.dart';
 import 'package:rhydesk/src/fake_backend.dart';
@@ -313,8 +313,12 @@ void main() {
       await tester.pump();
       expect(find.textContaining('F11 leaves full screen'), findsNothing);
 
-      // F11 leaves full screen and is never sent to the host.
-      await tester.tap(find.byKey(const Key('session-frame')));
+      // F11 leaves full screen and is never sent to the host. Tap the real
+      // input surface — the frame's Listener, not the painted image — and
+      // assert it holds the focus the keystroke needs (issue #21).
+      await tester.tap(find.byKey(const Key('session-input')));
+      await tester.pump();
+      expect(FocusManager.instance.primaryFocus?.debugLabel, 'session-frame');
       final before = backend.spawned.length;
       await tester.sendKeyEvent(LogicalKeyboardKey.f11);
       await tester.pump();

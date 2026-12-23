@@ -1,5 +1,7 @@
 ![rhYdesk: Your computers. Your connection.](branding/rhydesk-banner.png)
 
+Website: [https://rhydesk.com](https://rhydesk.com)
+
 # rhYdesk
 
 Use your Android phone to introduce two computers. Once the invitation arrives, you can put the phone away. The host approves access and the controller connects directly.

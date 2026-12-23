@@ -26,6 +26,11 @@ abstract final class ThemeWords {
   static const String dark = 'dark';
 }
 
+/// The app's own typeface (task rd45b): the bundled Roboto (OFL, declared in
+/// pubspec.yaml), so every platform draws the glyphs the goldens and the real
+/// screenshots show. The generic 'monospace' fields stay the system's.
+const String kAppFontFamily = 'Roboto';
+
 /// Build the app theme for one platform brightness.
 ThemeData rhYdeskTheme(Brightness brightness) {
   final dark = brightness == Brightness.dark;
@@ -40,6 +45,7 @@ ThemeData rhYdeskTheme(Brightness brightness) {
   return ThemeData(
     useMaterial3: true,
     brightness: brightness,
+    fontFamily: kAppFontFamily,
     colorScheme: ColorScheme.fromSeed(seedColor: accent, brightness: brightness)
         .copyWith(
           primary: accent,

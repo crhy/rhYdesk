@@ -30,6 +30,8 @@ import 'package:rhydesk/src/native/session.dart';
 import 'package:rhydesk/src/session_overlay.dart';
 import 'package:rhydesk/src/theme.dart';
 
+import 'golden_fonts.dart';
+
 const int nowSecs = 1700000000;
 final DateTime now = DateTime.fromMillisecondsSinceEpoch(
   nowSecs * 1000,
@@ -113,6 +115,9 @@ Future<Controller> mountBar(
 }
 
 void main() {
+  // The real fonts the goldens must show (task rd45b); without this every
+  // glyph is an Ahem box and every icon an empty square.
+  setUpAll(loadGoldenFonts);
   for (final size in const [Size(1920, 1080), Size(1366, 768), Size(390, 844)]) {
     final tag = '${size.width.toInt()}px';
     for (final theme in ['light', 'dark']) {
