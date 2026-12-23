@@ -247,13 +247,18 @@ set TRY=0
 :poll
 sc.exe query sshd | find "RUNNING" >nul && goto up
 set /a TRY+=1
-if %TRY% geq 30 goto down
+if %TRY% geq 60 goto down
 ping -n 3 127.0.0.1 >nul
 goto poll
 :up
 >COM1 echo RD47_SSHD_UP
 exit /b 0
 :down
+>COM1 echo RD47_STEP_SSHD_DIAG
+sc.exe qc sshd >C:\rd47\sshd-diag.log 2>&1
+sc.exe query sshd >>C:\rd47\sshd-diag.log 2>&1
+"C:\Program Files\OpenSSH\sshd.exe" -t >>C:\rd47\sshd-diag.log 2>&1
+for /f "usebackq delims=" %%l in (C:\rd47\sshd-diag.log) do >COM1 echo RD47_SSHD_DIAG %%l
 >COM1 echo RD47_SSHD_DOWN
 exit /b 1
 PS1
