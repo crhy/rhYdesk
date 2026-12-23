@@ -63,6 +63,8 @@ fn run(args: &[String]) -> Result<(), DaemonError> {
     let mut port = DEFAULT_PORT;
     let mut ui_port = DEFAULT_UI_PORT;
     let mut data_dir_arg: Option<PathBuf> = None;
+    let mut mesh_server: Option<String> = None;
+    let mut mesh_key: Option<String> = None;
     let mut supervise = false;
     let mut index = 0;
     while index < args.len() {
@@ -81,6 +83,12 @@ fn run(args: &[String]) -> Result<(), DaemonError> {
             }
             "--data-dir" => {
                 data_dir_arg = Some(PathBuf::from(flag_value(args, &mut index, "--data-dir")?));
+            }
+            "--mesh-server" => {
+                mesh_server = Some(flag_value(args, &mut index, "--mesh-server")?);
+            }
+            "--mesh-key" => {
+                mesh_key = Some(flag_value(args, &mut index, "--mesh-key")?);
             }
             "--supervise" => {
                 supervise = true;
@@ -115,6 +123,7 @@ fn run(args: &[String]) -> Result<(), DaemonError> {
     // so it keeps its own copy of the path (task rd44).
     #[cfg(any(all(unix, not(target_os = "android")), target_os = "windows"))]
     let notify_dir = dir.clone();
+    let mesh_dir = dir.clone();
     let (identity, static_secret) = load_identity(&dir)?;
     // The vault's static key is the one invitations and directory records
     // pin; the daemon presents it on every session (task rd20).
@@ -149,6 +158,30 @@ fn run(args: &[String]) -> Result<(), DaemonError> {
     // The control channel (task rd15): the desktop app connects here to answer
     // consent prompts and press Stop sharing. When the port cannot be bound the
     // daemon still serves sessions through the local UI alone.
+    // The embedded mesh (task rk3m, issue #5): an invite joins this machine to
+    // the owner's own Headscale once; after that the daemon resumes on its
+    // stored server with no key, and the sessions its members dial arrive on
+    // this same hub, with the same consent. Nothing runs without a record.
+    if let Some(server) = mesh_server.clone() {
+        match rhydesk_daemon::mesh::join(
+            &mesh_dir,
+            &server,
+            mesh_key.as_deref().unwrap_or(""),
+            &mesh_hostname(),
+        ) {
+            Ok(member) => println!("rhydeskd joined the mesh at {}", member.address),
+            Err(error) => eprintln!("the mesh join failed ({error}); listening on the LAN alone"),
+        }
+    }
+    match rhydesk_daemon::mesh::listen(&mesh_dir, port) {
+        Ok(Some((receiver, address))) => {
+            hub.set_mesh_listener(receiver);
+            println!("rhydeskd answers mesh members at {address}");
+        }
+        Ok(None) => {}
+        Err(error) => eprintln!("the mesh listener did not start ({error})"),
+    }
+
     let control = match spawn(ui_port, hub.clone()) {
         Ok(server) => Some(server),
         Err(error) => {
@@ -267,6 +300,19 @@ fn run(args: &[String]) -> Result<(), DaemonError> {
     hub.run(listener, ui, source, sink)
 }
 
+/// The name this machine shows on the owner's mesh: the platform's own host
+/// name, else a plain fallback. Never a key, never an address.
+fn mesh_hostname() -> String {
+    for var in ["COMPUTERNAME", "HOSTNAME"] {
+        if let Ok(name) = std::env::var(var) {
+            if !name.trim().is_empty() {
+                return name;
+            }
+        }
+    }
+    "rhydesk-host".to_string()
+}
+
 /// Read the value that follows a flag, advancing the index past it.
 fn flag_value(args: &[String], index: &mut usize, flag: &str) -> Result<String, DaemonError> {
     let value = args
@@ -284,6 +330,7 @@ fn print_usage() {
 
 usage:
   rhydeskd [--port N] [--ui-port N] [--data-dir DIR]
+          [--mesh-server URL [--mesh-key KEY]]
 
 {supervise}Listens for one controller at a time; every new session asks for consent
 (Deny / View only / Allow control, no answer within 60 s denies). The desktop

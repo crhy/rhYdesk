@@ -1,10 +1,11 @@
 #!/bin/bash
-# build-tsnet.sh (task rd58a): build the embedded mesh client's Tailscale
-# backend - libtailscale, Tailscale's C library over tsnet - from the pinned
-# commit recorded in crates/rhydesk-tsnet/libtailscale.pin, as a c-shared
-# library for x86_64-linux and the three Android ABIs the phone ships
-# (aarch64, armv7, x86_64). The .so files land in build/tsnet/<abi>/ so the
-# gate can check them and the rhydesk-tsnet crate links the host one.
+# build-tsnet.sh (task rd58a, Windows in task rk3m): build the embedded mesh
+# client's Tailscale backend - libtailscale, Tailscale's C library over tsnet -
+# from the pinned commit recorded in crates/rhydesk-tsnet/libtailscale.pin, as
+# a c-shared library for x86_64-linux, the three Android ABIs the phone ships
+# (aarch64, armv7, x86_64) and Windows x64 (and x86 for a local proof). The
+# libraries land in build/tsnet/<abi>/ so the gate can check them and the
+# rhydesk-tsnet crate links the one for its target.
 #
 # Everything is pinned: the Go toolchain (RHYDESK_GO, sha256 recorded in
 # docs/design/embedded-mesh.md), the libtailscale source (sha256 verified
@@ -58,8 +59,18 @@ find_ndk() {
     done
     return 1
 }
-# The native Headscale integration test builds only the Linux library.
-if [ "${1:-}" != "--only" ] || [ "${2:-}" != "x86_64-linux" ]; then
+# The Android ABIs need the NDK clang; the Linux and Windows targets do not.
+needs_ndk() {
+    case "$1" in
+        aarch64-linux-android | armv7-linux-androideabi | x86_64-linux-android) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+if [ "${1:-}" = "--only" ]; then
+    want_abi="${2:-}"
+    [ -z "$want_abi" ] || needs_ndk "$want_abi" || want_abi=""
+fi
+if [ -z "${want_abi:-}" ]; then
     NDK_BIN=$(find_ndk) || {
         echo "build-tsnet: no Android NDK clang found (set NDK_ROOT or ANDROID_NDK_ROOT)" >&2
         exit 1
@@ -105,29 +116,101 @@ mkdir -p "$GOPATH" "$GOMODCACHE" "$GOCACHE"
 # ---------------------------------------------------------------- the build
 # The Android API level is 24, the Flutter app's minSdkVersion, so the .so
 # loads on every phone the app ships to. The host compiler is cc; the Android
-# ABIs use the NDK clang wrapper for their API level.
-build_target() {  # abi goos goarch cc
-    local abi="$1" goos="$2" goarch="$3" cc="$4"
+# ABIs use the NDK clang wrapper for their API level; the Windows ABI uses the
+# mingw-w64 gcc (the pinned source's tailscale.c includes <sys/socket.h>, which
+# mingw does not ship, so the repo's one-line compatibility header stands in -
+# nothing in it uses anything from that header).
+build_target() {  # abi goos goarch cc library-name
+    local abi="$1" goos="$2" goarch="$3" cc="$4" out="$5"
     local dest="$OUT/$abi"
-    local so="$dest/libtailscale.so"
-    if [ -f "$so" ] && [ "${FORCE:-0}" != "1" ]; then
-        echo "build-tsnet: $abi already built ($so); --force to rebuild"
+    local lib="$dest/$out"
+    if [ -f "$lib" ] && [ "${FORCE:-0}" != "1" ]; then
+        echo "build-tsnet: $abi already built ($lib); --force to rebuild"
         return 0
     fi
     mkdir -p "$dest"
     echo "build-tsnet: building $abi ($goos/$goarch)"
+    # The Windows build edits the pinned source (its Unix socketpair half does
+    # not compile there), so it works on its own copy: the tree the other
+    # targets build from stays exactly as the pin says.
+    local src="$SRC"
+    if [ "$goos" = "windows" ]; then
+        src="$CACHE/src/win-$COMMIT"
+        [ -d "$src" ] || cp -a "$SRC" "$src"
+    fi
     (
-        cd "$SRC"
+        cd "$src"
+        if [ "$goos" = "windows" ]; then
+            # The Windows half of the client: libtailscale's Unix socketpair
+            # hand-off does not compile for GOOS=windows, so its tailscale.go is
+            # excluded there and the repo's own implementation is built instead
+            # (same exports, connections handed back as Winsock sockets).
+            cp "$REPO_ROOT/crates/rhydesk-tsnet/windows/tailscale_windows.go" "$src/"
+            if [ -f "$src/tailscale.c" ]; then
+                # The C wrapper only forwards to the Tsnet* symbols; the Windows
+                # build provides its own set, so the wrapper is set aside (its
+                # header stays for the cgo include).
+                mv "$src/tailscale.c" "$src/tailscale.c.unix"
+            fi
+            if ! grep -q '^//go:build' "$src/tailscale.go"; then
+                { echo '//go:build !windows'; echo; cat "$src/tailscale.go"; } > "$src/tailscale.go.new"
+                mv "$src/tailscale.go.new" "$src/tailscale.go"
+            fi
+            # fd_other.go's socketpair dance is Unix-only too; the Windows build
+            # never calls it (tailscale_windows.go has its own hand-off).
+            if grep -q '^//go:build !linux$' "$src/fd_other.go"; then
+                sed -i 's|^//go:build !linux$|//go:build !linux \&\& !windows|' "$src/fd_other.go"
+            fi
+            mkdir -p "$CACHE/wincompat/sys"
+            cp "$REPO_ROOT/crates/rhydesk-tsnet/windows/wincompat/sys/socket.h" \
+                "$CACHE/wincompat/sys/"
+        fi
         # GOARM only matters for GOARCH=arm; 7 is the app's ABI (armeabi-v7a).
         if [ "$goarch" = "arm" ]; then export GOARM=7; fi
         env CGO_ENABLED=1 GOOS="$goos" GOARCH="$goarch" CC="$cc" \
-            "$GO" build -buildmode=c-shared -ldflags="-w -s" -o "$so.part"
-        mv "$so.part" "$so"
+            CGO_CFLAGS="-I$CACHE/wincompat" \
+            "$GO" build -buildmode=c-shared -ldflags="-w -s" -o "$lib.part"
+        mv "$lib.part" "$lib"
     )
-    # The c-shared build also emits a header; keep it beside the .so so the
+    # The c-shared build also emits a header; keep it beside the library so the
     # ABI is self-describing.
-    [ -f "$SRC/tailscale.h" ] && cp "$SRC/tailscale.h" "$dest/" 2>/dev/null || true
-    echo "build-tsnet: $abi -> $so ($(stat -c%s "$so") bytes)"
+    [ -f "$src/tailscale.h" ] && cp "$src/tailscale.h" "$dest/" 2>/dev/null || true
+    if [ "$goos" = "windows" ]; then
+        win_import_lib "$cc" "$lib" "$dest"
+    fi
+    echo "build-tsnet: $abi -> $lib ($(stat -c%s "$lib") bytes)"
+}
+
+# Go's c-shared build on Windows emits the DLL and nothing else; the MSVC link
+# in package-windows.ps1 needs an import library (-l dylib=tailscale resolves to
+# tailscale.lib). One is generated from the DLL's own export table, so the names
+# can never drift from what the DLL really exports.
+win_import_lib() {  # cc dll dest
+    local cc="$1" lib="$2" dest="$3"
+    local dlltool="${cc%gcc}dlltool"
+    command -v "$dlltool" >/dev/null 2>&1 || {
+        echo "build-tsnet: no $dlltool - the Windows ABI ships without an import library" >&2
+        return 0
+    }
+    command -v objdump >/dev/null 2>&1 || {
+        echo "build-tsnet: no objdump - the Windows ABI ships without an import library" >&2
+        return 0
+    }
+    local def="$dest/tailscale.def"
+    {
+        echo "LIBRARY $(basename "$lib")"
+        echo "EXPORTS"
+        objdump -p "$lib" \
+            | awk '/Ordinal\/Name/{f=1;next} f && $1 ~ /^\[/{print $NF}' \
+            | sort -u
+    } > "$def"
+    if [ ! -s "$def" ]; then
+        echo "build-tsnet: no exports found in $lib - no import library" >&2
+        rm -f "$def"
+        return 0
+    fi
+    "$dlltool" -D "$(basename "$lib")" -d "$def" -l "$dest/tailscale.lib" --output-lib "$dest/tailscale.lib"
+    rm -f "$def"
 }
 
 FORCE="${FORCE:-0}"
@@ -143,17 +226,40 @@ fi
 
 want() { [ -z "$ONLY" ] || [ "$ONLY" = "$1" ]; }
 
+# The Windows ABI is built with mingw-w64 (task rk3m): on a Windows runner that
+# is the gcc in PATH, on Linux the cross compiler. RHYDESK_WIN_CC and
+# RHYDESK_WIN_CC_X86 override them.
+case "$(uname -s)" in
+    MINGW* | MSYS*) WIN_CC="${RHYDESK_WIN_CC:-gcc}" ;;
+    *) WIN_CC="${RHYDESK_WIN_CC:-x86_64-w64-mingw32-gcc}" ;;
+esac
+
 if want x86_64-linux; then
-    build_target x86_64-linux linux amd64 cc
+    build_target x86_64-linux linux amd64 cc libtailscale.so
 fi
 if want aarch64-linux-android; then
-    build_target aarch64-linux-android android arm64 "$NDK_BIN/aarch64-linux-android24-clang"
+    build_target aarch64-linux-android android arm64 "$NDK_BIN/aarch64-linux-android24-clang" libtailscale.so
 fi
 if want armv7-linux-androideabi; then
-    build_target armv7-linux-androideabi android arm "$NDK_BIN/armv7a-linux-androideabi24-clang"
+    build_target armv7-linux-androideabi android arm "$NDK_BIN/armv7a-linux-androideabi24-clang" libtailscale.so
 fi
 if want x86_64-linux-android; then
-    build_target x86_64-linux-android android amd64 "$NDK_BIN/x86_64-linux-android24-clang"
+    build_target x86_64-linux-android android amd64 "$NDK_BIN/x86_64-linux-android24-clang" libtailscale.so
+fi
+if want x86_64-windows; then
+    command -v "$WIN_CC" >/dev/null 2>&1 || {
+        echo "build-tsnet: no mingw-w64 cc for the Windows ABI ($WIN_CC); set RHYDESK_WIN_CC" >&2
+        exit 1
+    }
+    build_target x86_64-windows windows amd64 "$WIN_CC" tailscale.dll
+fi
+if want i686-windows; then
+    WIN_CC_X86="${RHYDESK_WIN_CC_X86:-i686-w64-mingw32-gcc}"
+    command -v "$WIN_CC_X86" >/dev/null 2>&1 || {
+        echo "build-tsnet: no 32-bit mingw-w64 cc ($WIN_CC_X86); set RHYDESK_WIN_CC_X86" >&2
+        exit 1
+    }
+    build_target i686-windows windows 386 "$WIN_CC_X86" tailscale.dll
 fi
 
 echo "build-tsnet: done (libtailscale $TS_VERSION from commit $COMMIT)"

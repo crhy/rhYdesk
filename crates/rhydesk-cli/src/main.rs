@@ -7,9 +7,10 @@ use std::process::ExitCode;
 
 use rhydesk_cli::{
     claimant_name, data_dir, local_hostname, run_access, run_add, run_connect, run_init, run_list,
-    run_receipt, run_revoke, run_route_add, run_route_list, run_route_remove, run_share,
-    run_status, run_unattended, AddOptions, CliError, ConnectOptions, ReceiptOptions, ShareOptions,
-    StatusOptions, UnattendedChange, DEFAULT_PORT, DEFAULT_TIMEOUT_SECS,
+    run_mesh_join, run_mesh_leave, run_mesh_status, run_receipt, run_revoke, run_route_add,
+    run_route_list, run_route_remove, run_share, run_status, run_unattended, AddOptions, CliError,
+    ConnectOptions, ReceiptOptions, ShareOptions, StatusOptions, UnattendedChange, DEFAULT_PORT,
+    DEFAULT_TIMEOUT_SECS,
 };
 
 fn main() -> ExitCode {
@@ -139,6 +140,18 @@ fn run(args: &[String]) -> Result<(), CliError> {
             let options = parse_status_args(&args[1..])?;
             run_status(&data_dir, &options, &mut stdout)
         }
+        "mesh" => match args.get(1).map(String::as_str) {
+            Some("join") => {
+                let (server, key) = mesh_join_args(&args[2..])?;
+                run_mesh_join(&data_dir, &server, &key, &mut stdout)
+            }
+            Some("status") => run_mesh_status(&data_dir, &mut stdout),
+            Some("leave") => run_mesh_leave(&data_dir, &mut stdout),
+            Some(other) => Err(CliError::Argument(format!("unknown mesh action: {other}"))),
+            None => Err(CliError::Argument(
+                "usage: rhydesk mesh join <login-server> <key> | mesh status | mesh leave".into(),
+            )),
+        },
         "route" => match parse_route_args(&args[1..])? {
             RouteCommand::Add(name, endpoint) => {
                 run_route_add(&data_dir, &name, &endpoint, &mut stdout)
@@ -346,6 +359,17 @@ fn parse_status_args(args: &[String]) -> Result<StatusOptions, CliError> {
     Ok(StatusOptions { name, host, port })
 }
 
+/// Parse `mesh join <login-server> <key>`: the owner's login server and the
+/// single-use invite key, positional and both required.
+fn mesh_join_args(args: &[String]) -> Result<(String, String), CliError> {
+    match args {
+        [server, key] => Ok((server.clone(), key.clone())),
+        _ => Err(CliError::Argument(
+            "usage: rhydesk mesh join <login-server> <key>".into(),
+        )),
+    }
+}
+
 /// The `route` verb's subaction with its arguments.
 enum RouteCommand {
     Add(String, String),
@@ -403,6 +427,9 @@ usage:
                                                 without --name the claimant is labelled with the name this install chose at first run
   rhydesk connect <name> [--host ip:port] [--port N] [--save-frame PATH]
                                                 open a session with a paired computer
+  rhydesk mesh join <login-server> <key>         join the owner's mesh with one single-use invite
+  rhydesk mesh status                            show this machine's mesh membership
+  rhydesk mesh leave                             drop the membership; a fresh invite enrols again
   rhydesk route add <name> <endpoint>            add a manual route: ip:port, [ipv6]:port or a DNS name
   rhydesk route remove <name> <endpoint>         remove one manual route
   rhydesk route list <name>                      show a computer's manual routes in tried order

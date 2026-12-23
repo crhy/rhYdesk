@@ -85,6 +85,10 @@ pub struct DaemonHub {
     /// the binary once the desktop is up. `None` until then - and in the
     /// tests that do not care - so a session simply announces nothing.
     notifier: Arc<Mutex<Option<Arc<dyn HostNotifier>>>>,
+    /// Sessions arriving over the embedded mesh (task rk3m): the tailnet
+    /// listener hands them over one by one, and the accept loop below picks
+    /// them up between LAN polls. `None` when the machine is not on a mesh.
+    mesh: Arc<Mutex<Option<mpsc::Receiver<TcpStream>>>>,
 }
 
 impl DaemonHub {
@@ -114,6 +118,7 @@ impl DaemonHub {
             clock,
             unattended_snapshot: Arc::new(Mutex::new(None)),
             notifier: Arc::new(Mutex::new(None)),
+            mesh: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -174,6 +179,17 @@ impl DaemonHub {
                     });
                 }
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    // A mesh session first, so a tailnet peer is served as
+                    // soon as the LAN listener has nothing waiting.
+                    if let Some(stream) = self.take_mesh_session() {
+                        self.serve_mesh(
+                            stream,
+                            Arc::clone(&ui),
+                            Arc::clone(&source),
+                            Arc::clone(&sink),
+                        );
+                        continue;
+                    }
                     thread::sleep(Duration::from_millis(ACCEPT_POLL_MS));
                 }
                 Err(error) => return Err(error.into()),
@@ -193,6 +209,45 @@ impl DaemonHub {
         if let Some(active) = active.as_ref() {
             signal_close(active);
         }
+    }
+
+    /// Hand the hub the embedded mesh's sessions (task rk3m): every tailnet
+    /// peer that dials this machine joins the same one-controller-at-a-time
+    /// queue as the LAN ones, with the same consent.
+    pub fn set_mesh_listener(&self, receiver: mpsc::Receiver<TcpStream>) {
+        let mut mesh = lock_state(&self.mesh, "mesh listener");
+        *mesh = Some(receiver);
+    }
+
+    /// The next mesh session, if one has arrived (task rk3m).
+    fn take_mesh_session(&self) -> Option<TcpStream> {
+        let mesh = lock_state(&self.mesh, "mesh listener");
+        mesh.as_ref().and_then(|receiver| receiver.try_recv().ok())
+    }
+
+    /// Run one mesh session on its own thread, exactly as the LAN path does:
+    /// same hello, same consent, same one-controller-at-a-time rule. A tailnet
+    /// peer has no LAN address to report, so the log line shows the loopback
+    /// end; the session is authorised by its identity key, as always.
+    fn serve_mesh(
+        &self,
+        stream: TcpStream,
+        ui: Arc<dyn HostUi>,
+        source: Arc<dyn FrameSource>,
+        sink: Arc<dyn InputSink>,
+    ) {
+        stream.set_nonblocking(false).ok();
+        stream.set_nodelay(true).ok();
+        let hub = self.clone();
+        let ui = Arc::clone(&ui);
+        let source = Arc::clone(&source);
+        let sink = Arc::clone(&sink);
+        thread::spawn(move || {
+            let peer: std::net::SocketAddr = "127.0.0.1:0".parse().unwrap();
+            if let Err(error) = session::handle_connection(stream, peer, hub, ui, source, sink) {
+                println!("mesh session failed: {error}");
+            }
+        });
     }
 
     /// Mark `device` for closing: the next tick closes its session. The CLI

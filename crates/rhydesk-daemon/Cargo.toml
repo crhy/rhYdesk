@@ -25,6 +25,9 @@ rhydesk-identity = { path = "../rhydesk-identity" }
 rhydesk-directory = { path = "../rhydesk-directory" }
 rhydesk-session = { path = "../rhydesk-session" }
 rhydesk-transport = { path = "../rhydesk-transport" }
+# The embedded mesh client (task rk3m): the host joins the owner's Headscale
+# in-process; without libtailscale for the platform it reports the gap.
+rhydesk-tsnet = { path = "../rhydesk-tsnet" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"

@@ -29,6 +29,9 @@ pub mod control;
 #[cfg(not(target_os = "android"))]
 pub mod desktop;
 pub mod hub;
+// The host's embedded mesh membership (task rk3m): joining the owner's
+// Headscale in-process and serving the sessions its members dial.
+pub mod mesh;
 // The daemon's state-lock helper (issue #9): one place recovers a poisoned
 // mutex with a diagnostic, shared by hub, control, desktop, zenity and source.
 mod lock;
