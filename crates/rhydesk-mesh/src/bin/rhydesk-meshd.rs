@@ -71,13 +71,13 @@ fn usage() -> &'static str {
 /// piece with its fix, so a fresh install knows what to do before `owner`
 /// starts. Exit 1 lists the problems; exit 0 means the owner can run.
 fn run_check(args: &[String]) -> Result<(), String> {
-    let (binary, data_dir, server_url, public_host, directory, _listen) = parse_owner_inputs(args)?;
+    let inputs = parse_owner_inputs(args)?;
     let problems = check_owner_inputs(
-        &binary,
-        &data_dir,
-        server_url.as_deref(),
-        public_host.as_deref(),
-        directory.as_deref(),
+        &inputs.binary,
+        &inputs.data_dir,
+        inputs.server_url.as_deref(),
+        inputs.public_host.as_deref(),
+        inputs.directory.as_deref(),
         rhydesk_mesh::HEADSCALE_SHA256,
     );
     if problems.is_empty() {
@@ -134,19 +134,17 @@ fn run_policy(args: &[String]) -> Result<(), String> {
 /// data directory, the enroll URL or the public name, the rhYdesk directory
 /// and the optional listen override. The mode rules live here too, so `check`
 /// and `owner` never disagree about what the inputs mean.
-fn parse_owner_inputs(
-    args: &[String],
-) -> Result<
-    (
-        PathBuf,
-        PathBuf,
-        Option<String>,
-        Option<String>,
-        Option<PathBuf>,
-        Option<String>,
-    ),
-    String,
-> {
+#[derive(Debug)]
+struct OwnerInputs {
+    binary: PathBuf,
+    data_dir: PathBuf,
+    server_url: Option<String>,
+    public_host: Option<String>,
+    directory: Option<PathBuf>,
+    listen: Option<String>,
+}
+
+fn parse_owner_inputs(args: &[String]) -> Result<OwnerInputs, String> {
     let mut index = 0;
     let mut binary: Option<PathBuf> = None;
     let mut data_dir: Option<PathBuf> = None;
@@ -183,20 +181,29 @@ fn parse_owner_inputs(
     if public_host.is_none() && server_url.is_none() {
         return Err("--server-url or --public-host is required".to_string());
     }
-    Ok((binary, data_dir, server_url, public_host, directory, listen))
+    Ok(OwnerInputs {
+        binary,
+        data_dir,
+        server_url,
+        public_host,
+        directory,
+        listen,
+    })
 }
 
 fn run_owner(args: &[String]) -> Result<(), String> {
-    let (binary, data_dir, server_url, public_host, directory, listen) = parse_owner_inputs(args)?;
-    let directory = directory.ok_or_else(|| "--directory is required".to_string())?;
+    let inputs = parse_owner_inputs(args)?;
+    let directory = inputs
+        .directory
+        .ok_or_else(|| "--directory is required".to_string())?;
     // The prerequisite checks run before anything is written (issue #30): a
     // fresh install fails here with the fix for each missing piece instead of
     // a raw headscale error after the configuration is already on disk.
     let problems = check_owner_inputs(
-        &binary,
-        &data_dir,
-        server_url.as_deref(),
-        public_host.as_deref(),
+        &inputs.binary,
+        &inputs.data_dir,
+        inputs.server_url.as_deref(),
+        inputs.public_host.as_deref(),
         Some(&directory),
         rhydesk_mesh::HEADSCALE_SHA256,
     );
@@ -206,18 +213,21 @@ fn run_owner(args: &[String]) -> Result<(), String> {
             format_problems(&problems)
         ));
     }
-    verify_binary(&binary, rhydesk_mesh::HEADSCALE_SHA256).map_err(|error| error.to_string())?;
-    let mut config = if let Some(host) = public_host {
-        OwnerConfig::public(host, data_dir)
+    verify_binary(&inputs.binary, rhydesk_mesh::HEADSCALE_SHA256)
+        .map_err(|error| error.to_string())?;
+    let mut config = if let Some(host) = inputs.public_host {
+        OwnerConfig::public(host, inputs.data_dir)
     } else {
-        let server_url = server_url.ok_or_else(|| "--server-url is required".to_string())?;
-        OwnerConfig::new(server_url, data_dir)
+        let server_url = inputs
+            .server_url
+            .ok_or_else(|| "--server-url is required".to_string())?;
+        OwnerConfig::new(server_url, inputs.data_dir)
     };
-    if let Some(listen) = listen {
+    if let Some(listen) = inputs.listen {
         config.listen_addr = listen;
     }
-    let setup =
-        write_owner_files(&config, &directory, &binary).map_err(|error| error.to_string())?;
+    let setup = write_owner_files(&config, &directory, &inputs.binary)
+        .map_err(|error| error.to_string())?;
     println!("owner setup written: {}", setup.config_path.display());
     println!("policy: {}", setup.policy_path.display());
 
@@ -231,7 +241,7 @@ fn run_owner(args: &[String]) -> Result<(), String> {
             std::sync::Arc::new(rhydesk_directory::SystemClock),
         );
         match rhydesk_mesh::owner::run(
-            &binary,
+            &inputs.binary,
             &setup.config_path,
             rhydesk_mesh::HEADSCALE_SHA256,
             &mut follower,
@@ -243,7 +253,7 @@ fn run_owner(args: &[String]) -> Result<(), String> {
     }
     #[cfg(not(unix))]
     {
-        let status = std::process::Command::new(&binary)
+        let status = std::process::Command::new(&inputs.binary)
             .arg("serve")
             .arg("-c")
             .arg(&setup.config_path)
