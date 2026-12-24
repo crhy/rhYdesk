@@ -151,6 +151,9 @@ pub struct DaemonHub {
     /// The sha256 the mesh invite pins the owner's headscale binary to
     /// (qr3c): the pinned release in production, a fake CLI in the tests.
     mesh_pin: Arc<Mutex<String>>,
+    /// Whether a visitor from this very computer raises the red warning too:
+    /// never in production; the tests' strangers all live here.
+    warn_about_itself: bool,
     /// The mesh keys each phone drew, by the second they were issued (qr3c):
     /// at most ten per hour, counted on the hub's clock.
     mesh_keys: Arc<Mutex<HashMap<DeviceId, Vec<u64>>>>,
@@ -195,6 +198,7 @@ impl DaemonHub {
             blocks,
             display: None,
             mesh_pin: Arc::new(Mutex::new(rhydesk_mesh::HEADSCALE_SHA256.to_string())),
+            warn_about_itself: false,
             mesh_keys: Arc::new(Mutex::new(HashMap::new())),
         }
     }
@@ -560,6 +564,13 @@ impl DaemonHub {
         Ok(grant)
     }
 
+    /// Treat a visitor from this computer like one from elsewhere (tests).
+    #[cfg(test)]
+    fn with_warnings_about_itself(mut self) -> Self {
+        self.warn_about_itself = true;
+        self
+    }
+
     /// Whether the device is a phone paired directly by QR (qr3c): its own
     /// grant is live - not revoked, not expired - standing, and carries no
     /// `via`, so a client a phone passed its access on is not one.
@@ -897,6 +908,11 @@ impl DaemonHub {
             return;
         }
         let peer = attempt.peer.parse::<SocketAddr>().ok();
+        // A program on this very computer is nobody else: it is in the record,
+        // but no reason to alarm the owner.
+        if !self.warn_about_itself && peer.is_some_and(is_this_computer) {
+            return;
+        }
         // A tailnet peer arrives as the loopback sentinel (task rk3m): the hub
         // knows it came over the mesh, so its place names the mesh.
         let mesh_name = peer
@@ -985,6 +1001,13 @@ impl DaemonHub {
 fn signal_close(active: &ActiveSession) {
     let _ = active.stop.send(());
     let _ = active.stream.shutdown(Shutdown::Both);
+}
+
+/// Whether a connection from `peer` started on this computer: only an address
+/// of its own can be bound here. Port 0 on the loopback is the mesh sentinel,
+/// a visitor from elsewhere.
+fn is_this_computer(peer: SocketAddr) -> bool {
+    peer.port() != 0 && std::net::UdpSocket::bind((peer.ip(), 0)).is_ok()
 }
 
 /// The modification time of `access.json`, if it exists.
@@ -1081,7 +1104,9 @@ mod tests {
             StaticKeys::from_secret_bytes(*keys.secret()),
             dir.to_path_buf(),
             clock,
-        );
+        )
+        // Every visitor in these tests dials from this computer.
+        .with_warnings_about_itself();
         let listener = DaemonHub::bind(0).unwrap();
         // The hub listens on 0.0.0.0. Linux lets a client connect to that
         // address, Windows refuses it (os error 10049), so dial loopback.
@@ -4767,6 +4792,44 @@ mod tests {
         let _ = session.close();
         hub.stop();
         testutil::cleanup(&dir);
+    }
+
+    /// 24 December 2026: automatic tests on the host itself dialled its rhYdesk
+    /// 302 times in four hours, and the owner saw the red warning each time.
+    #[test]
+    fn the_computer_never_warns_about_itself_but_keeps_the_record() {
+        let dir = testutil::temp_dir("warn-self");
+        let hub = DaemonHub::new(Identity::generate(), StaticKeys::generate(), dir.clone());
+        let warned = |peer: &str| {
+            let ui = FixedHostUi::new(ConsentDecision::denied("nobody asked"));
+            let attempt = Attempt {
+                time: hub.now(),
+                peer: peer.to_string(),
+                device: None,
+                name: None,
+                claimed: None,
+                reason: AttemptReason::Busy,
+            };
+            let gate = hub.record_attempt(&attempt);
+            hub.raise_warning(&attempt, gate, &ui);
+            let warned = !ui.warnings.lock().unwrap().is_empty();
+            warned
+        };
+        assert!(!warned("127.0.0.1:50646"));
+        assert!(warned("127.0.0.1:0"), "a mesh visitor");
+        assert!(warned("203.0.113.9:51234"));
+        assert_eq!(hub.attempts().len(), 3);
+        testutil::cleanup(&dir);
+    }
+
+    #[test]
+    fn a_program_on_this_computer_is_not_somebody_else() {
+        let at = |text: &str| text.parse::<SocketAddr>().unwrap();
+        assert!(is_this_computer(at("127.0.0.1:50646")));
+        assert!(is_this_computer(at("[::1]:50646")));
+        assert!(is_this_computer(SocketAddr::from((lan_ipv4(), 50646))));
+        assert!(!is_this_computer(at("127.0.0.1:0")), "a mesh visitor");
+        assert!(!is_this_computer(at("203.0.113.9:51234")));
     }
 
     /// The machine's outbound IPv4, as the kernel would route it: a UDP

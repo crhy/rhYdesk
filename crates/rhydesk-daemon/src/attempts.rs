@@ -239,9 +239,14 @@ impl AttemptLog {
 /// The address's IP as the warning gate's key: the port never throttles a
 /// warning, only the host does.
 fn ip_key(peer: &str) -> String {
-    peer.parse::<SocketAddr>()
-        .map(|addr| addr.ip().to_string())
-        .unwrap_or_else(|_| peer.to_string())
+    match peer.parse::<SocketAddr>() {
+        // Mesh visitors share the loopback sentinel with port 0. A program on
+        // this computer comes from the same address and must not use up the
+        // warning a mesh visitor deserves.
+        Ok(addr) if addr.ip().is_loopback() && addr.port() == 0 => "mesh".to_string(),
+        Ok(addr) => addr.ip().to_string(),
+        Err(_) => peer.to_string(),
+    }
 }
 
 /// The warning's time in plain words: "2026-12-23 17:05:44 UTC". The daemon
