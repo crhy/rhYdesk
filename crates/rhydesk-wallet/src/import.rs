@@ -365,6 +365,7 @@ mod tests {
             ScopeFlags::from_flags([ScopeFlag::View, ScopeFlag::Control]),
             None,
             0,
+            None,
         );
         let bundle = wallet
             .bundle(

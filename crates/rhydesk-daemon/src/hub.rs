@@ -1910,6 +1910,7 @@ mod tests {
             ScopeFlags::from_flags([ScopeFlag::View, ScopeFlag::Control]),
             None,
             SystemClock.now_unix_secs(),
+        None,
         );
         let grant = hub
             .accept_ticket(ticket.signed_bytes(), &presenter_id, "Road laptop")
@@ -1963,6 +1964,7 @@ mod tests {
             ScopeFlags::VIEW,
             Some(visitor_id),
             SystemClock.now_unix_secs(),
+        None,
         );
         let ticket_hex = hex_encode(ticket.signed_bytes());
 
@@ -2029,6 +2031,7 @@ mod tests {
             ScopeFlags::VIEW,
             None,
             SystemClock.now_unix_secs(),
+        None,
         );
         let ticket_hex = hex_encode(ticket.signed_bytes());
 
@@ -2158,6 +2161,7 @@ mod tests {
             ScopeFlags::VIEW,
             None,
             SystemClock.now_unix_secs(),
+        None,
         );
         let ticket_hex = hex_encode(ticket.signed_bytes());
 
@@ -2253,6 +2257,7 @@ mod tests {
             ScopeFlags::VIEW,
             None,
             SystemClock.now_unix_secs(),
+        None,
         );
         let ticket_hex = hex_encode(ticket.signed_bytes());
 
@@ -2351,6 +2356,7 @@ mod tests {
             view_and_control(),
             Some(*client_a.device_id()),
             SystemClock.now_unix_secs(),
+        None,
         );
         let bundle_a = wallet
             .bundle(
@@ -2370,6 +2376,7 @@ mod tests {
             view_and_control(),
             None,
             SystemClock.now_unix_secs(),
+        None,
         );
         let bundle_b = wallet
             .bundle(
@@ -2488,6 +2495,7 @@ mod tests {
             view_and_control(),
             Some(*client_a.device_id()),
             SystemClock.now_unix_secs(),
+        None,
         );
         let (_, consent_c) = establish_with_ticket(
             &addr,
@@ -2516,6 +2524,7 @@ mod tests {
             view_and_control(),
             None,
             SystemClock.now_unix_secs(),
+        None,
         );
         let (_, consent_d) = establish_with_ticket(
             &addr,
@@ -2689,6 +2698,7 @@ mod tests {
             ScopeFlags::VIEW,
             None,
             SystemClock.now_unix_secs(),
+        None,
         );
 
         let (tx, _rx) = mpsc::channel();
@@ -2756,6 +2766,7 @@ mod tests {
             ScopeFlags::VIEW,
             Some(*target.device_id()),
             SystemClock.now_unix_secs(),
+        None,
         );
 
         let (tx, _rx) = mpsc::channel();
@@ -2825,6 +2836,7 @@ mod tests {
             ScopeFlags::VIEW,
             None,
             SystemClock.now_unix_secs(),
+        None,
         );
         let error = hub
             .accept_ticket(ticket.signed_bytes(), presenter.device_id(), "Road laptop")
@@ -2899,6 +2911,7 @@ mod tests {
             ScopeFlags::VIEW,
             None,
             SystemClock.now_unix_secs() - 10,
+        None,
         );
         let stranger = Identity::generate();
         let error = hub
@@ -2996,6 +3009,7 @@ mod tests {
             ScopeFlags::VIEW,
             None,
             SystemClock.now_unix_secs() - 10,
+        None,
         );
         let error = hub
             .accept_ticket(ticket.signed_bytes(), phone_a.device_id(), "Phone A")
@@ -3036,6 +3050,7 @@ mod tests {
             ScopeFlags::VIEW,
             None,
             SystemClock.now_unix_secs(),
+        None,
         );
         let start = Arc::new(std::sync::Barrier::new(20));
         let tries: Vec<_> = (0..20)
@@ -3071,6 +3086,7 @@ mod tests {
                 ScopeFlags::VIEW,
                 Some(*meant.device_id()),
                 issued,
+                None,
             )
         };
         let bound = ticket(41, now);
@@ -3123,6 +3139,7 @@ mod tests {
             ScopeFlags::VIEW,
             Some(*client.device_id()),
             issued,
+        None,
         );
         hub.accept_ticket(ticket.signed_bytes(), client.device_id(), "Client")
             .expect("first ticket accepted");
@@ -3145,6 +3162,7 @@ mod tests {
             ScopeFlags::VIEW,
             Some(*client.device_id()),
             issued + 1,
+        None,
         );
         let refused = hub
             .accept_ticket(newer.signed_bytes(), client.device_id(), "Client")
@@ -3205,6 +3223,7 @@ mod tests {
             ScopeFlags::VIEW,
             None,
             SystemClock.now_unix_secs() - 10,
+        None,
         );
         let error = hub
             .accept_ticket(ticket.signed_bytes(), client.device_id(), "Client")

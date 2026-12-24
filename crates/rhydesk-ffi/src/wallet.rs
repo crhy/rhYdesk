@@ -811,6 +811,7 @@ pub(crate) fn wallet_send_in(
             ScopeFlags::from_flags([ScopeFlag::View, ScopeFlag::Control]),
             client,
             SystemClock.now_unix_secs(),
+            None,
         );
         tickets.push(Some(ticket.signed_bytes().to_vec()));
     }
