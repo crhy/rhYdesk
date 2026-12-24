@@ -435,6 +435,25 @@ class _ShareDialogState extends State<_ShareDialog> {
             'approves this peer.',
             style: Theme.of(context).textTheme.bodyMedium,
           ),
+          // Issue #39: the switch decides before the QR is read. Say so above
+          // the code, with the way to turn it on (qr2 step 0a).
+          if (share.incomingOff) ...[
+            const SizedBox(height: 8),
+            Text(
+              'Incoming connections are off. Nobody can connect with this code '
+              'until you turn them on.',
+              style: TextStyle(color: Theme.of(context).colorScheme.error),
+            ),
+            const SizedBox(height: 8),
+            Align(
+              alignment: AlignmentDirectional.centerStart,
+              child: FilledButton.tonal(
+                key: const ValueKey<String>('share-turn-on'),
+                onPressed: () => widget.controller.setIncomingEnabled(true),
+                child: const Text('Turn on'),
+              ),
+            ),
+          ],
           const SizedBox(height: 8),
           Row(
             crossAxisAlignment: CrossAxisAlignment.start,

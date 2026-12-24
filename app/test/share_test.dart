@@ -321,4 +321,44 @@ void main() {
     ]);
     expect(controller.share?.phase, 'starting');
   });
+
+  // Issue #39 / qr2 step 0a: the switch decides before the code is read, so
+  // the window says so above the QR and offers the way to turn it on.
+  ShareState waitingIncomingOff() => ShareState(
+        phase: 'waiting',
+        qrText: 'rhYdesk:test-payload-for-qr',
+        hostDeviceId: 'host-device-id',
+        hostName: 'Road laptop',
+        timeoutSecs: BigInt.from(300),
+        incomingOff: true,
+      );
+
+  testWidgets('the share window says incoming is off above the QR',
+      (tester) async {
+    final backend =
+        FakeBackend(machine: machine('light'), share: waitingIncomingOff());
+    await openShare(tester, backend);
+
+    expect(
+      find.text(
+        'Incoming connections are off. Nobody can connect with this code '
+        'until you turn them on.',
+      ),
+      findsOneWidget,
+    );
+    expect(find.text('Turn on'), findsOneWidget);
+    // The button turns the switch on through the controller.
+    await tester.tap(find.text('Turn on'));
+    await tester.pumpAndSettle();
+    expect(backend.machine?.incomingEnabled, isTrue);
+  });
+
+  testWidgets('the incoming-off notice is absent when incoming is on',
+      (tester) async {
+    final backend = FakeBackend(machine: machine('light'), share: waiting());
+    await openShare(tester, backend);
+
+    expect(find.textContaining('Incoming connections are off'), findsNothing);
+    expect(find.text('Turn on'), findsNothing);
+  });
 }
