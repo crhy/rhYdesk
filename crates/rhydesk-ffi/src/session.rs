@@ -1387,6 +1387,19 @@ mod tests {
         Frame::with_codec(CODEC_VP8, seq, 0, 64, 48, packets[0].data.clone()).encode()
     }
 
+    /// The fake view host's parameters: the granted scopes, the frame it ends
+    /// with, the input channel, whether it waits for the controller's input,
+    /// extra messages sent after the consent, and a gap slept before the last
+    /// frame so a test can observe the extras first (qr4b step 6).
+    struct FakeViewHost {
+        scopes: Vec<String>,
+        frame: Vec<u8>,
+        input_seen: mpsc::Sender<InputEvent>,
+        expect_input: bool,
+        after_consent: Vec<Vec<u8>>,
+        gap: Duration,
+    }
+
     /// A fake host on 127.0.0.1 mirroring the daemon's side: the bounded
     /// hello, the ack, Noise XK pinning the claimed identity key, the consent
     /// decision with `scopes`, and one encoded frame. With `expect_input` it
@@ -1395,12 +1408,16 @@ mod tests {
     fn fake_view_host(
         host_identity: Identity,
         host_keys: StaticKeys,
-        scopes: Vec<String>,
-        frame: Vec<u8>,
-        input_seen: mpsc::Sender<InputEvent>,
-        expect_input: bool,
-        after_consent: Vec<Vec<u8>>,
+        setup: FakeViewHost,
     ) -> (std::net::SocketAddr, std::thread::JoinHandle<()>) {
+        let FakeViewHost {
+            scopes,
+            frame,
+            input_seen,
+            expect_input,
+            after_consent,
+            gap,
+        } = setup;
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let handle = std::thread::spawn(move || {
@@ -1449,6 +1466,11 @@ mod tests {
             session.send(&message).unwrap();
             for extra in &after_consent {
                 session.send(extra).unwrap();
+            }
+            // The gap paces the last frame after the extras, so a test can
+            // observe them before the frame slot moves on (qr4b step 6).
+            if !gap.is_zero() {
+                std::thread::sleep(gap);
             }
             session.send(&frame).unwrap();
 
@@ -1690,11 +1712,14 @@ mod tests {
         let (host_addr, host) = fake_view_host(
             host_identity,
             host_keys,
-            vec!["view".to_string(), "control".to_string()],
-            test_frame(7),
-            input_tx,
-            true,
-            vec![],
+            FakeViewHost {
+                scopes: vec!["view".to_string(), "control".to_string()],
+                frame: test_frame(7),
+                input_seen: input_tx,
+                expect_input: true,
+                after_consent: vec![],
+                gap: Duration::ZERO,
+            },
         );
         pair_host(&dir, host_device, host_public, host_static, host_addr);
 
@@ -1761,11 +1786,14 @@ mod tests {
         let (host_addr, host) = fake_view_host(
             host_identity,
             host_keys,
-            vec!["view".to_string()],
-            test_frame(7),
-            input_tx,
-            false,
-            vec![message],
+            FakeViewHost {
+                scopes: vec!["view".to_string()],
+                frame: test_frame(7),
+                input_seen: input_tx,
+                expect_input: false,
+                after_consent: vec![message],
+                gap: Duration::ZERO,
+            },
         );
         pair_host(&dir, host_device, host_public, host_static, host_addr);
 
@@ -1818,11 +1846,14 @@ mod tests {
         let (host_addr, host) = fake_view_host(
             host_identity,
             host_keys,
-            vec!["view".to_string()],
-            test_frame(7),
-            input_tx,
-            false,
-            vec![bad, over],
+            FakeViewHost {
+                scopes: vec!["view".to_string()],
+                frame: test_frame(7),
+                input_seen: input_tx,
+                expect_input: false,
+                after_consent: vec![bad, over],
+                gap: Duration::ZERO,
+            },
         );
         pair_host(&dir, host_device, host_public, host_static, host_addr);
 
@@ -1834,6 +1865,60 @@ mod tests {
             session_status().unwrap().warning.is_none(),
             "bad and over-bound warnings are ignored"
         );
+
+        disconnect_session().unwrap();
+        host.join().unwrap();
+        cleanup(&dir);
+    }
+
+    /// qr4b step 6: an older viewer ignores a message kind it does not know.
+    /// The host sends kind 0x7F with 100 bytes between two frames; the session
+    /// goes on and both frames arrive, in order.
+    #[test]
+    fn an_unknown_kind_between_frames_is_ignored_and_both_frames_arrive() {
+        let _lock = run_lock();
+        let dir = temp_dir("session-unknown-kind");
+        crate::api::complete_first_run_in(dir.to_path_buf(), "Phone").unwrap();
+
+        let host_identity = Identity::generate();
+        let host_keys = StaticKeys::generate();
+        let host_public = *host_identity.public_key().as_bytes();
+        let host_static = *host_keys.public();
+        let host_device = DeviceId::from_public_key(&host_public);
+        let (input_tx, _input_rx) = mpsc::channel();
+
+        // A frame brighter than the first, so the second differs and is
+        // delivered: the slot keeps only the newest picture.
+        let brighter = |seq: u32| {
+            let mut encoder = Encoder::vp8(64, 48, 500).unwrap();
+            let packets = encoder.encode(0, &vec![200u8; 64 * 48 * 4]).unwrap();
+            Frame::with_codec(CODEC_VP8, seq, 0, 64, 48, packets[0].data.clone()).encode()
+        };
+        let mut unknown = vec![0x7Fu8];
+        unknown.extend_from_slice(&[b'q'; 100]);
+
+        let (host_addr, host) = fake_view_host(
+            host_identity,
+            host_keys,
+            FakeViewHost {
+                scopes: vec!["view".to_string()],
+                frame: brighter(8),
+                input_seen: input_tx,
+                expect_input: false,
+                after_consent: vec![test_frame(7), unknown],
+                gap: Duration::from_millis(300),
+            },
+        );
+        pair_host(&dir, host_device, host_public, host_static, host_addr);
+
+        start_session_in(&dir, "Road").unwrap();
+        spin_until("the session reaches viewing", || {
+            session_status().unwrap().phase == SESSION_PHASE_VIEWING
+        });
+        let first = spin_until_value("the first frame", || session_frame().unwrap());
+        assert_eq!(first.seq, 7, "the frame before the unknown kind arrives");
+        let second = spin_until_value("the second frame", || session_frame().unwrap());
+        assert_eq!(second.seq, 8, "the frame after the unknown kind arrives");
 
         disconnect_session().unwrap();
         host.join().unwrap();
@@ -1858,11 +1943,14 @@ mod tests {
         let (host_addr, host) = fake_view_host(
             host_identity,
             host_keys,
-            vec!["view".to_string()],
-            test_frame(1),
-            input_tx,
-            false,
-            vec![],
+            FakeViewHost {
+                scopes: vec!["view".to_string()],
+                frame: test_frame(1),
+                input_seen: input_tx,
+                expect_input: false,
+                after_consent: vec![],
+                gap: Duration::ZERO,
+            },
         );
         pair_host(&dir, host_device, host_public, host_static, host_addr);
 
