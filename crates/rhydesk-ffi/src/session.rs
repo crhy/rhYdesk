@@ -15,7 +15,7 @@
 //! or a disconnect cancels the previous one, and its thread exits on its own.
 
 use std::collections::VecDeque;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, Mutex};
@@ -23,7 +23,7 @@ use std::time::{Duration, Instant};
 
 use flutter_rust_bridge::frb;
 use rhydesk_core::client::{
-    establish_with_dial, select_peer, ClientOptions, ConnectPhase, Established,
+    establish_with_dial, select_peer, ClientOptions, ConnectPhase, Established, MeshJoinCallback,
 };
 use rhydesk_core::protocol::{
     clipboard_messages, clipboard_payload, message_kind, ClipboardReassembler, FrameAssembler,
@@ -333,6 +333,7 @@ pub(crate) fn start_session_in(dir: &Path, name: &str) -> Result<SessionState, F
         self_name: crate::machine::load_config(dir)?
             .map(|config| config.display_name)
             .unwrap_or_default(),
+        dir: dir.to_path_buf(),
         identity,
         keys,
         computers,
@@ -374,6 +375,9 @@ struct SessionInputs {
     name: String,
     /// What this computer calls itself in a pairing ticket (issue #39).
     self_name: String,
+    /// This device's private directory: the mesh join keeps its membership
+    /// record here, so a joined mesh survives a restart (issue #39 step 2).
+    dir: PathBuf,
     identity: Identity,
     keys: StaticKeys,
     computers: Computers,
@@ -394,6 +398,7 @@ fn run_session(
     let SessionInputs {
         name,
         self_name,
+        dir,
         identity,
         keys,
         mut computers,
@@ -411,6 +416,30 @@ fn run_session(
     let ticket = select_peer(&computers, &name)
         .ok()
         .and_then(|record| record.ticket().map(|bytes| bytes.to_vec()));
+    // Issue #39 step 2: when every remembered address fails, the ticket's mesh
+    // block joins the owner's mesh with its single-use key and dials the host's
+    // tailnet address. The membership is the daemon's when its daemon runs, the
+    // app's own otherwise; the record lives beside the vault, so a joined mesh
+    // survives a restart. The key is spent here and never stored.
+    let hostname = self_name.clone();
+    let mesh_join: MeshJoinCallback =
+        Arc::new(move |login_server: &str, auth_key: &str, _alias: &str| {
+            let mesh: Arc<dyn crate::meshjoin::MeshClient> = if crate::meshjoin::daemon_running() {
+                Arc::new(crate::meshjoin::DaemonMeshClient::new(&dir))
+            } else {
+                Arc::new(crate::meshjoin::TsnetMeshClient::new(&dir))
+            };
+            crate::meshjoin::ensure_mesh_joined(&dir, &mesh, login_server, auth_key, &hostname)
+                .map_err(|error| CoreError::Protocol(error.message()))?;
+            Ok(
+                Arc::new(move |addr: std::net::SocketAddr| mesh.dial_tcp(addr))
+                    as Arc<
+                        dyn Fn(std::net::SocketAddr) -> std::io::Result<std::net::TcpStream>
+                            + Send
+                            + Sync,
+                    >,
+            )
+        });
     let options = ClientOptions {
         name,
         host: None,
@@ -424,7 +453,7 @@ fn run_session(
         i444: true,
         ticket,
         self_name,
-        mesh_join: None,
+        mesh_join: Some(mesh_join),
     };
     let mut progress = |phase: ConnectPhase| {
         let mut current = state.lock().unwrap();
@@ -1155,9 +1184,12 @@ mod tests {
     use super::*;
     use rhydesk_core::protocol::{
         hex_decode, read_bounded, write_bounded, ConsentResult, Frame, Hello, HelloAck,
-        HELLO_MAX_BYTES, HELLO_VERSION, KIND_CONSENT, KIND_REQUEST,
+        HELLO_MAX_BYTES, HELLO_VERSION, KIND_CONSENT, KIND_REQUEST, KIND_TICKET,
     };
-    use rhydesk_directory::{PeerRecord, Platform};
+    use rhydesk_daemon::control::{Hello as DaemonHello, MeshReply, UiCommand, CONTROL_TOKEN_FILE};
+    use rhydesk_directory::{
+        MeshTicket, PeerRecord, Platform, ScopeFlag, ScopeFlags, Ticket, TicketId, TICKET_ID_LEN,
+    };
     use rhydesk_identity::{DeviceId, VerifyingKey};
     use rhydesk_session::Encoder;
     use rhydesk_transport::{accept, Session, SessionConfig};
@@ -1775,6 +1807,162 @@ mod tests {
         disconnect_session().unwrap();
         assert_eq!(session_status().unwrap().phase, SESSION_PHASE_IDLE);
         host.join().unwrap();
+        cleanup(&dir);
+    }
+
+    /// Issue #39 step 2 on the real app path: a computer whose only remembered
+    /// address is dead, with a ticket that carries a mesh block, joins the
+    /// owner's mesh through its running daemon with the ticket's key and runs
+    /// the session over the host's tailnet address.
+    #[test]
+    fn a_dead_lan_session_joins_the_mesh_through_the_daemon() {
+        use std::io::{BufRead, Write};
+
+        let _lock = run_lock();
+        let dir = temp_dir("mesh-session");
+        crate::api::complete_first_run_in(dir.to_path_buf(), "Phone").unwrap();
+        std::fs::write(dir.join(CONTROL_TOKEN_FILE), "00").unwrap();
+        crate::machine::set_data_dir_override(Some(dir.clone()));
+
+        let host_identity = Identity::generate();
+        let host_keys = StaticKeys::generate();
+        let host_public = *host_identity.public_key().as_bytes();
+        let host_static = *host_keys.public();
+        let host_device = DeviceId::from_public_key(&host_public);
+        let client_identity = Identity::generate();
+        let client_device = DeviceId::from_public_key(client_identity.public_key().as_bytes());
+
+        // The fake daemon answers the join with the host's tailnet address, then
+        // takes the dial and becomes the host on that very stream: the bounded
+        // hello, the ack, Noise XK, the ticket, the request, the consent.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let daemon_addr = listener.local_addr().unwrap();
+        crate::meshjoin::set_daemon_control_override(Some(daemon_addr));
+        let host = std::thread::spawn(move || {
+            // The join: the daemon spends the ticket's key and answers its
+            // address. `daemon_running()` first probes the control channel with
+            // a connection it closes at once, so skip any connection that
+            // arrives without a hello line.
+            let (mut stream, hello_buf, buf) = loop {
+                let (stream, _) = listener.accept().unwrap();
+                let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
+                let mut hello_buf = Vec::new();
+                reader.read_until(b'\n', &mut hello_buf).unwrap();
+                if hello_buf.is_empty() {
+                    continue;
+                }
+                let mut buf = Vec::new();
+                reader.read_until(b'\n', &mut buf).unwrap();
+                break (stream, hello_buf, buf);
+            };
+            let _hello: DaemonHello = serde_json::from_slice(&hello_buf).unwrap();
+            match serde_json::from_slice::<UiCommand>(&buf).unwrap() {
+                UiCommand::MeshJoin { server, key } => {
+                    assert_eq!(server, "https://owner.example:443");
+                    assert_eq!(key, "nodekey-xyz");
+                    let reply = MeshReply::ok(Some("100.64.0.7".to_string()));
+                    let mut line = serde_json::to_string(&reply).unwrap();
+                    line.push('\n');
+                    stream.write_all(line.as_bytes()).unwrap();
+                    stream.flush().unwrap();
+                }
+                other => panic!("unexpected command: {other:?}"),
+            }
+            // The dial: the daemon answers ok and the stream is the host.
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
+            let mut hello_buf = Vec::new();
+            reader.read_until(b'\n', &mut hello_buf).unwrap();
+            let _hello: DaemonHello = serde_json::from_slice(&hello_buf).unwrap();
+            let mut buf = Vec::new();
+            reader.read_until(b'\n', &mut buf).unwrap();
+            match serde_json::from_slice::<UiCommand>(&buf).unwrap() {
+                UiCommand::MeshDial { addr } => assert_eq!(addr, "100.64.0.7:21001"),
+                other => panic!("unexpected command: {other:?}"),
+            }
+            let reply = MeshReply::ok(None);
+            let mut line = serde_json::to_string(&reply).unwrap();
+            line.push('\n');
+            stream.write_all(line.as_bytes()).unwrap();
+            stream.flush().unwrap();
+            // The host session on this stream.
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let hello_bytes = read_bounded(&mut stream, HELLO_MAX_BYTES).unwrap();
+            let hello: Hello = serde_json::from_slice(&hello_bytes).unwrap();
+            assert_eq!(hello.v, HELLO_VERSION);
+            let key_bytes: [u8; 32] = hex_decode(&hello.public_key).unwrap().try_into().unwrap();
+            let verifying_key = VerifyingKey::from_bytes(&key_bytes).unwrap();
+            write_bounded(
+                &mut stream,
+                &serde_json::to_vec(&HelloAck::ok()).unwrap(),
+                HELLO_MAX_BYTES,
+            )
+            .unwrap();
+            let mut session = accept(
+                &host_identity,
+                &host_keys,
+                &SessionConfig::new(verifying_key),
+                stream,
+            )
+            .unwrap();
+            let mut buffer = Vec::new();
+            session.recv(&mut buffer).unwrap();
+            assert_eq!(message_kind(&buffer).unwrap(), KIND_TICKET);
+            session.recv(&mut buffer).unwrap();
+            assert_eq!(message_kind(&buffer).unwrap(), KIND_REQUEST);
+            let mut message = vec![KIND_CONSENT];
+            let decision = serde_json::to_vec(&ConsentResult::approved(&[
+                "view".to_string(),
+                "control".to_string(),
+            ]))
+            .unwrap();
+            message.extend_from_slice(&decision);
+            session.send(&message).unwrap();
+        });
+
+        // The peer's only remembered route is dead; the ticket carries the mesh
+        // block, so the join callback gets the login server and the key.
+        let mut computers = Computers::open(&dir).unwrap();
+        computers
+            .add(PeerRecord::new(
+                host_device,
+                host_public,
+                host_static,
+                "Road",
+                "Road",
+                Platform::Linux,
+            ))
+            .unwrap();
+        computers.add_route(&host_device, "127.0.0.1:1").unwrap();
+        let ticket = Ticket::issue(
+            TicketId::from_bytes([9u8; TICKET_ID_LEN]),
+            &client_identity,
+            host_device,
+            ScopeFlags::from_flags([ScopeFlag::View, ScopeFlag::Control]),
+            Some(client_device),
+            1_000_000,
+            Some(MeshTicket {
+                login_server: "https://owner.example:443".into(),
+                auth_key: "nodekey-xyz".into(),
+                host_addr: "100.64.0.7".parse().unwrap(),
+            }),
+        );
+        computers
+            .set_ticket(&host_device, ticket.signed_bytes().to_vec())
+            .unwrap();
+
+        start_session_in(&dir, "Road").unwrap();
+        spin_until("the session joins the mesh and reaches viewing", || {
+            session_status().unwrap().phase == SESSION_PHASE_VIEWING
+        });
+        let viewing = session_status().unwrap();
+        assert_eq!(viewing.route.as_deref(), Some("100.64.0.7:21001"));
+        disconnect_session().unwrap();
+        host.join().unwrap();
+        crate::meshjoin::set_daemon_control_override(None);
+        crate::machine::set_data_dir_override(None);
         cleanup(&dir);
     }
 

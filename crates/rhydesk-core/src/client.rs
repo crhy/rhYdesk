@@ -259,11 +259,30 @@ pub fn establish_with_dial(
                 let dial_fn = mesh_join(&login_server, &auth_key, record.alias())
                     .map_err(|e| CoreError::Protocol(format!("mesh join failed: {e}")))?;
                 let mesh_addr = SocketAddr::from((host_addr, crate::DEFAULT_PORT));
-                let stream = dial_fn(mesh_addr)
+                let mut stream = dial_fn(mesh_addr)
                     .map_err(|e| CoreError::Protocol(format!("mesh dial failed: {e}")))?;
                 stream
                     .set_read_timeout(Some(POLL))
                     .map_err(CoreError::from)?;
+                // The same bounded plaintext hello as every other candidate:
+                // the host reads it to learn this controller's key before the
+                // handshake (the daemon's pump expects it on every connection).
+                let hello = Hello {
+                    v: HELLO_VERSION,
+                    public_key: hex_encode(identity.public_key().as_bytes()),
+                    ticket: options.ticket.is_some(),
+                    name: None,
+                };
+                write_bounded(&mut stream, &serde_json::to_vec(&hello)?, HELLO_MAX_BYTES)?;
+                let ack_bytes = read_bounded(&mut stream, HELLO_MAX_BYTES)?;
+                let ack: HelloAck = serde_json::from_slice(&ack_bytes)
+                    .map_err(|_| CoreError::Protocol("malformed hello ack".into()))?;
+                if !ack.is_ok() {
+                    return Err(CoreError::Protocol(format!(
+                        "host refused over the mesh: {}",
+                        ack.reason.unwrap_or_else(|| "refused".into())
+                    )));
+                }
                 let viewer_stream = stream.try_clone().map_err(CoreError::from)?;
                 let config =
                     SessionConfig::new(pinned_key).with_remote_static_key(record.static_key());
@@ -528,6 +547,7 @@ mod tests {
     use std::fs;
     use std::net::TcpListener;
     use std::path::Path;
+    use std::sync::{Arc, Mutex};
     use std::thread;
 
     fn temp_dir(name: &str) -> std::path::PathBuf {
@@ -953,6 +973,155 @@ mod tests {
         );
         assert!(established.control);
         assert_eq!(established.route, host_addr);
+        host.join().unwrap();
+        cleanup(&dir);
+    }
+
+    /// Issue #39 step 2: when none of the remembered addresses answers within
+    /// the 3 s race, a ticket carrying a mesh block joins the owner's mesh with
+    /// the ticket's key and dials the host's mesh address; the session runs
+    /// there, and the join callback is given the login server, the key and the
+    /// host's alias.
+    #[test]
+    fn a_dead_lan_race_falls_to_the_mesh_with_the_tickets_key() {
+        let host_identity = Identity::generate();
+        let host_keys = StaticKeys::generate();
+        let host_public = *host_identity.public_key().as_bytes();
+        let host_static = *host_keys.public();
+        let host_device = DeviceId::from_public_key(&host_public);
+        let client_identity = Identity::generate();
+        let client_keys = StaticKeys::generate();
+        let client_device = DeviceId::from_public_key(client_identity.public_key().as_bytes());
+
+        // The host the mesh dial lands on: it answers the ticket and the request
+        // inside the session, like the daemon's pump does.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let host_addr = listener.local_addr().unwrap();
+        let host = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let hello_bytes = read_bounded(&mut stream, HELLO_MAX_BYTES).unwrap();
+            let hello: Hello = serde_json::from_slice(&hello_bytes).unwrap();
+            assert_eq!(hello.v, HELLO_VERSION);
+            let key_bytes: [u8; 32] = hex_decode(&hello.public_key).unwrap().try_into().unwrap();
+            let verifying_key = VerifyingKey::from_bytes(&key_bytes).unwrap();
+            write_bounded(
+                &mut stream,
+                &serde_json::to_vec(&HelloAck::ok()).unwrap(),
+                HELLO_MAX_BYTES,
+            )
+            .unwrap();
+            let mut session = accept(
+                &host_identity,
+                &host_keys,
+                &SessionConfig::new(verifying_key),
+                stream,
+            )
+            .unwrap();
+            let mut buffer = Vec::new();
+            session.recv(&mut buffer).unwrap();
+            assert_eq!(message_kind(&buffer).unwrap(), KIND_TICKET);
+            session.recv(&mut buffer).unwrap();
+            assert_eq!(message_kind(&buffer).unwrap(), KIND_REQUEST);
+            let mut message = vec![KIND_CONSENT];
+            let decision = serde_json::to_vec(&ConsentResult::approved(&[
+                "view".to_string(),
+                "control".to_string(),
+            ]))
+            .unwrap();
+            message.extend_from_slice(&decision);
+            session.send(&message).unwrap();
+        });
+
+        let dir = temp_dir("mesh-race");
+        let mut computers = Computers::open(&dir).unwrap();
+        // The only remembered route is dead, so the race fails fast.
+        computers
+            .add(PeerRecord::new(
+                host_device,
+                host_public,
+                host_static,
+                "Road",
+                "Road",
+                Platform::Linux,
+            ))
+            .unwrap();
+        computers.add_route(&host_device, "127.0.0.1:1").unwrap();
+
+        // The ticket carries the mesh block: the login server, the single-use
+        // key and the host's tailnet address.
+        let ticket = Ticket::issue(
+            rhydesk_directory::TicketId::from_bytes([9u8; rhydesk_directory::TICKET_ID_LEN]),
+            &client_identity,
+            host_device,
+            rhydesk_directory::ScopeFlags::from_flags([
+                rhydesk_directory::ScopeFlag::View,
+                rhydesk_directory::ScopeFlag::Control,
+            ]),
+            Some(client_device),
+            1_000_000,
+            Some(rhydesk_directory::MeshTicket {
+                login_server: "https://owner.example:443".into(),
+                auth_key: "nodekey-xyz".into(),
+                host_addr: "100.64.0.7".parse().unwrap(),
+            }),
+        );
+
+        // The join callback records what it was given and returns a dial fn
+        // that lands on the fake host whatever mesh address it is asked for.
+        let calls: Arc<Mutex<Vec<(String, String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+        let calls_c = Arc::clone(&calls);
+        let mesh_join: MeshJoinCallback =
+            Arc::new(move |login_server: &str, auth_key: &str, alias: &str| {
+                calls_c.lock().unwrap().push((
+                    login_server.to_string(),
+                    auth_key.to_string(),
+                    alias.to_string(),
+                ));
+                let dial_fn: Arc<dyn Fn(SocketAddr) -> std::io::Result<TcpStream> + Send + Sync> =
+                    Arc::new(move |_addr: SocketAddr| TcpStream::connect(host_addr));
+                Ok(dial_fn)
+            });
+
+        let established = establish(
+            &mut computers,
+            &client_identity,
+            &client_keys,
+            ClientOptions {
+                name: "Road".into(),
+                host: None,
+                port: None,
+                rate_hz: None,
+                width: None,
+                height: None,
+                i444: false,
+                ticket: Some(ticket.signed_bytes().to_vec()),
+                self_name: String::new(),
+                mesh_join: Some(mesh_join),
+            },
+            &mut |_| {},
+        )
+        .unwrap();
+
+        // The session ran over the host's mesh address at the service port, and
+        // the callback got the ticket's key and the host's alias.
+        assert_eq!(
+            established.route,
+            SocketAddr::from((
+                "100.64.0.7".parse::<std::net::Ipv4Addr>().unwrap(),
+                crate::DEFAULT_PORT
+            ))
+        );
+        assert_eq!(
+            *calls.lock().unwrap(),
+            vec![(
+                "https://owner.example:443".to_string(),
+                "nodekey-xyz".to_string(),
+                "Road".to_string()
+            )]
+        );
         host.join().unwrap();
         cleanup(&dir);
     }
