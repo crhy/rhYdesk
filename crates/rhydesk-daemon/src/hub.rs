@@ -510,13 +510,33 @@ impl DaemonHub {
     }
 
     /// Revoke every grant now and close the active session (issue #39 step 5).
+    /// Every phone's ticket epoch rises too, so the tickets it issued before
+    /// now stay void when a phone is paired again.
     pub fn revoke_all(&self) -> Result<(), DaemonError> {
-        let (closed, _) = GrantStore::open(&self.data_dir)
-            .map_err(|error| DaemonError::Protocol(error.to_string()))?
+        let _one = TICKETS.lock().unwrap_or_else(|error| error.into_inner());
+        let store = GrantStore::open(&self.data_dir)
+            .map_err(|error| DaemonError::Protocol(error.to_string()))?;
+        // A phone is a standing grant that came from a QR (no via). Its epoch
+        // rises with the rest, so its old tickets do not come back.
+        let phones: Vec<DeviceId> = store
+            .grants()
+            .iter()
+            .filter(|grant| grant.is_standing() && grant.via().is_none())
+            .map(|grant| grant.subject())
+            .collect();
+        let (closed, _) = store
             .revoke_all()
             .map_err(|error| DaemonError::Protocol(error.to_string()))?;
         for device in closed {
             self.revoke_now(device);
+        }
+        let mut epoch = TicketEpoch::open(&self.data_dir)
+            .map_err(|error| DaemonError::Protocol(error.to_string()))?;
+        let now = self.now();
+        for phone in phones {
+            epoch
+                .set(&phone, now)
+                .map_err(|error| DaemonError::Protocol(error.to_string()))?;
         }
         Ok(())
     }
@@ -694,10 +714,13 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use rhydesk_directory::{
-        Access, AccessError, Clock, FixedClock, GrantStore, ScopeFlag, ScopeFlags, SystemClock,
-        TicketId,
+        Access, AccessError, Clock, Computers, FixedClock, GrantStore, PeerRecord, Platform,
+        ScopeFlag, ScopeFlags, SystemClock, TicketId,
     };
     use rhydesk_identity::{DeviceId, Identity, VerifyingKey};
+    // The real controller flow (issue #39 step 2): the same code the CLI and
+    // the app's bridge run, against the real daemon on loopback.
+    use rhydesk_core::client::{establish_with_dial, ClientOptions, Established};
     use rhydesk_transport::{connect, Session, SessionConfig, StaticKeys, TransportError};
 
     use crate::consent::{ConsentDecision, ConsentRequest};
@@ -1783,6 +1806,197 @@ mod tests {
         testutil::cleanup(&dir);
     }
 
+    /// The real controller flow against the real daemon: a ticket in
+    /// [`ClientOptions`], the controller's own name, and a plain dial. The
+    /// client's hello says it brings a ticket; the signed ticket is the first
+    /// message inside the encrypted session (issue #39 step 2).
+    fn establish_with_core_client(
+        addr: &SocketAddr,
+        controller: &Identity,
+        host_device: DeviceId,
+        host_public: [u8; 32],
+        host_static: [u8; 32],
+        ticket: Option<Vec<u8>>,
+        self_name: &str,
+    ) -> Result<Established, String> {
+        let client_dir = testutil::temp_dir("core-client-list");
+        let mut computers = Computers::open(&client_dir).unwrap();
+        computers
+            .add(PeerRecord::new(
+                host_device,
+                host_public,
+                host_static,
+                "Road",
+                "Road",
+                Platform::Linux,
+            ))
+            .unwrap();
+        computers
+            .add_route(&host_device, &addr.to_string())
+            .unwrap();
+        let established = establish_with_dial(
+            &mut computers,
+            controller,
+            &StaticKeys::generate(),
+            &ClientOptions {
+                name: "Road".to_string(),
+                host: None,
+                port: None,
+                rate_hz: None,
+                width: None,
+                height: None,
+                i444: false,
+                ticket,
+                self_name: self_name.to_string(),
+            },
+            &mut |_| {},
+            &|addr| TcpStream::connect(addr),
+        )
+        .map_err(|error| error.to_string());
+        testutil::cleanup(&client_dir);
+        established
+    }
+
+    #[test]
+    fn the_real_client_presents_a_ticket_for_this_device() {
+        // Issue #39 step 2: the real client with a ticket (no client field:
+        // the grant is for the presenting device) is served without the
+        // prompt, with the ticket's scope.
+        let dir = testutil::temp_dir("core-client-ticket");
+        let host = Identity::generate();
+        let host_device = *host.device_id();
+        let host_public = *host.public_key().as_bytes();
+        let host_keys = StaticKeys::generate();
+        let host_static = *host_keys.public();
+        let phone = Identity::generate();
+        let controller = Identity::generate();
+
+        GrantStore::open(&dir)
+            .unwrap()
+            .issue_standing(
+                host_device,
+                *phone.device_id(),
+                "Phone",
+                ScopeFlags::VIEW,
+                None,
+                None,
+            )
+            .unwrap();
+
+        let mut ticket_id_bytes = [0u8; 16];
+        ticket_id_bytes[0] = 51;
+        let ticket = Ticket::issue(
+            TicketId::from_bytes(ticket_id_bytes),
+            &phone,
+            host_device,
+            ScopeFlags::VIEW,
+            None,
+            SystemClock.now_unix_secs(),
+        );
+
+        let (tx, _rx) = mpsc::channel();
+        // A UI that would deny if asked: the ticket must skip it.
+        let ui = Arc::new(FixedHostUi::new(ConsentDecision::denied("the host asked")));
+        let (hub, addr) = spawn_hub(
+            &dir,
+            host.clone(),
+            &host_keys,
+            ui,
+            Arc::new(NullFrameSource),
+            Arc::new(ChannelSink { tx }),
+        );
+
+        let mut established = establish_with_core_client(
+            &addr,
+            &controller,
+            host_device,
+            host_public,
+            host_static,
+            Some(ticket.signed_bytes().to_vec()),
+            "Road laptop",
+        )
+        .unwrap();
+        assert!(established.granted.contains(&"view".to_string()));
+        assert!(!established.control);
+
+        let _ = established.session.close();
+        hub.stop();
+        testutil::cleanup(&dir);
+    }
+
+    #[test]
+    fn the_real_client_presents_a_transfer_ticket() {
+        // Issue #39: a ticket the phone made for another device transfers its
+        // grant to that device. The real client presents it as the target and
+        // is served without the prompt; the phone's own grant stays.
+        let dir = testutil::temp_dir("core-client-transfer");
+        let host = Identity::generate();
+        let host_device = *host.device_id();
+        let host_public = *host.public_key().as_bytes();
+        let host_keys = StaticKeys::generate();
+        let host_static = *host_keys.public();
+        let phone = Identity::generate();
+        let target = Identity::generate();
+
+        GrantStore::open(&dir)
+            .unwrap()
+            .issue_standing(
+                host_device,
+                *phone.device_id(),
+                "Phone",
+                ScopeFlags::VIEW,
+                None,
+                None,
+            )
+            .unwrap();
+
+        let mut ticket_id_bytes = [0u8; 16];
+        ticket_id_bytes[0] = 52;
+        let ticket = Ticket::issue(
+            TicketId::from_bytes(ticket_id_bytes),
+            &phone,
+            host_device,
+            ScopeFlags::VIEW,
+            Some(*target.device_id()),
+            SystemClock.now_unix_secs(),
+        );
+
+        let (tx, _rx) = mpsc::channel();
+        let ui = Arc::new(FixedHostUi::new(ConsentDecision::denied("the host asked")));
+        let (hub, addr) = spawn_hub(
+            &dir,
+            host.clone(),
+            &host_keys,
+            ui,
+            Arc::new(NullFrameSource),
+            Arc::new(ChannelSink { tx }),
+        );
+
+        let mut established = establish_with_core_client(
+            &addr,
+            &target,
+            host_device,
+            host_public,
+            host_static,
+            Some(ticket.signed_bytes().to_vec()),
+            "Transferred laptop",
+        )
+        .unwrap();
+        assert!(established.granted.contains(&"view".to_string()));
+
+        // The grant went to the target, passed on by the phone; the phone's
+        // own grant is untouched.
+        let access = Access::open(&dir).unwrap();
+        let grant = access.get(target.device_id()).unwrap();
+        assert!(grant.is_standing());
+        assert_eq!(grant.via(), Some(*phone.device_id()));
+        assert!(!access.get(phone.device_id()).unwrap().is_revoked());
+
+        let _ = established.session.close();
+        hub.stop();
+        testutil::cleanup(&dir);
+    }
+
     #[test]
     fn a_ticket_for_another_host_is_refused() {
         // Issue #39: a ticket naming a different host does not open this one.
@@ -1893,6 +2107,100 @@ mod tests {
         assert!(matches!(error, TicketError::NoStandingGrant));
         let epoch = TicketEpoch::open(&dir).unwrap();
         assert!(epoch.cutoff(phone.device_id()) > 0, "the epoch was raised");
+
+        hub.stop();
+        testutil::cleanup(&dir);
+    }
+
+    #[test]
+    fn revoke_all_raises_the_ticket_epoch_of_every_phone() {
+        // Issue #39 step 4: "Revoke all" raises the ticket epoch of every
+        // phone, so the tickets they issued before stay void when a phone is
+        // paired again. Grants of every kind are revoked.
+        let dir = testutil::temp_dir("revoke-all-epoch");
+        let host = Identity::generate();
+        let phone_a = Identity::generate();
+        let phone_b = Identity::generate();
+        let laptop = Identity::generate();
+
+        let store = GrantStore::open(&dir).unwrap();
+        store
+            .issue_standing(
+                *host.device_id(),
+                *phone_a.device_id(),
+                "Phone A",
+                ScopeFlags::VIEW,
+                None,
+                None,
+            )
+            .unwrap();
+        store
+            .issue_standing(
+                *host.device_id(),
+                *phone_b.device_id(),
+                "Phone B",
+                ScopeFlags::VIEW,
+                None,
+                None,
+            )
+            .unwrap();
+        store
+            .issue_standing(
+                *host.device_id(),
+                *laptop.device_id(),
+                "Laptop",
+                ScopeFlags::VIEW,
+                None,
+                Some(*phone_a.device_id()),
+            )
+            .unwrap();
+
+        let hub = DaemonHub::new(host.clone(), StaticKeys::generate(), dir.to_path_buf());
+        hub.revoke_all().unwrap();
+
+        let access = Access::open(&dir).unwrap();
+        assert!(access.get(phone_a.device_id()).unwrap().is_revoked());
+        assert!(access.get(phone_b.device_id()).unwrap().is_revoked());
+        assert!(access.get(laptop.device_id()).unwrap().is_revoked());
+
+        // Both phones' epochs rose past now.
+        let epoch = TicketEpoch::open(&dir).unwrap();
+        assert!(
+            epoch.cutoff(phone_a.device_id()) > 0,
+            "phone A's epoch rose"
+        );
+        assert!(
+            epoch.cutoff(phone_b.device_id()) > 0,
+            "phone B's epoch rose"
+        );
+
+        // Phone A is paired again with a fresh QR grant; a ticket it issued
+        // before the revoke-all is still stale.
+        GrantStore::open(&dir)
+            .unwrap()
+            .issue_standing(
+                *host.device_id(),
+                *phone_a.device_id(),
+                "Phone A",
+                ScopeFlags::VIEW,
+                None,
+                None,
+            )
+            .unwrap();
+        let mut ticket_id_bytes = [0u8; 16];
+        ticket_id_bytes[0] = 61;
+        let ticket = Ticket::issue(
+            TicketId::from_bytes(ticket_id_bytes),
+            &phone_a,
+            *host.device_id(),
+            ScopeFlags::VIEW,
+            None,
+            SystemClock.now_unix_secs() - 10,
+        );
+        let error = hub
+            .accept_ticket(ticket.signed_bytes(), phone_a.device_id(), "Phone A")
+            .expect_err("a ticket before the revoke-all is stale");
+        assert!(matches!(error, TicketError::Stale));
 
         hub.stop();
         testutil::cleanup(&dir);
