@@ -3168,8 +3168,14 @@ mod tests {
         assert_eq!(warnings.len(), 1, "one warning per refused visitor");
         let warning = &warnings[0];
         assert_eq!(warning.reason, "somebody is already connected");
-        assert!(warning.known, "a granted device is known");
-        assert_eq!(warning.who, "Road laptop", "the inbound list's name");
+        // qr4b step 2: the hello runs before the handshake, so even a granted
+        // device's key is a claim: the warning shows no known name and carries
+        // no device ID.
+        assert!(!warning.known, "a hello claim is not proof");
+        assert_eq!(
+            warning.who, "Unknown device",
+            "the stranger claimed no name"
+        );
         assert_eq!(
             warning.place, "on your own network",
             "a loopback peer is on the user's own network"
@@ -3179,14 +3185,103 @@ mod tests {
             "the warning shows the address as the host sees it"
         );
         assert_eq!(
-            warning.device.as_deref(),
-            Some(stranger.device_id().to_string().as_str()),
-            "the device ID rides the warning for Revoke this device"
+            warning.device, None,
+            "an unproven device ID rides no warning"
         );
         assert_eq!(warning.more, 0, "nothing was folded into the first warning");
 
         // The running session is untouched by the warning.
         assert_eq!(hub.active_device(), Some(*controller.device_id()));
+
+        let _ = session.close();
+        hub.stop();
+        testutil::cleanup(&dir);
+    }
+
+    /// qr4b step 2: a hello whose key belongs to a granted device, sent by a
+    /// stranger holding no private key, is a claim. The warning names it as
+    /// unverified - "says it is Dad's phone (not verified)" - and carries no
+    /// device ID, because the handshake never proved the key.
+    #[test]
+    fn a_hello_claiming_a_known_device_is_an_unverified_claim() {
+        let dir = testutil::temp_dir("warning-claim");
+        let host = Identity::generate();
+        let host_key = host.public_key();
+        let host_keys = StaticKeys::generate();
+        let controller = Identity::generate();
+        let claimant = Identity::generate();
+
+        // The device the hello claims belongs to the inbound list as "Dad's
+        // phone"; the claimant holds its public key but not its private one.
+        GrantStore::open(&dir)
+            .unwrap()
+            .issue(
+                *host.device_id(),
+                *claimant.device_id(),
+                "Dad's phone",
+                view_and_control(),
+                None,
+            )
+            .unwrap();
+        GrantStore::open(&dir)
+            .unwrap()
+            .issue(
+                *host.device_id(),
+                *controller.device_id(),
+                "Road laptop",
+                view_and_control(),
+                None,
+            )
+            .unwrap();
+
+        let ui = Arc::new(FixedHostUi::new(ConsentDecision::approved(
+            view_and_control(),
+        )));
+        let (hub, addr) = spawn_hub(
+            &dir,
+            host,
+            &host_keys,
+            Arc::clone(&ui) as Arc<dyn HostUi>,
+            Arc::new(NullFrameSource),
+            Arc::new(RecordingSink::new()),
+        );
+
+        let (mut session, consent) = establish(
+            &addr,
+            &controller,
+            host_key,
+            host_keys.public(),
+            &["view", "control"],
+        )
+        .unwrap();
+        assert!(consent.is_approved());
+
+        // The claimant sends the granted device's public key and its name, then
+        // vanishes: no handshake, no proof.
+        let mut stream = TcpStream::connect(addr).unwrap();
+        let hello = Hello {
+            v: HELLO_VERSION,
+            public_key: hex_encode(claimant.public_key().as_bytes()),
+            ticket: false,
+            name: Some("Dad's phone".to_string()),
+        };
+        writehello(&mut stream, &hello).unwrap();
+        let ack = readack(&mut stream).unwrap();
+        assert!(!ack.is_ok());
+        assert_eq!(ack.reason.as_deref(), Some("Somebody is already connected"));
+
+        let warnings = ui.warnings.lock().unwrap().clone();
+        assert_eq!(warnings.len(), 1, "one warning per refused visitor");
+        let warning = &warnings[0];
+        assert!(!warning.known, "a hello claim is not proof");
+        assert_eq!(
+            warning.who, "says it is Dad's phone (not verified)",
+            "the claim is named as a claim"
+        );
+        assert_eq!(
+            warning.device, None,
+            "an unproven device ID rides no warning"
+        );
 
         let _ = session.close();
         hub.stop();
@@ -3447,7 +3542,9 @@ mod tests {
         }
         let warning = warning.unwrap();
         assert_eq!(warning.reason, "somebody is already connected");
-        assert_eq!(warning.who, "Road laptop");
+        // qr4b step 2: the stranger's hello is a claim; it claimed no name, so
+        // the warning shows no known name.
+        assert_eq!(warning.who, "Unknown device");
         assert_eq!(warning.place, "on your own network");
 
         let _ = session.close();

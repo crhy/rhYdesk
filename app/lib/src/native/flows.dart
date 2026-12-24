@@ -365,8 +365,8 @@ class WarningInfo {
   /// When the attempt happened, unix seconds.
   final BigInt time;
 
-  /// Who tried: the known name, "calls itself ..." for a stranger's claim, or
-  /// "Unknown device".
+  /// Who tried: the known name for a post-handshake refusal, "says it is ...
+  /// (not verified)" for a hello's unproven claim, or "Unknown device".
   final String who;
 
   /// The peer's address as the host sees it.

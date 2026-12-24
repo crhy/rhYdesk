@@ -264,14 +264,15 @@ pub fn warning_for(attempt: &Attempt, more: u32, place: &str) -> Warning {
     }
 }
 
-/// Who tried, for the warning: the known name, "calls itself ..." for a
-/// stranger's claim, or "Unknown device" (issue #40 step 4).
+/// Who tried, for the warning: the known name for a post-handshake refusal,
+/// "says it is ... (not verified)" for a hello's unproven claim (qr4b step 2),
+/// or "Unknown device" (issue #40 step 4).
 pub fn who_text(attempt: &Attempt) -> String {
     if let Some(name) = &attempt.name {
         return name.clone();
     }
     if let Some(claimed) = &attempt.claimed {
-        return format!("calls itself {}", sanitize_name(claimed));
+        return format!("says it is {} (not verified)", sanitize_name(claimed));
     }
     "Unknown device".to_string()
 }
@@ -373,9 +374,10 @@ mod tests {
     }
 
     /// Issue #40 step 4: a stranger's claimed name is cut to 40 characters and
-    /// loses control and direction characters; it is shown as "calls itself".
+    /// loses control and direction characters; it is shown as "says it is ... (not
+    /// verified)" (qr4b step 2).
     #[test]
-    fn a_strangers_name_is_cut_cleaned_and_shows_as_calls_itself() {
+    fn a_strangers_name_is_cut_cleaned_and_shown_as_an_unverified_claim() {
         let raw = format!("{}\u{202E}{}", "A".repeat(60), "B".repeat(60));
         let cleaned = sanitize_name(&raw);
         assert_eq!(cleaned.chars().count(), 40, "cut to 40 characters");
@@ -390,7 +392,10 @@ mod tests {
 
         let mut claimer = attempt("203.0.113.9:4000", AttemptReason::Busy);
         claimer.claimed = Some(raw);
-        assert_eq!(who_text(&claimer), format!("calls itself {cleaned}"));
+        assert_eq!(
+            who_text(&claimer),
+            format!("says it is {cleaned} (not verified)")
+        );
 
         let mut known = attempt("203.0.113.9:4000", AttemptReason::Busy);
         known.name = Some("Road laptop".to_string());
@@ -423,7 +428,7 @@ mod tests {
         stranger.claimed = Some("mystery".to_string());
         let warning = warning_for(&stranger, 3, "");
         assert!(!warning.known, "an unknown device offers block");
-        assert_eq!(warning.who, "calls itself mystery");
+        assert_eq!(warning.who, "says it is mystery (not verified)");
         assert_eq!(warning.more, 3);
         testutil::cleanup(&dir);
     }

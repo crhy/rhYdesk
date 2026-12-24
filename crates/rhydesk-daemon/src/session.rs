@@ -120,7 +120,6 @@ pub fn handle_connection(
             &mut stream,
             peer_addr,
             None,
-            None,
             AttemptReason::Blocked,
             "This address is blocked",
         );
@@ -135,7 +134,6 @@ pub fn handle_connection(
             &mut stream,
             peer_addr,
             None,
-            None,
             AttemptReason::NotAccepting,
             "This computer is not accepting connections right now",
         );
@@ -148,7 +146,6 @@ pub fn handle_connection(
             &hub,
             &mut stream,
             peer_addr,
-            None,
             hello.name.clone(),
             AttemptReason::WrongCredentials,
             "unsupported hello version",
@@ -164,7 +161,6 @@ pub fn handle_connection(
                 &hub,
                 &mut stream,
                 peer_addr,
-                None,
                 hello.name.clone(),
                 AttemptReason::WrongCredentials,
                 "malformed public key",
@@ -179,7 +175,6 @@ pub fn handle_connection(
                 &hub,
                 &mut stream,
                 peer_addr,
-                None,
                 hello.name.clone(),
                 AttemptReason::WrongCredentials,
                 "malformed public key",
@@ -198,7 +193,6 @@ pub fn handle_connection(
             &hub,
             &mut stream,
             peer_addr,
-            Some(device),
             hello.name.clone(),
             AttemptReason::Busy,
             "Somebody is already connected",
@@ -219,7 +213,6 @@ pub fn handle_connection(
                 &hub,
                 &mut stream,
                 peer_addr,
-                Some(device),
                 hello.name.clone(),
                 AttemptReason::WrongCredentials,
                 &format!("access list unavailable: {error}"),
@@ -237,7 +230,6 @@ pub fn handle_connection(
                 &hub,
                 &mut stream,
                 peer_addr,
-                Some(device),
                 hello.name.clone(),
                 reason,
                 &grant_reason(&error),
@@ -998,26 +990,27 @@ fn refuse(stream: &mut TcpStream, reason: &str) -> Result<(), DaemonError> {
 /// host's red warning when the gate says so (issue #40 steps 2 and 4): when,
 /// from where, which device, the name it claimed, and why. The refusal text is
 /// what the controller reads; the warning is what the host sees.
+///
+/// qr4b step 2: the hello runs before the handshake, so its device key and its
+/// name are claims, not proof. The attempt carries no device ID and no known
+/// name; the warning shows the claim as a claim. Only the post-handshake
+/// refusals - [`record_busy`] and the refused ticket inside the session - may
+/// use the grant's known name and offer "Revoke this device".
 #[allow(clippy::too_many_arguments)]
 fn refuse_attempt(
     ui: &dyn HostUi,
     hub: &DaemonHub,
     stream: &mut TcpStream,
     peer_addr: SocketAddr,
-    device: Option<DeviceId>,
     claimed: Option<String>,
     reason: AttemptReason,
     text: &str,
 ) -> Result<(), DaemonError> {
-    // The name the inbound list knows for the device, when it knows one: a
-    // known device is shown as the owner's own word for it, and that is what
-    // makes the warning offer "Revoke this device" (issue #40 step 4).
-    let name = device.and_then(|device| hub.known_name(&device));
     let attempt = Attempt {
         time: hub.now(),
         peer: peer_addr.to_string(),
-        device,
-        name,
+        device: None,
+        name: None,
         claimed,
         reason,
     };

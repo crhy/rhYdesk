@@ -188,7 +188,7 @@ pub struct Hello {
     pub ticket: bool,
     /// The name the controller claims for itself (issue #40), untrusted: the
     /// host cuts it to 40 characters, drops control and direction characters
-    /// and shows it as "calls itself ...". `None` when the controller sends no
+    /// and shows it as "says it is ... (not verified)". `None` when the controller sends no
     /// name, as every viewer before this field does.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
@@ -354,8 +354,8 @@ impl ConsentResult {
 pub struct Warning {
     /// When the attempt happened, unix seconds.
     pub time: u64,
-    /// Who tried: the known name, "calls itself ..." for a stranger's claim,
-    /// or "Unknown device".
+    /// Who tried: the known name for a post-handshake refusal, "says it is ...
+    /// (not verified)" for a hello's unproven claim, or "Unknown device".
     pub who: String,
     /// The peer's address as the host sees it.
     pub address: String,

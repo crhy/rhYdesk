@@ -691,7 +691,7 @@ mod tests {
 
         let warning = Warning {
             time: 1_800_000_000,
-            who: "calls itself mystery".to_string(),
+            who: "says it is mystery (not verified)".to_string(),
             address: "198.51.100.4:4000".to_string(),
             place: String::new(),
             reason: "wrong credentials".to_string(),
@@ -704,7 +704,7 @@ mod tests {
 
         let args = wait_for_args(&args_file);
         assert!(args.contains("--ok-label=Block this address"));
-        assert!(args.contains("calls itself mystery"));
+        assert!(args.contains("says it is mystery (not verified)"));
 
         let deadline = Instant::now() + Duration::from_secs(5);
         while blocked.lock().unwrap().is_empty() {

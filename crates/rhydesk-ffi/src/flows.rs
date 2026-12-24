@@ -139,8 +139,8 @@ pub struct StripInfo {
 pub struct WarningInfo {
     /// When the attempt happened, unix seconds.
     pub time: u64,
-    /// Who tried: the known name, "calls itself ..." for a stranger's claim, or
-    /// "Unknown device".
+    /// Who tried: the known name for a post-handshake refusal, "says it is ...
+    /// (not verified)" for a hello's unproven claim, or "Unknown device".
     pub who: String,
     /// The peer's address as the host sees it.
     pub address: String,
