@@ -85,7 +85,7 @@ jobs:
         with:
           targets: x86_64-pc-windows-gnu
       - name: System packages (mingw-w64 cross compiler for the ABI)
-        run: sudo apt-get update && sudo apt-get install -y gcc-mingw-w64-x86-64
+        run: sudo apt-get update && sudo apt-get install -y gcc-mingw-w64-x86-64 g++-mingw-w64-x86-64
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: 1.27.5
