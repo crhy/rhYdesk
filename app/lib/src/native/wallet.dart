@@ -9,7 +9,7 @@ import 'lib.dart';
 
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
-// These functions are ignored because they are not marked as `pub`: `attempt_join`, `cancel_join_run`, `cancel_link_run`, `claim_of`, `claim_pair`, `default_join_dial`, `deliver_to_computer`, `deliver_to_file`, `fail_join`, `fail`, `forward_in`, `handle_claim`, `handoff_host`, `hex_decode`, `hex_encode`, `hex_to_array`, `import_delivery`, `import_info`, `join_over_stream`, `keep_open`, `link_code`, `link_payload_fits`, `live`, `load_links`, `load_vault_identity`, `machine_name`, `mesh_window`, `pair_entry`, `parse_device_id`, `race_join_connects`, `read_bounded_file`, `receive_handoff`, `redeem_reason`, `refuse`, `remove_wallet_in`, `rename_wallet_in`, `resolve_invitation`, `run_claim`, `run_join`, `run_link`, `save_link_card`, `save_linked_computer`, `save_links`, `selection_from`, `send_link_payload`, `send_outcome`, `service_route`, `set_owner_only`, `start_claim`, `start_link_in`, `wait_for_answer`, `wallet_add_file_in`, `wallet_add_qr_in_with`, `wallet_add_qr_in`, `wallet_added_from`, `wallet_import_file_in`, `wallet_import_qr_in`, `wallet_list_in`, `wallet_row`, `wallet_send_in`, `wipe_wallet_in`
+// These functions are ignored because they are not marked as `pub`: `attempt_join`, `cancel_join_run`, `cancel_link_run`, `claim_of`, `claim_pair`, `default_join_dial`, `deliver_to_computer`, `deliver_to_file`, `fail_join`, `fail`, `forward_in`, `handle_claim`, `handoff_host`, `hex_decode`, `hex_encode`, `hex_to_array`, `import_delivery`, `import_info`, `join_over_stream`, `keep_open`, `link_code`, `link_payload_fits`, `live`, `load_links`, `load_vault_identity`, `machine_name`, `mesh_window`, `pair_entry`, `parse_device_id`, `race_join_connects`, `read_bounded_file`, `receive_handoff`, `redeem_reason`, `refuse`, `remove_wallet_in`, `rename_wallet_in`, `request_mesh_key_from_host`, `resolve_invitation`, `run_claim`, `run_join`, `run_link`, `save_link_card`, `save_linked_computer`, `save_links`, `selection_from`, `send_link_payload`, `send_outcome`, `service_route`, `set_owner_only`, `start_claim`, `start_link_in`, `wait_for_answer`, `wallet_add_file_in`, `wallet_add_qr_in_with`, `wallet_add_qr_in`, `wallet_added_from`, `wallet_import_file_in`, `wallet_import_qr_in`, `wallet_list_in`, `wallet_row`, `wallet_send_in`, `wipe_wallet_in`
 // These functions are ignored because they have generic arguments: `join_link_in_with_mesh`
 // These types are ignored because they are neither used by any `pub` functions nor (for structs and enums) marked `#[frb(unignore)]`: `ApprovalSlot`, `ClaimEnv`, `ClaimResult`, `ClaimRun`, `DeliveryOutcome`, `JoinResult`, `JoinRun`, `LinkAnswer`, `LinkCard`, `LinkRun`, `LinksFile`, `WaitResult`
 // These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `eq`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`
@@ -272,12 +272,19 @@ class SendInfo {
   /// Where it was delivered: "qr", "file" or "computer".
   final String deliveredTo;
 
+  /// Whether the signed tickets carry no mesh block, so a client that
+  /// imports them works on the same network only (issue #39 step 1): the
+  /// host was unreachable when the ticket was signed, or the delivery
+  /// carries no known client to ask. The phone says so.
+  final bool sameNetworkOnly;
+
   const SendInfo({
     required this.bundleId,
     required this.entryCount,
     this.qrText,
     required this.expiresInSecs,
     required this.deliveredTo,
+    required this.sameNetworkOnly,
   });
 
   @override
@@ -286,7 +293,8 @@ class SendInfo {
       entryCount.hashCode ^
       qrText.hashCode ^
       expiresInSecs.hashCode ^
-      deliveredTo.hashCode;
+      deliveredTo.hashCode ^
+      sameNetworkOnly.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -297,7 +305,8 @@ class SendInfo {
           entryCount == other.entryCount &&
           qrText == other.qrText &&
           expiresInSecs == other.expiresInSecs &&
-          deliveredTo == other.deliveredTo;
+          deliveredTo == other.deliveredTo &&
+          sameNetworkOnly == other.sameNetworkOnly;
 }
 
 /// What was added to the wallet.

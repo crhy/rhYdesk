@@ -181,6 +181,11 @@ pub struct SendInfo {
     pub expires_in_secs: u64,
     /// Where it was delivered: "qr", "file" or "computer".
     pub delivered_to: String,
+    /// Whether the signed tickets carry no mesh block, so a client that
+    /// imports them works on the same network only (issue #39 step 1): the
+    /// host was unreachable when the ticket was signed, or the delivery
+    /// carries no known client to ask. The phone says so.
+    pub same_network_only: bool,
 }
 
 /// What an import did on the receiving computer.
@@ -1002,6 +1007,9 @@ pub(crate) fn wallet_send_in(
     };
     let entries = wallet.list();
     let mut tickets: Vec<Option<Vec<u8>>> = Vec::with_capacity(ids.len());
+    // Issue #39 step 1: a ticket signed without a mesh block means the client
+    // works on the same network only; the phone says so.
+    let mut same_network_only = false;
     for id in &ids {
         let paired = entries
             .iter()
@@ -1021,6 +1029,7 @@ pub(crate) fn wallet_send_in(
         } else {
             None
         };
+        same_network_only |= mesh.is_none();
         let mut ticket_id = [0u8; TICKET_ID_LEN];
         OsRng.fill_bytes(&mut ticket_id);
         let ticket = Ticket::issue(
@@ -1062,6 +1071,7 @@ pub(crate) fn wallet_send_in(
         qr_text: bundle.qr_text(),
         expires_in_secs: bundle.expires_secs().saturating_sub(bundle.issued_secs()),
         delivered_to: delivered_to.to_string(),
+        same_network_only,
     })
 }
 
@@ -2734,6 +2744,213 @@ mod tests {
         cleanup(&phone_dir);
         cleanup(&computer_dir);
         cleanup(&bundle_dir);
+    }
+
+    /// Issue #39 step 1: the host is unreachable when the ticket is signed, so
+    /// the ticket carries no mesh block and the phone says the bundle works on
+    /// the same network only.
+    #[test]
+    fn an_unreachable_host_sends_the_bundle_without_a_mesh_block() {
+        let host_dir = temp_dir("nomesh-host");
+        let phone_dir = temp_dir("nomesh-phone");
+        let computer_dir = temp_dir("nomesh-computer");
+        let bundle_dir = temp_dir("nomesh-bundle");
+        crate::api::complete_first_run_in(phone_dir.to_path_buf(), "Pixel").unwrap();
+        let bundle_path = bundle_dir.join("bundle.bin");
+        let (host_identity, invitation) = issue_host_invitation(&host_dir, "Studio PC", vec![]);
+        let added =
+            wallet_add_qr_in(&phone_dir, &encode_qr(&invitation, &host_identity), None).unwrap();
+        let id = parse_device_id(&added.device_id).unwrap();
+        Wallet::open(&phone_dir).unwrap().mark_paired(&id).unwrap();
+
+        let sent = wallet_send_in(
+            &phone_dir,
+            &file_request(&bundle_path, Some(vec![added.device_id.clone()])),
+        )
+        .unwrap();
+        assert!(
+            sent.same_network_only,
+            "the host is unreachable, so the ticket carries no mesh block"
+        );
+
+        let raw = std::fs::read(&bundle_path).unwrap();
+        let mut computers = Computers::open(&computer_dir).unwrap();
+        import_bundle(&raw, &mut computers, &SystemClock).unwrap();
+        let ticket = computers.get(&id).unwrap().ticket().unwrap().to_vec();
+        assert!(
+            Ticket::parse(&ticket).unwrap().mesh().is_none(),
+            "the ticket carries a mesh block although the host never answered"
+        );
+
+        cleanup(&host_dir);
+        cleanup(&phone_dir);
+        cleanup(&computer_dir);
+        cleanup(&bundle_dir);
+    }
+
+    /// Issue #39 step 1: the host answers the mesh request over the phone's own
+    /// session, so the ticket carries the mesh block and the phone does not say
+    /// "works on the same network only".
+    #[test]
+    fn a_reachable_host_answers_the_mesh_request_and_the_ticket_carries_the_key() {
+        let host_dir = temp_dir("meshreq-host");
+        let phone_dir = temp_dir("meshreq-phone");
+        let computer_dir = temp_dir("meshreq-computer");
+        let receive_dir = temp_dir("meshreq-receive");
+        crate::api::complete_first_run_in(phone_dir.to_path_buf(), "Pixel").unwrap();
+        crate::api::complete_first_run_in(computer_dir.to_path_buf(), "Office PC").unwrap();
+
+        // The host's identity and the invitation the phone scans; the host's
+        // static keys come from its vault, which the handshake pins.
+        let (host_identity, invitation) = issue_host_invitation(&host_dir, "Studio PC", vec![]);
+        let (host_again, mut host_secret) = Vault::new(&host_dir).load().unwrap();
+        assert_eq!(
+            host_again.public_key().as_bytes(),
+            host_identity.public_key().as_bytes()
+        );
+        let host_keys = StaticKeys::from_secret_bytes(host_secret);
+        host_secret.zeroize();
+
+        let added =
+            wallet_add_qr_in(&phone_dir, &encode_qr(&invitation, &host_identity), None).unwrap();
+        let host_id = parse_device_id(&added.device_id).unwrap();
+        Wallet::open(&phone_dir)
+            .unwrap()
+            .mark_paired(&host_id)
+            .unwrap();
+
+        // The phone's key, pinned by both handshakes.
+        let (phone_identity, mut phone_secret) = load_vault_identity(&phone_dir).unwrap();
+        phone_secret.zeroize();
+        let phone_key = VerifyingKey::from_bytes(phone_identity.public_key().as_bytes()).unwrap();
+
+        // The computer that receives the bundle, and its keys.
+        let (computer_identity, mut computer_secret) = load_vault_identity(&computer_dir).unwrap();
+        let computer_keys = StaticKeys::from_secret_bytes(computer_secret);
+        computer_secret.zeroize();
+        let computer_id = DeviceId::from_public_key(computer_identity.public_key().as_bytes());
+        let computer_public_hex = hex_encode(computer_identity.public_key().as_bytes());
+        let computer_static_hex = hex_encode(computer_keys.public());
+
+        // The host listens and answers the mesh request with a mesh block.
+        let host_public_hex = hex_encode(host_identity.public_key().as_bytes());
+        let host_static_hex = hex_encode(host_keys.public());
+        let host_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let host_addr = host_listener.local_addr().unwrap();
+        let host_thread = std::thread::spawn(move || {
+            let (stream, _) = host_listener.accept().unwrap();
+            let mut session = accept(
+                &host_identity,
+                &host_keys,
+                &SessionConfig::new(phone_key),
+                stream,
+            )
+            .unwrap();
+            let mut buffer = Vec::new();
+            session.recv(&mut buffer).unwrap();
+            assert_eq!(buffer[0], KIND_MESH_REQUEST);
+            let reply = MeshReply {
+                login_server: Some("https://owner.example:443".to_string()),
+                auth_key: Some("nodekey-abc".to_string()),
+                host_addr: Some("100.64.0.7".to_string()),
+                error: None,
+            };
+            let mut payload = vec![KIND_MESH_REPLY];
+            payload.extend_from_slice(&serde_json::to_vec(&reply).unwrap());
+            session.send(&payload).unwrap();
+            let _ = session.close();
+        });
+
+        // The computer answers the delivery with an imported outcome.
+        let computer_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let computer_addr = computer_listener.local_addr().unwrap();
+        let received = Arc::new(Mutex::new(Vec::new()));
+        let received_clone = Arc::clone(&received);
+        let computer_thread = std::thread::spawn(move || {
+            let (stream, _) = computer_listener.accept().unwrap();
+            let mut session = accept(
+                &computer_identity,
+                &computer_keys,
+                &SessionConfig::new(phone_key),
+                stream,
+            )
+            .unwrap();
+            let mut buffer = Vec::new();
+            session.recv(&mut buffer).unwrap();
+            received_clone.lock().unwrap().extend_from_slice(&buffer);
+            let outcome = DeliveryOutcome {
+                r#type: "imported".to_string(),
+                added: 1,
+                already_present: 0,
+                ready: 1,
+                identity_changed: Vec::new(),
+                detail: None,
+            };
+            session
+                .send(&serde_json::to_vec(&outcome).unwrap())
+                .unwrap();
+            let _ = session.close();
+        });
+
+        // The phone holds the host and the computer as linked cards pointing
+        // at the listeners.
+        save_link_card(
+            &phone_dir,
+            LinkCard {
+                device_id: host_id.to_string(),
+                public_key: host_public_hex,
+                static_key: host_static_hex,
+                name: "Studio PC".to_string(),
+                addr: host_addr.to_string(),
+            },
+        )
+        .unwrap();
+        save_link_card(
+            &phone_dir,
+            LinkCard {
+                device_id: computer_id.to_string(),
+                public_key: computer_public_hex,
+                static_key: computer_static_hex,
+                name: "Office PC".to_string(),
+                addr: computer_addr.to_string(),
+            },
+        )
+        .unwrap();
+
+        let sent = wallet_send_in(
+            &phone_dir,
+            &WalletSendRequest {
+                device_ids: Some(vec![added.device_id.clone()]),
+                target_kind: TARGET_COMPUTER.to_string(),
+                target_device_id: Some(computer_id.to_string()),
+                target_path: None,
+            },
+        )
+        .unwrap();
+        assert!(
+            !sent.same_network_only,
+            "the host answered the mesh request, so the ticket carries the mesh block"
+        );
+        assert_eq!(sent.delivered_to, TARGET_COMPUTER);
+
+        host_thread.join().unwrap();
+        computer_thread.join().unwrap();
+
+        // The delivered bundle's ticket carries the host's mesh block.
+        let raw = received.lock().unwrap().clone();
+        let mut computers = Computers::open(&receive_dir).unwrap();
+        import_bundle(&raw, &mut computers, &SystemClock).unwrap();
+        let ticket = computers.get(&host_id).unwrap().ticket().unwrap().to_vec();
+        let parsed = Ticket::parse(&ticket).unwrap();
+        let mesh = parsed.mesh().expect("the ticket carries a mesh block");
+        assert_eq!(mesh.login_server, "https://owner.example:443");
+        assert_eq!(mesh.auth_key, "nodekey-abc");
+        assert_eq!(mesh.host_addr.to_string(), "100.64.0.7");
+
+        cleanup(&host_dir);
+        cleanup(&phone_dir);
+        cleanup(&computer_dir);
+        cleanup(&receive_dir);
     }
 
     #[test]

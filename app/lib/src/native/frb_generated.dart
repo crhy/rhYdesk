@@ -3270,14 +3270,15 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   SendInfo dco_decode_send_info(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     final arr = raw as List<dynamic>;
-    if (arr.length != 5)
-      throw Exception('unexpected arr length: expect 5 but see ${arr.length}');
+    if (arr.length != 6)
+      throw Exception('unexpected arr length: expect 6 but see ${arr.length}');
     return SendInfo(
       bundleId: dco_decode_String(arr[0]),
       entryCount: dco_decode_u_64(arr[1]),
       qrText: dco_decode_opt_String(arr[2]),
       expiresInSecs: dco_decode_u_64(arr[3]),
       deliveredTo: dco_decode_String(arr[4]),
+      sameNetworkOnly: dco_decode_bool(arr[5]),
     );
   }
 
@@ -4230,12 +4231,14 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     var var_qrText = sse_decode_opt_String(deserializer);
     var var_expiresInSecs = sse_decode_u_64(deserializer);
     var var_deliveredTo = sse_decode_String(deserializer);
+    var var_sameNetworkOnly = sse_decode_bool(deserializer);
     return SendInfo(
       bundleId: var_bundleId,
       entryCount: var_entryCount,
       qrText: var_qrText,
       expiresInSecs: var_expiresInSecs,
       deliveredTo: var_deliveredTo,
+      sameNetworkOnly: var_sameNetworkOnly,
     );
   }
 
@@ -5137,6 +5140,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     sse_encode_opt_String(self.qrText, serializer);
     sse_encode_u_64(self.expiresInSecs, serializer);
     sse_encode_String(self.deliveredTo, serializer);
+    sse_encode_bool(self.sameNetworkOnly, serializer);
   }
 
   @protected
