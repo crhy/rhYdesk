@@ -68,6 +68,29 @@ struct GrantWatch {
     mtime: Option<SystemTime>,
 }
 
+/// Held while a ticket is checked and written down, and while a phone is
+/// revoked, so neither can slip in between the other's steps.
+static TICKETS: Mutex<()> = Mutex::new(());
+
+/// The name a stranger gave itself, fit for a list: at most 40 characters, no
+/// control characters and none that turn the writing direction around.
+fn clean_name(name: &str, device: &DeviceId) -> String {
+    let kept: String = name
+        .chars()
+        .filter(|c| {
+            !c.is_control()
+                && !matches!(c, '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{feff}')
+        })
+        .take(40)
+        .collect();
+    let kept = kept.trim();
+    if kept.is_empty() {
+        format!("Device {}", device.short_fingerprint())
+    } else {
+        kept.to_string()
+    }
+}
+
 /// The listening hub. Clone it to hand to connection threads.
 #[derive(Clone)]
 pub struct DaemonHub {
@@ -386,11 +409,18 @@ impl DaemonHub {
         presenting: &DeviceId,
         name: &str,
     ) -> Result<Grant, TicketError> {
+        // One ticket at a time: two devices with the same ticket would both
+        // pass the replay check before either is written down.
+        let _one = TICKETS.lock().unwrap_or_else(|error| error.into_inner());
         let ticket = Ticket::parse(raw)?;
         if ticket.host_device_id() != *self.identity.device_id() {
             return Err(TicketError::WrongHost);
         }
-        if self.now() >= ticket.expires_secs() {
+        // Five minutes for clocks that disagree; more is a ticket from the
+        // future, which would outlive its day.
+        if self.now() >= ticket.expires_secs()
+            || ticket.issued_secs() > self.now().saturating_add(300)
+        {
             return Err(TicketError::Expired);
         }
         let mut log = ReplayLog::open(&self.data_dir)?;
@@ -399,6 +429,12 @@ impl DaemonHub {
         }
         let phone_device = DeviceId::from_public_key(ticket.phone_public_key());
         let access = Access::open_with(&self.data_dir, self.clock.clone())?;
+        if ticket.client().is_some_and(|client| client != *presenting) {
+            return Err(TicketError::WrongClient);
+        }
+        if access.get(presenting).is_some_and(Grant::is_revoked) {
+            return Err(TicketError::ClientRevoked);
+        }
         let phone_grant = access
             .get(&phone_device)
             .filter(|grant| {
@@ -421,13 +457,12 @@ impl DaemonHub {
         if ticket.scope().intersect(phone_grant.scope()) != ticket.scope() {
             return Err(TicketError::ScopeTooWide);
         }
-        let subject = ticket.client().unwrap_or(*presenting);
         let grant = GrantStore::open(&self.data_dir)
             .map_err(|error| TicketError::GrantStore(error.to_string()))?
             .issue_standing(
                 *self.identity.device_id(),
-                subject,
-                name,
+                *presenting,
+                &clean_name(name, presenting),
                 ticket.scope(),
                 None,
                 Some(phone_device),
@@ -455,6 +490,7 @@ impl DaemonHub {
     /// so its unused tickets are stale (issue #39 step 5). Existing grants of
     /// other phones stay.
     pub fn revoke_phone(&self, phone: DeviceId) -> Result<(), DaemonError> {
+        let _one = TICKETS.lock().unwrap_or_else(|error| error.into_inner());
         let (closed, _) = GrantStore::open(&self.data_dir)
             .map_err(|error| DaemonError::Protocol(error.to_string()))?
             .revoke_phone(&phone)
@@ -668,9 +704,9 @@ mod tests {
     use crate::notify::SessionMode;
     use crate::protocol::{
         hex_encode, ConsentResult, EndpointList, Frame, FrameAssembler, Hello, HelloAck,
-        InputEvent, MouseButton, SessionRequest, CODEC_VP9, HELLO_MAX_BYTES, HELLO_VERSION,
-        KIND_CONSENT, KIND_ENDPOINTS, KIND_INPUT, KIND_KEYFRAME, KIND_REQUEST, MAX_CHUNK_BODY,
-        MAX_ENDPOINTS,
+        InputEvent, MouseButton, SessionRequest, TicketMessage, CODEC_VP9, HELLO_MAX_BYTES,
+        HELLO_VERSION, KIND_CONSENT, KIND_ENDPOINTS, KIND_INPUT, KIND_KEYFRAME, KIND_REQUEST,
+        KIND_TICKET, MAX_CHUNK_BODY, MAX_ENDPOINTS,
     };
     use crate::source::{
         FrameQueue, FrameSource, InputSink, NoopInputSink, NullFrameSource, RecordingSink,
@@ -789,7 +825,7 @@ mod tests {
         let hello = Hello {
             v: HELLO_VERSION,
             public_key: hex_encode(controller.public_key().as_bytes()),
-            ticket: None,
+            ticket: false,
         };
         writehello(&mut stream, &hello)?;
         let ack = readack(&mut stream)?;
@@ -1209,7 +1245,7 @@ mod tests {
         let hello = Hello {
             v: HELLO_VERSION,
             public_key: hex_encode(controller.public_key().as_bytes()),
-            ticket: None,
+            ticket: false,
         };
         writehello(&mut stream, &hello).unwrap();
         let ack = readack(&mut stream).unwrap();
@@ -1261,7 +1297,7 @@ mod tests {
             &Hello {
                 v: HELLO_VERSION,
                 public_key: hex_encode(controller.public_key().as_bytes()),
-                ticket: None,
+                ticket: false,
             },
         )
         .unwrap();
@@ -1592,7 +1628,7 @@ mod tests {
         let hello = Hello {
             v: HELLO_VERSION,
             public_key: hex_encode(controller.public_key().as_bytes()),
-            ticket: Some(ticket_hex.to_string()),
+            ticket: true,
         };
         writehello(&mut stream, &hello)?;
         let ack = readack(&mut stream)?;
@@ -1606,6 +1642,13 @@ mod tests {
             stream,
         )
         .map_err(|error| error.to_string())?;
+        let ticket = TicketMessage {
+            ticket: ticket_hex.to_string(),
+            name: "Road\u{202e} laptop\n".to_string(),
+        };
+        let mut message = vec![KIND_TICKET];
+        message.extend_from_slice(&serde_json::to_vec(&ticket).map_err(|e| e.to_string())?);
+        session.send(&message).map_err(|error| error.to_string())?;
         let request = SessionRequest::new(
             &scope
                 .iter()
@@ -1851,6 +1894,91 @@ mod tests {
         testutil::cleanup(&dir);
     }
 
+    /// A host with one phone that was paired by QR, and a ticket maker.
+    fn ticket_host(name: &str) -> (std::path::PathBuf, DaemonHub, Identity, Identity) {
+        let dir = testutil::temp_dir(name);
+        let host = Identity::generate();
+        let phone = Identity::generate();
+        GrantStore::open(&dir)
+            .unwrap()
+            .issue_standing(
+                *host.device_id(),
+                *phone.device_id(),
+                "Phone",
+                ScopeFlags::VIEW,
+                None,
+                None,
+            )
+            .unwrap();
+        let hub = DaemonHub::new(host.clone(), StaticKeys::generate(), dir.to_path_buf());
+        (dir, hub, host, phone)
+    }
+
+    #[test]
+    fn one_ticket_lets_in_one_of_twenty_devices_at_the_same_moment() {
+        let (dir, hub, host, phone) = ticket_host("ticket-crowd");
+        let ticket = Ticket::issue(
+            TicketId::from_bytes([31; 16]),
+            &phone,
+            *host.device_id(),
+            ScopeFlags::VIEW,
+            None,
+            SystemClock.now_unix_secs(),
+        );
+        let start = Arc::new(std::sync::Barrier::new(20));
+        let tries: Vec<_> = (0..20)
+            .map(|_| {
+                let (hub, start) = (hub.clone(), Arc::clone(&start));
+                let raw = ticket.signed_bytes().to_vec();
+                std::thread::spawn(move || {
+                    let device = *Identity::generate().device_id();
+                    start.wait();
+                    hub.accept_ticket(&raw, &device, "Laptop").is_ok()
+                })
+            })
+            .collect();
+        let let_in = tries.into_iter();
+        assert_eq!(
+            let_in.map(|t| t.join().unwrap()).filter(|ok| *ok).count(),
+            1
+        );
+        hub.stop();
+        testutil::cleanup(&dir);
+    }
+
+    #[test]
+    fn a_ticket_for_one_device_is_not_spent_by_another_nor_dated_ahead() {
+        let (dir, hub, host, phone) = ticket_host("ticket-bound");
+        let (meant, other) = (Identity::generate(), Identity::generate());
+        let now = SystemClock.now_unix_secs();
+        let ticket = |id: u8, issued| {
+            Ticket::issue(
+                TicketId::from_bytes([id; 16]),
+                &phone,
+                *host.device_id(),
+                ScopeFlags::VIEW,
+                Some(*meant.device_id()),
+                issued,
+            )
+        };
+        let bound = ticket(41, now);
+        assert!(matches!(
+            hub.accept_ticket(bound.signed_bytes(), other.device_id(), "Other"),
+            Err(TicketError::WrongClient)
+        ));
+        let grant = hub
+            .accept_ticket(bound.signed_bytes(), meant.device_id(), "\u{202e}\u{7}")
+            .expect("the device it was made for still gets in");
+        assert!(grant.subject_name().starts_with("Device "));
+        let ahead = ticket(42, now + 3600);
+        assert!(matches!(
+            hub.accept_ticket(ahead.signed_bytes(), meant.device_id(), "Meant"),
+            Err(TicketError::Expired)
+        ));
+        hub.stop();
+        testutil::cleanup(&dir);
+    }
+
     #[test]
     fn a_revoked_client_cannot_come_back_with_an_old_ticket() {
         // Issue #39 step 5: a revoked client's old ticket is a replay; a new
@@ -1894,9 +2022,8 @@ mod tests {
             .expect_err("the old ticket is a replay");
         assert!(matches!(replay, TicketError::Replay));
 
-        // A new ticket issued before the epoch (raised by a new QR) is stale
-        // even with a fresh ID; the phone's grant stays live.
-        hub.new_qr(*phone.device_id()).unwrap();
+        // Nor does a brand-new ticket of a phone that may still pass on:
+        // revoked means revoked, until the computer's own QR code is scanned.
         let mut new_id = [0u8; 16];
         new_id[0] = 24;
         let newer = Ticket::issue(
@@ -1905,12 +2032,12 @@ mod tests {
             *host.device_id(),
             ScopeFlags::VIEW,
             Some(*client.device_id()),
-            issued - 5,
+            issued + 1,
         );
-        let stale = hub
+        let refused = hub
             .accept_ticket(newer.signed_bytes(), client.device_id(), "Client")
-            .expect_err("a ticket before the epoch is stale");
-        assert!(matches!(stale, TicketError::Stale));
+            .expect_err("a ticket does not undo a revocation");
+        assert!(matches!(refused, TicketError::ClientRevoked));
 
         hub.stop();
         testutil::cleanup(&dir);
@@ -2304,7 +2431,7 @@ mod tests {
         let hello = Hello {
             v: HELLO_VERSION,
             public_key: hex_encode(second.public_key().as_bytes()),
-            ticket: None,
+            ticket: false,
         };
         writehello(&mut stream, &hello).unwrap();
         let ack = readack(&mut stream).unwrap();
@@ -3693,7 +3820,7 @@ mod tests {
         let hello = crate::protocol::Hello {
             v: crate::protocol::HELLO_VERSION,
             public_key: crate::protocol::hex_encode(stranger.public_key().as_bytes()),
-            ticket: None,
+            ticket: false,
         };
         writehello(&mut probe, &hello).unwrap();
         let ack = readack(&mut probe).unwrap();

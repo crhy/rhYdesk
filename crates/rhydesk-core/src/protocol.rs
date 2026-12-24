@@ -38,10 +38,8 @@ use crate::CoreError;
 /// Version of the plaintext hello exchange this daemon writes and accepts.
 pub const HELLO_VERSION: u8 = 1;
 
-/// Largest accepted hello (or hello-ack) frame, in bytes. Raised to hold a
-/// pairing ticket a phone handed on (issue #39): the ticket's signed bytes as
-/// hex plus the controller's public key fit under 1 KiB.
-pub const HELLO_MAX_BYTES: usize = 1024;
+/// Largest accepted hello (or hello-ack) frame, in bytes.
+pub const HELLO_MAX_BYTES: usize = 512;
 
 /// Kind byte: the controller's session request.
 pub const KIND_REQUEST: u8 = 0x01;
@@ -77,6 +75,24 @@ pub const KIND_KEYFRAME: u8 = 0x06;
 /// payload is the text's UTF-8 bytes and nothing else. A peer that does not
 /// understand the kind ignores the record.
 pub const KIND_CLIPBOARD: u8 = 0x07;
+
+/// Kind byte: a pairing ticket, the first message of a controller whose hello
+/// said it brings one (issue #39).
+pub const KIND_TICKET: u8 = 0x08;
+
+/// Largest accepted ticket message, kind byte included: a ticket of at most 512
+/// bytes as hex, and the controller's name.
+pub const TICKET_MESSAGE_MAX_BYTES: usize = 2048;
+
+/// The body of a [`KIND_TICKET`] message.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TicketMessage {
+    /// The ticket's signed bytes, lowercase hex.
+    pub ticket: String,
+    /// What the controller calls itself. Untrusted: the host cleans it.
+    pub name: String,
+}
 
 /// Largest clipboard text one [`KIND_CLIPBOARD`] message carries (issue #20):
 /// it fits one transport message with room for the kind byte, and larger texts
@@ -152,11 +168,13 @@ pub const HELLO_STATUS_REFUSED: &str = "refused";
 pub struct Hello {
     pub v: u8,
     pub public_key: String,
-    /// A pairing ticket the phone handed on (issue #39), as the lowercase hex
-    /// of its signed bytes. `None` when the controller pairs by QR or already
-    /// holds a grant.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub ticket: Option<String>,
+    /// Whether the controller brings a pairing ticket a phone handed on (issue
+    /// #39). Only this word travels in the clear: the ticket itself is the
+    /// first message inside the encrypted session ([`KIND_TICKET`]), after the
+    /// handshake has proved the controller's key. A ticket on the open network
+    /// could be copied and used by whoever read it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ticket: bool,
 }
 
 /// The daemon's answer to a hello, sent before the handshake: `ok` starts it,
@@ -1262,7 +1280,7 @@ mod tests {
         );
 
         let mut lying = Vec::new();
-        lying.extend_from_slice(&2000u32.to_be_bytes());
+        lying.extend_from_slice(&600u32.to_be_bytes());
         lying.extend_from_slice(b"short");
         let mut cursor = Cursor::new(lying);
         assert!(read_bounded(&mut cursor, HELLO_MAX_BYTES).is_err());

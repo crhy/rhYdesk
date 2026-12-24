@@ -36,9 +36,9 @@ use crate::notify::SessionMode;
 use crate::protocol::{
     clipboard_messages, clipboard_payload, endpoint_hints, hex_decode, message_kind, read_bounded,
     write_bounded, ClipboardReassembler, ConsentResult, EndpointList, Frame, Hello, HelloAck,
-    InputEvent, SessionRequest, ENDPOINTS_MAX_BYTES, HELLO_MAX_BYTES, HELLO_VERSION,
+    InputEvent, SessionRequest, TicketMessage, ENDPOINTS_MAX_BYTES, HELLO_MAX_BYTES, HELLO_VERSION,
     KIND_CLIPBOARD, KIND_CONSENT, KIND_ENDPOINTS, KIND_FRAME, KIND_INPUT, KIND_KEYFRAME,
-    KIND_REQUEST,
+    KIND_REQUEST, KIND_TICKET, TICKET_MESSAGE_MAX_BYTES,
 };
 use crate::source::{FrameSource, FrameWakeSender, InputSink, PumpWake};
 use crate::ui::HostUi;
@@ -140,33 +140,20 @@ pub fn handle_connection(
         return refuse(&mut stream, "another controller is connected");
     }
 
-    // A pairing ticket the phone handed on (issue #39): verify it and issue a
-    // standing grant before the grant check, so a device the phone passed its
-    // grant to is served without the host answering a prompt. The ticket's
-    // client (or the presenting device) gets the grant; the check below then
-    // reads it fresh from disk.
-    if let Some(ticket_hex) = &hello.ticket {
-        let raw = match hex_decode(ticket_hex) {
-            Some(bytes) => bytes,
-            None => return refuse(&mut stream, "malformed pairing ticket"),
-        };
-        match hub.accept_ticket(&raw, &device, "phone") {
-            Ok(_) => {}
-            Err(error) => return refuse(&mut stream, &error.to_string()),
-        }
-    }
-
     // The inbound grant is checked on every new session (design 06): no
     // grant, revoked or expired is refused before the handshake. The hub's
     // clock decides expiry, so injected-clock tests are consistent (rd21).
-    let grant = match hub.authorize_fresh(&device) {
-        Ok(grant) => grant,
+    // A controller that brings a phone's ticket (issue #39) has no grant yet:
+    // it goes on to the handshake, which proves its key, and hands the ticket
+    // over inside the encrypted session.
+    let known = match hub.authorize_fresh(&device) {
+        Ok(grant) => Some(grant),
         Err(AccessError::Directory(error)) => {
             return refuse(&mut stream, &format!("access list unavailable: {error}"))
         }
+        Err(_) if hello.ticket => None,
         Err(error) => return refuse(&mut stream, &grant_reason(&error)),
     };
-    let name = grant.subject_name().to_string();
 
     // Ack, then the handshake pinning exactly the claimed key. Noise XK runs
     // with the install's persistent static keys — the ones the pairing
@@ -195,6 +182,42 @@ pub fn handle_connection(
         stream,
     )?;
 
+    let mut buffer = Vec::new();
+    let mut refused = None;
+    if hello.ticket {
+        session.recv(&mut buffer)?;
+        if message_kind(&buffer)? != KIND_TICKET || buffer.len() > TICKET_MESSAGE_MAX_BYTES {
+            return Err(DaemonError::Protocol("expected a pairing ticket".into()));
+        }
+        // A device that already has its grant needs no ticket: it stays unused.
+        if known.is_none() {
+            let message: TicketMessage = serde_json::from_slice(&buffer[1..])
+                .map_err(|_| DaemonError::Protocol("malformed pairing ticket".into()))?;
+            let raw = hex_decode(&message.ticket)
+                .ok_or_else(|| DaemonError::Protocol("malformed pairing ticket".into()))?;
+            refused = hub
+                .accept_ticket(&raw, &device, &message.name)
+                .err()
+                .map(|error| error.to_string());
+        }
+    }
+    if let Some(reason) = refused {
+        // The controller sends its request before it reads the answer: take
+        // it, so that closing does not throw the answer away.
+        let _ = session.recv(&mut buffer);
+        send_consent(&mut session, &ConsentResult::denied(reason.clone()))?;
+        let _ = session.close();
+        println!("denied {device}: {reason}");
+        return Ok(());
+    }
+    let grant = match known {
+        Some(grant) => grant,
+        None => hub
+            .authorize_fresh(&device)
+            .map_err(|error| DaemonError::Protocol(grant_reason(&error)))?,
+    };
+    let name = grant.subject_name().to_string();
+
     // Offer the host's reachable addresses once, right after the handshake
     // (design 04): a controller re-learns a changed address only through a
     // session it verified. Best effort — a host with no usable interface
@@ -202,7 +225,6 @@ pub fn handle_connection(
     offer_endpoint_hints(&mut session, service_port);
 
     // The controller's request, then the host's consent decision.
-    let mut buffer = Vec::new();
     session.recv(&mut buffer)?;
     if message_kind(&buffer)? != KIND_REQUEST {
         return Err(DaemonError::Protocol("expected a session request".into()));
