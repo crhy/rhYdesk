@@ -20,7 +20,7 @@ class FakeBackend implements Backend {
     List<AccessRow> access = const [],
     List<WalletRow> wallet = const [],
     this.daemonRunning = false,
-    this.share = const ShareState(phase: ''),
+    this.share = const ShareState(phase: '', incomingOff: false),
     this.shareStartFailure,
     this.pair = const PairState(phase: '', scope: []),
     this.daemonUi = const UiState(connected: false),
@@ -406,7 +406,7 @@ class FakeBackend implements Backend {
       protected ? '--words' : 'quick',
       if (meshInvite) '--mesh-invite',
     ]);
-    share = const ShareState(phase: 'starting');
+    share = const ShareState(phase: 'starting', incomingOff: false);
     return share;
   }
 
@@ -429,6 +429,7 @@ class FakeBackend implements Backend {
       meshUsername: share.meshUsername,
       meshKeyId: share.meshKeyId,
       timeoutSecs: share.timeoutSecs,
+      incomingOff: share.incomingOff,
       claim: approved ? share.claim : null,
       error: approved ? null : 'the request was denied',
     );
@@ -437,7 +438,7 @@ class FakeBackend implements Backend {
   @override
   void stopSharing() {
     spawned.add(['stop-share']);
-    share = const ShareState(phase: '');
+    share = const ShareState(phase: '', incomingOff: false);
   }
 
   @override
@@ -457,6 +458,7 @@ class FakeBackend implements Backend {
         hostDeviceId: share.hostDeviceId,
         hostName: share.hostName,
         timeoutSecs: share.timeoutSecs,
+        incomingOff: share.incomingOff,
         claim: share.claim,
         error: share.error,
       );
@@ -539,6 +541,12 @@ class FakeBackend implements Backend {
   @override
   void daemonUiBlockAddress({required String address}) {
     spawned.add(['daemon-block', address]);
+    daemonUi = UiState(connected: daemonUi.connected);
+  }
+
+  @override
+  void daemonUiBlockDevice({required String device}) {
+    spawned.add(['daemon-block-device', device]);
     daemonUi = UiState(connected: daemonUi.connected);
   }
 

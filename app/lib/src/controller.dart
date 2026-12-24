@@ -459,7 +459,9 @@ class Controller extends ChangeNotifier {
     try {
       return backend.startSharing(protected: protected, meshInvite: meshInvite);
     } on FfiError catch (error) {
-      return ShareState(phase: SharePhase.failed, error: error.message);
+      return ShareState(
+          phase: SharePhase.failed, error: error.message, incomingOff: false
+        );
     }
   }
 
@@ -491,7 +493,9 @@ class Controller extends ChangeNotifier {
     try {
       backend.cancelMeshInvite(keyId: keyId);
     } on FfiError catch (error) {
-      _share = ShareState(phase: SharePhase.failed, error: error.message);
+      _share = ShareState(
+        phase: SharePhase.failed, error: error.message, incomingOff: false
+      );
       notifyListeners();
       return;
     }
@@ -504,6 +508,7 @@ class Controller extends ChangeNotifier {
         hostDeviceId: current.hostDeviceId,
         hostName: current.hostName,
         timeoutSecs: current.timeoutSecs,
+        incomingOff: current.incomingOff,
         claim: current.claim,
         error: current.error,
       );
@@ -573,6 +578,13 @@ class Controller extends ChangeNotifier {
   /// blocked for twenty-four hours.
   void blockDaemonAddress(String address) => _apply(() {
     backend.daemonUiBlockAddress(address: address);
+  });
+
+  /// The red warning's "Block this device" for a mesh visitor (qr4b step 1):
+  /// the device is blocked for twenty-four hours, not the loopback sentinel
+  /// address every mesh device shares.
+  void blockDaemonDevice(String device) => _apply(() {
+    backend.daemonUiBlockDevice(device: device);
   });
 
   /// Dismiss the red warning without acting on it.

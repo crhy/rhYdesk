@@ -73,15 +73,18 @@ pub struct WindowsHostUi {
     show_warning: ShowWarning,
     revoke: Arc<dyn Fn(String) + Send + Sync>,
     block: Arc<dyn Fn(String) + Send + Sync>,
+    block_device: Arc<dyn Fn(String) + Send + Sync>,
 }
 
 impl WindowsHostUi {
     /// The production UI: the `MessageBoxW` dialog, waiting
     /// [`CONSENT_TIMEOUT_SECS`]. The warning's buttons call `revoke` with the
-    /// device ID and `block` with the address.
+    /// device ID, `block` with the address and `block_device` with the device
+    /// ID (qr4b step 1).
     pub fn new(
         revoke: Arc<dyn Fn(String) + Send + Sync>,
         block: Arc<dyn Fn(String) + Send + Sync>,
+        block_device: Arc<dyn Fn(String) + Send + Sync>,
     ) -> Self {
         Self {
             timeout: Duration::from_secs(CONSENT_TIMEOUT_SECS),
@@ -89,6 +92,7 @@ impl WindowsHostUi {
             show_warning: Arc::new(show_native_warning),
             revoke,
             block,
+            block_device,
         }
     }
 
@@ -101,6 +105,7 @@ impl WindowsHostUi {
             show_warning: Arc::new(|_: &Warning| None),
             revoke: Arc::new(|_: String| {}),
             block: Arc::new(|_: String| {}),
+            block_device: Arc::new(|_: String| {}),
         }
     }
 }
@@ -113,6 +118,7 @@ impl Default for WindowsHostUi {
             show_warning: Arc::new(show_native_warning),
             revoke: Arc::new(|_: String| {}),
             block: Arc::new(|_: String| {}),
+            block_device: Arc::new(|_: String| {}),
         }
     }
 }
@@ -157,10 +163,14 @@ impl HostUi for WindowsHostUi {
         let show_warning = Arc::clone(&self.show_warning);
         let revoke = Arc::clone(&self.revoke);
         let block = Arc::clone(&self.block);
-        std::thread::spawn(move || match show_warning(&warning) {
-            Some(true) if warning.known => revoke(warning.device.clone().unwrap_or_default()),
-            Some(true) => block(warning.address.clone()),
-            _ => {}
+        let block_device = Arc::clone(&self.block_device);
+        let action = crate::ui::warning_action(&warning);
+        std::thread::spawn(move || {
+            // qr4b step 1: the button's action - revoke, block the address,
+            // or block the device - is what the warning offers.
+            if let Some(true) = show_warning(&warning) {
+                action.clone().apply(&revoke, &block, &block_device);
+            }
         });
     }
 }
@@ -259,13 +269,13 @@ fn warning_text(warning: &Warning) -> String {
     if warning.more > 0 {
         text.push_str(&format!("\nand {} more from this address\n", warning.more));
     }
-    let action = if warning.known {
-        "Revoke this device"
-    } else {
-        "Block this address"
-    };
+    // qr4b step 1: a mesh visitor is blocked by device, a known device is
+    // revoked, an unknown visitor's address is blocked; a mesh visitor with no
+    // proven device has no block button, so Yes only dismisses.
+    let action = crate::ui::warning_action(warning);
     text.push_str(&format!(
-        "\nYes - {action}.\nNo - dismiss.\nCancel - dismiss."
+        "\nYes - {}.\nNo - dismiss.\nCancel - dismiss.",
+        action.label()
     ));
     text
 }
@@ -373,6 +383,7 @@ mod tests {
             place: "approximately Dublin, Ireland".to_string(),
             reason: "somebody is already connected".to_string(),
             known: true,
+            mesh: false,
             device: Some("ab12".to_string()),
             more: 14,
         };

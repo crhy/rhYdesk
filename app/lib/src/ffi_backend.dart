@@ -257,6 +257,10 @@ class FfiBackend implements Backend {
       flows.daemonUiBlockAddress(address: address);
 
   @override
+  void daemonUiBlockDevice({required String device}) =>
+      flows.daemonUiBlockDevice(device: device);
+
+  @override
   void daemonUiDismissWarning() => flows.daemonUiDismissWarning();
 
   @override

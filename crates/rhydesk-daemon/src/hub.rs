@@ -723,6 +723,25 @@ impl DaemonHub {
         }
     }
 
+    /// Whether `device` is blocked by the owner for twenty-four hours (qr4b
+    /// step 1): a mesh visitor's block names the device, checked after the
+    /// handshake proved the key.
+    pub fn is_device_blocked(&self, device: &DeviceId) -> bool {
+        self.blocks
+            .is_device_blocked(&device.to_string(), self.now())
+    }
+
+    /// Block the device ID `device` for twenty-four hours (the warning's "Block
+    /// this device" for a mesh visitor, qr4b step 1). A malformed ID changes
+    /// nothing, like every other malformed input.
+    pub fn block_device(&self, device: &str) -> Result<(), DaemonError> {
+        let parsed = device
+            .parse::<DeviceId>()
+            .map_err(|error| DaemonError::Argument(error.to_string()))?;
+        self.blocks.block_device(&parsed.to_string(), self.now());
+        Ok(())
+    }
+
     /// Revoke the device the warning named, from the hex ID it carries (issue
     /// #40 step 4, the warning's "Revoke this device"). A malformed ID changes
     /// nothing, like every other malformed input.
@@ -844,7 +863,7 @@ fn file_mtime(data_dir: &Path) -> Option<SystemTime> {
 
 #[cfg(test)]
 mod tests {
-    use std::net::{SocketAddr, TcpStream};
+    use std::net::{SocketAddr, TcpListener, TcpStream};
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::mpsc;
@@ -3174,9 +3193,23 @@ mod tests {
         testutil::cleanup(&dir);
     }
 
+    /// The machine's outbound IPv4, as the kernel would route it: a UDP
+    /// connect sets the destination without sending a packet, so local_addr
+    /// names the interface a real peer would arrive on.
+    fn lan_ipv4() -> std::net::Ipv4Addr {
+        let socket = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
+        socket.connect("10.255.255.255:1").unwrap();
+        match socket.local_addr().unwrap().ip() {
+            std::net::IpAddr::V4(v4) => v4,
+            std::net::IpAddr::V6(_) => unreachable!("the outbound route is IPv4"),
+        }
+    }
+
     /// Issue #40 step 4: an address the owner blocked from the red warning is
     /// refused at hello, before the handshake, for its twenty-four hours. The
-    /// IP is the key, so the port the warning printed never matters.
+    /// IP is the key, so the port the warning printed never matters. qr4b step
+    /// 1: the address is a real one, not the loopback sentinel - a loopback
+    /// address is never blocked, because that would lock out rhY's own devices.
     #[test]
     fn a_blocked_address_is_refused_at_hello_before_the_handshake() {
         let dir = testutil::temp_dir("blocked-hello");
@@ -3208,13 +3241,22 @@ mod tests {
             Arc::new(RecordingSink::new()),
         );
 
-        // The warning's "Block this address": the port it printed is dropped.
-        hub.block_ip(&addr.to_string());
+        // The warning's "Block this address" on the machine's own LAN address:
+        // the port the warning printed is dropped.
+        let lan = lan_ipv4();
+        hub.block_ip(&lan.to_string());
+        let lan_addr = SocketAddr::from((lan, addr.port()));
 
         assert_eq!(
-            establish(&addr, &controller, host_key, host_keys.public(), &["view"])
-                .err()
-                .unwrap(),
+            establish(
+                &lan_addr,
+                &controller,
+                host_key,
+                host_keys.public(),
+                &["view"]
+            )
+            .err()
+            .unwrap(),
             "This address is blocked"
         );
 
@@ -3222,7 +3264,7 @@ mod tests {
         assert_eq!(attempts.len(), 1, "the block is one attempt");
         assert_eq!(attempts[0].reason, AttemptReason::Blocked);
         assert!(
-            attempts[0].peer.starts_with("127.0.0.1:"),
+            attempts[0].peer.starts_with(&lan.to_string()),
             "the attempt names the peer the host sees, port and all"
         );
 
@@ -3232,6 +3274,108 @@ mod tests {
             warnings[0].reason, "this address is blocked by the host",
             "the warning names the reason in plain words"
         );
+
+        hub.stop();
+        testutil::cleanup(&dir);
+    }
+
+    /// qr4b step 1: a mesh visitor arrives as 127.0.0.1 with port 0, so its
+    /// block is by device ID, checked after the handshake proved the key: the
+    /// blocked visitor is refused while another mesh visitor still gets in, and
+    /// block_ip on the sentinel changes nothing.
+    #[test]
+    fn a_mesh_visitor_whose_device_is_blocked_is_refused_while_another_gets_in() {
+        let dir = testutil::temp_dir("mesh-device-block");
+        let host = Identity::generate();
+        let host_key = host.public_key();
+        let host_keys = StaticKeys::generate();
+        let blocked_visitor = Identity::generate();
+        let free_visitor = Identity::generate();
+
+        // Both hold grants, so the refusal is the device block, never a grant
+        // reason.
+        for identity in [&blocked_visitor, &free_visitor] {
+            GrantStore::open(&dir)
+                .unwrap()
+                .issue(
+                    *host.device_id(),
+                    *identity.device_id(),
+                    "Phone",
+                    view_and_control(),
+                    None,
+                )
+                .unwrap();
+        }
+
+        let ui = Arc::new(FixedHostUi::new(ConsentDecision::approved(
+            view_and_control(),
+        )));
+        let (hub, addr) = spawn_hub(
+            &dir,
+            host,
+            &host_keys,
+            Arc::clone(&ui) as Arc<dyn HostUi>,
+            Arc::new(NullFrameSource),
+            Arc::new(RecordingSink::new()),
+        );
+
+        // The owner pressed "Block this device" on the blocked visitor's
+        // warning. Blocking the mesh sentinel by address changes nothing: the
+        // list holds the device, not the address.
+        hub.block_device(&blocked_visitor.device_id().to_string())
+            .unwrap();
+        hub.block_ip("127.0.0.1:0");
+        let bytes = std::fs::read(dir.join("blocks.json")).unwrap();
+        let file: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert!(
+            file["entries"].as_array().unwrap().is_empty(),
+            "the sentinel is never blocked by address"
+        );
+        assert_eq!(
+            file["devices"].as_array().unwrap().len(),
+            1,
+            "the block is by device ID"
+        );
+
+        // Both visitors arrive over the mesh: the hub hands handle_connection
+        // the loopback sentinel, as the real tsnet socketpair does.
+        let mesh_addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        for (visitor, blocked) in [(&blocked_visitor, true), (&free_visitor, false)] {
+            let stream = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            let (server, _) = listener.accept().unwrap();
+            let thread_hub = hub.clone();
+            let thread_ui = Arc::clone(&ui);
+            std::thread::spawn(move || {
+                let _ = crate::session::handle_connection(
+                    server,
+                    mesh_addr,
+                    addr.port(),
+                    thread_hub,
+                    thread_ui,
+                    Arc::new(NullFrameSource),
+                    Arc::new(RecordingSink::new()),
+                );
+            });
+            let (_, consent) =
+                establish_on(stream, visitor, host_key, host_keys.public(), &["view"]).unwrap();
+            if blocked {
+                assert!(
+                    !consent.is_approved(),
+                    "the blocked mesh visitor is refused after the handshake"
+                );
+                assert_eq!(
+                    consent.reason.as_deref(),
+                    Some("This device is blocked"),
+                    "the refusal names the device block"
+                );
+            } else {
+                assert!(
+                    consent.is_approved(),
+                    "the other mesh visitor still gets in"
+                );
+            }
+        }
 
         hub.stop();
         testutil::cleanup(&dir);

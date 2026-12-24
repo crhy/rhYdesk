@@ -177,6 +177,7 @@ void main() {
           place: 'approximately Dublin, Ireland',
           reason: 'somebody is already connected',
           known: true,
+          mesh: false,
           device: 'ab12cd34',
           more: 3,
         ),
@@ -211,6 +212,7 @@ void main() {
           place: '',
           reason: 'somebody is already connected',
           known: true,
+          mesh: false,
           device: 'ab12cd34',
           more: 0,
         ),
@@ -245,6 +247,7 @@ void main() {
           place: 'on your own network',
           reason: 'no grant exists for this device',
           known: false,
+          mesh: false,
           more: 0,
         ),
       ),
@@ -262,6 +265,44 @@ void main() {
       ['daemon-dismiss-warning'],
     ]);
     expect(find.text('Block this address'), findsNothing);
+  });
+
+  /// qr4b step 1: a mesh visitor's address is the loopback sentinel every mesh
+  /// device shares, so the warning offers "Block this device" for the proven
+  /// device, never the address.
+  testWidgets('a mesh visitor blocks by device, not by the sentinel address',
+      (tester) async {
+    final now = DateTime.fromMillisecondsSinceEpoch(nowSecs * 1000, isUtc: true);
+    final backend = FakeBackend(
+      machine: machine(),
+      daemonUi: UiState(
+        connected: true,
+        warning: WarningInfo(
+          time: BigInt.from(nowSecs),
+          who: 'Dad\'s phone',
+          address: '127.0.0.1:0',
+          place: '',
+          reason: 'somebody is already connected',
+          known: true,
+          mesh: true,
+          device: 'ab12cd34',
+          more: 0,
+        ),
+      ),
+      clock: () => now,
+    );
+    await openWithConsent(tester, backend, clock: () => now);
+
+    expect(find.text('Block this device'), findsOneWidget);
+    expect(find.text('Block this address'), findsNothing);
+
+    await tester.tap(find.text('Block this device'));
+    await tester.pumpAndSettle();
+
+    expect(backend.spawned, [
+      ['daemon-block-device', 'ab12cd34'],
+    ]);
+    expect(find.text('Block this device'), findsNothing);
   });
 }
 

@@ -77,6 +77,13 @@ void daemonUiRevokeDevice({required String device}) =>
 void daemonUiBlockAddress({required String address}) =>
     RustLib.instance.api.crateFlowsDaemonUiBlockAddress(address: address);
 
+/// Press the red warning's "Block this device" for a mesh visitor (qr4b step
+/// 1): the device is blocked for twenty-four hours, and the warning goes with
+/// the answer. Its address is the loopback sentinel every mesh device shares,
+/// so blocking it by address would lock out the whole mesh.
+void daemonUiBlockDevice({required String device}) =>
+    RustLib.instance.api.crateFlowsDaemonUiBlockDevice(device: device);
+
 /// Dismiss the red warning without acting on it. The warning is the app's own
 /// state - the daemon raises it once and keeps no copy - so dismissing is local.
 void daemonUiDismissWarning() =>
@@ -251,7 +258,7 @@ class ShareState {
     this.meshUsername,
     this.meshKeyId,
     this.timeoutSecs,
-    this.incomingOff = false,
+    required this.incomingOff,
     this.claim,
     this.error,
   });
@@ -375,6 +382,10 @@ class WarningInfo {
   /// device", an unknown one "Block this address".
   final bool known;
 
+  /// Whether the visitor came over the mesh: its block names the device,
+  /// not the sentinel address every mesh device shares (qr4b step 1).
+  final bool mesh;
+
   /// The device ID as hex, for the revoke action; `None` for a stranger.
   final String? device;
 
@@ -388,6 +399,7 @@ class WarningInfo {
     required this.place,
     required this.reason,
     required this.known,
+    required this.mesh,
     this.device,
     required this.more,
   });
@@ -400,6 +412,7 @@ class WarningInfo {
       place.hashCode ^
       reason.hashCode ^
       known.hashCode ^
+      mesh.hashCode ^
       device.hashCode ^
       more.hashCode;
 
@@ -414,6 +427,7 @@ class WarningInfo {
           place == other.place &&
           reason == other.reason &&
           known == other.known &&
+          mesh == other.mesh &&
           device == other.device &&
           more == other.more;
 }

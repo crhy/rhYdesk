@@ -225,10 +225,18 @@ fn run(args: &[String]) -> Result<(), DaemonError> {
                 let hub = hub.clone();
                 Arc::new(move |address: String| hub.block_ip(&address))
             };
-            Some(
-                Arc::new(rhydesk_daemon::gtk_ui::GtkHostUi::new(stop, revoke, block))
-                    as Arc<dyn HostUi>,
-            )
+            let block_device = {
+                let hub = hub.clone();
+                Arc::new(move |device: String| {
+                    let _ = hub.block_device(&device);
+                })
+            };
+            Some(Arc::new(rhydesk_daemon::gtk_ui::GtkHostUi::new(
+                stop,
+                revoke,
+                block,
+                block_device,
+            )) as Arc<dyn HostUi>)
         }
         Err(error) => {
             eprintln!("the GTK4 consent prompt did not start ({error})");
@@ -273,7 +281,13 @@ fn run(args: &[String]) -> Result<(), DaemonError> {
                 let hub = hub.clone();
                 Arc::new(move |address: String| hub.block_ip(&address))
             };
-            Arc::new(ZenityHostUi::new(stop, revoke, block))
+            let block_device = {
+                let hub = hub.clone();
+                Arc::new(move |device: String| {
+                    let _ = hub.block_device(&device);
+                })
+            };
+            Arc::new(ZenityHostUi::new(stop, revoke, block, block_device))
         }
         FallbackUi::WindowsDialog => {
             let revoke = {
@@ -286,7 +300,13 @@ fn run(args: &[String]) -> Result<(), DaemonError> {
                 let hub = hub.clone();
                 Arc::new(move |address: String| hub.block_ip(&address))
             };
-            Arc::new(WindowsHostUi::new(revoke, block))
+            let block_device = {
+                let hub = hub.clone();
+                Arc::new(move |device: String| {
+                    let _ = hub.block_device(&device);
+                })
+            };
+            Arc::new(WindowsHostUi::new(revoke, block, block_device))
         }
         FallbackUi::Stdio => Arc::new(StdioHostUi::new()),
     };

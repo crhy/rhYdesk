@@ -252,9 +252,9 @@ class _ConsentOverlay extends StatelessWidget {
 
 /// The host's red warning (issue #40): somebody else tried to connect while a
 /// session runs, so their attempt was refused. It names who tried, from where
-/// and from what place, when and why, and offers the owner's two answers -
-/// "Revoke this device" for a device rhYdesk knows, "Block this address" for a
-/// stranger - beside "Dismiss".
+/// and from what place, when and why, and offers the owner's answers -
+/// "Revoke this device" for a known device, "Block this address" for a
+/// stranger, "Block this device" for a mesh visitor - beside "Dismiss".
 class _WarningBanner extends StatelessWidget {
   const _WarningBanner({required this.controller});
 
@@ -269,6 +269,30 @@ class _WarningBanner extends StatelessWidget {
     final folded = warning.more > 0 ? ' and ${warning.more} more' : '';
     // The warning sits above the host strip, so it stays one tight row: the
     // body below keeps its own height (design 06).
+    // A mesh visitor's address is the loopback sentinel every mesh device
+    // shares, so the warning blocks the proven device instead; without a
+    // proven device ID there is nothing to block on (qr4b step 1), leaving
+    // only Dismiss.
+    final Widget? action = warning.mesh
+        ? (warning.device != null
+            ? TextButton(
+                onPressed: () => controller.blockDaemonDevice(warning.device!),
+                style: _bannerButton,
+                child: const Text('Block this device'),
+              )
+            : null)
+        : warning.known && warning.device != null
+            ? TextButton(
+                onPressed: () =>
+                    controller.revokeDaemonDevice(warning.device!),
+                style: _bannerButton,
+                child: const Text('Revoke this device'),
+              )
+            : TextButton(
+                onPressed: () => controller.blockDaemonAddress(warning.address),
+                style: _bannerButton,
+                child: const Text('Block this address'),
+              );
     return Container(
       color: const Color(0xFFC62828),
       padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 4),
@@ -284,19 +308,7 @@ class _WarningBanner extends StatelessWidget {
             ),
           ),
           const SizedBox(width: 8),
-          if (warning.known && warning.device != null)
-            TextButton(
-              onPressed: () =>
-                  controller.revokeDaemonDevice(warning.device!),
-              style: _bannerButton,
-              child: const Text('Revoke this device'),
-            )
-          else
-            TextButton(
-              onPressed: () => controller.blockDaemonAddress(warning.address),
-              style: _bannerButton,
-              child: const Text('Block this address'),
-            ),
+          ?action,
           TextButton(
             onPressed: controller.dismissDaemonWarning,
             style: _bannerButton,

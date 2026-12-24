@@ -179,6 +179,7 @@ fn the_desktop_session_without_gtk4_prompts_through_a_visible_zenity_dialog() {
         stop,
         revoke,
         block,
+        Arc::new(|_: String| {}) as Arc<dyn Fn(String) + Send + Sync>,
         Duration::from_secs(5),
     ));
 

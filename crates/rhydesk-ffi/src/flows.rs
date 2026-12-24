@@ -151,6 +151,9 @@ pub struct WarningInfo {
     /// Whether rhYdesk knows this device: a known one offers "Revoke this
     /// device", an unknown one "Block this address".
     pub known: bool,
+    /// Whether the visitor came over the mesh: its block names the device,
+    /// not the sentinel address every mesh device shares (qr4b step 1).
+    pub mesh: bool,
     /// The device ID as hex, for the revoke action; `None` for a stranger.
     pub device: Option<String>,
     /// How many further attempts from this address were folded into this one.
@@ -649,6 +652,7 @@ fn apply_ui_line(
                 place: warning.place,
                 reason: warning.reason,
                 known: warning.known,
+                mesh: warning.mesh,
                 device: warning.device,
                 more: warning.more,
             });
@@ -742,6 +746,19 @@ pub fn daemon_ui_revoke_device(device: &str) -> Result<(), FfiError> {
 pub fn daemon_ui_block_address(address: &str) -> Result<(), FfiError> {
     send_ui_command(&rhydesk_daemon::control::UiCommand::BlockAddress {
         address: address.to_string(),
+    })?;
+    dismiss_warning();
+    Ok(())
+}
+
+/// Press the red warning's "Block this device" for a mesh visitor (qr4b step
+/// 1): the device is blocked for twenty-four hours, and the warning goes with
+/// the answer. Its address is the loopback sentinel every mesh device shares,
+/// so blocking it by address would lock out the whole mesh.
+#[frb(sync)]
+pub fn daemon_ui_block_device(device: &str) -> Result<(), FfiError> {
+    send_ui_command(&rhydesk_daemon::control::UiCommand::BlockDevice {
+        device: device.to_string(),
     })?;
     dismiss_warning();
     Ok(())

@@ -368,6 +368,11 @@ pub struct Warning {
     /// Whether rhYdesk knows this device (a grant exists): a known device
     /// offers "Revoke this device", an unknown one "Block this address".
     pub known: bool,
+    /// Whether the visitor came over the mesh (the loopback sentinel the hub
+    /// hands a tsnet peer): its block names the device, not the address
+    /// (qr4b step 1).
+    #[serde(default)]
+    pub mesh: bool,
     /// The device ID as hex, for the revoke action; `None` for a stranger.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub device: Option<String>,

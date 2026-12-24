@@ -46,6 +46,7 @@ pub struct ZenityHostUi {
     stop: Arc<dyn Fn() + Send + Sync>,
     revoke: Arc<dyn Fn(String) + Send + Sync>,
     block: Arc<dyn Fn(String) + Send + Sync>,
+    block_device: Arc<dyn Fn(String) + Send + Sync>,
     timeout: Duration,
     pub strip: Mutex<Option<Child>>,
 }
@@ -54,18 +55,20 @@ impl ZenityHostUi {
     /// The production UI: `zenity` from PATH, the [`CONSENT_TIMEOUT_SECS`]
     /// window. The strip's "Stop sharing" button calls `stop` (the hub's
     /// [`crate::hub::DaemonHub::stop_active`]); the red warning's buttons call
-    /// `revoke` with the device ID and `block` with the address (issue #40
-    /// step 4).
+    /// `revoke` with the device ID, `block` with the address and
+    /// `block_device` with the device ID (issue #40 step 4, qr4b step 1).
     pub fn new(
         stop: Arc<dyn Fn() + Send + Sync>,
         revoke: Arc<dyn Fn(String) + Send + Sync>,
         block: Arc<dyn Fn(String) + Send + Sync>,
+        block_device: Arc<dyn Fn(String) + Send + Sync>,
     ) -> Self {
         Self::with_binary(
             "zenity",
             stop,
             revoke,
             block,
+            block_device,
             Duration::from_secs(CONSENT_TIMEOUT_SECS),
         )
     }
@@ -76,6 +79,7 @@ impl ZenityHostUi {
         stop: Arc<dyn Fn() + Send + Sync>,
         revoke: Arc<dyn Fn(String) + Send + Sync>,
         block: Arc<dyn Fn(String) + Send + Sync>,
+        block_device: Arc<dyn Fn(String) + Send + Sync>,
         timeout: Duration,
     ) -> Self {
         Self {
@@ -83,6 +87,7 @@ impl ZenityHostUi {
             stop,
             revoke,
             block,
+            block_device,
             timeout,
             strip: Mutex::new(None),
         }
@@ -157,16 +162,16 @@ impl ZenityHostUi {
         if warning.more > 0 {
             text.push_str(&format!("\nand {} more from this address\n", warning.more));
         }
-        let action = if warning.known {
-            "Revoke this device"
-        } else {
-            "Block this address"
-        };
+        // qr4b step 1: a mesh visitor is blocked by device, a known device is
+        // revoked, an unknown visitor's address is blocked; a mesh visitor
+        // with no proven device has no block button, so its OK button only
+        // dismisses.
+        let action = crate::ui::warning_action(warning);
         vec![
             "--error".to_string(),
             "--title=Someone else is trying to connect".to_string(),
             format!("--text={text}"),
-            format!("--ok-label={action}"),
+            format!("--ok-label={}", action.label()),
             "--extra-button=Dismiss".to_string(),
             "--cancel-label=Dismiss".to_string(),
         ]
@@ -285,9 +290,8 @@ impl HostUi for ZenityHostUi {
         let stdout = child.stdout.take();
         let revoke = Arc::clone(&self.revoke);
         let block = Arc::clone(&self.block);
-        let known = warning.known;
-        let device = warning.device.clone().unwrap_or_default();
-        let address = warning.address.clone();
+        let block_device = Arc::clone(&self.block_device);
+        let action = crate::ui::warning_action(warning);
         std::thread::spawn(move || {
             // The OK button (exit 0) takes the action the warning offers; the
             // extra button and closing the dialog dismiss it. Reading stdout to
@@ -299,11 +303,7 @@ impl HostUi for ZenityHostUi {
             if !child.wait().map(|status| status.success()).unwrap_or(false) {
                 return;
             }
-            if known {
-                revoke(device);
-            } else {
-                block(address);
-            }
+            action.clone().apply(&revoke, &block, &block_device);
         });
     }
 }
@@ -380,7 +380,14 @@ mod tests {
     }
 
     fn ui_with(fake: &std::path::Path, timeout: Duration) -> ZenityHostUi {
-        ZenityHostUi::with_binary(fake, noop_stop(), noop_action(), noop_action(), timeout)
+        ZenityHostUi::with_binary(
+            fake,
+            noop_stop(),
+            noop_action(),
+            noop_action(),
+            noop_action(),
+            timeout,
+        )
     }
 
     /// An action that records what the warning's button asked for, so a test
@@ -572,6 +579,7 @@ mod tests {
             },
             noop_action(),
             noop_action(),
+            noop_action(),
             Duration::from_secs(5),
         );
         ui.show_strip("Road laptop", &["view".to_string(), "control".to_string()]);
@@ -610,6 +618,7 @@ mod tests {
                 Arc::new(move |device: String| revoked.lock().unwrap().push(device))
             },
             noop_action(),
+            noop_action(),
             Duration::from_secs(5),
         );
 
@@ -620,6 +629,7 @@ mod tests {
             place: "approximately Dublin, Ireland".to_string(),
             reason: "somebody is already connected".to_string(),
             known: true,
+            mesh: false,
             device: Some("ab12".to_string()),
             more: 14,
         };
@@ -675,6 +685,7 @@ mod tests {
                 let blocked = Arc::clone(&blocked);
                 Arc::new(move |address: String| blocked.lock().unwrap().push(address))
             },
+            noop_action(),
             Duration::from_secs(5),
         );
 
@@ -685,6 +696,7 @@ mod tests {
             place: String::new(),
             reason: "wrong credentials".to_string(),
             known: false,
+            mesh: false,
             device: None,
             more: 0,
         };
@@ -706,6 +718,64 @@ mod tests {
         testutil::cleanup(&dir);
     }
 
+    /// qr4b step 1: a mesh visitor's warning offers "Block this device" - its
+    /// address is the loopback sentinel every device shares - and the click
+    /// blocks the device, not the address.
+    #[test]
+    fn a_mesh_visitors_warning_blocks_the_device_not_the_sentinel_address() {
+        let dir = testutil::temp_dir("zenity-warning-mesh");
+        let args_file = dir.join("args.txt");
+        let fake = fake_zenity(
+            &dir,
+            &format!("printf '%s\\n' \"$@\" > '{}'\nexit 0", args_file.display()),
+        );
+        let blocked_devices = recorder();
+        let ui = ZenityHostUi::with_binary(
+            &fake,
+            noop_stop(),
+            noop_action(),
+            noop_action(),
+            {
+                let blocked = Arc::clone(&blocked_devices);
+                Arc::new(move |device: String| blocked.lock().unwrap().push(device))
+            },
+            Duration::from_secs(5),
+        );
+
+        let warning = Warning {
+            time: 1_800_000_000,
+            who: "says it is Dad's phone (not verified)".to_string(),
+            address: "127.0.0.1:0".to_string(),
+            place: "over your mesh, pixel".to_string(),
+            reason: "somebody is already connected".to_string(),
+            known: false,
+            mesh: true,
+            device: Some("AAAA-AAAA-AAAA-AAAA-AAAA-AAAA-AAAA-AAAA".to_string()),
+            more: 0,
+        };
+        ui.show_warning(&warning);
+
+        let args = wait_for_args(&args_file);
+        assert!(
+            args.contains("--ok-label=Block this device"),
+            "the mesh visitor is blocked by device: {args:?}"
+        );
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while blocked_devices.lock().unwrap().is_empty() {
+            assert!(
+                Instant::now() < deadline,
+                "the device block never reached the callback"
+            );
+            std::thread::yield_now();
+        }
+        assert_eq!(
+            blocked_devices.lock().unwrap().as_slice(),
+            ["AAAA-AAAA-AAAA-AAAA-AAAA-AAAA-AAAA-AAAA"]
+        );
+        testutil::cleanup(&dir);
+    }
+
     #[test]
     fn hiding_the_strip_without_one_is_quiet() {
         let ui = ui_with(
@@ -722,6 +792,7 @@ mod tests {
         let ui = ZenityHostUi::with_binary(
             "/bin/sh",
             noop_stop(),
+            noop_action(),
             noop_action(),
             noop_action(),
             Duration::from_secs(5),

@@ -54,6 +54,7 @@ WarningInfo stranger() => WarningInfo(
   place: 'approximately Dublin, Ireland',
   reason: 'somebody is already connected',
   known: false,
+  mesh: false,
   more: 2,
 );
 

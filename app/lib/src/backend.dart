@@ -215,6 +215,11 @@ abstract class Backend {
   /// blocked for twenty-four hours.
   void daemonUiBlockAddress({required String address});
 
+  /// Press the red warning's "Block this device" for a mesh visitor (qr4b step 1):
+  /// the device is blocked for twenty-four hours; its address is the loopback
+  /// sentinel every mesh device shares.
+  void daemonUiBlockDevice({required String device});
+
   /// Dismiss the red warning without acting on it.
   void daemonUiDismissWarning();
 

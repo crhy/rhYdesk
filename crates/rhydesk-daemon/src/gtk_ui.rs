@@ -47,21 +47,25 @@ pub struct GtkHostUi {
     stop: Arc<dyn Fn() + Send + Sync>,
     revoke: Arc<dyn Fn(String) + Send + Sync>,
     block: Arc<dyn Fn(String) + Send + Sync>,
+    block_device: Arc<dyn Fn(String) + Send + Sync>,
 }
 
 impl GtkHostUi {
     /// A UI whose strip's "Stop sharing" button calls `stop` (the hub's
     /// [`crate::hub::DaemonHub::stop_active`]); the warning's buttons call
-    /// `revoke` with the device ID and `block` with the address.
+    /// `revoke` with the device ID, `block` with the address and
+    /// `block_device` with the device ID (qr4b step 1).
     pub fn new(
         stop: Arc<dyn Fn() + Send + Sync>,
         revoke: Arc<dyn Fn(String) + Send + Sync>,
         block: Arc<dyn Fn(String) + Send + Sync>,
+        block_device: Arc<dyn Fn(String) + Send + Sync>,
     ) -> Self {
         Self {
             stop,
             revoke,
             block,
+            block_device,
         }
     }
 }
@@ -200,6 +204,7 @@ impl HostUi for GtkHostUi {
         let warning = warning.clone();
         let revoke = Arc::clone(&self.revoke);
         let block = Arc::clone(&self.block);
+        let block_device = Arc::clone(&self.block_device);
         glib::idle_add(move || {
             WARNING.with(|warning_slot| {
                 if let Some(old) = warning_slot.borrow_mut().take() {
@@ -247,25 +252,23 @@ impl HostUi for GtkHostUi {
                 let dismiss = gtk4::Button::with_label("Dismiss");
                 dismiss.connect_clicked(move |_| {});
                 buttons.append(&dismiss);
-                let action = gtk4::Button::with_label(if warning.known {
-                    "Revoke this device"
-                } else {
-                    "Block this address"
-                });
-                let (revoke, block) = (Arc::clone(&revoke), Arc::clone(&block));
-                let (known, device, address) = (
-                    warning.known,
-                    warning.device.clone(),
-                    warning.address.clone(),
-                );
-                action.connect_clicked(move |_| {
-                    if known {
-                        revoke(device.unwrap_or_default());
-                    } else {
-                        block(address);
-                    }
-                });
-                buttons.append(&action);
+                // qr4b step 1: a mesh visitor is blocked by device, a known
+                // device is revoked, an unknown visitor's address is blocked;
+                // a mesh visitor with no proven device has no block button.
+                let action = crate::ui::warning_action(&warning);
+                if action != crate::ui::WarningAction::None {
+                    let action_button = gtk4::Button::with_label(action.label());
+                    let (revoke, block, block_device) = (
+                        Arc::clone(&revoke),
+                        Arc::clone(&block),
+                        Arc::clone(&block_device),
+                    );
+                    let action = action.clone();
+                    action_button.connect_clicked(move |_| {
+                        action.clone().apply(&revoke, &block, &block_device);
+                    });
+                    buttons.append(&action_button);
+                }
                 content.append(&buttons);
                 window.set_child(Some(&content));
 

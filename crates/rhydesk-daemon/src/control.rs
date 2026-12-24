@@ -173,6 +173,13 @@ pub enum UiCommand {
         /// The address to block.
         address: String,
     },
+    /// Block one device for twenty-four hours: the warning's "Block this
+    /// device" for a mesh visitor (qr4b step 1). The device ID is as the
+    /// warning carries it.
+    BlockDevice {
+        /// The device to block.
+        device: String,
+    },
     /// Join the owner's mesh with this invite, without restarting the daemon
     /// (task rk3n step 4): the running supervisor spends the key and listens.
     MeshJoin {
@@ -522,6 +529,11 @@ fn serve_connection(
             Ok(UiCommand::BlockAddress { address }) => {
                 // "ip" or "ip:port": the IP is what is blocked for a day.
                 hub.block_ip(&address);
+            }
+            Ok(UiCommand::BlockDevice { device }) => {
+                // The mesh visitor's block names the device, not the sentinel
+                // address (qr4b step 1).
+                let _ = hub.block_device(&device);
             }
             Ok(UiCommand::MeshJoin { server, key }) => {
                 let (reply_tx, reply_rx) = mpsc::channel();

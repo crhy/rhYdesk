@@ -196,6 +196,7 @@ fn a_panicking_holder_poisons_the_zenity_strip_lock_and_hiding_kills_the_child()
         Arc::new(|| {}) as Arc<dyn Fn() + Send + Sync>,
         Arc::new(|_: String| {}) as Arc<dyn Fn(String) + Send + Sync>,
         Arc::new(|_: String| {}) as Arc<dyn Fn(String) + Send + Sync>,
+        Arc::new(|_: String| {}) as Arc<dyn Fn(String) + Send + Sync>,
         Duration::from_secs(5),
     );
     let child = std::process::Command::new("/bin/sh")

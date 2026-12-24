@@ -272,6 +272,30 @@ pub fn handle_connection(
         stream,
     )?;
 
+    // qr4b step 1: a mesh visitor arrives as 127.0.0.1 with port 0, so its
+    // block names the device, checked now that the handshake proved the key.
+    // A blocked device is refused over the encrypted session; the attempt is
+    // recorded like every other refusal.
+    if hub.is_device_blocked(&device) {
+        let attempt = Attempt {
+            time: hub.now(),
+            peer: peer_addr.to_string(),
+            device: Some(device),
+            name: hub.known_name(&device),
+            claimed: hello.name.clone(),
+            reason: AttemptReason::Blocked,
+        };
+        let gate = hub.record_attempt(&attempt);
+        hub.raise_warning(&attempt, gate, ui.as_ref());
+        send_consent(
+            &mut session,
+            &ConsentResult::denied("This device is blocked"),
+        )?;
+        let _ = session.close();
+        println!("denied {device}: blocked by the owner");
+        return Ok(());
+    }
+
     let mut buffer = Vec::new();
     let mut refused = None;
     if hello.ticket {

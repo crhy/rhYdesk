@@ -244,6 +244,13 @@ fn civil_from_days(days: i64) -> (i64, u32, u32) {
 /// the folded count (issue #40 step 4). The stranger's claimed name is cut and
 /// cleaned; a known device's name is shown as the inbound list knows it.
 pub fn warning_for(attempt: &Attempt, more: u32, place: &str) -> Warning {
+    // A mesh visitor arrives as the loopback sentinel (127.0.0.1:0): its
+    // warning names the mesh, and its block names the device, not the address
+    // (qr4b step 1).
+    let mesh = attempt
+        .peer
+        .parse::<SocketAddr>()
+        .is_ok_and(|addr| addr.ip().is_loopback() && addr.port() == 0);
     Warning {
         time: attempt.time,
         who: who_text(attempt),
@@ -251,6 +258,7 @@ pub fn warning_for(attempt: &Attempt, more: u32, place: &str) -> Warning {
         place: place.to_string(),
         reason: attempt.reason.words().to_string(),
         known: attempt.name.is_some(),
+        mesh,
         device: attempt.device.map(|id| id.to_string()),
         more,
     }

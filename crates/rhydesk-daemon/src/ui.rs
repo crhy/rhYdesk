@@ -97,6 +97,65 @@ pub fn zenity_available(paths: Option<&std::ffi::OsStr>) -> bool {
     paths.is_some_and(|paths| std::env::split_paths(paths).any(|dir| dir.join("zenity").is_file()))
 }
 
+/// The warning's action button (qr4b step 1): a mesh visitor is blocked by
+/// device ID - its address is the loopback sentinel every device shares - a
+/// known device is revoked, an unknown visitor's address is blocked; a mesh
+/// visitor with no proven device has no block button at all.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WarningAction {
+    /// Revoke the named device now.
+    Revoke(String),
+    /// Block the named address for twenty-four hours.
+    BlockAddress(String),
+    /// Block the named device for twenty-four hours.
+    BlockDevice(String),
+    /// No action: the warning only offers Dismiss.
+    None,
+}
+
+/// The action the warning offers, from what it carries.
+pub fn warning_action(warning: &crate::protocol::Warning) -> WarningAction {
+    if warning.mesh {
+        warning
+            .device
+            .as_ref()
+            .map_or(WarningAction::None, |device| {
+                WarningAction::BlockDevice(device.clone())
+            })
+    } else if warning.known {
+        WarningAction::Revoke(warning.device.clone().unwrap_or_default())
+    } else {
+        WarningAction::BlockAddress(warning.address.clone())
+    }
+}
+
+impl WarningAction {
+    /// The button's label, for the UIs that spell the mapping out.
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Revoke(_) => "Revoke this device",
+            Self::BlockAddress(_) => "Block this address",
+            Self::BlockDevice(_) => "Block this device",
+            Self::None => "Dismiss",
+        }
+    }
+
+    /// Run the action through the UI's callbacks.
+    pub fn apply(
+        self,
+        revoke: &std::sync::Arc<dyn Fn(String) + Send + Sync>,
+        block: &std::sync::Arc<dyn Fn(String) + Send + Sync>,
+        block_device: &std::sync::Arc<dyn Fn(String) + Send + Sync>,
+    ) {
+        match self {
+            Self::Revoke(device) => (revoke)(device),
+            Self::BlockAddress(address) => (block)(address),
+            Self::BlockDevice(device) => (block_device)(device),
+            Self::None => {}
+        }
+    }
+}
+
 /// What the daemon asks of the host UI for one session.
 pub trait HostUi: Send + Sync {
     /// Ask the human for consent; an answer that never arrives denies.
