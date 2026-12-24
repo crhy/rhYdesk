@@ -2791,8 +2791,8 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   AccessRow dco_decode_access_row(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     final arr = raw as List<dynamic>;
-    if (arr.length != 7)
-      throw Exception('unexpected arr length: expect 7 but see ${arr.length}');
+    if (arr.length != 8)
+      throw Exception('unexpected arr length: expect 8 but see ${arr.length}');
     return AccessRow(
       subject: dco_decode_String(arr[0]),
       subjectName: dco_decode_String(arr[1]),
@@ -2801,6 +2801,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       expiresAtSecs: dco_decode_opt_box_autoadd_u_32(arr[4]),
       revoked: dco_decode_bool(arr[5]),
       unattendedUntilSecs: dco_decode_opt_box_autoadd_u_32(arr[6]),
+      via: dco_decode_opt_String(arr[7]),
     );
   }
 
@@ -3592,6 +3593,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     var var_expiresAtSecs = sse_decode_opt_box_autoadd_u_32(deserializer);
     var var_revoked = sse_decode_bool(deserializer);
     var var_unattendedUntilSecs = sse_decode_opt_box_autoadd_u_32(deserializer);
+    var var_via = sse_decode_opt_String(deserializer);
     return AccessRow(
       subject: var_subject,
       subjectName: var_subjectName,
@@ -3600,6 +3602,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       expiresAtSecs: var_expiresAtSecs,
       revoked: var_revoked,
       unattendedUntilSecs: var_unattendedUntilSecs,
+      via: var_via,
     );
   }
 
@@ -4566,6 +4569,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     sse_encode_opt_box_autoadd_u_32(self.expiresAtSecs, serializer);
     sse_encode_bool(self.revoked, serializer);
     sse_encode_opt_box_autoadd_u_32(self.unattendedUntilSecs, serializer);
+    sse_encode_opt_String(self.via, serializer);
   }
 
   @protected

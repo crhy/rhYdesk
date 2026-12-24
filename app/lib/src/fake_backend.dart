@@ -234,6 +234,18 @@ class FakeBackend implements Backend {
   }
 
   @override
+  List<String> revokePhoneAccess(String deviceId) {
+    final closed = <String>[deviceId];
+    for (final row in _access) {
+      if (row.via == deviceId && !row.revoked) closed.add(row.subject);
+    }
+    for (final id in closed) {
+      _markRevoked(id);
+    }
+    return closed;
+  }
+
+  @override
   List<String> revokeAllAccess() {
     final open = _access
         .where((row) => !row.revoked)
@@ -296,6 +308,7 @@ class FakeBackend implements Backend {
       expiresAtSecs: row.expiresAtSecs,
       revoked: true,
       unattendedUntilSecs: row.unattendedUntilSecs,
+      via: row.via,
     );
   }
 
@@ -820,6 +833,7 @@ AccessRow testGrant({
   int? expiresAtSecs,
   bool revoked = false,
   int? unattendedUntilSecs,
+  String? via,
 }) =>
     AccessRow(
       subject: subject,
@@ -829,4 +843,5 @@ AccessRow testGrant({
       expiresAtSecs: expiresAtSecs,
       revoked: revoked,
       unattendedUntilSecs: unattendedUntilSecs,
+      via: via,
     );

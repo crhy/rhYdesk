@@ -393,6 +393,11 @@ class Controller extends ChangeNotifier {
     backend.revokeAllAccess();
   });
 
+  /// Revoke the phone and every client it passed on (issue #39 step 5).
+  void revokePhoneAccess(String deviceId) => _apply(() {
+    backend.revokePhoneAccess(deviceId);
+  });
+
   /// Allow or withdraw unattended access for one controller (design 06,
   /// issue #16): `days` null asks again for every session, otherwise the
   /// window is 1-366 days. The caller has already confirmed with the user.

@@ -2028,12 +2028,12 @@ mod tests {
             ticket: true,
             name: None,
         };
-        let mut stream_a = TcpStream::connect(&addr).unwrap();
+        let mut stream_a = TcpStream::connect(addr).unwrap();
         stream_a
             .set_read_timeout(Some(Duration::from_secs(30)))
             .unwrap();
         writehello(&mut stream_a, &hello).unwrap();
-        let mut stream_b = TcpStream::connect(&addr).unwrap();
+        let mut stream_b = TcpStream::connect(addr).unwrap();
         stream_b
             .set_read_timeout(Some(Duration::from_secs(30)))
             .unwrap();
@@ -2060,7 +2060,9 @@ mod tests {
         );
         session_a.send(&message).unwrap();
         let mut request = vec![KIND_REQUEST];
-        request.extend_from_slice(&serde_json::to_vec(&SessionRequest::new(&["view".to_string()])).unwrap());
+        request.extend_from_slice(
+            &serde_json::to_vec(&SessionRequest::new(&["view".to_string()])).unwrap(),
+        );
         session_a.send(&request).unwrap();
         let consent_a = recv_consent(&mut session_a).unwrap();
         assert!(consent_a.is_approved(), "{consent_a:?}");
@@ -2086,7 +2088,9 @@ mod tests {
         );
         session_b.send(&message).unwrap();
         let mut request = vec![KIND_REQUEST];
-        request.extend_from_slice(&serde_json::to_vec(&SessionRequest::new(&["view".to_string()])).unwrap());
+        request.extend_from_slice(
+            &serde_json::to_vec(&SessionRequest::new(&["view".to_string()])).unwrap(),
+        );
         session_b.send(&request).unwrap();
         let consent_b = recv_consent(&mut session_b).unwrap();
         assert!(consent_b.is_approved(), "{consent_b:?}");
@@ -2146,17 +2150,29 @@ mod tests {
         );
 
         // The first device spends the ticket and closes.
-        let (mut session, consent) =
-            establish_with_ticket(&addr, &first, host_key, &host_static, &["view"], &ticket_hex)
-                .unwrap();
+        let (mut session, consent) = establish_with_ticket(
+            &addr,
+            &first,
+            host_key,
+            &host_static,
+            &["view"],
+            &ticket_hex,
+        )
+        .unwrap();
         assert!(consent.is_approved(), "{consent:?}");
         let _ = session.close();
 
         // The stranger presents the same spent ticket: refused as a replay,
         // in plain words.
-        let (_, consent) =
-            establish_with_ticket(&addr, &stranger, host_key, &host_static, &["view"], &ticket_hex)
-                .unwrap();
+        let (_, consent) = establish_with_ticket(
+            &addr,
+            &stranger,
+            host_key,
+            &host_static,
+            &["view"],
+            &ticket_hex,
+        )
+        .unwrap();
         assert!(!consent.is_approved());
         assert!(
             consent
@@ -2203,7 +2219,7 @@ mod tests {
                 None,
             )
             .unwrap();
-        store.revoke(&*device.device_id()).unwrap();
+        store.revoke(device.device_id()).unwrap();
 
         let mut ticket_id_bytes = [0u8; 16];
         ticket_id_bytes[0] = 63;
@@ -2228,9 +2244,15 @@ mod tests {
             Arc::new(ChannelSink { tx }),
         );
 
-        let (_, consent) =
-            establish_with_ticket(&addr, &device, host_key, &host_static, &["view"], &ticket_hex)
-                .unwrap();
+        let (_, consent) = establish_with_ticket(
+            &addr,
+            &device,
+            host_key,
+            &host_static,
+            &["view"],
+            &ticket_hex,
+        )
+        .unwrap();
         assert!(!consent.is_approved());
         assert!(
             consent

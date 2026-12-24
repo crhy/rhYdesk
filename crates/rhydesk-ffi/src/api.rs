@@ -114,6 +114,9 @@ pub struct AccessRow {
     /// End of the unattended window in Unix seconds, `None` when the device
     /// is asked for every session (design 06, issue #16).
     pub unattended_until_secs: Option<u32>,
+    /// The phone that passed this grant on (issue #39): its device ID when
+    /// the grant came from the phone's wallet, `None` for a direct pairing.
+    pub via: Option<String>,
 }
 
 /// One phone that joined the owner's mesh (task rd58c): a row of the host UI's
@@ -475,13 +478,11 @@ pub(crate) fn revoke_access_in(dir: &Path, device_id: &str) -> Result<Vec<String
 /// close. The app's revoke offers this for a phone that passed grants on; the
 /// Flutter binding regeneration wires it (as meshjoin's pending exports do).
 #[frb(sync)]
-#[allow(dead_code)]
 pub fn revoke_phone_access(device_id: &str) -> Result<Vec<String>, FfiError> {
     revoke_phone_access_in(&machine::data_dir()?, device_id)
 }
 
 /// Revoke-phone against an explicit directory (tests).
-#[allow(dead_code)]
 pub(crate) fn revoke_phone_access_in(dir: &Path, device_id: &str) -> Result<Vec<String>, FfiError> {
     let id = parse_device_id(device_id)?;
     let (closed, _) = GrantStore::open(dir)
@@ -818,6 +819,7 @@ fn access_row_from(grant: &rhydesk_directory::Grant) -> AccessRow {
         unattended_until_secs: grant
             .unattended_until()
             .and_then(|secs| u32::try_from(secs).ok()),
+        via: grant.via().map(|device| device.to_string()),
     }
 }
 

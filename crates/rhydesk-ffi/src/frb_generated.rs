@@ -2975,6 +2975,7 @@ impl SseDecode for crate::api::AccessRow {
         let mut var_expiresAtSecs = <Option<u32>>::sse_decode(deserializer);
         let mut var_revoked = <bool>::sse_decode(deserializer);
         let mut var_unattendedUntilSecs = <Option<u32>>::sse_decode(deserializer);
+        let mut var_via = <Option<String>>::sse_decode(deserializer);
         return crate::api::AccessRow {
             subject: var_subject,
             subject_name: var_subjectName,
@@ -2983,6 +2984,7 @@ impl SseDecode for crate::api::AccessRow {
             expires_at_secs: var_expiresAtSecs,
             revoked: var_revoked,
             unattended_until_secs: var_unattendedUntilSecs,
+            via: var_via,
         };
     }
 }
@@ -3965,6 +3967,7 @@ impl flutter_rust_bridge::IntoDart for crate::api::AccessRow {
             self.expires_at_secs.into_into_dart().into_dart(),
             self.revoked.into_into_dart().into_dart(),
             self.unattended_until_secs.into_into_dart().into_dart(),
+            self.via.into_into_dart().into_dart(),
         ]
         .into_dart()
     }
@@ -4622,6 +4625,7 @@ impl SseEncode for crate::api::AccessRow {
         <Option<u32>>::sse_encode(self.expires_at_secs, serializer);
         <bool>::sse_encode(self.revoked, serializer);
         <Option<u32>>::sse_encode(self.unattended_until_secs, serializer);
+        <Option<String>>::sse_encode(self.via, serializer);
     }
 }
 
