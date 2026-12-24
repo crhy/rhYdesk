@@ -188,7 +188,7 @@ void main() {
 
     expect(
       find.text('Studio PC tried from 203.0.113.9:51234, approximately Dublin, '
-          'Ireland at 2023-11-14 22:13:20 UTC - somebody is already connected '
+          'Ireland at Nov 14, 2023 at 2:13 p.m. - somebody is already connected '
           'and 3 more.'),
       findsOneWidget,
     );

@@ -303,7 +303,7 @@ class _WarningBanner extends StatelessWidget {
           Expanded(
             child: Text(
               '${warning.who} tried from ${warning.address}$place'
-              ' at ${_utcText(warning.time)} - ${warning.reason}$folded.',
+              ' at ${_localText(warning.time)} - ${warning.reason}$folded.',
               style: const TextStyle(color: Colors.white),
             ),
           ),
@@ -329,15 +329,23 @@ final ButtonStyle _bannerButton = TextButton.styleFrom(
   visualDensity: VisualDensity.compact,
 );
 
-/// The attempt's time as UTC text, the way the daemon writes it.
-String _utcText(BigInt unixSeconds) {
-  final moment = DateTime.fromMillisecondsSinceEpoch(
-    unixSeconds.toInt() * 1000,
-    isUtc: true,
-  );
-  String two(int value) => value.toString().padLeft(2, '0');
-  return '${moment.year}-${two(moment.month)}-${two(moment.day)} '
-      '${two(moment.hour)}:${two(moment.minute)}:${two(moment.second)} UTC';
+/// The attempt's time as rhY reads it (qr4b step 7): the machine's local time,
+/// "today at 5:05 p.m." for today and "Dec 23 at 5:05 p.m." for another day.
+String _localText(BigInt unixSeconds) {
+  final moment = DateTime.fromMillisecondsSinceEpoch(unixSeconds.toInt() * 1000);
+  final now = DateTime.now();
+  const months = [
+    'Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun',
+    'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec',
+  ];
+  final hour = moment.hour % 12 == 0 ? 12 : moment.hour % 12;
+  final clock = '$hour:${moment.minute.toString().padLeft(2, '0')}'
+      '${moment.hour < 12 ? ' a.m.' : ' p.m.'}';
+  if (moment.year == now.year && moment.month == now.month && moment.day == now.day) {
+    return 'today at $clock';
+  }
+  final day = '${months[moment.month - 1]} ${moment.day}';
+  return moment.year == now.year ? '$day at $clock' : '$day, ${moment.year} at $clock';
 }
 
 /// The persistent host strip (design 06): who is viewing this computer now,

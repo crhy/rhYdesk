@@ -117,7 +117,7 @@ void main() {
       await tester.pump(const Duration(milliseconds: 300));
       await tester.pump();
 
-      backend.session = const SessionState(
+      backend.session = SessionState(
         phase: 'viewing',
         alias: 'Studio PC',
         deviceId: 'studio',
@@ -125,12 +125,23 @@ void main() {
         granted: ['view', 'control'],
         control: true,
         clipboard: false,
+        warning: stranger(),
       );
       backend.frames.add(solidFrame(1280, 800, 70, 130, 180));
-      // The warning arrives inside the running session (issue #40 step 5).
-      backend.daemonUi = UiState(connected: true, warning: stranger());
+      // The warning arrives inside the running session (issue #40 step 5), on
+      // the session's own state; the host's own banner stays quiet here.
+      backend.daemonUi = UiState(connected: true);
       controller.refresh();
       await tester.pump();
+
+      // The red banner is on top of the session window (qr4b step 7): the bold
+      // title, the separate lines and the folded count are all there.
+      expect(find.text('Someone else is trying to connect'), findsOneWidget);
+      expect(find.text('Unknown device'), findsOneWidget);
+      expect(find.text('203.0.113.9:51234, approximately Dublin, Ireland'), findsOneWidget);
+      expect(find.text('somebody is already connected'), findsOneWidget);
+      expect(find.text('and 2 more attempts'), findsOneWidget);
+      expect(find.text('Dismiss'), findsOneWidget);
 
       // The pixel upload runs on the engine's IO thread, outside the fake
       // clock: give the real event loop a turn so the frame paints.
