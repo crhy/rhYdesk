@@ -21,7 +21,7 @@ use std::time::Duration;
 use gtk4::glib;
 use gtk4::prelude::*;
 
-use crate::attempts::time_text;
+use crate::attempts::local_time_text;
 use crate::consent::{
     resolve_consent, ConsentAnswer, ConsentDecision, ConsentRequest, CONSENT_TIMEOUT_SECS,
 };
@@ -237,11 +237,11 @@ impl HostUi for GtkHostUi {
                     } else {
                         format!(", {}", warning.place)
                     },
-                    time_text(warning.time),
+                    local_time_text(warning.time),
                     warning.reason,
                 );
                 if warning.more > 0 {
-                    text.push_str(&format!("\nand {} more from this address", warning.more));
+                    text.push_str(&format!("\nand {} more attempts", warning.more));
                 }
                 let label = gtk4::Label::new(Some(&text));
                 label.set_wrap(true);

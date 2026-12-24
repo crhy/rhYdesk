@@ -565,9 +565,9 @@ class _ViewingScreenState extends State<_ViewingScreen> {
       onDisconnect: () => _barAction(controller.disconnectSession),
     );
 
-    // The banner is a fixed 32 px row; in overlay mode the bar sits below it
-    // so the warning stays visible while the bar slides away.
-    final bannerTop = warning != null ? 32.0 : 0.0;
+    // The banner is a fixed-height block; in overlay mode the bar sits below
+    // it so the warning stays visible while the bar slides away.
+    final bannerTop = warning != null ? _SessionWarningBanner.height : 0.0;
 
     return Focus(
       onKeyEvent: _shortcut,
@@ -679,9 +679,11 @@ class _ViewingScreenState extends State<_ViewingScreen> {
 }
 
 
-/// The session screen's red warning banner (qr4b step 5): the host refused a
-/// visitor and the refusal reached this session. One line, one Dismiss; the
-/// banner takes no focus, so the session keeps its keys.
+/// The session screen's red warning banner (qr4b step 5, restyled in step 7):
+/// the host refused a visitor and the refusal reached this session. Big and on
+/// top: a bold title over separate lines for who, where, when and why, with
+/// the folded attempts counted. One Dismiss; the banner takes no focus, so the
+/// session keeps its keys.
 class _SessionWarningBanner extends StatelessWidget {
   const _SessionWarningBanner({
     required this.controller,
@@ -691,49 +693,79 @@ class _SessionWarningBanner extends StatelessWidget {
   final Controller controller;
   final WarningInfo warning;
 
+  /// The banner's fixed height: the title row plus five lines of text. The
+  /// viewing bar sits below it, so the two must agree.
+  static const double height = 176;
+
   @override
   Widget build(BuildContext context) {
     final place = warning.place.isEmpty ? '' : ', ${warning.place}';
-    final folded = warning.more > 0 ? ' and ${warning.more} more' : '';
+    final style = const TextStyle(color: Colors.white, fontSize: 13);
     return Container(
-      height: 32,
+      height: height,
       color: const Color(0xFFC62828),
-      padding: const EdgeInsets.symmetric(horizontal: 16),
-      child: Row(
+      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          const Icon(Icons.report, size: 16, color: Colors.white),
-          const SizedBox(width: 8),
-          Expanded(
-            child: Text(
-              '${warning.who} tried from ${warning.address}$place'
-              ' at ${_sessionUtcText(warning.time)} - ${warning.reason}$folded.',
-              style: const TextStyle(color: Colors.white, fontSize: 13),
-              overflow: TextOverflow.ellipsis,
-            ),
+          Row(
+            children: [
+              const Icon(Icons.report, size: 20, color: Colors.white),
+              const SizedBox(width: 8),
+              const Expanded(
+                child: Text(
+                  'Someone else is trying to connect',
+                  style: TextStyle(
+                    color: Colors.white,
+                    fontSize: 22,
+                    fontWeight: FontWeight.bold,
+                  ),
+                ),
+              ),
+              TextButton(
+                onPressed: controller.dismissSessionWarning,
+                style: TextButton.styleFrom(
+                  foregroundColor: Colors.white,
+                  visualDensity: VisualDensity.compact,
+                ),
+                child: const Text('Dismiss'),
+              ),
+            ],
           ),
-          TextButton(
-            onPressed: controller.dismissSessionWarning,
-            style: TextButton.styleFrom(
-              foregroundColor: Colors.white,
-              minimumSize: const Size(0, 32),
-              padding: const EdgeInsets.symmetric(horizontal: 12),
-              visualDensity: VisualDensity.compact,
-            ),
-            child: const Text('Dismiss'),
-          ),
+          const SizedBox(height: 4),
+          Text(warning.who, style: style),
+          Text(place.isEmpty ? warning.address : '${warning.address}$place', style: style),
+          Text(_sessionLocalText(warning.time), style: style),
+          Text(warning.reason, style: style),
+          if (warning.more > 0)
+            Text('and ${warning.more} more attempts', style: style),
         ],
       ),
     );
   }
 }
 
-/// The attempt's time as UTC text, the way the daemon writes it.
-String _sessionUtcText(BigInt unixSeconds) {
-  final moment = DateTime.fromMillisecondsSinceEpoch(
-    unixSeconds.toInt() * 1000,
-    isUtc: true,
-  );
-  String two(int value) => value.toString().padLeft(2, '0');
-  return '${moment.year}-${two(moment.month)}-${two(moment.day)} '
-      '${two(moment.hour)}:${two(moment.minute)}:${two(moment.second)} UTC';
+/// The attempt's time as rhY reads it (qr4b step 7): the machine's local time,
+/// "today at 5:05 p.m." for today and "Dec 23 at 5:05 p.m." for another day.
+String _sessionLocalText(BigInt unixSeconds) {
+  final moment = DateTime.fromMillisecondsSinceEpoch(unixSeconds.toInt() * 1000);
+  final now = DateTime.now();
+  const months = [
+    'Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun',
+    'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec',
+  ];
+  final clock = _sessionClock(moment);
+  if (moment.year == now.year && moment.month == now.month && moment.day == now.day) {
+    return 'today at $clock';
+  }
+  final day = '${months[moment.month - 1]} ${moment.day}';
+  return moment.year == now.year ? '$day at $clock' : '$day, ${moment.year} at $clock';
 }
+
+/// A moment as "5:05 p.m.": 12 hours, no leading zero, no seconds.
+String _sessionClock(DateTime moment) {
+  final hour = moment.hour % 12 == 0 ? 12 : moment.hour % 12;
+  final minute = moment.minute.toString().padLeft(2, '0');
+  return '$hour:$minute ${moment.hour < 12 ? 'a.m.' : 'p.m.'}';
+}
+

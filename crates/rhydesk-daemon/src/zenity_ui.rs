@@ -24,7 +24,7 @@ use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use crate::attempts::time_text;
+use crate::attempts::local_time_text;
 use crate::consent::{
     resolve_consent, ConsentAnswer, ConsentDecision, ConsentRequest, CONSENT_TIMEOUT_SECS,
 };
@@ -156,11 +156,11 @@ impl ZenityHostUi {
             } else {
                 format!(", {}", warning.place)
             },
-            time_text(warning.time),
+            local_time_text(warning.time),
             warning.reason,
         );
         if warning.more > 0 {
-            text.push_str(&format!("\nand {} more from this address\n", warning.more));
+            text.push_str(&format!("\nand {} more attempts\n", warning.more));
         }
         // qr4b step 1: a mesh visitor is blocked by device, a known device is
         // revoked, an unknown visitor's address is blocked; a mesh visitor
@@ -645,7 +645,7 @@ mod tests {
         assert!(args.contains("203.0.113.9:51234"), "the address");
         assert!(args.contains("approximately Dublin, Ireland"), "the place");
         assert!(args.contains("somebody is already connected"), "the reason");
-        assert!(args.contains("and 14 more"), "the folded count");
+        assert!(args.contains("and 14 more attempts"), "the folded count");
         assert!(
             args.contains("--ok-label=Revoke this device"),
             "a known device is revoked"

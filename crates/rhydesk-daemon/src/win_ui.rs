@@ -27,7 +27,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 #[cfg(any(windows, test))]
-use crate::attempts::time_text;
+use crate::attempts::local_time_text;
 use crate::consent::{
     resolve_consent, ConsentAnswer, ConsentDecision, ConsentRequest, CONSENT_TIMEOUT_SECS,
 };
@@ -263,11 +263,11 @@ fn warning_text(warning: &Warning) -> String {
         } else {
             format!(", {}", warning.place)
         },
-        time_text(warning.time),
+        local_time_text(warning.time),
         warning.reason,
     );
     if warning.more > 0 {
-        text.push_str(&format!("\nand {} more from this address\n", warning.more));
+        text.push_str(&format!("\nand {} more attempts\n", warning.more));
     }
     // qr4b step 1: a mesh visitor is blocked by device, a known device is
     // revoked, an unknown visitor's address is blocked; a mesh visitor with no
@@ -392,7 +392,7 @@ mod tests {
         assert!(text.contains("203.0.113.9:51234"));
         assert!(text.contains("approximately Dublin, Ireland"));
         assert!(text.contains("somebody is already connected"));
-        assert!(text.contains("and 14 more"));
+        assert!(text.contains("and 14 more attempts"));
         assert!(text.contains("Yes - Revoke this device."));
         assert!(text.contains("No - dismiss."));
 
@@ -404,7 +404,7 @@ mod tests {
         };
         let text = warning_text(&stranger);
         assert!(text.contains("Yes - Block this address."));
-        assert!(!text.contains("and 0 more"));
+        assert!(!text.contains("and 0 more attempts"));
 
         // Yes takes the action, No and Cancel dismiss it.
         assert_eq!(warning_answer_for(IDYES), Some(true));

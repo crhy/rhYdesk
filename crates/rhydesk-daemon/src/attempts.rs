@@ -260,6 +260,137 @@ pub fn time_text(unix: u64) -> String {
     )
 }
 
+/// The warning's time the way rhY reads it (qr4b step 7): the machine's local
+/// time, "today at 5:05 p.m." for today and "Dec 23 at 5:05 p.m." for another
+/// day - never UTC, never a military clock.
+pub fn local_time_text(unix: u64) -> String {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs() as i64);
+    let offset = local_offset_secs(now);
+    render_local(now + offset, unix as i64 + offset)
+}
+
+/// Render two local-clock instants: the current one decides whether the
+/// warning's is "today", and both feed the 12-hour clock.
+fn render_local(now: i64, at: i64) -> String {
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let clock = clock_text(at.rem_euclid(86_400) as u32);
+    let (year, month, day) = civil_from_days(at.div_euclid(86_400));
+    let (now_year, now_month, now_day) = civil_from_days(now.div_euclid(86_400));
+    if (year, month, day) == (now_year, now_month, now_day) {
+        return format!("today at {clock}");
+    }
+    let day_text = format!("{} {}", MONTHS[(month - 1) as usize], day);
+    if year == now_year {
+        format!("{day_text} at {clock}")
+    } else {
+        format!("{day_text}, {year} at {clock}")
+    }
+}
+
+/// A unix second of day as rhY writes the clock: "5:05 p.m.", no leading zero
+/// on the hour, no seconds.
+fn clock_text(seconds: u32) -> String {
+    let hour = seconds / 3_600;
+    let minute = (seconds % 3_600) / 60;
+    let hour12 = if hour.is_multiple_of(12) {
+        12
+    } else {
+        hour % 12
+    };
+    let suffix = if hour < 12 { "a.m." } else { "p.m." };
+    format!("{hour12}:{minute:02} {suffix}")
+}
+
+/// The days from 1970-01-01 to a civil date (the reverse of
+/// [`civil_from_days`], Howard Hinnant's algorithm); only the Windows offset
+/// needs it, since unix reads the offset straight from `localtime_r`.
+#[cfg(windows)]
+fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+    let shifted = if month <= 2 { year - 1 } else { year };
+    let era = if shifted >= 0 { shifted } else { shifted - 399 } / 400;
+    let year_of_era = shifted - era * 400;
+    let month_of_era = i64::from(if month > 2 { month - 3 } else { month + 9 });
+    let day_of_year = (153 * month_of_era + 2) / 5 + i64::from(day) - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    era * 146_097 + day_of_era - 719_468
+}
+
+/// The machine's UTC offset in seconds right now.
+#[cfg(unix)]
+fn local_offset_secs(_now: i64) -> i64 {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs() as i64) as libc::time_t;
+    unsafe {
+        let mut broken: libc::tm = std::mem::zeroed();
+        // SAFETY: `broken` is a zeroed tm that localtime_r fills; the pointer
+        // is valid for the call.
+        if libc::localtime_r(&secs, &mut broken).is_null() {
+            return 0;
+        }
+        broken.tm_gmtoff
+    }
+}
+
+/// The machine's UTC offset on Windows: `GetLocalTime` and `GetSystemTime`
+/// both fill the current instant, so their civil difference is the offset.
+#[cfg(windows)]
+fn local_offset_secs(_now: i64) -> i64 {
+    #[repr(C)]
+    struct SystemTimeWin {
+        w_year: u16,
+        w_month: u16,
+        w_day_of_week: u16,
+        w_day: u16,
+        w_hour: u16,
+        w_minute: u16,
+        w_second: u16,
+        w_milliseconds: u16,
+    }
+    let mut local = SystemTimeWin {
+        w_year: 0,
+        w_month: 0,
+        w_day_of_week: 0,
+        w_day: 0,
+        w_hour: 0,
+        w_minute: 0,
+        w_second: 0,
+        w_milliseconds: 0,
+    };
+    let mut utc = local;
+    unsafe {
+        // SAFETY: kernel32 is linked for the Windows target; both structs are
+        // initialized integers and live across the calls.
+        GetLocalTime(&mut local);
+        GetSystemTime(&mut utc);
+    }
+    let local_secs = days_from_civil(
+        i64::from(local.w_year),
+        local.w_month as u32,
+        local.w_day as u32,
+    ) * 86_400
+        + i64::from(local.w_hour) * 3_600
+        + i64::from(local.w_minute) * 60
+        + i64::from(local.w_second);
+    let utc_secs = days_from_civil(i64::from(utc.w_year), utc.w_month as u32, utc.w_day as u32)
+        * 86_400
+        + i64::from(utc.w_hour) * 3_600
+        + i64::from(utc.w_minute) * 60
+        + i64::from(utc.w_second);
+    local_secs - utc_secs
+}
+
+#[cfg(windows)]
+#[link(name = "kernel32")]
+extern "system" {
+    fn GetLocalTime(lp_system_time: *mut std::ffi::c_void);
+    fn GetSystemTime(lp_system_time: *mut std::ffi::c_void);
+}
+
 /// The civil date `days` after 1970-01-01 (Howard Hinnant's algorithm): exact
 /// for the whole range of unix seconds, leap years included.
 fn civil_from_days(days: i64) -> (i64, u32, u32) {

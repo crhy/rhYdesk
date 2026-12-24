@@ -1,4 +1,5 @@
 import 'package:flutter/services.dart';
+import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart'
     show BoxFit, FocusManager, Icons, Key, Offset, RawImage, TextField;
@@ -397,6 +398,7 @@ void main() {
       final backend = seededBackend();
       await openConnected(tester, backend);
 
+      final nowSecsNow = DateTime.now().millisecondsSinceEpoch ~/ 1000;
       backend.session = SessionState(
         phase: 'viewing',
         alias: 'Studio PC',
@@ -406,7 +408,7 @@ void main() {
         control: true,
         clipboard: false,
         warning: WarningInfo(
-          time: BigInt.from(nowSecs),
+          time: BigInt.from(nowSecsNow),
           who: 'Unknown device',
           address: '192.168.1.77',
           place: '',
@@ -419,18 +421,24 @@ void main() {
       backend.frames.add(tinyFrame());
       await tester.pump(const Duration(seconds: 1));
 
-      // One red line naming who, where and why, folded attempts counted.
-      expect(
-        find.textContaining('Unknown device tried from 192.168.1.77'),
-        findsOneWidget,
-      );
-      expect(find.textContaining('and 2 more'), findsOneWidget);
+      // qr4b step 7: big and on top - a bold title of at least 20 px, then
+      // separate lines for who, where, when and why, the folded attempts
+      // counted as "and 2 more attempts", in local time.
+      final title = tester.widget<Text>(find.text('Someone else is trying to connect'));
+      final titleStyle = title.style!;
+      expect(titleStyle.fontSize, greaterThanOrEqualTo(20));
+      expect(titleStyle.fontWeight, FontWeight.bold);
+      expect(find.text('Unknown device'), findsOneWidget);
+      expect(find.text('192.168.1.77'), findsOneWidget);
+      expect(find.text('Somebody is already connected'), findsOneWidget);
+      expect(find.textContaining('today at'), findsOneWidget);
+      expect(find.text('and 2 more attempts'), findsOneWidget);
       expect(find.text('Dismiss'), findsOneWidget);
 
       await tester.tap(find.text('Dismiss'));
       await tester.pump(const Duration(seconds: 1));
       expect(find.text('Dismiss'), findsNothing);
-      expect(find.textContaining('tried from'), findsNothing);
+      expect(find.text('Someone else is trying to connect'), findsNothing);
 
       await tester.tap(find.byTooltip('Disconnect'));
       await tester.pump();
