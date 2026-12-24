@@ -15,7 +15,6 @@ import 'package:rhydesk/src/fake_backend.dart';
 import 'package:rhydesk/src/native/api.dart';
 import 'package:rhydesk/src/native/flows.dart';
 import 'package:rhydesk/src/native/session.dart';
-import 'package:rhydesk/src/session_overlay.dart';
 
 import 'golden_fonts.dart';
 

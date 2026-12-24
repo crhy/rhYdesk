@@ -199,3 +199,12 @@ holds no keys to the PCs, but its standing grant is a key. Revoke the phone (Acc
 grant, every grant it passed on and its unused tickets at once; running sessions close within a second. A new QR ends its
 unused tickets too. Until then, the phone's screen lock and the Android Keystore are the only thing between a thief and the
 desktops.
+
+**One at a time, and a red warning about anybody else (issue #40).** Only one controller is served at a time: every other
+attempt is refused before the handshake with "Somebody is already connected", and the same device arriving after its line
+broke replaces its own dead session within five seconds and raises no warning. Each refusal is an event the host shows as
+one red warning (#C62828, white text, large, on top, until dismissed) per address in sixty seconds, naming who tried, the
+address, its offline place from the shipped DB-IP Country Lite database, the time and the reason, with Dismiss, "Revoke this
+device" for a known one and "Block this address" for twenty-four hours for a stranger whose claimed name is cut to forty
+characters and shown as "calls itself ...". The warning rides to the viewer as a bounded message kind an older viewer
+ignores, and never covers the Stop sharing button.
