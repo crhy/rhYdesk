@@ -216,6 +216,11 @@ class ShareState {
   /// Seconds the share window stays open.
   final BigInt? timeoutSecs;
 
+  /// Whether incoming connections are off (issue #39): the share window says
+  /// so before the QR is shown, because a scanned QR gets in only when the
+  /// switch is on.
+  final bool incomingOff;
+
   /// The claim waiting for the host's answer, when the prompt is open.
   final ClaimInfo? claim;
 
@@ -231,6 +236,7 @@ class ShareState {
     this.meshUsername,
     this.meshKeyId,
     this.timeoutSecs,
+    this.incomingOff = false,
     this.claim,
     this.error,
   });
@@ -248,6 +254,7 @@ class ShareState {
       meshUsername.hashCode ^
       meshKeyId.hashCode ^
       timeoutSecs.hashCode ^
+      incomingOff.hashCode ^
       claim.hashCode ^
       error.hashCode;
 
@@ -264,6 +271,7 @@ class ShareState {
           meshUsername == other.meshUsername &&
           meshKeyId == other.meshKeyId &&
           timeoutSecs == other.timeoutSecs &&
+          incomingOff == other.incomingOff &&
           claim == other.claim &&
           error == other.error;
 }

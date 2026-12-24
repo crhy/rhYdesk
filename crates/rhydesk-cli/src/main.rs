@@ -43,7 +43,18 @@ fn run(args: &[String]) -> Result<(), CliError> {
             let device_id = id
                 .parse()
                 .map_err(|_| CliError::Argument(format!("invalid device id: {id}")))?;
-            run_revoke(&data_dir, &device_id, &mut stdout)
+            // Issue #39: a phone that passed grants on is offered "this phone
+            // and everything it passed on"; anything but yes revokes the phone
+            // alone.
+            let mut confirm = |question: &str| -> io::Result<String> {
+                use std::io::Write as _;
+                print!("{question}");
+                io::stdout().flush()?;
+                let mut answer = String::new();
+                io::stdin().read_line(&mut answer)?;
+                Ok(answer)
+            };
+            run_revoke(&data_dir, &device_id, &mut confirm, &mut stdout)
         }
         "unattended" => {
             let usage = || {

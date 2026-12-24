@@ -2775,8 +2775,8 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   ShareState dco_decode_share_state(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     final arr = raw as List<dynamic>;
-    if (arr.length != 10)
-      throw Exception('unexpected arr length: expect 10 but see ${arr.length}');
+    if (arr.length != 11)
+      throw Exception('unexpected arr length: expect 11 but see ${arr.length}');
     return ShareState(
       phase: dco_decode_String(arr[0]),
       qrText: dco_decode_opt_String(arr[1]),
@@ -2786,8 +2786,9 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       meshUsername: dco_decode_opt_String(arr[5]),
       meshKeyId: dco_decode_opt_box_autoadd_u_64(arr[6]),
       timeoutSecs: dco_decode_opt_box_autoadd_u_64(arr[7]),
-      claim: dco_decode_opt_box_autoadd_claim_info(arr[8]),
-      error: dco_decode_opt_String(arr[9]),
+      incomingOff: dco_decode_bool(arr[8]),
+      claim: dco_decode_opt_box_autoadd_claim_info(arr[9]),
+      error: dco_decode_opt_String(arr[10]),
     );
   }
 
@@ -3539,6 +3540,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     var var_meshUsername = sse_decode_opt_String(deserializer);
     var var_meshKeyId = sse_decode_opt_box_autoadd_u_64(deserializer);
     var var_timeoutSecs = sse_decode_opt_box_autoadd_u_64(deserializer);
+    var var_incomingOff = sse_decode_bool(deserializer);
     var var_claim = sse_decode_opt_box_autoadd_claim_info(deserializer);
     var var_error = sse_decode_opt_String(deserializer);
     return ShareState(
@@ -3550,6 +3552,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       meshUsername: var_meshUsername,
       meshKeyId: var_meshKeyId,
       timeoutSecs: var_timeoutSecs,
+      incomingOff: var_incomingOff,
       claim: var_claim,
       error: var_error,
     );
@@ -4197,6 +4200,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     sse_encode_opt_String(self.meshUsername, serializer);
     sse_encode_opt_box_autoadd_u_64(self.meshKeyId, serializer);
     sse_encode_opt_box_autoadd_u_64(self.timeoutSecs, serializer);
+    sse_encode_bool(self.incomingOff, serializer);
     sse_encode_opt_box_autoadd_claim_info(self.claim, serializer);
     sse_encode_opt_String(self.error, serializer);
   }

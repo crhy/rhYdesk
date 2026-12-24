@@ -3138,6 +3138,7 @@ impl SseDecode for crate::flows::ShareState {
         let mut var_meshUsername = <Option<String>>::sse_decode(deserializer);
         let mut var_meshKeyId = <Option<u64>>::sse_decode(deserializer);
         let mut var_timeoutSecs = <Option<u64>>::sse_decode(deserializer);
+        let mut var_incomingOff = <bool>::sse_decode(deserializer);
         let mut var_claim = <Option<crate::flows::ClaimInfo>>::sse_decode(deserializer);
         let mut var_error = <Option<String>>::sse_decode(deserializer);
         return crate::flows::ShareState {
@@ -3149,6 +3150,7 @@ impl SseDecode for crate::flows::ShareState {
             mesh_username: var_meshUsername,
             mesh_key_id: var_meshKeyId,
             timeout_secs: var_timeoutSecs,
+            incoming_off: var_incomingOff,
             claim: var_claim,
             error: var_error,
         };
@@ -3777,6 +3779,7 @@ impl flutter_rust_bridge::IntoDart for crate::flows::ShareState {
             self.mesh_username.into_into_dart().into_dart(),
             self.mesh_key_id.into_into_dart().into_dart(),
             self.timeout_secs.into_into_dart().into_dart(),
+            self.incoming_off.into_into_dart().into_dart(),
             self.claim.into_into_dart().into_dart(),
             self.error.into_into_dart().into_dart(),
         ]
@@ -4342,6 +4345,7 @@ impl SseEncode for crate::flows::ShareState {
         <Option<String>>::sse_encode(self.mesh_username, serializer);
         <Option<u64>>::sse_encode(self.mesh_key_id, serializer);
         <Option<u64>>::sse_encode(self.timeout_secs, serializer);
+        <bool>::sse_encode(self.incoming_off, serializer);
         <Option<crate::flows::ClaimInfo>>::sse_encode(self.claim, serializer);
         <Option<String>>::sse_encode(self.error, serializer);
     }
