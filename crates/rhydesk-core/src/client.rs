@@ -170,6 +170,75 @@ pub fn establish(
     establish_with_dial(computers, identity, keys, options, progress, dial)
 }
 
+/// Join the owner's mesh with the ticket's single-use key and run the session
+/// over the host's tailnet address (issue #39 step 2): the same bounded
+/// plaintext hello every candidate sends, the ticket inside the verified
+/// session, and the host's mesh address as the route.
+#[allow(clippy::too_many_arguments)]
+fn join_mesh_with_ticket(
+    login_server: String,
+    auth_key: String,
+    host_addr: std::net::Ipv4Addr,
+    mesh_join: MeshJoinCallback,
+    identity: Identity,
+    secret_bytes: [u8; 32],
+    pinned_key: VerifyingKey,
+    pinned_static: [u8; 32],
+    ticket: Option<Vec<u8>>,
+    self_name: String,
+    alias: String,
+) -> Result<(Session<TcpStream>, TcpStream, SocketAddr), CoreError> {
+    let dial_fn = mesh_join(&login_server, &auth_key, &alias)
+        .map_err(|e| CoreError::Protocol(format!("mesh join failed: {e}")))?;
+    let mesh_addr = SocketAddr::from((host_addr, crate::DEFAULT_PORT));
+    let mut stream =
+        dial_fn(mesh_addr).map_err(|e| CoreError::Protocol(format!("mesh dial failed: {e}")))?;
+    stream
+        .set_read_timeout(Some(POLL))
+        .map_err(CoreError::from)?;
+    // The same bounded plaintext hello as every other candidate: the host reads
+    // it to learn this controller's key before the handshake (the daemon's pump
+    // expects it on every connection).
+    let hello = Hello {
+        v: HELLO_VERSION,
+        public_key: hex_encode(identity.public_key().as_bytes()),
+        ticket: ticket.is_some(),
+        name: None,
+        mesh_only: false,
+    };
+    write_bounded(&mut stream, &serde_json::to_vec(&hello)?, HELLO_MAX_BYTES)?;
+    let ack_bytes = read_bounded(&mut stream, HELLO_MAX_BYTES)?;
+    let ack: HelloAck = serde_json::from_slice(&ack_bytes)
+        .map_err(|_| CoreError::Protocol("malformed hello ack".into()))?;
+    if !ack.is_ok() {
+        return Err(CoreError::Protocol(format!(
+            "host refused over the mesh: {}",
+            ack.reason.unwrap_or_else(|| "refused".into())
+        )));
+    }
+    let viewer_stream = stream.try_clone().map_err(CoreError::from)?;
+    let config = SessionConfig::new(pinned_key).with_remote_static_key(&pinned_static);
+    let mut session = connect(
+        &identity,
+        &StaticKeys::from_secret_bytes(secret_bytes),
+        &config,
+        stream,
+    )
+    .map_err(CoreError::from)?;
+
+    // Send the ticket as the first message inside the session.
+    if let Some(raw) = ticket.as_deref() {
+        let message = TicketMessage {
+            ticket: hex_encode(raw),
+            name: self_name,
+        };
+        let mut bytes = vec![KIND_TICKET];
+        bytes.extend_from_slice(&serde_json::to_vec(&message)?);
+        session.send(&bytes)?;
+    }
+    Ok((session, viewer_stream, mesh_addr))
+}
+
 /// Use an application-owned mesh socket for selected routes. All routes
 /// still go through the same pinned handshake and host consent.
 pub fn establish_with_dial(
@@ -207,7 +276,8 @@ pub fn establish_with_dial(
     // within 3 s, and its address is remembered so the next connect tries it first
     // (design 04, issue #39 step 2).
     let candidates = connect_candidates(&record, &options)?;
-    let race_deadline = Instant::now() + Duration::from_secs(3);
+    let race_start = Instant::now();
+    let race_deadline = race_start + Duration::from_secs(3);
     let (tx, rx) = std::sync::mpsc::channel();
     let mut handles = Vec::new();
     let secret_bytes = *keys.secret();
@@ -252,64 +322,81 @@ pub fn establish_with_dial(
         }
     }
 
-    // All known addresses failed within 3 s: join the mesh with the ticket's key
-    // and dial the host's tailnet address (issue #39 step 2).
+    // Issue #39 step 2: at the 3 s give-up a ticket's mesh block starts the join
+    // on its own thread, and the other candidates keep racing until their own
+    // limit. Without a mesh block nothing changes against main: the search ends
+    // at 3 s.
+    let candidate_deadline = race_start + Duration::from_secs(CONNECT_TIMEOUT_SECS) + POLL;
+    let mut mesh_rx = None;
+    let mut mesh_error = None;
     if established.is_none() {
         if let Some((login_server, auth_key, host_addr)) = mesh_block {
             if let Some(mesh_join) = options.mesh_join.take() {
-                let dial_fn = mesh_join(&login_server, &auth_key, record.alias())
-                    .map_err(|e| CoreError::Protocol(format!("mesh join failed: {e}")))?;
-                let mesh_addr = SocketAddr::from((host_addr, crate::DEFAULT_PORT));
-                let mut stream = dial_fn(mesh_addr)
-                    .map_err(|e| CoreError::Protocol(format!("mesh dial failed: {e}")))?;
-                stream
-                    .set_read_timeout(Some(POLL))
-                    .map_err(CoreError::from)?;
-                // The same bounded plaintext hello as every other candidate:
-                // the host reads it to learn this controller's key before the
-                // handshake (the daemon's pump expects it on every connection).
-                let hello = Hello {
-                    v: HELLO_VERSION,
-                    public_key: hex_encode(identity.public_key().as_bytes()),
-                    ticket: options.ticket.is_some(),
-                    name: None,
-                    mesh_only: false,
-                };
-                write_bounded(&mut stream, &serde_json::to_vec(&hello)?, HELLO_MAX_BYTES)?;
-                let ack_bytes = read_bounded(&mut stream, HELLO_MAX_BYTES)?;
-                let ack: HelloAck = serde_json::from_slice(&ack_bytes)
-                    .map_err(|_| CoreError::Protocol("malformed hello ack".into()))?;
-                if !ack.is_ok() {
-                    return Err(CoreError::Protocol(format!(
-                        "host refused over the mesh: {}",
-                        ack.reason.unwrap_or_else(|| "refused".into())
-                    )));
-                }
-                let viewer_stream = stream.try_clone().map_err(CoreError::from)?;
-                let config =
-                    SessionConfig::new(pinned_key).with_remote_static_key(record.static_key());
-                let mut session =
-                    connect(identity, keys, &config, stream).map_err(CoreError::from)?;
-
-                // Send the ticket as the first message inside the session.
-                if let Some(raw) = options.ticket.as_deref() {
-                    let message = TicketMessage {
-                        ticket: hex_encode(raw),
-                        name: options.self_name.clone(),
-                    };
-                    let mut bytes = vec![KIND_TICKET];
-                    bytes.extend_from_slice(&serde_json::to_vec(&message)?);
-                    session.send(&bytes)?;
-                }
-
-                established = Some((session, viewer_stream, mesh_addr));
+                let (tx, rx) = std::sync::mpsc::channel();
+                let tx_c = tx.clone();
+                let identity_c = identity.clone();
+                let secret_bytes = *keys.secret();
+                let pinned_key_c = pinned_key;
+                let static_key_c = *record.static_key();
+                let ticket_c = options.ticket.clone();
+                let self_name_c = options.self_name.clone();
+                let alias_c = record.alias().to_string();
+                std::thread::spawn(move || {
+                    let _ = tx_c.send(join_mesh_with_ticket(
+                        login_server,
+                        auth_key,
+                        host_addr,
+                        mesh_join,
+                        identity_c,
+                        secret_bytes,
+                        pinned_key_c,
+                        static_key_c,
+                        ticket_c,
+                        self_name_c,
+                        alias_c,
+                    ));
+                });
+                drop(tx);
+                mesh_rx = Some(rx);
             }
         }
     }
 
+    // The first that authenticates wins, whether it is the mesh join or one of
+    // the candidates, and the losers are closed by dropping their sessions.
+    while established.is_none() && Instant::now() < candidate_deadline {
+        let mesh_result = mesh_rx
+            .as_ref()
+            .map(|rx| rx.recv_timeout(Duration::from_millis(50)));
+        if let Some(result) = mesh_result {
+            match result {
+                Ok(Ok((session, viewer_stream, addr))) => {
+                    established = Some((session, viewer_stream, addr));
+                    break;
+                }
+                Ok(Err(error)) => mesh_error = Some(error),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                // The join thread is done: its answer, good or bad, has been
+                // collected, so stop asking it.
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => mesh_rx = None,
+            }
+        }
+        match rx.recv_timeout(Duration::from_millis(50)) {
+            Ok((addr, Ok((session, viewer_stream)))) => {
+                established = Some((session, viewer_stream, addr));
+                break;
+            }
+            Ok((_, Err(error))) => last_error = Some(error),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {}
+        }
+    }
+
     let (mut session, viewer_stream, addr) = established.ok_or_else(|| {
-        last_error.unwrap_or_else(|| {
-            CoreError::Argument(format!("no route for {}: pair it first", record.alias()))
+        mesh_error.unwrap_or_else(|| {
+            last_error.unwrap_or_else(|| {
+                CoreError::Argument(format!("no route for {}: pair it first", record.alias()))
+            })
         })
     })?;
     computers.add_route(&record.device_id(), &addr.to_string())?;
@@ -1131,6 +1218,142 @@ mod tests {
             )]
         );
         host.join().unwrap();
+        cleanup(&dir);
+    }
+
+    /// Issue #39 step 2: the 3 s give-up no longer ends the search when the
+    /// ticket carries a mesh block. The join starts at 3 s on its own thread and
+    /// the other candidates keep racing until their own limit, so a candidate
+    /// that answers after the give-up still connects even though the mesh join
+    /// was already started and failed.
+    #[test]
+    fn a_candidate_that_answers_after_five_seconds_still_connects() {
+        let host_identity = Identity::generate();
+        let host_keys = StaticKeys::generate();
+        let host_public = *host_identity.public_key().as_bytes();
+        let host_static = *host_keys.public();
+        let host_device = DeviceId::from_public_key(&host_public);
+        let client_identity = Identity::generate();
+        let client_keys = StaticKeys::generate();
+        let client_device = DeviceId::from_public_key(client_identity.public_key().as_bytes());
+
+        // The slow candidate: a relay that answers well past the 3 s give-up,
+        // then runs the whole flow the daemon's pump does.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let slow_addr = listener.local_addr().unwrap();
+        let slow = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let hello_bytes = read_bounded(&mut stream, HELLO_MAX_BYTES).unwrap();
+            let hello: Hello = serde_json::from_slice(&hello_bytes).unwrap();
+            let key_bytes: [u8; 32] = hex_decode(&hello.public_key).unwrap().try_into().unwrap();
+            let verifying_key = VerifyingKey::from_bytes(&key_bytes).unwrap();
+            write_bounded(
+                &mut stream,
+                &serde_json::to_vec(&HelloAck::ok()).unwrap(),
+                HELLO_MAX_BYTES,
+            )
+            .unwrap();
+            let mut session = accept(
+                &host_identity,
+                &host_keys,
+                &SessionConfig::new(verifying_key),
+                stream,
+            )
+            .unwrap();
+            let mut buffer = Vec::new();
+            session.recv(&mut buffer).unwrap();
+            assert_eq!(message_kind(&buffer).unwrap(), KIND_TICKET);
+            session.recv(&mut buffer).unwrap();
+            assert_eq!(message_kind(&buffer).unwrap(), KIND_REQUEST);
+            let mut message = vec![KIND_CONSENT];
+            let decision = serde_json::to_vec(&ConsentResult::approved(&[
+                "view".to_string(),
+                "control".to_string(),
+            ]))
+            .unwrap();
+            message.extend_from_slice(&decision);
+            session.send(&message).unwrap();
+        });
+
+        let dir = temp_dir("slow-candidate");
+        let mut computers = Computers::open(&dir).unwrap();
+        // The only remembered route is dead, so the race finds nothing at 3 s.
+        computers
+            .add(PeerRecord::new(
+                host_device,
+                host_public,
+                host_static,
+                "Road",
+                "Road",
+                Platform::Linux,
+            ))
+            .unwrap();
+        computers.add_route(&host_device, "127.0.0.1:1").unwrap();
+
+        let ticket = Ticket::issue(
+            rhydesk_directory::TicketId::from_bytes([9u8; rhydesk_directory::TICKET_ID_LEN]),
+            &client_identity,
+            host_device,
+            rhydesk_directory::ScopeFlags::from_flags([
+                rhydesk_directory::ScopeFlag::View,
+                rhydesk_directory::ScopeFlag::Control,
+            ]),
+            Some(client_device),
+            1_000_000,
+            Some(rhydesk_directory::MeshTicket {
+                login_server: "https://owner.example:443".into(),
+                auth_key: "nodekey-xyz".into(),
+                host_addr: "100.64.0.7".parse().unwrap(),
+            }),
+        );
+
+        // The mesh join runs at 3 s and fails: its address is dead, so the slow
+        // candidate must still win the race.
+        let mesh_join: MeshJoinCallback =
+            Arc::new(move |_login_server: &str, _auth_key: &str, _alias: &str| {
+                let dial_fn: Arc<dyn Fn(SocketAddr) -> std::io::Result<TcpStream> + Send + Sync> =
+                    Arc::new(move |_addr: SocketAddr| TcpStream::connect("127.0.0.1:2"));
+                Ok(dial_fn)
+            });
+
+        // The dial that makes the candidate slow: the relay takes 4.4 s to
+        // answer, past the 3 s give-up and inside the candidate's own limit.
+        let slow_addr_c = slow_addr;
+        let dial: Arc<dyn Fn(SocketAddr) -> std::io::Result<TcpStream> + Send + Sync> =
+            Arc::new(move |addr: SocketAddr| {
+                if addr == slow_addr_c {
+                    thread::sleep(Duration::from_millis(4400));
+                }
+                connect_bounded(addr, Duration::from_secs(CONNECT_TIMEOUT_SECS))
+            });
+
+        let established = establish_with_dial(
+            &mut computers,
+            &client_identity,
+            &client_keys,
+            ClientOptions {
+                name: "Road".into(),
+                host: Some(slow_addr),
+                port: Some(slow_addr.port()),
+                rate_hz: None,
+                width: None,
+                height: None,
+                i444: false,
+                ticket: Some(ticket.signed_bytes().to_vec()),
+                self_name: String::new(),
+                mesh_join: Some(mesh_join),
+            },
+            &mut |_| {},
+            dial,
+        )
+        .unwrap();
+
+        // The slow candidate's route is the one the session ran on.
+        assert_eq!(established.route, slow_addr);
+        slow.join().unwrap();
         cleanup(&dir);
     }
 
