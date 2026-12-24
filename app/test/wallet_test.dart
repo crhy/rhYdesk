@@ -125,6 +125,34 @@ void main() {
     expect(find.text('2 desktops sent, valid for 300s.'), findsOneWidget);
   });
 
+  testWidgets('wallet rows say whether the phone paired with the host',
+      (tester) async {
+    final backend = FakeBackend(machine: machine(), wallet: [
+      testWalletRow(deviceId: 'desktop-a', displayName: 'Studio PC', paired: true),
+      testWalletRow(deviceId: 'desktop-b', displayName: 'Laptop'),
+    ]);
+    await openWallet(tester, backend);
+
+    expect(find.textContaining('· paired'), findsOneWidget);
+    expect(find.textContaining('· host asks'), findsOneWidget);
+  });
+
+  testWidgets('the linked strip counts the ready desktops of the last bundle',
+      (tester) async {
+    final backend = FakeBackend(machine: machine(), link: LinkState(
+      phase: 'linked', peerName: 'Pixel', triedAddresses: [],
+      lastDelivery: ImportInfo(
+        added: BigInt.one,
+        alreadyPresent: BigInt.zero,
+        ready: BigInt.one,
+        identityChanged: const [],
+      ),
+    ));
+    await openWallet(tester, backend);
+
+    expect(find.textContaining('last bundle: 1 added, 1 ready'), findsOneWidget);
+  });
+
   testWidgets('The link shows the code and phrase, and links on approval',
       (tester) async {
     final backend = FakeBackend(machine: machine());

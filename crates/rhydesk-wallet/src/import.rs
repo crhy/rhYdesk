@@ -379,7 +379,9 @@ mod tests {
         assert_eq!(summary.added(), 1);
         assert_eq!(summary.ready(), 1);
 
-        let record = computers.get(host.device_id()).expect("the desktop is in the list");
+        let record = computers
+            .get(host.device_id())
+            .expect("the desktop is in the list");
         assert_eq!(record.ticket(), Some(ticket.signed_bytes()));
         cleanup(&dir);
     }
@@ -396,7 +398,9 @@ mod tests {
             Computers::open_with(&computers_dir, Arc::new(FixedClock::new(0))).unwrap();
         let clock = Arc::new(FixedClock::new(0));
         let phone = Identity::generate();
-        let bundle = wallet.bundle(Selection::All, no_tickets(1), &phone, &*clock).unwrap();
+        let bundle = wallet
+            .bundle(Selection::All, no_tickets(1), &phone, &*clock)
+            .unwrap();
 
         // A flipped byte inside the signed contents fails the signature.
         // Canonical layout: 1 version + 16 bundle ID + 32 sender key + 8
@@ -443,7 +447,9 @@ mod tests {
         let phone = Identity::generate();
 
         // Issued at 1000, expires at 1300: import at 1300 is valid.
-        let bundle = wallet.bundle(Selection::All, no_tickets(1), &phone, &*clock).unwrap();
+        let bundle = wallet
+            .bundle(Selection::All, no_tickets(1), &phone, &*clock)
+            .unwrap();
         let raw = bundle.signed_bytes().to_vec();
         clock.set(1300);
         let summary = import(&raw, &mut computers, &*clock).unwrap();
@@ -452,7 +458,9 @@ mod tests {
         // One second later the same bundle would be expired (fresh bundle,
         // fresh random ID, issued at 1000 again).
         clock.set(1000);
-        let bundle2 = wallet.bundle(Selection::All, no_tickets(1), &phone, &*clock).unwrap();
+        let bundle2 = wallet
+            .bundle(Selection::All, no_tickets(1), &phone, &*clock)
+            .unwrap();
         clock.set(1301);
         assert!(matches!(
             import(bundle2.signed_bytes(), &mut computers, &*clock),
@@ -477,7 +485,9 @@ mod tests {
             Computers::open_with(&computers_dir, Arc::new(FixedClock::new(0))).unwrap();
         let clock = Arc::new(FixedClock::new(0));
         let phone = Identity::generate();
-        let bundle = wallet.bundle(Selection::All, no_tickets(1), &phone, &*clock).unwrap();
+        let bundle = wallet
+            .bundle(Selection::All, no_tickets(1), &phone, &*clock)
+            .unwrap();
         let raw = bundle.signed_bytes().to_vec();
 
         let summary = import(&raw, &mut computers, &*clock).unwrap();
@@ -512,7 +522,9 @@ mod tests {
             Computers::open_with(&computers_dir, Arc::new(FixedClock::new(0))).unwrap();
         let clock = Arc::new(FixedClock::new(0));
         let phone = Identity::generate();
-        let bundle = wallet.bundle(Selection::All, no_tickets(1), &phone, &*clock).unwrap();
+        let bundle = wallet
+            .bundle(Selection::All, no_tickets(1), &phone, &*clock)
+            .unwrap();
 
         import(bundle.signed_bytes(), &mut computers, &*clock).unwrap();
 
@@ -556,7 +568,9 @@ mod tests {
 
         let clock = Arc::new(FixedClock::new(0));
         let phone = Identity::generate();
-        let bundle = wallet.bundle(Selection::All, no_tickets(1), &phone, &*clock).unwrap();
+        let bundle = wallet
+            .bundle(Selection::All, no_tickets(1), &phone, &*clock)
+            .unwrap();
         let summary = import(bundle.signed_bytes(), &mut computers, &*clock).unwrap();
 
         assert_eq!(summary.added(), 0);
@@ -619,7 +633,9 @@ mod tests {
 
         let clock = Arc::new(FixedClock::new(0));
         let phone = Identity::generate();
-        let bundle = wallet.bundle(Selection::All, no_tickets(1), &phone, &*clock).unwrap();
+        let bundle = wallet
+            .bundle(Selection::All, no_tickets(1), &phone, &*clock)
+            .unwrap();
         let summary = import(bundle.signed_bytes(), &mut computers, &*clock).unwrap();
 
         assert_eq!(summary.added(), 0);
@@ -695,7 +711,12 @@ mod tests {
             Computers::open_with(&computers_dir, Arc::new(FixedClock::new(0))).unwrap();
         let clock = Arc::new(FixedClock::new(0));
         let bundle = wallet
-            .bundle(Selection::All, no_tickets(1), &Identity::generate(), &*clock)
+            .bundle(
+                Selection::All,
+                no_tickets(1),
+                &Identity::generate(),
+                &*clock,
+            )
             .unwrap();
 
         // The entry count is the big-endian u16 after 1 version + 16 bundle ID + 32 sender key
@@ -721,7 +742,9 @@ mod tests {
             Computers::open_with(&computers_dir, Arc::new(FixedClock::new(0))).unwrap();
         let clock = Arc::new(FixedClock::new(0));
         let phone = Identity::generate();
-        let bundle = wallet.bundle(Selection::All, no_tickets(1), &phone, &*clock).unwrap();
+        let bundle = wallet
+            .bundle(Selection::All, no_tickets(1), &phone, &*clock)
+            .unwrap();
 
         let text = bundle.qr_text().expect("a one-entry bundle fits in one QR");
         let summary = import_qr_text(&text, &mut computers, &*clock).unwrap();

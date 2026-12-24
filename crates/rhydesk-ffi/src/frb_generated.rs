@@ -3134,10 +3134,12 @@ impl SseDecode for crate::wallet::ImportInfo {
     fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
         let mut var_added = <u64>::sse_decode(deserializer);
         let mut var_alreadyPresent = <u64>::sse_decode(deserializer);
+        let mut var_ready = <u64>::sse_decode(deserializer);
         let mut var_identityChanged = <Vec<String>>::sse_decode(deserializer);
         return crate::wallet::ImportInfo {
             added: var_added,
             already_present: var_alreadyPresent,
+            ready: var_ready,
             identity_changed: var_identityChanged,
         };
     }
@@ -3673,10 +3675,12 @@ impl SseDecode for crate::wallet::WalletAdded {
         let mut var_deviceId = <String>::sse_decode(deserializer);
         let mut var_fingerprint = <String>::sse_decode(deserializer);
         let mut var_displayName = <String>::sse_decode(deserializer);
+        let mut var_paired = <bool>::sse_decode(deserializer);
         return crate::wallet::WalletAdded {
             device_id: var_deviceId,
             fingerprint: var_fingerprint,
             display_name: var_displayName,
+            paired: var_paired,
         };
     }
 }
@@ -3689,12 +3693,14 @@ impl SseDecode for crate::wallet::WalletRow {
         let mut var_displayName = <String>::sse_decode(deserializer);
         let mut var_platform = <String>::sse_decode(deserializer);
         let mut var_hints = <Vec<String>>::sse_decode(deserializer);
+        let mut var_paired = <bool>::sse_decode(deserializer);
         return crate::wallet::WalletRow {
             device_id: var_deviceId,
             fingerprint: var_fingerprint,
             display_name: var_displayName,
             platform: var_platform,
             hints: var_hints,
+            paired: var_paired,
         };
     }
 }
@@ -4125,6 +4131,7 @@ impl flutter_rust_bridge::IntoDart for crate::wallet::ImportInfo {
         [
             self.added.into_into_dart().into_dart(),
             self.already_present.into_into_dart().into_dart(),
+            self.ready.into_into_dart().into_dart(),
             self.identity_changed.into_into_dart().into_dart(),
         ]
         .into_dart()
@@ -4426,6 +4433,7 @@ impl flutter_rust_bridge::IntoDart for crate::wallet::WalletAdded {
             self.device_id.into_into_dart().into_dart(),
             self.fingerprint.into_into_dart().into_dart(),
             self.display_name.into_into_dart().into_dart(),
+            self.paired.into_into_dart().into_dart(),
         ]
         .into_dart()
     }
@@ -4445,6 +4453,7 @@ impl flutter_rust_bridge::IntoDart for crate::wallet::WalletRow {
             self.display_name.into_into_dart().into_dart(),
             self.platform.into_into_dart().into_dart(),
             self.hints.into_into_dart().into_dart(),
+            self.paired.into_into_dart().into_dart(),
         ]
         .into_dart()
     }
@@ -4727,6 +4736,7 @@ impl SseEncode for crate::wallet::ImportInfo {
     fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
         <u64>::sse_encode(self.added, serializer);
         <u64>::sse_encode(self.already_present, serializer);
+        <u64>::sse_encode(self.ready, serializer);
         <Vec<String>>::sse_encode(self.identity_changed, serializer);
     }
 }
@@ -5141,6 +5151,7 @@ impl SseEncode for crate::wallet::WalletAdded {
         <String>::sse_encode(self.device_id, serializer);
         <String>::sse_encode(self.fingerprint, serializer);
         <String>::sse_encode(self.display_name, serializer);
+        <bool>::sse_encode(self.paired, serializer);
     }
 }
 
@@ -5152,6 +5163,7 @@ impl SseEncode for crate::wallet::WalletRow {
         <String>::sse_encode(self.display_name, serializer);
         <String>::sse_encode(self.platform, serializer);
         <Vec<String>>::sse_encode(self.hints, serializer);
+        <bool>::sse_encode(self.paired, serializer);
     }
 }
 

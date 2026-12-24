@@ -609,12 +609,14 @@ class FakeBackend implements Backend {
       displayName: 'Desktop $number',
       platform: 'Linux',
       hints: const [],
+      paired: false,
     );
     _wallet.add(row);
     return WalletAdded(
       deviceId: row.deviceId,
       fingerprint: row.fingerprint,
       displayName: row.displayName,
+      paired: false,
     );
   }
 
@@ -630,6 +632,7 @@ class FakeBackend implements Backend {
       displayName: name,
       platform: row.platform,
       hints: row.hints,
+      paired: row.paired,
     );
   }
 
@@ -671,14 +674,20 @@ class FakeBackend implements Backend {
   ImportInfo walletImportQr({required String qrText}) {
     spawned.add(['wallet-import-qr', qrText]);
     return ImportInfo(
-        added: BigInt.one, alreadyPresent: BigInt.zero, identityChanged: const []);
+        added: BigInt.one,
+        alreadyPresent: BigInt.zero,
+        ready: BigInt.zero,
+        identityChanged: const []);
   }
 
   @override
   ImportInfo walletImportFile({required String path}) {
     spawned.add(['wallet-import-file', path]);
     return ImportInfo(
-        added: BigInt.one, alreadyPresent: BigInt.zero, identityChanged: const []);
+        added: BigInt.one,
+        alreadyPresent: BigInt.zero,
+        ready: BigInt.zero,
+        identityChanged: const []);
   }
 
   @override
@@ -807,6 +816,7 @@ WalletRow testWalletRow({
   required String displayName,
   String platform = 'Linux',
   List<String> hints = const [],
+  bool paired = false,
 }) =>
     WalletRow(
       deviceId: deviceId,
@@ -814,6 +824,7 @@ WalletRow testWalletRow({
       displayName: displayName,
       platform: platform,
       hints: hints,
+      paired: paired,
     );
 
 /// A session frame for tests (task rd26): one opaque black BGRA pixel, the

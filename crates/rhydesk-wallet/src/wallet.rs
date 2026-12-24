@@ -536,7 +536,12 @@ mod tests {
         let phone = Identity::generate();
         let clock = Arc::new(FixedClock::new(1000));
         let bundle = wallet
-            .bundle(Selection::One(*host_a.device_id()), no_tickets(1), &phone, &*clock)
+            .bundle(
+                Selection::One(*host_a.device_id()),
+                no_tickets(1),
+                &phone,
+                &*clock,
+            )
             .unwrap();
 
         assert_eq!(bundle.entries().len(), 1);
@@ -595,7 +600,9 @@ mod tests {
 
         let phone = Identity::generate();
         let clock = Arc::new(FixedClock::new(50));
-        let bundle = wallet.bundle(Selection::All, no_tickets(4), &phone, &*clock).unwrap();
+        let bundle = wallet
+            .bundle(Selection::All, no_tickets(4), &phone, &*clock)
+            .unwrap();
         assert_eq!(bundle.entries().len(), 4);
         assert_eq!(bundle.entries()[0].display_name(), "Desk 0");
         cleanup(&dir);
@@ -615,7 +622,9 @@ mod tests {
 
         let phone = Identity::generate();
         let clock = Arc::new(FixedClock::new(0));
-        let bundle = wallet.bundle(Selection::All, no_tickets(1), &phone, &*clock).unwrap();
+        let bundle = wallet
+            .bundle(Selection::All, no_tickets(1), &phone, &*clock)
+            .unwrap();
 
         let wallet_text = std::fs::read_to_string(wallet.path()).unwrap();
         let bundle_hex: String = bundle
@@ -640,7 +649,9 @@ mod tests {
 
         let phone = Identity::generate();
         let clock = Arc::new(FixedClock::new(0));
-        let small = wallet.bundle(Selection::All, no_tickets(1), &phone, &*clock).unwrap();
+        let small = wallet
+            .bundle(Selection::All, no_tickets(1), &phone, &*clock)
+            .unwrap();
         let text = small.qr_text().expect("a one-entry bundle fits in one QR");
         assert!(text.starts_with("RHYDW1:"));
         assert!(text.len() <= MAX_QR_BYTES);
@@ -662,7 +673,9 @@ mod tests {
             let (_, invitation) = issue_invitation(&long_name, fat_hints.clone());
             fat_wallet.add_from_invitation(&invitation).unwrap();
         }
-        let big = fat_wallet.bundle(Selection::All, no_tickets(20), &phone, &*clock).unwrap();
+        let big = fat_wallet
+            .bundle(Selection::All, no_tickets(20), &phone, &*clock)
+            .unwrap();
         assert!(big.qr_text().is_none());
         assert!(big.signed_bytes().len() <= 64 * 1024);
 

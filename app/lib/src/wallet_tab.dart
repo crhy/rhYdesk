@@ -9,8 +9,9 @@ import 'widgets.dart';
 
 /// The Wallet tab (design 08): the desktops this device can reach, their
 /// public cards only, the ticked selection for a send, and the one-time link
-/// to a phone or a computer. Nothing here grants access: the host still
-/// asks on first connect.
+/// to a phone or a computer. A desktop the phone paired with carries a
+/// ticket on send, so its client connects without the host asking (issue
+/// #39); an unpaired one still needs the host's approval on first connect.
 class WalletTab extends StatefulWidget {
   const WalletTab({super.key, required this.controller});
 
@@ -170,7 +171,8 @@ class _WalletTabState extends State<WalletTab> {
                 ),
                 Text(
                   '${row.platform} · ${row.fingerprint}'
-                  '${row.hints.isEmpty ? '' : ' · ${row.hints.join(', ')}'}',
+                  '${row.hints.isEmpty ? '' : ' · ${row.hints.join(', ')}'}'
+                  '${row.paired ? ' · paired' : ' · host asks'}',
                   overflow: TextOverflow.ellipsis,
                   style: Theme.of(context).textTheme.bodySmall,
                 ),
@@ -356,7 +358,10 @@ class _WalletTabState extends State<WalletTab> {
           child: Text(
             'Linked'
             '${link.peerName == null ? '' : ' with ${link.peerName}'}'
-            '${delivery == null ? '' : ' · last bundle: ${delivery.added} added'}',
+            '${delivery == null
+                ? ''
+                : ' · last bundle: ${delivery.added} added'
+                      '${delivery.ready > BigInt.zero ? ', ${delivery.ready} ready' : ''}'}',
           ),
         ),
         const SizedBox(width: 8),

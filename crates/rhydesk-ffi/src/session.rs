@@ -22,7 +22,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use flutter_rust_bridge::frb;
-use rhydesk_core::client::{establish_with_dial, ClientOptions, ConnectPhase, Established};
+use rhydesk_core::client::{
+    establish_with_dial, select_peer, ClientOptions, ConnectPhase, Established,
+};
 use rhydesk_core::protocol::{
     clipboard_messages, clipboard_payload, message_kind, ClipboardReassembler, FrameAssembler,
     InputEvent, MouseButton, Warning, CLIPBOARD_TOTAL_MAX_BYTES, CODEC_H264, CODEC_VP8, CODEC_VP9,
@@ -402,6 +404,13 @@ fn run_session(
     let display = rhydesk_session::display_info(None);
     #[cfg(not(all(unix, not(target_os = "android"))))]
     let display = None;
+    // Issue #39: a computer that imported a wallet bundle carries the ticket
+    // for its host; the connect presents it and the host admits the phone's
+    // standing grant without asking. A record without a ticket carries none,
+    // and the host asks as before.
+    let ticket = select_peer(&computers, &name)
+        .ok()
+        .and_then(|record| record.ticket().map(|bytes| bytes.to_vec()));
     let options = ClientOptions {
         name,
         host: None,
@@ -413,9 +422,7 @@ fn run_session(
         // whose VP9 decoder reads I444 streams on Linux, Windows and Android;
         // an older host ignores the flag and sends I420.
         i444: true,
-        // Issue #39: the app's connect carries no ticket of its own yet; the
-        // host names the device by its fingerprint when the name is empty.
-        ticket: None,
+        ticket,
         self_name,
     };
     let mut progress = |phase: ConnectPhase| {

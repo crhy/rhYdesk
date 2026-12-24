@@ -835,14 +835,16 @@ fn scope_word(flag: ScopeFlag) -> String {
 /// The status word for one record against `now` (Unix seconds).
 ///
 /// Without the probe scheduler (rd15) the chip reflects the directory:
-/// Identity changed blocks; never authenticated is Checking; a contact
-/// inside the online window counts as Online on the remembered route; older
-/// evidence is Unreachable with its last contact, per design 04.
+/// Identity changed blocks; never authenticated is Checking, or Ready when the
+/// record carries a pairing ticket (issue #39 step 2); a contact inside the
+/// online window counts as Online on the remembered route; older evidence is
+/// Unreachable with its last contact, per design 04.
 pub(crate) fn status_for(record: &PeerRecord, now_secs: u64) -> Status {
     if record.is_identity_changed() {
         return Status::IdentityChanged;
     }
     match record.last_authenticated() {
+        None if record.ticket().is_some() => Status::Ready,
         None => Status::Checking,
         Some(last) => {
             let elapsed = now_secs.saturating_sub(last);
@@ -1015,6 +1017,16 @@ mod tests {
         computers.add(record2).unwrap();
         let fresh = computers.get(&id2).unwrap().clone();
         assert_eq!(status_for(&fresh, 1_000_010).to_string(), "Checking");
+
+        // A record carrying a pairing ticket and never authenticated is
+        // Ready (issue #39 step 2): the client can connect without the host
+        // asking.
+        let (id3, record3) = peer("Ready annex");
+        let mut computers = Computers::open_with(&dir, clock.clone()).unwrap();
+        computers.add(record3).unwrap();
+        computers.set_ticket(&id3, vec![7; 64]).unwrap();
+        let ready = computers.get(&id3).unwrap().clone();
+        assert_eq!(status_for(&ready, 1_000_010).to_string(), "Ready");
 
         // A changed public key blocks the record until re-pairing.
         let other = Identity::generate();

@@ -2160,6 +2160,7 @@ version = "0.1.0"
 dependencies = [
  "flutter_rust_bridge",
  "jni",
+ "rand_core 0.6.4",
  "rhydesk-cli",
  "rhydesk-core",
  "rhydesk-daemon",
