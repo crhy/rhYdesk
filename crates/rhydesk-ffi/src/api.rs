@@ -306,6 +306,11 @@ pub fn complete_first_run(display_name: &str) -> Result<MachineInfo, FfiError> {
 /// First run against an explicit directory (tests).
 pub fn complete_first_run_in(dir: PathBuf, display_name: &str) -> Result<MachineInfo, FfiError> {
     let name = rhydesk_directory::validate_name(display_name).map_err(FfiError::new)?;
+    // Before the identity is written, never between writing and reading it: a
+    // vault saved plain cannot be read once the sealer is there (Win32 error
+    // 13). `data_dir` does this for the app; a caller with its own directory
+    // did not, and raced with whoever called `data_dir` first.
+    rhydesk_identity::install_platform_sealer();
     let vault = Vault::new(&dir);
     match vault.load() {
         Ok(_) => {

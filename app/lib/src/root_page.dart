@@ -10,6 +10,7 @@ import 'native/api.dart';
 import 'session_overlay.dart';
 import 'theme.dart';
 import 'wallet_tab.dart';
+import 'warning_banner.dart';
 import 'widgets.dart';
 
 /// The window: first run, or the three tabs — Computers, Access and the
@@ -69,14 +70,17 @@ class _RootPageState extends State<RootPage> {
             bottomNavigationBar: Column(
               mainAxisSize: MainAxisSize.min,
               children: [
-                if (controller.daemonUi?.warning != null)
-                  _WarningBanner(controller: controller),
                 if (controller.daemonUi?.strip != null)
                   _HostStrip(controller: controller),
                 _BottomStrip(controller: controller),
               ],
             ),
-            body: LayoutBuilder(
+            body: Column(
+              children: [
+                if (controller.daemonUi?.warning != null)
+                  _HostWarning(controller: controller),
+                Expanded(
+                  child: LayoutBuilder(
           builder: (context, constraints) {
             final width = constraints.maxWidth;
             if (width >= 900) {
@@ -141,6 +145,9 @@ class _RootPageState extends State<RootPage> {
               ],
             );
           },
+                  ),
+                ),
+              ],
             ),
           ),
           if (controller.daemonUi?.consent != null)
@@ -250,13 +257,20 @@ class _ConsentOverlay extends StatelessWidget {
   }
 }
 
+/// The owner's answers on the red warning: a white outline, so they read as
+/// buttons on red.
+final ButtonStyle _answerButton = OutlinedButton.styleFrom(
+  foregroundColor: Colors.white,
+  side: const BorderSide(color: Colors.white),
+);
+
 /// The host's red warning (issue #40): somebody else tried to connect while a
 /// session runs, so their attempt was refused. It names who tried, from where
 /// and from what place, when and why, and offers the owner's answers -
 /// "Revoke this device" for a known device, "Block this address" for a
 /// stranger, "Block this device" for a mesh visitor - beside "Dismiss".
-class _WarningBanner extends StatelessWidget {
-  const _WarningBanner({required this.controller});
+class _HostWarning extends StatelessWidget {
+  const _HostWarning({required this.controller});
 
   final Controller controller;
 
@@ -264,88 +278,39 @@ class _WarningBanner extends StatelessWidget {
   Widget build(BuildContext context) {
     final warning = controller.daemonUi?.warning;
     if (warning == null) return const SizedBox.shrink();
-    final place =
-        warning.place.isEmpty ? '' : ', ${warning.place}';
-    final folded = warning.more > 0 ? ' and ${warning.more} more' : '';
-    // The warning sits above the host strip, so it stays one tight row: the
-    // body below keeps its own height (design 06).
     // A mesh visitor's address is the loopback sentinel every mesh device
     // shares, so the warning blocks the proven device instead; without a
     // proven device ID there is nothing to block on (qr4b step 1), leaving
     // only Dismiss.
     final Widget? action = warning.mesh
         ? (warning.device != null
-            ? TextButton(
+            ? OutlinedButton(
                 onPressed: () => controller.blockDaemonDevice(warning.device!),
-                style: _bannerButton,
+                style: _answerButton,
                 child: const Text('Block this device'),
               )
             : null)
         : warning.known && warning.device != null
-            ? TextButton(
+            ? OutlinedButton(
                 onPressed: () =>
                     controller.revokeDaemonDevice(warning.device!),
-                style: _bannerButton,
+                style: _answerButton,
                 child: const Text('Revoke this device'),
               )
-            : TextButton(
+            : OutlinedButton(
                 onPressed: () => controller.blockDaemonAddress(warning.address),
-                style: _bannerButton,
+                style: _answerButton,
                 child: const Text('Block this address'),
               );
-    return Container(
-      color: const Color(0xFFC62828),
-      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 4),
-      child: Row(
-        children: [
-          const Icon(Icons.report, size: 16, color: Colors.white),
-          const SizedBox(width: 8),
-          Expanded(
-            child: Text(
-              '${warning.who} tried from ${warning.address}$place'
-              ' at ${_localText(warning.time)} - ${warning.reason}$folded.',
-              style: const TextStyle(color: Colors.white),
-            ),
-          ),
-          const SizedBox(width: 8),
-          ?action,
-          TextButton(
-            onPressed: controller.dismissDaemonWarning,
-            style: _bannerButton,
-            child: const Text('Dismiss'),
-          ),
-        ],
+    return SafeArea(
+      bottom: false,
+      child: WarningBanner(
+        warning: warning,
+        onDismiss: controller.dismissDaemonWarning,
+        action: action,
       ),
     );
   }
-}
-
-/// The warning's own buttons: white on red, tight enough that the banner stays
-/// one row above the host strip.
-final ButtonStyle _bannerButton = TextButton.styleFrom(
-  foregroundColor: Colors.white,
-  minimumSize: const Size(0, 32),
-  padding: const EdgeInsets.symmetric(horizontal: 12),
-  visualDensity: VisualDensity.compact,
-);
-
-/// The attempt's time as rhY reads it (qr4b step 7): the machine's local time,
-/// "today at 5:05 p.m." for today and "Dec 23 at 5:05 p.m." for another day.
-String _localText(BigInt unixSeconds) {
-  final moment = DateTime.fromMillisecondsSinceEpoch(unixSeconds.toInt() * 1000);
-  final now = DateTime.now();
-  const months = [
-    'Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun',
-    'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec',
-  ];
-  final hour = moment.hour % 12 == 0 ? 12 : moment.hour % 12;
-  final clock = '$hour:${moment.minute.toString().padLeft(2, '0')}'
-      '${moment.hour < 12 ? ' a.m.' : ' p.m.'}';
-  if (moment.year == now.year && moment.month == now.month && moment.day == now.day) {
-    return 'today at $clock';
-  }
-  final day = '${months[moment.month - 1]} ${moment.day}';
-  return moment.year == now.year ? '$day at $clock' : '$day, ${moment.year} at $clock';
 }
 
 /// The persistent host strip (design 06): who is viewing this computer now,

@@ -1,9 +1,11 @@
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:rhydesk/src/app.dart';
 import 'package:rhydesk/src/controller.dart';
 import 'package:rhydesk/src/fake_backend.dart';
 import 'package:rhydesk/src/native/api.dart';
 import 'package:rhydesk/src/native/flows.dart';
+import 'package:rhydesk/src/warning_banner.dart';
 
 /// Design 06: the daemon drives the consent prompt and the host strip over the
 /// whole window. Deny / View only / Allow control; no answer within the 30 s
@@ -171,7 +173,9 @@ void main() {
       daemonUi: UiState(
         connected: true,
         warning: WarningInfo(
-          time: BigInt.from(nowSecs),
+          // 2:13 p.m. in the time zone of whoever runs the test.
+          time: BigInt.from(
+              DateTime(2023, 11, 14, 14, 13).millisecondsSinceEpoch ~/ 1000),
           who: 'Studio PC',
           address: '203.0.113.9:51234',
           place: 'approximately Dublin, Ireland',
@@ -186,12 +190,13 @@ void main() {
     );
     await openWithConsent(tester, backend, clock: () => now);
 
-    expect(
-      find.text('Studio PC tried from 203.0.113.9:51234, approximately Dublin, '
-          'Ireland at Nov 14, 2023 at 2:13 p.m. - somebody is already connected '
-          'and 3 more.'),
-      findsOneWidget,
-    );
+    expect(find.text('Someone else is trying to connect'), findsOneWidget);
+    expect(find.text('Studio PC'), findsWidgets);
+    expect(find.text('203.0.113.9:51234'), findsOneWidget);
+    expect(find.text('approximately Dublin, Ireland'), findsOneWidget);
+    expect(find.text('Nov 14, 2023 at 2:13 p.m.'), findsOneWidget);
+    expect(find.text('somebody is already connected'), findsOneWidget);
+    expect(find.text('and 3 more attempts'), findsOneWidget);
     expect(find.text('Revoke this device'), findsOneWidget);
     expect(find.text('Block this address'), findsNothing);
   });
@@ -295,6 +300,8 @@ void main() {
 
     expect(find.text('Block this device'), findsOneWidget);
     expect(find.text('Block this address'), findsNothing);
+    expect(find.text('over your mesh'), findsOneWidget);
+    expect(find.textContaining('127.0.0.1'), findsNothing);
 
     await tester.tap(find.text('Block this device'));
     await tester.pumpAndSettle();
@@ -303,6 +310,33 @@ void main() {
       ['daemon-block-device', 'ab12cd34'],
     ]);
     expect(find.text('Block this device'), findsNothing);
+  });
+
+  /// A phone 320 px wide with an IPv6 address: nothing overflows, in the host
+  /// form with its button and in the fixed-height session form.
+  testWidgets('the warning fits a narrow phone', (tester) async {
+    tester.view.physicalSize = const Size(320, 640);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.reset);
+    final warning = WarningInfo(
+      time: BigInt.from(nowSecs),
+      who: 'says it is ${'W' * 40} (not verified)',
+      address: '[2001:db8:85a3:1234:5678:8a2e:370:7334]:51234',
+      place: 'approximately Llanfairpwllgwyngyll, United Kingdom',
+      reason: 'this computer is not accepting connections right now',
+      known: false,
+      mesh: false,
+      more: 14,
+    );
+    for (final action in [null, const Text('Block this address')]) {
+      await tester.pumpWidget(MaterialApp(
+        home: Column(children: [
+          WarningBanner(warning: warning, onDismiss: () {}, action: action),
+        ]),
+      ));
+      expect(tester.takeException(), isNull);
+      expect(find.text('and 14 more attempts'), findsOneWidget);
+    }
   });
 }
 

@@ -15,6 +15,7 @@ import 'package:rhydesk/src/fake_backend.dart';
 import 'package:rhydesk/src/native/api.dart';
 import 'package:rhydesk/src/native/flows.dart';
 import 'package:rhydesk/src/native/session.dart';
+import 'package:rhydesk/src/warning_banner.dart';
 
 import 'golden_fonts.dart';
 
@@ -48,7 +49,10 @@ FakeBackend seeded({required String theme}) => FakeBackend(
 
 /// The stranger the warning names: a refused visitor from outside the network.
 WarningInfo stranger() => WarningInfo(
-  time: BigInt.from(nowSecs),
+  // 2:13 p.m. in the time zone of whoever runs the test, so the picture is the
+  // same everywhere.
+  time: BigInt.from(
+      DateTime(2023, 11, 14, 14, 13, 20).millisecondsSinceEpoch ~/ 1000),
   who: 'Unknown device',
   address: '203.0.113.9:51234',
   place: 'approximately Dublin, Ireland',
@@ -93,7 +97,10 @@ void main() {
       await tester.pumpWidget(RhYdeskApp(controller: controller));
       await tester.pumpAndSettle();
 
-      expect(find.textContaining('tried from 203.0.113.9:51234'), findsOneWidget);
+      expect(find.text('Someone else is trying to connect'), findsOneWidget);
+      expect(find.text('203.0.113.9:51234'), findsOneWidget);
+      expect(tester.getTopLeft(find.byType(WarningBanner)), Offset.zero,
+          reason: 'the warning is at the top of the window');
       expect(find.text('Being viewed by Studio PC (view, control)'), findsOneWidget);
 
       await expectLater(
@@ -138,7 +145,8 @@ void main() {
       // title, the separate lines and the folded count are all there.
       expect(find.text('Someone else is trying to connect'), findsOneWidget);
       expect(find.text('Unknown device'), findsOneWidget);
-      expect(find.text('203.0.113.9:51234, approximately Dublin, Ireland'), findsOneWidget);
+      expect(find.text('203.0.113.9:51234'), findsOneWidget);
+      expect(find.text('approximately Dublin, Ireland'), findsOneWidget);
       expect(find.text('somebody is already connected'), findsOneWidget);
       expect(find.text('and 2 more attempts'), findsOneWidget);
       expect(find.text('Dismiss'), findsOneWidget);
