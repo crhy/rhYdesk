@@ -41,6 +41,8 @@ pub const SHM_RDONLY: raw::c_int = 0o10000;
 pub const CURRENT_TIME: Time = 0;
 pub const ANY_PROPERTY_TYPE: Atom = 0;
 pub const PROP_MODE_REPLACE: i32 = 0;
+/// The predefined atom ATOM: the type of a TARGETS answer.
+pub const XA_ATOM: Atom = 4;
 
 // poll(2) constant for the clipboard event pump.
 pub const POLLIN: raw::c_short = 1;

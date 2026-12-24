@@ -108,10 +108,13 @@ impl Backend {
         if self.owns {
             if let Some(conn) = &self.conn {
                 // SAFETY: conn.dpy is this Conn's live connection and
-                // conn.clipboard is interned on it; owner 0 releases it.
+                // conn.clipboard is interned on it; owner 0 releases it. Only
+                // our own claim: a copy another program made since then stays.
                 unsafe {
-                    ffi::XSetSelectionOwner(conn.dpy, conn.clipboard, 0, ffi::CURRENT_TIME);
-                    ffi::XFlush(conn.dpy);
+                    if ffi::XGetSelectionOwner(conn.dpy, conn.clipboard) == conn.window {
+                        ffi::XSetSelectionOwner(conn.dpy, conn.clipboard, 0, ffi::CURRENT_TIME);
+                        ffi::XFlush(conn.dpy);
+                    }
                 }
             }
         }
@@ -145,6 +148,9 @@ struct Conn {
     utf8: ffi::Atom,
     text_target: ffi::Atom,
     string_target: ffi::Atom,
+    mime_utf8: ffi::Atom,
+    mime_text: ffi::Atom,
+    targets: ffi::Atom,
     hint_target: ffi::Atom,
 }
 
@@ -161,6 +167,9 @@ impl Conn {
         let utf8 = intern(dpy, "UTF8_STRING");
         let text_target = intern(dpy, "TEXT");
         let string_target = intern(dpy, "STRING");
+        let mime_utf8 = intern(dpy, "text/plain;charset=utf-8");
+        let mime_text = intern(dpy, "text/plain");
+        let targets = intern(dpy, "TARGETS");
         let hint_target = intern(dpy, "x-kde-passwordManagerHint");
         Ok(Self {
             dpy,
@@ -169,6 +178,9 @@ impl Conn {
             utf8,
             text_target,
             string_target,
+            mime_utf8,
+            mime_text,
+            targets,
             hint_target,
         })
     }
@@ -289,15 +301,40 @@ fn serve_selection_request(conn: &Conn, text: Option<&[u8]>, buf: &[u64; 24]) {
     // holds a SelectionRequestEvent; the reference borrows the caller's
     // buffer, which lives for the whole call.
     let req = unsafe { &*(buf.as_ptr() as *const ffi::SelectionRequestEvent) };
-    let supported = req.target == conn.utf8
-        || req.target == conn.text_target
-        || req.target == conn.string_target;
+    let formats = [
+        conn.utf8,
+        conn.mime_utf8,
+        conn.mime_text,
+        conn.text_target,
+        conn.string_target,
+    ];
     let property = if req.property != 0 {
         req.property
     } else {
         req.target
     };
-    let notify_property = if supported {
+    let notify_property = if req.target == conn.targets && text.is_some() {
+        // GTK, Qt and the browsers ask which formats there are before they
+        // paste; without an answer they take the clipboard for empty.
+        let mut offered = vec![conn.targets];
+        offered.extend(formats);
+        // SAFETY: conn.dpy is live and req.requestor is the window the server
+        // addressed us on; format 32 data is an array of C longs, which is
+        // what an Atom is, and `offered` lives for the whole call.
+        unsafe {
+            ffi::XChangeProperty(
+                conn.dpy,
+                req.requestor,
+                property,
+                ffi::XA_ATOM,
+                32,
+                ffi::PROP_MODE_REPLACE,
+                offered.as_ptr() as *const raw::c_uchar,
+                offered.len() as raw::c_int,
+            );
+        }
+        property
+    } else if formats.contains(&req.target) {
         if let Some(bytes) = text {
             // SAFETY: conn.dpy is live and req.requestor is the window the
             // server addressed us on; `bytes.as_ptr()` points to the stored
@@ -743,6 +780,111 @@ mod tests {
         assert_eq!(
             owner, 0,
             "revoked session must not own the CLIPBOARD selection"
+        );
+    }
+
+    /// Ask `owner`'s clipboard which formats it offers, as GTK, Qt and the
+    /// browsers do before they paste, while `serve` keeps the owner answering.
+    fn offered_targets(display: &str, mut serve: impl FnMut()) -> Vec<ffi::Atom> {
+        let asker = Conn::open(Some(display)).unwrap();
+        let targets = intern(asker.dpy, "TARGETS");
+        // SAFETY: asker.dpy is live and owns the window and the atoms.
+        unsafe {
+            ffi::XConvertSelection(
+                asker.dpy,
+                asker.clipboard,
+                targets,
+                targets,
+                asker.window,
+                ffi::CURRENT_TIME,
+            );
+            ffi::XFlush(asker.dpy);
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            serve();
+            // SAFETY: asker.dpy is live; buf has an XEvent's size.
+            while unsafe { ffi::XPending(asker.dpy) } > 0 {
+                let mut buf = [0u64; 24];
+                // SAFETY: see above.
+                unsafe { ffi::XNextEvent(asker.dpy, buf.as_mut_ptr() as *mut raw::c_void) };
+                // SAFETY: every XEvent starts with its type.
+                if unsafe { *(buf.as_ptr() as *const raw::c_int) } != ffi::SELECTION_NOTIFY {
+                    continue;
+                }
+                // SAFETY: the type says it is a SelectionNotify.
+                let notify = unsafe { &*(buf.as_ptr() as *const ffi::SelectionEvent) };
+                if notify.property == 0 {
+                    return Vec::new();
+                }
+                let (mut kind, mut format, mut n, mut after) = (0, 0, 0, 0);
+                let mut data: *mut raw::c_uchar = std::ptr::null_mut();
+                // SAFETY: every output is an initialized local; format 32
+                // items are C longs, copied out before XFree.
+                unsafe {
+                    ffi::XGetWindowProperty(
+                        asker.dpy,
+                        asker.window,
+                        notify.property,
+                        0,
+                        1024,
+                        0,
+                        ffi::ANY_PROPERTY_TYPE,
+                        &mut kind,
+                        &mut format,
+                        &mut n,
+                        &mut after,
+                        &mut data,
+                    );
+                    assert_eq!((kind, format), (ffi::XA_ATOM, 32));
+                    let list = std::slice::from_raw_parts(data as *const ffi::Atom, n as usize);
+                    let list = list.to_vec();
+                    ffi::XFree(data as *mut raw::c_void);
+                    return list;
+                }
+            }
+        }
+        panic!("the clipboard owner never answered TARGETS");
+    }
+
+    /// rhY, 24 December 2026: the text arrived on the other computer, and no
+    /// program could paste it, because nobody answered TARGETS.
+    #[test]
+    fn programs_are_told_that_the_clipboard_holds_text() {
+        let Some(xserver) = xvfb::Xvfb::start() else {
+            eprintln!("skipping: Xvfb not available");
+            return;
+        };
+        let mut clip = SessionClipboard::new(Some(&xserver.display), ClipboardGrant::Granted);
+        clip.set_text("from the laptop").unwrap();
+        let offered = offered_targets(&xserver.display, || {
+            let _ = clip.get_text();
+        });
+        let conn = TestConn::open(&xserver.display).unwrap();
+        for name in ["TARGETS", "UTF8_STRING", "text/plain;charset=utf-8"] {
+            let atom = intern(conn.dpy, name);
+            assert!(offered.contains(&atom), "{name} is not offered");
+        }
+    }
+
+    /// The end of a session frees only what the session still owns: a copy
+    /// made by another program in the meantime stays.
+    #[test]
+    fn the_end_of_a_session_leaves_a_newer_copy_alone() {
+        let Some(xserver) = xvfb::Xvfb::start() else {
+            eprintln!("skipping: Xvfb not available");
+            return;
+        };
+        let mut session = SessionClipboard::new(Some(&xserver.display), ClipboardGrant::Granted);
+        session.set_text("from the session").unwrap();
+        let mut other = SessionClipboard::new(Some(&xserver.display), ClipboardGrant::Granted);
+        other.set_text("copied afterwards").unwrap();
+        // One round trip, so the server has seen the newer owner.
+        assert!(other.get_text().unwrap().is_some());
+        drop(session);
+        assert_eq!(
+            other.get_text().unwrap().as_deref(),
+            Some("copied afterwards")
         );
     }
 }
