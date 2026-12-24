@@ -1128,7 +1128,7 @@ mod tests {
         // every grant it passed on and raises its ticket epoch; revoke-all
         // raises the epoch of every phone too, so old tickets stay void.
         let dir = temp_dir("revoke-phone");
-        complete_first_run_in(&dir, "Road").unwrap();
+        complete_first_run_in(dir.to_path_buf(), "Road").unwrap();
         let issuer = Identity::generate();
         let phone = Identity::generate();
         let passed = Identity::generate();
@@ -1166,7 +1166,7 @@ mod tests {
 
         // Revoke-all raises the epoch of every phone.
         let dir_all = temp_dir("revoke-all-epoch");
-        complete_first_run_in(&dir_all, "Road").unwrap();
+        complete_first_run_in(dir_all.to_path_buf(), "Road").unwrap();
         GrantStore::open(&dir_all)
             .unwrap()
             .issue_standing(
