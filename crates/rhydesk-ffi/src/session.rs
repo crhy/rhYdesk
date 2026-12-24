@@ -424,6 +424,7 @@ fn run_session(
         i444: true,
         ticket,
         self_name,
+        mesh_join: None,
     };
     let mut progress = |phase: ConnectPhase| {
         let mut current = state.lock().unwrap();
@@ -436,13 +437,14 @@ fn run_session(
             ConnectPhase::WaitingForApproval => SESSION_PHASE_WAITING_FOR_APPROVAL.to_string(),
         };
     };
+    let dial = std::sync::Arc::new(crate::meshjoin::dial_saved);
     let mut established = match establish_with_dial(
         &mut computers,
         &identity,
         &keys,
-        &options,
+        options.clone(),
         &mut progress,
-        &crate::meshjoin::dial_saved,
+        dial,
     ) {
         Ok(established) => established,
         Err(error) => {
@@ -570,9 +572,9 @@ fn reconnect(
             computers,
             identity,
             keys,
-            options,
+            options.clone(),
             &mut |_| {},
-            &crate::meshjoin::dial_saved,
+            std::sync::Arc::new(crate::meshjoin::dial_saved),
         ) {
             Ok(mut established) => {
                 if established

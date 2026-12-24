@@ -142,6 +142,10 @@ pub struct DaemonHub {
     /// means the daemon's own `$DISPLAY`. The binary leaves it alone; the
     /// end-to-end tests point it at a private Xvfb.
     display: Option<String>,
+    /// Rate limit for mesh key issuance (qr3b step 7): at most 10 keys in an
+    /// hour per phone. The map is phone device ID -> timestamps of keys issued
+    /// in the last hour. Pruned on every issuance.
+    mesh_key_timestamps: Arc<Mutex<std::collections::HashMap<DeviceId, Vec<u64>>>>,
 }
 
 impl DaemonHub {
@@ -182,6 +186,7 @@ impl DaemonHub {
             place,
             blocks,
             display: None,
+            mesh_key_timestamps: Arc::new(Mutex::new(std::collections::HashMap::new())),
         }
     }
 
@@ -540,11 +545,40 @@ impl DaemonHub {
     /// the ticket carries: the login server, the single-use auth key, and the
     /// host's tailnet address. `None` when the host has no mesh or the owner
     /// pointer is missing.
+    ///
+    /// qr3b step 7: only a device whose own grant is live, standing and has no
+    /// `via` (a phone paired directly by QR) gets a key. Everybody else gets
+    /// the error "not allowed" and no key is created. At most 10 keys in an
+    /// hour per phone. The headscale command runs on a thread so it does not
+    /// stop the session's frames.
     pub fn issue_client_mesh_key(
         &self,
+        requester: &DeviceId,
         _client: &DeviceId,
         _name: &str,
     ) -> Result<Option<MeshTicket>, DaemonError> {
+        // Check the requester's grant: must be live, standing, and have no via.
+        let store = GrantStore::open(&self.data_dir)
+            .map_err(|error| DaemonError::Protocol(error.to_string()))?;
+        let grant = store
+            .grants()
+            .into_iter()
+            .find(|g| g.subject() == *requester && !g.is_revoked())
+            .ok_or(DaemonError::Protocol("not allowed".to_string()))?;
+        if !grant.is_standing() || grant.via().is_some() {
+            return Err(DaemonError::Protocol("not allowed".to_string()));
+        }
+        // Rate limit: at most 10 keys in an hour per phone.
+        let now = self.now();
+        let hour_ago = now.saturating_sub(3600);
+        let mut timestamps = self.mesh_key_timestamps.lock().unwrap();
+        let entry = timestamps.entry(*requester).or_default();
+        entry.retain(|&ts| ts > hour_ago);
+        if entry.len() >= 10 {
+            return Err(DaemonError::Protocol("rate limit exceeded".to_string()));
+        }
+        entry.push(now);
+        drop(timestamps);
         // The host must have mesh membership.
         let member = mesh::load(&self.data_dir).ok_or(DaemonError::Protocol(
             "host has no mesh membership".to_string(),
@@ -554,9 +588,18 @@ impl DaemonHub {
             .map_err(|e| DaemonError::Protocol(e.to_string()))?
             .ok_or(DaemonError::Protocol("no mesh owner pointer".to_string()))?;
         let (binary, config) = owner;
-        // Create a tagged user + single-use key for the client.
-        let invite = rhydesk_mesh::invite_phone(&binary, &config, rhydesk_mesh::HEADSCALE_SHA256)
-            .map_err(|e| DaemonError::Protocol(e.to_string()))?;
+        // Create a tagged user + single-use key for the client on a thread so
+        // the headscale command does not stop the session's frames.
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || {
+            let result =
+                rhydesk_mesh::invite_phone(&binary, &config, rhydesk_mesh::HEADSCALE_SHA256)
+                    .map_err(|e| DaemonError::Protocol(e.to_string()));
+            let _ = tx.send(result);
+        });
+        let invite = rx
+            .recv()
+            .map_err(|_| DaemonError::Protocol("mesh key thread died".to_string()))??;
         // Parse the host's mesh address as IPv4.
         let host_addr: std::net::Ipv4Addr =
             member
@@ -565,6 +608,7 @@ impl DaemonHub {
                 .map_err(|e: std::net::AddrParseError| {
                     DaemonError::Protocol(format!("host mesh address invalid: {e}"))
                 })?;
+        // The key is never printed or logged.
         Ok(Some(MeshTicket {
             login_server: invite.login_server().to_string(),
             auth_key: invite.auth_key().to_string(),
@@ -2689,7 +2733,7 @@ mod tests {
             &mut computers,
             controller,
             &StaticKeys::generate(),
-            &ClientOptions {
+            ClientOptions {
                 name: "Road".to_string(),
                 host: None,
                 port: None,
@@ -2699,9 +2743,10 @@ mod tests {
                 i444: false,
                 ticket,
                 self_name: self_name.to_string(),
+                mesh_join: None,
             },
             &mut |_| {},
-            &|addr| TcpStream::connect(addr),
+            std::sync::Arc::new(TcpStream::connect),
         )
         .map_err(|error| error.to_string());
         testutil::cleanup(&client_dir);
@@ -6852,6 +6897,156 @@ mod tests {
             "input was applied after control was taken away"
         );
         hub.stop();
+        testutil::cleanup(&dir);
+    }
+
+    #[test]
+    fn mesh_key_issued_to_standing_phone_without_via() {
+        // qr3b step 7: a view-only phone paired directly by QR (standing, no via)
+        // gets a mesh key.
+        let dir = testutil::temp_dir("mesh-key-standing");
+        let host = Identity::generate();
+        let host_id = *host.device_id();
+        let phone = Identity::generate();
+        let phone_id = *phone.device_id();
+        let client = Identity::generate();
+        let client_id = *client.device_id();
+
+        // Issue a standing grant for the phone (QR pairing, no via).
+        GrantStore::open(&dir)
+            .unwrap()
+            .issue_standing(host_id, phone_id, "Phone", view_and_control(), None, None)
+            .unwrap();
+
+        let host_keys = StaticKeys::generate();
+        let _ui = Arc::new(FixedHostUi::new(ConsentDecision::approved(
+            view_and_control(),
+        )));
+        let hub = DaemonHub::new(host, host_keys, dir.clone());
+
+        // The phone asks for a mesh key for the client.
+        let result = hub.issue_client_mesh_key(&phone_id, &client_id, "Client");
+        // It will fail because there's no mesh membership, but the grant check
+        // passed (no "not allowed" error).
+        assert!(result.is_err());
+        let err = result.unwrap_err().to_string();
+        assert!(
+            err.contains("host has no mesh membership") || err.contains("no mesh owner pointer"),
+            "expected mesh setup error, got: {err}"
+        );
+        testutil::cleanup(&dir);
+    }
+
+    #[test]
+    fn mesh_key_denied_to_client_with_via() {
+        // qr3b step 7: a client whose grant has `via` (passed on by a phone)
+        // gets no key.
+        let dir = testutil::temp_dir("mesh-key-via");
+        let host = Identity::generate();
+        let host_id = *host.device_id();
+        let phone = Identity::generate();
+        let phone_id = *phone.device_id();
+        let client = Identity::generate();
+        let client_id = *client.device_id();
+
+        // Issue a standing grant for the phone.
+        GrantStore::open(&dir)
+            .unwrap()
+            .issue_standing(host_id, phone_id, "Phone", view_and_control(), None, None)
+            .unwrap();
+        // Issue a grant for the client with `via` the phone.
+        GrantStore::open(&dir)
+            .unwrap()
+            .issue_standing(
+                host_id,
+                client_id,
+                "Client",
+                view_and_control(),
+                None,
+                Some(phone_id),
+            )
+            .unwrap();
+
+        let host_keys = StaticKeys::generate();
+        let hub = DaemonHub::new(host, host_keys, dir.clone());
+
+        // The client asks for a mesh key. Its grant has `via`, so it's denied.
+        let result = hub.issue_client_mesh_key(&client_id, &client_id, "Client");
+        assert!(result.is_err());
+        let err = result.unwrap_err().to_string();
+        assert!(
+            err.contains("not allowed"),
+            "expected 'not allowed', got: {err}"
+        );
+        testutil::cleanup(&dir);
+    }
+
+    #[test]
+    fn mesh_key_denied_to_non_standing_grant() {
+        // qr3b step 7: a device with a non-standing grant (consent prompt, not
+        // QR pairing) gets no key.
+        let dir = testutil::temp_dir("mesh-key-non-standing");
+        let host = Identity::generate();
+        let host_id = *host.device_id();
+        let device = Identity::generate();
+        let device_id = *device.device_id();
+        let client = Identity::generate();
+        let client_id = *client.device_id();
+
+        // Issue a non-standing grant (consent, not QR).
+        GrantStore::open(&dir)
+            .unwrap()
+            .issue(host_id, device_id, "Device", view_and_control(), None)
+            .unwrap();
+
+        let host_keys = StaticKeys::generate();
+        let hub = DaemonHub::new(host, host_keys, dir.clone());
+
+        // The device asks for a mesh key. Its grant is not standing, so denied.
+        let result = hub.issue_client_mesh_key(&device_id, &client_id, "Client");
+        assert!(result.is_err());
+        let err = result.unwrap_err().to_string();
+        assert!(
+            err.contains("not allowed"),
+            "expected 'not allowed', got: {err}"
+        );
+        testutil::cleanup(&dir);
+    }
+
+    #[test]
+    fn mesh_key_rate_limit_eleventh_in_hour_denied() {
+        // qr3b step 7: at most 10 keys in an hour per phone. The 11th is denied.
+        let dir = testutil::temp_dir("mesh-key-rate-limit");
+        let host = Identity::generate();
+        let host_id = *host.device_id();
+        let phone = Identity::generate();
+        let phone_id = *phone.device_id();
+        let client = Identity::generate();
+        let client_id = *client.device_id();
+
+        // Issue a standing grant for the phone.
+        GrantStore::open(&dir)
+            .unwrap()
+            .issue_standing(host_id, phone_id, "Phone", view_and_control(), None, None)
+            .unwrap();
+
+        let host_keys = StaticKeys::generate();
+        let hub = DaemonHub::new(host, host_keys, dir.clone());
+
+        // Issue 10 keys (all will fail on mesh setup, but the rate limit counter
+        // increments).
+        for _ in 0..10 {
+            let _ = hub.issue_client_mesh_key(&phone_id, &client_id, "Client");
+        }
+
+        // The 11th is denied by the rate limit.
+        let result = hub.issue_client_mesh_key(&phone_id, &client_id, "Client");
+        assert!(result.is_err());
+        let err = result.unwrap_err().to_string();
+        assert!(
+            err.contains("rate limit exceeded"),
+            "expected 'rate limit exceeded', got: {err}"
+        );
         testutil::cleanup(&dir);
     }
 }

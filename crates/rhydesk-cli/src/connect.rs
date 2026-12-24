@@ -61,7 +61,7 @@ pub fn run_connect(
         &keys,
         // Issue #33: advertise this machine's display rate and size so the
         // host can pace its capture; best effort, absent when it does not say.
-        &{
+        {
             #[cfg(all(unix, not(target_os = "android")))]
             let display = rhydesk_session::display_info(None);
             #[cfg(not(all(unix, not(target_os = "android"))))]
@@ -78,6 +78,7 @@ pub fn run_connect(
                 // the device by its fingerprint when the name is empty.
                 ticket: None,
                 self_name: String::new(),
+                mesh_join: None,
             }
         },
         // The CLI prints nothing while connecting; the phases are for the

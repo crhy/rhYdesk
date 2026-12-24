@@ -519,10 +519,17 @@ void main() {
     await tester.tap(find.byIcon(Icons.content_paste_go));
     await tester.pumpAndSettle();
 
+    // qr3b step 8: the chip shows a message instead of changing the inbound
+    // grant on the viewer's own computer.
     expect(
       backend.listAccess().single.scopes,
-      contains('clipboard'),
-      reason: 'the chip turns clipboard on for this computer',
+      isNot(contains('clipboard')),
+      reason: 'the chip changes no permission',
+    );
+    expect(
+      controller.error,
+      contains('Copy and paste is off for this computer'),
+      reason: 'the chip shows the message',
     );
 
     await endSession(tester, controller);

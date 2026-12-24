@@ -14,7 +14,7 @@
 use std::net::{IpAddr, SocketAddr, TcpStream};
 use std::time::{Duration, Instant};
 
-use rhydesk_directory::{Computers, PeerRecord};
+use rhydesk_directory::{Computers, PeerRecord, Ticket};
 use rhydesk_identity::{DeviceId, Identity, VerifyingKey};
 use rhydesk_transport::{connect, Session, SessionConfig, StaticKeys, TransportError};
 
@@ -37,9 +37,26 @@ const POLL: Duration = Duration::from_millis(500);
 /// Grace past the host's consent window before giving up on a decision.
 const CONSENT_GRACE_SECS: u64 = 5;
 
+/// A mesh join callback: join the owner's mesh with the ticket's key and return
+/// the node's dial function. The callback is called when all known addresses
+/// fail within the 3 s race window.
+pub type MeshJoinCallback = std::sync::Arc<
+    dyn Fn(
+            &str,
+            &str,
+            &str,
+        ) -> Result<
+            std::sync::Arc<
+                dyn Fn(std::net::SocketAddr) -> std::io::Result<TcpStream> + Send + Sync,
+            >,
+            CoreError,
+        > + Send
+        + Sync,
+>;
+
 /// What [`establish`] was asked to do: the peer to reach and, optionally, the
 /// address and port overrides the caller supplies.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ClientOptions {
     /// The peer's alias or device ID.
     pub name: String,
@@ -64,6 +81,10 @@ pub struct ClientOptions {
     /// untrusted, the host cleans it; empty lets the host name the device by
     /// its fingerprint.
     pub self_name: String,
+    /// The mesh join callback: called when all known addresses fail within 3 s.
+    /// The callback joins the owner's mesh with the ticket's key and returns a
+    /// dial function for the host's mesh address.
+    pub mesh_join: Option<MeshJoinCallback>,
 }
 
 /// What [`establish`] is doing right now, so the caller can show progress while
@@ -140,12 +161,13 @@ pub fn establish(
     computers: &mut Computers,
     identity: &Identity,
     keys: &StaticKeys,
-    options: &ClientOptions,
+    options: ClientOptions,
     progress: &mut dyn FnMut(ConnectPhase),
 ) -> Result<Established, CoreError> {
-    establish_with_dial(computers, identity, keys, options, progress, &|addr| {
+    let dial = std::sync::Arc::new(|addr| {
         connect_bounded(addr, Duration::from_secs(CONNECT_TIMEOUT_SECS))
-    })
+    });
+    establish_with_dial(computers, identity, keys, options, progress, dial)
 }
 
 /// Use an application-owned mesh socket for selected routes. All routes
@@ -154,9 +176,9 @@ pub fn establish_with_dial(
     computers: &mut Computers,
     identity: &Identity,
     keys: &StaticKeys,
-    options: &ClientOptions,
+    mut options: ClientOptions,
     progress: &mut dyn FnMut(ConnectPhase),
-    dial: &dyn Fn(SocketAddr) -> std::io::Result<TcpStream>,
+    dial: std::sync::Arc<dyn Fn(SocketAddr) -> std::io::Result<TcpStream> + Send + Sync>,
 ) -> Result<Established, CoreError> {
     progress(ConnectPhase::Connecting);
     let record = select_peer(computers, &options.name)?;
@@ -169,30 +191,101 @@ pub fn establish_with_dial(
     let pinned_key = VerifyingKey::from_bytes(record.public_key())
         .map_err(|_| CoreError::Protocol("stored public key is invalid".into()))?;
 
-    // Race the candidate routes: the remembered last working route first, then
-    // the manual endpoint. The first candidate that authenticates wins, and its
-    // address is remembered so the next connect tries it first (design 04).
-    let candidates = connect_candidates(&record, options)?;
+    // Parse the ticket's mesh block (issue #39 step 2): the client's single-use
+    // mesh key and the host's tailnet address, so the client can join the owner's
+    // mesh when none of the known addresses answers within 3 s.
+    let mesh_block = options.ticket.as_deref().and_then(|raw| {
+        Ticket::parse(raw).ok().and_then(|ticket| {
+            ticket
+                .mesh()
+                .map(|m| (m.login_server.clone(), m.auth_key.clone(), m.host_addr))
+        })
+    });
+
+    // Race the candidate routes concurrently: the remembered last working route
+    // first, then the manual endpoint. The first candidate that authenticates wins
+    // within 3 s, and its address is remembered so the next connect tries it first
+    // (design 04, issue #39 step 2).
+    let candidates = connect_candidates(&record, &options)?;
+    let race_deadline = Instant::now() + Duration::from_secs(3);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut handles = Vec::new();
+    let secret_bytes = *keys.secret();
+    for addr in candidates {
+        let tx = tx.clone();
+        let identity_c = identity.clone();
+        let keys_c = StaticKeys::from_secret_bytes(secret_bytes);
+        let pinned_key_c = pinned_key;
+        let static_key_c = *record.static_key();
+        let ticket_c = options.ticket.clone();
+        let self_name_c = options.self_name.clone();
+        let dial_c = dial.clone();
+        handles.push(std::thread::spawn(move || {
+            let result = handshake_candidate(
+                addr,
+                &identity_c,
+                &keys_c,
+                &pinned_key_c,
+                &static_key_c,
+                ticket_c.as_deref(),
+                &self_name_c,
+                &*dial_c,
+            );
+            let _ = tx.send((addr, result));
+        }));
+    }
+    drop(tx);
+
+    // Wait for the first candidate that succeeds within 3 s.
     let mut established = None;
     let mut last_error = None;
-    for addr in &candidates {
-        match handshake_candidate(
-            *addr,
-            identity,
-            keys,
-            &pinned_key,
-            record.static_key(),
-            options.ticket.as_deref(),
-            &options.self_name,
-            dial,
-        ) {
-            Ok((session, viewer_stream)) => {
-                established = Some((session, viewer_stream, *addr));
+    while Instant::now() < race_deadline {
+        match rx.recv_timeout(Duration::from_millis(100)) {
+            Ok((addr, Ok((session, viewer_stream)))) => {
+                established = Some((session, viewer_stream, addr));
                 break;
             }
-            Err(error) => last_error = Some(error),
+            Ok((_, Err(error))) => last_error = Some(error),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
         }
     }
+
+    // All known addresses failed within 3 s: join the mesh with the ticket's key
+    // and dial the host's tailnet address (issue #39 step 2).
+    if established.is_none() {
+        if let Some((login_server, auth_key, host_addr)) = mesh_block {
+            if let Some(mesh_join) = options.mesh_join.take() {
+                let dial_fn = mesh_join(&login_server, &auth_key, record.alias())
+                    .map_err(|e| CoreError::Protocol(format!("mesh join failed: {e}")))?;
+                let mesh_addr = SocketAddr::from((host_addr, crate::DEFAULT_PORT));
+                let stream = dial_fn(mesh_addr)
+                    .map_err(|e| CoreError::Protocol(format!("mesh dial failed: {e}")))?;
+                stream
+                    .set_read_timeout(Some(POLL))
+                    .map_err(CoreError::from)?;
+                let viewer_stream = stream.try_clone().map_err(CoreError::from)?;
+                let config =
+                    SessionConfig::new(pinned_key).with_remote_static_key(record.static_key());
+                let mut session =
+                    connect(identity, keys, &config, stream).map_err(CoreError::from)?;
+
+                // Send the ticket as the first message inside the session.
+                if let Some(raw) = options.ticket.as_deref() {
+                    let message = TicketMessage {
+                        ticket: hex_encode(raw),
+                        name: options.self_name.clone(),
+                    };
+                    let mut bytes = vec![KIND_TICKET];
+                    bytes.extend_from_slice(&serde_json::to_vec(&message)?);
+                    session.send(&bytes)?;
+                }
+
+                established = Some((session, viewer_stream, mesh_addr));
+            }
+        }
+    }
+
     let (mut session, viewer_stream, addr) = established.ok_or_else(|| {
         last_error.unwrap_or_else(|| {
             CoreError::Argument(format!("no route for {}: pair it first", record.alias()))
@@ -540,6 +633,7 @@ mod tests {
             i444: false,
             ticket: None,
             self_name: String::new(),
+            mesh_join: None,
         };
         assert_eq!(
             connect_candidates(&record, &options).unwrap(),
@@ -561,6 +655,7 @@ mod tests {
             i444: false,
             ticket: None,
             self_name: String::new(),
+            mesh_join: None,
         };
         let candidates = connect_candidates(&record, &options).unwrap();
         assert!(candidates.contains(&addr("10.0.0.5:3000")));
@@ -577,6 +672,7 @@ mod tests {
             i444: false,
             ticket: None,
             self_name: String::new(),
+            mesh_join: None,
         };
         assert_eq!(
             connect_candidates(&record, &options).unwrap(),
@@ -620,6 +716,7 @@ mod tests {
             i444: false,
             ticket: None,
             self_name: String::new(),
+            mesh_join: None,
         };
         assert_eq!(
             connect_candidates(&record, &options).unwrap(),
@@ -637,6 +734,7 @@ mod tests {
             i444: false,
             ticket: None,
             self_name: String::new(),
+            mesh_join: None,
         };
         assert_eq!(
             connect_candidates(&record, &options).unwrap(),
@@ -723,6 +821,7 @@ mod tests {
             i444: false,
             ticket: None,
             self_name: String::new(),
+            mesh_join: None,
         };
         assert!(matches!(
             connect_candidates(&record, &options),
@@ -833,7 +932,7 @@ mod tests {
             &mut computers,
             &client_identity,
             &client_keys,
-            &ClientOptions {
+            ClientOptions {
                 name: "Road".into(),
                 host: None,
                 port: None,
@@ -843,6 +942,7 @@ mod tests {
                 i444: false,
                 ticket: None,
                 self_name: String::new(),
+                mesh_join: None,
             },
             &mut |phase| phases.push(phase),
         )
@@ -887,7 +987,7 @@ mod tests {
             &mut computers,
             &client_identity,
             &client_keys,
-            &ClientOptions {
+            ClientOptions {
                 name: "Road".into(),
                 host: None,
                 port: None,
@@ -897,6 +997,7 @@ mod tests {
                 i444: false,
                 ticket: None,
                 self_name: String::new(),
+                mesh_join: None,
             },
             &mut |phase| phases.push(phase),
         ) {

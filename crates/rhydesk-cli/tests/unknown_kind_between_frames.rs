@@ -128,7 +128,7 @@ fn an_unknown_kind_between_frames_is_ignored_and_both_frames_arrive() {
         &mut computers,
         &controller,
         &StaticKeys::generate(),
-        &ClientOptions {
+        ClientOptions {
             name: "harness".to_string(),
             host: Some(addr),
             port: None,
@@ -138,9 +138,10 @@ fn an_unknown_kind_between_frames_is_ignored_and_both_frames_arrive() {
             i444: true,
             ticket: None,
             self_name: String::new(),
+            mesh_join: None,
         },
         &mut |_| {},
-        &|addr| TcpStream::connect(addr),
+        std::sync::Arc::new(TcpStream::connect),
     )
     .expect("the session establishes");
 

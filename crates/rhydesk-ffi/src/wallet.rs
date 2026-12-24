@@ -46,9 +46,10 @@ use rhydesk_cli::preface::{
 #[cfg(test)]
 use rhydesk_cli::CONNECT_TIMEOUT_SECS;
 use rhydesk_cli::{connect_bounded, interface_addresses, RouteResolver};
+use rhydesk_core::protocol::{MeshReply, MeshRequest, KIND_MESH_REPLY, KIND_MESH_REQUEST};
 use rhydesk_directory::{
-    validate_name, Clock, Computers, PeerRecord, Platform, ScopeFlag, ScopeFlags, SystemClock,
-    Ticket, TicketId, TICKET_ID_LEN,
+    validate_name, Clock, Computers, MeshTicket, PeerRecord, Platform, ScopeFlag, ScopeFlags,
+    SystemClock, Ticket, TicketId, TICKET_ID_LEN,
 };
 use rhydesk_identity::{DeviceId, Vault, VaultError, VerifyingKey};
 use rhydesk_invite::{
@@ -1009,6 +1010,17 @@ pub(crate) fn wallet_send_in(
             tickets.push(None);
             continue;
         }
+        // Issue #39 step 1: before signing a ticket for a known client, ask the
+        // host for a single-use mesh key over the phone's own session. The host
+        // creates a tagged mesh user and returns the login server, auth key and
+        // its tailnet address. None when the host is unreachable or has no mesh;
+        // the ticket goes without the mesh block and the phone says "Works on the
+        // same network only".
+        let mesh = if let Some(client_id) = client {
+            request_mesh_key_from_host(dir, &identity, &keys, *id, client_id)
+        } else {
+            None
+        };
         let mut ticket_id = [0u8; TICKET_ID_LEN];
         OsRng.fill_bytes(&mut ticket_id);
         let ticket = Ticket::issue(
@@ -1018,7 +1030,7 @@ pub(crate) fn wallet_send_in(
             ScopeFlags::from_flags([ScopeFlag::View, ScopeFlag::Control, ScopeFlag::Clipboard]),
             client,
             SystemClock.now_unix_secs(),
-            None,
+            mesh,
         );
         tickets.push(Some(ticket.signed_bytes().to_vec()));
     }
@@ -1207,6 +1219,63 @@ fn send_link_payload(
         return Err(FfiError::new(detail));
     }
     Ok(())
+}
+
+/// Request a single-use mesh key from the host for a known client (issue #39
+/// step 1): the phone connects to the host over its own session, sends
+/// KIND_MESH_REQUEST with the client's device ID, and takes the reply's
+/// login server, auth key and host's mesh address. None when the host is
+/// unreachable or has no mesh; the ticket goes without the mesh block and the
+/// phone says "Works on the same network only".
+fn request_mesh_key_from_host(
+    dir: &Path,
+    identity: &Identity,
+    keys: &StaticKeys,
+    host_device_id: DeviceId,
+    client: DeviceId,
+) -> Option<MeshTicket> {
+    let links = load_links(dir).ok()?;
+    let card = links
+        .iter()
+        .find(|card| card.device_id == host_device_id.to_string())?;
+    let addr: SocketAddr = card.addr.parse().ok()?;
+    let host_key = VerifyingKey::from_bytes(&hex_to_array::<32>(&card.public_key).ok()?).ok()?;
+    let static_key: [u8; 32] = hex_to_array(&card.static_key).ok()?;
+    let stream = crate::meshjoin::dial_saved(addr).ok()?;
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .ok()?;
+    stream
+        .set_write_timeout(Some(Duration::from_secs(10)))
+        .ok()?;
+    let config = SessionConfig::new(host_key).with_remote_static_key(&static_key);
+    let mut session = connect(identity, keys, &config, stream).ok()?;
+    let request = MeshRequest {
+        client: client.to_string(),
+        name: machine_name(dir),
+    };
+    let request_json = serde_json::to_vec(&request).ok()?;
+    let mut payload = Vec::with_capacity(1 + request_json.len());
+    payload.push(KIND_MESH_REQUEST);
+    payload.extend_from_slice(&request_json);
+    session.send(&payload).ok()?;
+    let mut buffer = Vec::new();
+    session.recv(&mut buffer).ok()?;
+    if buffer.is_empty() || buffer[0] != KIND_MESH_REPLY {
+        let _ = session.close();
+        return None;
+    }
+    let reply: MeshReply = serde_json::from_slice(&buffer[1..]).ok()?;
+    let _ = session.close();
+    let login_server = reply.login_server?;
+    let auth_key = reply.auth_key?;
+    let host_addr = reply.host_addr?;
+    let host_addr: std::net::Ipv4Addr = host_addr.parse().ok()?;
+    Some(MeshTicket {
+        login_server,
+        auth_key,
+        host_addr,
+    })
 }
 
 /// Import a bundle QR on this machine (design section 08): every desktop is

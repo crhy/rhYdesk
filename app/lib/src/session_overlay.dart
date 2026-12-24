@@ -545,11 +545,14 @@ class _ViewingScreenState extends State<_ViewingScreen> {
       onToggleClipboard: () => _barAction(() {
         if (session.clipboard) {
           controller.setSessionClipboard(!controller.sessionClipboardOn);
-        } else if (session.deviceId != null) {
-          // Issue #39 step 4: this session's grant has no clipboard, so the
-          // chip offers to turn it on for this computer instead of doing
-          // nothing; copy and paste starts without re-pairing.
-          controller.setClipboard(session.deviceId!, true);
+        } else {
+          // qr3b step 8: this session's grant has no clipboard. The chip shows
+          // a short message instead of changing the inbound grant on the
+          // viewer's own computer (the wrong machine).
+          final name = session.alias ?? controller.sessionTarget ?? 'the computer';
+          controller.notice(
+            'Copy and paste is off for this computer. Turn it on on $name: rhYdesk, Access, Clipboard.',
+          );
         }
       }),
       live: frame != null,

@@ -874,7 +874,11 @@ fn pump(
                             let client_id = request.client.parse().map_err(|_| {
                                 DaemonError::Protocol("invalid client device id".into())
                             })?;
-                            let reply = match hub.issue_client_mesh_key(&client_id, &request.name) {
+                            let reply = match hub.issue_client_mesh_key(
+                                device,
+                                &client_id,
+                                &request.name,
+                            ) {
                                 Ok(Some(mesh)) => MeshReply {
                                     login_server: Some(mesh.login_server),
                                     auth_key: Some(mesh.auth_key),
