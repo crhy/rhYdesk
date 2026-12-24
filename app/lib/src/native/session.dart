@@ -4,11 +4,12 @@
 // ignore_for_file: invalid_use_of_internal_member, unused_import, unnecessary_import
 
 import 'api.dart';
+import 'flows.dart';
 import 'frb_generated.dart';
 
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
-// These functions are ignored because they are not marked as `pub`: `active`, `bounded_coordinate`, `cancel_session_run`, `drain`, `establish_is_final`, `fail`, `follow_switch`, `lend`, `load_identity`, `loss_is_retryable`, `new`, `new`, `note_too_large`, `pump`, `push`, `reconnect`, `replace_if_changed`, `run_session`, `send_input`, `set_reconnecting`, `set_viewing`, `sleep_slices`, `start_session_in`, `store_frame`
+// These functions are ignored because they are not marked as `pub`: `active`, `bounded_coordinate`, `cancel_session_run`, `drain`, `establish_is_final`, `fail`, `follow_switch`, `lend`, `load_identity`, `loss_is_retryable`, `new`, `new`, `note_too_large`, `pump`, `push`, `reconnect`, `replace_if_changed`, `run_session`, `send_input`, `session_warning`, `set_reconnecting`, `set_viewing`, `sleep_slices`, `start_session_in`, `store_frame`
 // These types are ignored because they are neither used by any `pub` functions nor (for structs and enums) marked `#[frb(unignore)]`: `ClipboardHandle`, `InputQueue`, `PumpOutcome`, `Reconnect`, `SessionInputs`, `SessionRun`, `ShownFrame`
 // These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `clone`, `clone`, `fmt`, `fmt`
 // These functions are ignored (category: IgnoreBecauseOwnerTyShouldIgnore): `default`
@@ -17,6 +18,11 @@ import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 /// Connecting -> Waiting for host approval -> Viewing flow.
 SessionState sessionStatus() =>
     RustLib.instance.api.crateSessionSessionStatus();
+
+/// Clear the session's red warning (qr4b step 5): the banner's one Dismiss.
+/// The warning is the session's own state, so dismissing needs no round trip.
+void sessionDismissWarning() =>
+    RustLib.instance.api.crateSessionSessionDismissWarning();
 
 /// The newest decoded frame, once per frame (task rd26): `None` when no new
 /// frame has arrived since the last call. The pixels are lent, not copied:
@@ -210,6 +216,11 @@ class SessionState {
   /// copy is too large to sync, so the text does not vanish silently.
   final String? clipboardNote;
 
+  /// The host's red warning for a refused attempt that reached this session
+  /// (qr4b step 5): the session page shows it as a red banner with one
+  /// Dismiss; [`session_dismiss_warning`] clears it.
+  final WarningInfo? warning;
+
   /// The last failure, when the flow failed.
   final String? error;
 
@@ -222,6 +233,7 @@ class SessionState {
     required this.control,
     required this.clipboard,
     this.clipboardNote,
+    this.warning,
     this.error,
   });
 
@@ -238,6 +250,7 @@ class SessionState {
       control.hashCode ^
       clipboard.hashCode ^
       clipboardNote.hashCode ^
+      warning.hashCode ^
       error.hashCode;
 
   @override
@@ -253,5 +266,6 @@ class SessionState {
           control == other.control &&
           clipboard == other.clipboard &&
           clipboardNote == other.clipboardNote &&
+          warning == other.warning &&
           error == other.error;
 }

@@ -334,6 +334,21 @@ class FakeBackend implements Backend {
   SessionState sessionStatus() => session;
 
   @override
+  void sessionDismissWarning() {
+    session = SessionState(
+      phase: session.phase,
+      alias: session.alias,
+      deviceId: session.deviceId,
+      route: session.route,
+      granted: session.granted,
+      control: session.control,
+      clipboard: session.clipboard,
+      clipboardNote: session.clipboardNote,
+      error: session.error,
+    );
+  }
+
+  @override
   SessionFrame? sessionFrame() => frames.isEmpty ? null : frames.removeAt(0);
 
   @override

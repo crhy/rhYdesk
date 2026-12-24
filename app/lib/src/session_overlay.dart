@@ -4,6 +4,7 @@ import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import 'controller.dart';
+import 'native/flows.dart';
 import 'native/session.dart';
 import 'session_frame.dart';
 import 'session_keyboard.dart';
@@ -532,6 +533,9 @@ class _ViewingScreenState extends State<_ViewingScreen> {
     // rd45: full screen and the phone draw the bar as an overlay that slides
     // away; windowed mode keeps it attached above the frame.
     final overlay = _fullscreen || widget.phone;
+    // The host's red warning for a refused attempt that reached this session
+    // (qr4b step 5): one line above the bar, one Dismiss, no focus taken.
+    final warning = session.warning;
 
     final bar = SessionBar(
       name: name,
@@ -561,6 +565,10 @@ class _ViewingScreenState extends State<_ViewingScreen> {
       onDisconnect: () => _barAction(controller.disconnectSession),
     );
 
+    // The banner is a fixed 32 px row; in overlay mode the bar sits below it
+    // so the warning stays visible while the bar slides away.
+    final bannerTop = warning != null ? 32.0 : 0.0;
+
     return Focus(
       onKeyEvent: _shortcut,
       child: ColoredBox(
@@ -573,6 +581,16 @@ class _ViewingScreenState extends State<_ViewingScreen> {
             children: [
               if (overlay) ...[
                 _frameOrWaiting(frame, session),
+                if (warning != null)
+                  Positioned(
+                    top: 0,
+                    left: 0,
+                    right: 0,
+                    child: _SessionWarningBanner(
+                      controller: controller,
+                      warning: warning,
+                    ),
+                  ),
                 // The bar: one piece, sliding as one. The Stack clips it away
                 // when it is hidden; its shadow paints over the frame. While
                 // it is hidden its own zone must not take pointers either, or
@@ -580,7 +598,7 @@ class _ViewingScreenState extends State<_ViewingScreen> {
                 // full-screen top-edge dwell could never start, and on the
                 // phone the pull tab under it would be unreachable.
                 Positioned(
-                  top: 0,
+                  top: bannerTop,
                   left: 0,
                   right: 0,
                   child: IgnorePointer(
@@ -618,6 +636,11 @@ class _ViewingScreenState extends State<_ViewingScreen> {
               ] else ...[
                 Column(
                   children: [
+                    if (warning != null)
+                      _SessionWarningBanner(
+                        controller: controller,
+                        warning: warning,
+                      ),
                     bar,
                     Expanded(child: _frameOrWaiting(frame, session)),
                     if (_keyboardOpen && session.control)
@@ -653,4 +676,64 @@ class _ViewingScreenState extends State<_ViewingScreen> {
             onInput: _markInput,
           );
   }
+}
+
+
+/// The session screen's red warning banner (qr4b step 5): the host refused a
+/// visitor and the refusal reached this session. One line, one Dismiss; the
+/// banner takes no focus, so the session keeps its keys.
+class _SessionWarningBanner extends StatelessWidget {
+  const _SessionWarningBanner({
+    required this.controller,
+    required this.warning,
+  });
+
+  final Controller controller;
+  final WarningInfo warning;
+
+  @override
+  Widget build(BuildContext context) {
+    final place = warning.place.isEmpty ? '' : ', ${warning.place}';
+    final folded = warning.more > 0 ? ' and ${warning.more} more' : '';
+    return Container(
+      height: 32,
+      color: const Color(0xFFC62828),
+      padding: const EdgeInsets.symmetric(horizontal: 16),
+      child: Row(
+        children: [
+          const Icon(Icons.report, size: 16, color: Colors.white),
+          const SizedBox(width: 8),
+          Expanded(
+            child: Text(
+              '${warning.who} tried from ${warning.address}$place'
+              ' at ${_sessionUtcText(warning.time)} - ${warning.reason}$folded.',
+              style: const TextStyle(color: Colors.white, fontSize: 13),
+              overflow: TextOverflow.ellipsis,
+            ),
+          ),
+          TextButton(
+            onPressed: controller.dismissSessionWarning,
+            style: TextButton.styleFrom(
+              foregroundColor: Colors.white,
+              minimumSize: const Size(0, 32),
+              padding: const EdgeInsets.symmetric(horizontal: 12),
+              visualDensity: VisualDensity.compact,
+            ),
+            child: const Text('Dismiss'),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+/// The attempt's time as UTC text, the way the daemon writes it.
+String _sessionUtcText(BigInt unixSeconds) {
+  final moment = DateTime.fromMillisecondsSinceEpoch(
+    unixSeconds.toInt() * 1000,
+    isUtc: true,
+  );
+  String two(int value) => value.toString().padLeft(2, '0');
+  return '${moment.year}-${two(moment.month)}-${two(moment.day)} '
+      '${two(moment.hour)}:${two(moment.minute)}:${two(moment.second)} UTC';
 }

@@ -6,6 +6,7 @@ import 'package:rhydesk/src/app.dart';
 import 'package:rhydesk/src/controller.dart';
 import 'package:rhydesk/src/fake_backend.dart';
 import 'package:rhydesk/src/native/api.dart';
+import 'package:rhydesk/src/native/flows.dart';
 import 'package:rhydesk/src/native/session.dart';
 import 'package:rhydesk/src/scanner_page.dart';
 import 'package:rhydesk/src/session_overlay.dart';
@@ -383,6 +384,53 @@ void main() {
       expect(find.text('Enter'), findsOneWidget);
       expect(find.text('a'), findsOneWidget);
       expect(find.text('z'), findsOneWidget);
+
+      await tester.tap(find.byTooltip('Disconnect'));
+      await tester.pump();
+      await tester.pumpAndSettle();
+    },
+  );
+
+  testWidgets(
+    'the session warning is a red banner with one Dismiss, and the tap clears it',
+    (tester) async {
+      final backend = seededBackend();
+      await openConnected(tester, backend);
+
+      backend.session = SessionState(
+        phase: 'viewing',
+        alias: 'Studio PC',
+        deviceId: 'studio',
+        route: '192.168.1.20:21001',
+        granted: ['view', 'control'],
+        control: true,
+        clipboard: false,
+        warning: WarningInfo(
+          time: BigInt.from(nowSecs),
+          who: 'Unknown device',
+          address: '192.168.1.77',
+          place: '',
+          reason: 'Somebody is already connected',
+          known: false,
+          mesh: false,
+          more: 2,
+        ),
+      );
+      backend.frames.add(tinyFrame());
+      await tester.pump(const Duration(seconds: 1));
+
+      // One red line naming who, where and why, folded attempts counted.
+      expect(
+        find.textContaining('Unknown device tried from 192.168.1.77'),
+        findsOneWidget,
+      );
+      expect(find.textContaining('and 2 more'), findsOneWidget);
+      expect(find.text('Dismiss'), findsOneWidget);
+
+      await tester.tap(find.text('Dismiss'));
+      await tester.pump(const Duration(seconds: 1));
+      expect(find.text('Dismiss'), findsNothing);
+      expect(find.textContaining('tried from'), findsNothing);
 
       await tester.tap(find.byTooltip('Disconnect'));
       await tester.pump();

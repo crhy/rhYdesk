@@ -141,6 +141,9 @@ class FfiBackend implements Backend {
   SessionState sessionStatus() => session.sessionStatus();
 
   @override
+  void sessionDismissWarning() => session.sessionDismissWarning();
+
+  @override
   SessionFrame? sessionFrame() {
     final lent = session.sessionFrame();
     if (lent == null) return null;

@@ -25,10 +25,12 @@ use flutter_rust_bridge::frb;
 use rhydesk_core::client::{establish_with_dial, ClientOptions, ConnectPhase, Established};
 use rhydesk_core::protocol::{
     clipboard_messages, clipboard_payload, message_kind, ClipboardReassembler, FrameAssembler,
-    InputEvent, MouseButton, CLIPBOARD_TOTAL_MAX_BYTES, CODEC_H264, CODEC_VP8, CODEC_VP9,
-    INPUT_TEXT_MAX_BYTES, KIND_CLIPBOARD, KIND_FRAME, KIND_INPUT, KIND_KEYFRAME,
+    InputEvent, MouseButton, Warning, CLIPBOARD_TOTAL_MAX_BYTES, CODEC_H264, CODEC_VP8, CODEC_VP9,
+    INPUT_TEXT_MAX_BYTES, KIND_CLIPBOARD, KIND_FRAME, KIND_INPUT, KIND_KEYFRAME, KIND_WARNING,
+    WARNING_MAX_BYTES,
 };
 use rhydesk_core::CoreError;
+use rhydesk_daemon::attempts::sanitize_name;
 use rhydesk_directory::Computers;
 use rhydesk_identity::{Identity, Vault, VaultError};
 #[cfg(any(target_os = "windows", all(unix, not(target_os = "android"))))]
@@ -38,6 +40,7 @@ use rhydesk_transport::{StaticKeys, TransportError};
 use zeroize::Zeroize;
 
 use crate::api::FfiError;
+use crate::flows::WarningInfo;
 
 /// The short note the session bar shows when a copy is too large to sync (task
 /// rk3b step 6): text over [`CLIPBOARD_TOTAL_MAX_BYTES`] rides several chunked
@@ -92,6 +95,10 @@ pub struct SessionState {
     /// A short note for the session bar (task rk3b step 6): set when a local
     /// copy is too large to sync, so the text does not vanish silently.
     pub clipboard_note: Option<String>,
+    /// The host's red warning for a refused attempt that reached this session
+    /// (qr4b step 5): the session page shows it as a red banner with one
+    /// Dismiss; [`session_dismiss_warning`] clears it.
+    pub warning: Option<WarningInfo>,
     /// The last failure, when the flow failed.
     pub error: Option<String>,
 }
@@ -107,6 +114,7 @@ impl Default for SessionState {
             control: false,
             clipboard: false,
             clipboard_note: None,
+            warning: None,
             error: None,
         }
     }
@@ -772,6 +780,17 @@ fn pump(
                     }
                     continue;
                 }
+                if kind == KIND_WARNING {
+                    // qr4b step 5: the host's red warning for a refused attempt
+                    // reached the running session. Bounded by
+                    // WARNING_MAX_BYTES; bad JSON is ignored, never fatal.
+                    if buffer.len() <= 1 + WARNING_MAX_BYTES {
+                        if let Ok(warning) = serde_json::from_slice::<Warning>(&buffer[1..]) {
+                            state.lock().unwrap().warning = Some(session_warning(&warning));
+                        }
+                    }
+                    continue;
+                }
                 if kind != KIND_FRAME {
                     // Endpoint hints and other in-session messages are not frames.
                     continue;
@@ -912,6 +931,35 @@ pub fn session_status() -> Result<SessionState, FfiError> {
     match SESSION_RUN.lock().unwrap().as_ref() {
         Some(run) => Ok(run.state.lock().unwrap().clone()),
         None => Ok(SessionState::default()),
+    }
+}
+
+/// The host's warning as the session state carries it (qr4b step 5): the
+/// names are cleaned again here, so a hostile host's words stay display-safe.
+fn session_warning(warning: &Warning) -> WarningInfo {
+    WarningInfo {
+        time: warning.time,
+        who: sanitize_name(&warning.who),
+        address: warning.address.clone(),
+        place: sanitize_name(&warning.place),
+        reason: warning.reason.clone(),
+        known: warning.known,
+        mesh: warning.mesh,
+        device: warning.device.clone(),
+        more: warning.more,
+    }
+}
+
+/// Clear the session's red warning (qr4b step 5): the banner's one Dismiss.
+/// The warning is the session's own state, so dismissing needs no round trip.
+#[frb(sync)]
+pub fn session_dismiss_warning() -> Result<(), FfiError> {
+    match SESSION_RUN.lock().unwrap().as_ref() {
+        Some(run) => {
+            run.state.lock().unwrap().warning = None;
+            Ok(())
+        }
+        None => Ok(()),
     }
 }
 
@@ -1351,6 +1399,7 @@ mod tests {
         frame: Vec<u8>,
         input_seen: mpsc::Sender<InputEvent>,
         expect_input: bool,
+        after_consent: Vec<Vec<u8>>,
     ) -> (std::net::SocketAddr, std::thread::JoinHandle<()>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -1398,6 +1447,9 @@ mod tests {
             message
                 .extend_from_slice(&serde_json::to_vec(&ConsentResult::approved(&scopes)).unwrap());
             session.send(&message).unwrap();
+            for extra in &after_consent {
+                session.send(extra).unwrap();
+            }
             session.send(&frame).unwrap();
 
             if expect_input {
@@ -1642,6 +1694,7 @@ mod tests {
             test_frame(7),
             input_tx,
             true,
+            vec![],
         );
         pair_host(&dir, host_device, host_public, host_static, host_addr);
 
@@ -1678,6 +1731,115 @@ mod tests {
         cleanup(&dir);
     }
 
+    /// qr4b step 5: the host's red warning reaches the running session as its
+    /// state, names cleaned again, and the one Dismiss clears it.
+    #[test]
+    fn the_host_warning_reaches_the_session_state_with_cleaned_names() {
+        let _lock = run_lock();
+        let dir = temp_dir("session-warning");
+        crate::api::complete_first_run_in(dir.to_path_buf(), "Phone").unwrap();
+
+        let host_identity = Identity::generate();
+        let host_keys = StaticKeys::generate();
+        let host_public = *host_identity.public_key().as_bytes();
+        let host_static = *host_keys.public();
+        let host_device = DeviceId::from_public_key(&host_public);
+        let (input_tx, _input_rx) = mpsc::channel();
+        let mut message = vec![KIND_WARNING];
+        let warning = Warning {
+            time: 1_700_000_000,
+            who: "Dad's\u{202E} phone".to_string(),
+            address: "203.0.113.9:51234".to_string(),
+            place: "Dublin\u{2066}".to_string(),
+            reason: "somebody is already connected".to_string(),
+            known: false,
+            mesh: false,
+            device: None,
+            more: 2,
+        };
+        message.extend_from_slice(&serde_json::to_vec(&warning).unwrap());
+        let (host_addr, host) = fake_view_host(
+            host_identity,
+            host_keys,
+            vec!["view".to_string()],
+            test_frame(7),
+            input_tx,
+            false,
+            vec![message],
+        );
+        pair_host(&dir, host_device, host_public, host_static, host_addr);
+
+        start_session_in(&dir, "Road").unwrap();
+        spin_until("the session reaches viewing", || {
+            session_status().unwrap().phase == SESSION_PHASE_VIEWING
+        });
+        // The warning rides after the consent, so the pump needs one more pass.
+        spin_until("the warning reaches the state", || {
+            session_status().unwrap().warning.is_some()
+        });
+        let viewing = session_status().unwrap();
+        let reached = viewing
+            .warning
+            .expect("the warning reached the session state");
+        assert_eq!(reached.who, "Dad's phone", "the name is cleaned");
+        assert_eq!(reached.place, "Dublin", "the place is cleaned");
+        assert_eq!(reached.reason, "somebody is already connected");
+        assert_eq!(reached.more, 2);
+
+        session_dismiss_warning().unwrap();
+        assert!(
+            session_status().unwrap().warning.is_none(),
+            "Dismiss clears it"
+        );
+
+        disconnect_session().unwrap();
+        host.join().unwrap();
+        cleanup(&dir);
+    }
+
+    /// qr4b step 5: a malformed or over-bound warning is ignored, never fatal;
+    /// the session keeps running and carries no warning.
+    #[test]
+    fn a_bad_or_over_bound_warning_is_ignored() {
+        let _lock = run_lock();
+        let dir = temp_dir("session-warning-bad");
+        crate::api::complete_first_run_in(dir.to_path_buf(), "Phone").unwrap();
+
+        let host_identity = Identity::generate();
+        let host_keys = StaticKeys::generate();
+        let host_public = *host_identity.public_key().as_bytes();
+        let host_static = *host_keys.public();
+        let host_device = DeviceId::from_public_key(&host_public);
+        let (input_tx, _input_rx) = mpsc::channel();
+        let mut bad = vec![KIND_WARNING];
+        bad.extend_from_slice(b"not json at all");
+        let mut over = vec![KIND_WARNING];
+        over.extend_from_slice(&vec![b'x'; WARNING_MAX_BYTES + 1]);
+        let (host_addr, host) = fake_view_host(
+            host_identity,
+            host_keys,
+            vec!["view".to_string()],
+            test_frame(7),
+            input_tx,
+            false,
+            vec![bad, over],
+        );
+        pair_host(&dir, host_device, host_public, host_static, host_addr);
+
+        start_session_in(&dir, "Road").unwrap();
+        spin_until("the session reaches viewing", || {
+            session_status().unwrap().phase == SESSION_PHASE_VIEWING
+        });
+        assert!(
+            session_status().unwrap().warning.is_none(),
+            "bad and over-bound warnings are ignored"
+        );
+
+        disconnect_session().unwrap();
+        host.join().unwrap();
+        cleanup(&dir);
+    }
+
     #[test]
     fn input_is_refused_when_the_host_granted_no_control() {
         // design 06 / task rd26: remote-control authorization stays separate
@@ -1700,6 +1862,7 @@ mod tests {
             test_frame(1),
             input_tx,
             false,
+            vec![],
         );
         pair_host(&dir, host_device, host_public, host_static, host_addr);
 

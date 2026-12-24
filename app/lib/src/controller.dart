@@ -603,6 +603,12 @@ class Controller extends ChangeNotifier {
     _session = backend.connectComputer(name);
   });
 
+  /// The session's red warning (qr4b step 5): one tap clears it; the
+  /// next poll carries the cleared state.
+  void dismissSessionWarning() => _apply(() {
+    backend.sessionDismissWarning();
+  });
+
   /// One clear Disconnect (task rd26): end the session now; the screen
   /// closes once the state reports idle.
   void disconnectSession() => _apply(() {

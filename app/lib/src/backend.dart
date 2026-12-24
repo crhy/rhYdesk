@@ -106,6 +106,10 @@ abstract class Backend {
   /// The session's current state (the app polls this while it is live).
   SessionState sessionStatus();
 
+  /// Clear the session's red warning (qr4b step 5): the banner's one
+  /// Dismiss. The warning is the session's own state.
+  void sessionDismissWarning();
+
   /// The newest decoded frame, once per frame; null when no new frame has
   /// arrived since the last call (task rd26). Its pixels may be lent by the
   /// session and are valid only until the next call: upload them at once.
