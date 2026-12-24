@@ -70,6 +70,9 @@ Source: "..\..\build\release\stage\bin\*"; DestDir: "{app}\bin"; Flags: ignoreve
 ; spawn.rs). The sign-in Run entry is not written here: the app owns that
 ; setting (issue #7) and registers the interactive user's entry at first run.
 Root: HKCU; Subkey: "Environment"; ValueType: string; ValueName: "RHYDESK_BIN_DIR"; ValueData: "{app}\bin"
+; The red warning's place (issue #40 step 3): the shipped DB-IP Country Lite
+; database beside the app, read offline by the daemon (place.rs GEO_LITE_ENV).
+Root: HKCU; Subkey: "Environment"; ValueType: string; ValueName: "RHYDESK_GEOLITE"; ValueData: "{app}\dbip-country-lite.mmdb"
 
 [Run]
 ; First run creates the identity vault without needing the programs; sharing

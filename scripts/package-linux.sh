@@ -145,6 +145,14 @@ for icon in packaging/icons/hicolor/*/apps/*; do
     install -D -m 0644 "$icon" \
         "$stage/usr/share/icons/hicolor/${icon#packaging/icons/hicolor/}"
 done
+# The red warning's place (issue #40 step 3): the pinned DB-IP Country Lite
+# database, fetched and sha256-verified here at build time and installed
+# system-wide, where the daemon finds it offline. The repository carries no
+# database file, and the daemon never asks a website at run time.
+bash scripts/fetch-geolite.sh "build/geolite/dbip-country-lite.mmdb"
+mkdir -p "$stage/usr/share/rhydesk"
+install -m 0644 build/geolite/dbip-country-lite.mmdb \
+    "$stage/usr/share/rhydesk/dbip-country-lite.mmdb"
 
 echo "== building the .deb =="
 mkdir -p "$stage/DEBIAN"

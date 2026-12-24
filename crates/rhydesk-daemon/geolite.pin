@@ -1,0 +1,6 @@
+# The DB-IP Country Lite database the package build ships (issue #40 step 3).
+# One line per field, `key = value`; scripts/fetch-geolite.sh verifies the
+# download against the sha256 here. CC BY 4.0, credited in THIRD_PARTY.md and
+# the app's machine details. The repository carries no database file.
+url = https://download.db-ip.com/free/dbip-country-lite-2026-12.mmdb.gz
+sha256 = 377db6bea7629904eace4bfc84291d1bf9008bc05c71a1b24af2ffa37b10c521
