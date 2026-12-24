@@ -42,6 +42,9 @@ mod lock;
 // The host's "someone is connected" announcements (task rd44): the session
 // D-Bus backend is Unix desktop only; the seams themselves are pure std.
 pub mod notify;
+// The offline place of an address (issue #40 step 3): a database file on this
+// computer, never a request to a website.
+pub mod place;
 pub mod session;
 pub mod source;
 // The supervisor (task rd37): the restart loop runs on every platform since

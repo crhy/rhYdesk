@@ -12,7 +12,7 @@
 //! [`DaemonHub::stop`] (the sysvinit stop path).
 
 use std::io;
-use std::net::{Shutdown, TcpListener, TcpStream};
+use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
@@ -27,9 +27,12 @@ use rhydesk_directory::{
 use rhydesk_identity::{DeviceId, Identity};
 use rhydesk_transport::StaticKeys;
 
-use crate::attempts::{Attempt, AttemptLog, Gate};
+use crate::attempts::{warning_for, Attempt, AttemptLog, Gate};
 use crate::lock::lock_state;
+use crate::mesh;
 use crate::notify::HostNotifier;
+use crate::place::Place;
+use crate::protocol::Warning;
 use crate::session;
 use crate::source::{FrameSource, InputSink};
 use crate::ui::HostUi;
@@ -64,6 +67,10 @@ pub struct ActiveSession {
     /// from the same device in that window replaces its own dead session
     /// instead of being refused as busy.
     pub done: Arc<AtomicBool>,
+    /// The host's red warnings for this session (issue #40 step 4): the pump
+    /// drains it and sends each to the controller as a [`KIND_WARNING`]
+    /// message, so the person already connected sees the attempt too.
+    pub warnings: mpsc::Sender<Warning>,
 }
 
 /// The last loaded view of `access.json`: the grant list plus the file time
@@ -123,6 +130,9 @@ pub struct DaemonHub {
     mesh: Arc<Mutex<Option<mpsc::Receiver<TcpStream>>>>,
     /// The seven-day record of refused connection attempts (issue #40 step 2).
     attempts: Arc<AttemptLog>,
+    /// The offline place lookup (issue #40 step 3): the user's city database
+    /// when present, else the shipped country one, else nothing.
+    place: Arc<Place>,
     /// The X11 display the host's clipboard worker owns (issue #20): `None`
     /// means the daemon's own `$DISPLAY`. The binary leaves it alone; the
     /// end-to-end tests point it at a private Xvfb.
@@ -146,6 +156,10 @@ impl DaemonHub {
         clock: Arc<dyn Clock>,
     ) -> Self {
         let attempts = Arc::new(AttemptLog::open(&data_dir));
+        let place = Arc::new(Place::open(
+            &data_dir,
+            crate::place::shipped_path().as_deref(),
+        ));
         Self {
             identity: Arc::new(identity),
             keys: Arc::new(keys),
@@ -159,6 +173,7 @@ impl DaemonHub {
             notifier: Arc::new(Mutex::new(None)),
             mesh: Arc::new(Mutex::new(None)),
             attempts,
+            place,
             display: None,
         }
     }
@@ -401,6 +416,19 @@ impl DaemonHub {
             .filter(|grant| grant.is_standing())
     }
 
+    /// The name the inbound list knows for `device`, whatever its state: a
+    /// refused attempt shows the owner's own word for the device, and a name
+    /// means rhYdesk knows it (issue #40 step 4).
+    pub fn known_name(&self, device: &DeviceId) -> Option<String> {
+        Access::open_with(&self.data_dir, self.clock.clone())
+            .ok()
+            .and_then(|access| {
+                access
+                    .get(device)
+                    .map(|grant| grant.subject_name().to_string())
+            })
+    }
+
     /// The hub's clock reading, so a ticket's expiry is checked on the same
     /// clock as every grant check (tests inject it).
     pub fn now(&self) -> u64 {
@@ -585,7 +613,9 @@ impl DaemonHub {
     /// can cut it directly (task rd22). `done` is the flag the session thread
     /// sets when its pump ends: a reconnect from the same device while the
     /// old session is dead replaces it - one connection at a time with no gap
-    /// (issue #40 step 1) - and any other device is refused.
+    /// (issue #40 step 1) - and any other device is refused. `warnings` is the
+    /// channel the pump drains to send the host's red warnings to the
+    /// controller (issue #40 step 4).
     pub fn register(
         &self,
         device: DeviceId,
@@ -593,6 +623,7 @@ impl DaemonHub {
         stop: mpsc::Sender<()>,
         stream: TcpStream,
         done: Arc<AtomicBool>,
+        warnings: mpsc::Sender<Warning>,
     ) -> Result<(), DaemonError> {
         let mut active = lock_state(&self.active, "active session");
         if let Some(current) = active.as_ref() {
@@ -611,6 +642,7 @@ impl DaemonHub {
             stop,
             stream,
             done,
+            warnings,
         });
         *lock_state(&self.unattended_snapshot, "unattended snapshot") =
             Some(self.unattended_windows());
@@ -645,6 +677,40 @@ impl DaemonHub {
     /// The kept attempt list, oldest first (issue #40 step 2).
     pub fn attempts(&self) -> Vec<Attempt> {
         self.attempts.entries()
+    }
+
+    /// The live session's warning channel, when somebody is connected: the
+    /// pump drains it and sends each warning to the controller as a
+    /// [`KIND_WARNING`] message (issue #40 step 4).
+    pub fn warning_sender(&self) -> Option<mpsc::Sender<Warning>> {
+        lock_state(&self.active, "active session")
+            .as_ref()
+            .map(|active| active.warnings.clone())
+    }
+
+    /// Raise the red warning for one refused attempt (issue #40 step 4): the
+    /// words from the attempt, the place from the offline database, then the
+    /// warning to the connected controller and to the host's screen. The gate
+    /// decides when: a folded attempt is counted in the next warning, not shown.
+    pub fn raise_warning(&self, attempt: &Attempt, gate: Gate, ui: &dyn HostUi) {
+        if !gate.warn {
+            return;
+        }
+        let peer = attempt.peer.parse::<SocketAddr>().ok();
+        // A tailnet peer arrives as the loopback sentinel (task rk3m): the hub
+        // knows it came over the mesh, so its place names the mesh.
+        let mesh_name = peer
+            .filter(|addr| addr.ip().is_loopback() && addr.port() == 0)
+            .and_then(|_| mesh::load(&self.data_dir).map(|member| member.hostname));
+        let place = match peer.map(|addr| addr.ip()) {
+            Some(ip) => self.place.place(ip, mesh_name.as_deref()),
+            None => String::new(),
+        };
+        let warning = warning_for(attempt, gate.more, &place);
+        if let Some(sender) = self.warning_sender() {
+            let _ = sender.send(warning.clone());
+        }
+        ui.show_warning(&warning);
     }
 
     /// Close the active session when it belongs to `device`.
@@ -740,9 +806,9 @@ mod tests {
     use crate::notify::SessionMode;
     use crate::protocol::{
         hex_encode, ConsentResult, EndpointList, Frame, FrameAssembler, Hello, HelloAck,
-        InputEvent, MouseButton, SessionRequest, TicketMessage, CODEC_VP9, HELLO_MAX_BYTES,
-        HELLO_VERSION, KIND_CONSENT, KIND_ENDPOINTS, KIND_INPUT, KIND_KEYFRAME, KIND_REQUEST,
-        KIND_TICKET, MAX_CHUNK_BODY, MAX_ENDPOINTS,
+        InputEvent, MouseButton, SessionRequest, TicketMessage, Warning, CODEC_VP9,
+        HELLO_MAX_BYTES, HELLO_VERSION, KIND_CONSENT, KIND_ENDPOINTS, KIND_FRAME, KIND_INPUT,
+        KIND_KEYFRAME, KIND_REQUEST, KIND_TICKET, KIND_WARNING, MAX_CHUNK_BODY, MAX_ENDPOINTS,
     };
     use crate::source::{
         FrameQueue, FrameSource, InputSink, NoopInputSink, NullFrameSource, RecordingSink,
@@ -2573,7 +2639,9 @@ mod tests {
                 Instant::now() < deadline,
                 "the frame did not arrive within the deadline"
             );
-            if session.recv(&mut buffer).is_ok() {
+            // The refused visitors' red warnings ride the same session
+            // (issue #40 step 4); only frames are fed to the assembler.
+            if session.recv(&mut buffer).is_ok() && buffer.first() == Some(&KIND_FRAME) {
                 received = assembler.feed(&buffer).unwrap();
             }
         }
@@ -2665,6 +2733,166 @@ mod tests {
             hub.attempts().is_empty(),
             "a same-device replacement is silent, not an attempt"
         );
+
+        let _ = session.close();
+        hub.stop();
+        testutil::cleanup(&dir);
+    }
+
+    /// Issue #40 step 4: a refused second visitor raises the host's red
+    /// warning - who tried, from where, from what place, and why - on the host's
+    /// screen, while the running session keeps running.
+    #[test]
+    fn a_refused_visitor_raises_the_hosts_red_warning_with_its_place_and_reason() {
+        let dir = testutil::temp_dir("warning-host");
+        let host = Identity::generate();
+        let host_key = host.public_key();
+        let host_keys = StaticKeys::generate();
+        let controller = Identity::generate();
+        let stranger = Identity::generate();
+
+        // Both hold grants, so the refusal is the busy one, never a grant
+        // reason, and the warning knows the device.
+        for identity in [&controller, &stranger] {
+            GrantStore::open(&dir)
+                .unwrap()
+                .issue(
+                    *host.device_id(),
+                    *identity.device_id(),
+                    "Road laptop",
+                    view_and_control(),
+                    None,
+                )
+                .unwrap();
+        }
+
+        let ui = Arc::new(FixedHostUi::new(ConsentDecision::approved(
+            view_and_control(),
+        )));
+        let (hub, addr) = spawn_hub(
+            &dir,
+            host,
+            &host_keys,
+            Arc::clone(&ui) as Arc<dyn HostUi>,
+            Arc::new(NullFrameSource),
+            Arc::new(RecordingSink::new()),
+        );
+
+        let (mut session, consent) = establish(
+            &addr,
+            &controller,
+            host_key,
+            host_keys.public(),
+            &["view", "control"],
+        )
+        .unwrap();
+        assert!(consent.is_approved());
+
+        // The stranger is refused before the handshake.
+        assert_eq!(
+            establish(&addr, &stranger, host_key, host_keys.public(), &["view"])
+                .err()
+                .unwrap(),
+            "Somebody is already connected"
+        );
+
+        let warnings = ui.warnings.lock().unwrap().clone();
+        assert_eq!(warnings.len(), 1, "one warning per refused visitor");
+        let warning = &warnings[0];
+        assert_eq!(warning.reason, "somebody is already connected");
+        assert!(warning.known, "a granted device is known");
+        assert_eq!(warning.who, "Road laptop", "the inbound list's name");
+        assert_eq!(
+            warning.place, "on your own network",
+            "a loopback peer is on the user's own network"
+        );
+        assert!(
+            warning.address.starts_with("127.0.0.1:"),
+            "the warning shows the address as the host sees it"
+        );
+        assert_eq!(
+            warning.device.as_deref(),
+            Some(stranger.device_id().to_string().as_str()),
+            "the device ID rides the warning for Revoke this device"
+        );
+        assert_eq!(warning.more, 0, "nothing was folded into the first warning");
+
+        // The running session is untouched by the warning.
+        assert_eq!(hub.active_device(), Some(*controller.device_id()));
+
+        let _ = session.close();
+        hub.stop();
+        testutil::cleanup(&dir);
+    }
+
+    /// Issue #40 step 4: the person already connected receives the warning as a
+    /// [`KIND_WARNING`] message inside their own session, so they see the
+    /// attempt too. An older viewer ignores the unknown kind.
+    #[test]
+    fn the_connected_controller_receives_the_warning_in_its_own_session() {
+        let dir = testutil::temp_dir("warning-session");
+        let host = Identity::generate();
+        let host_key = host.public_key();
+        let host_keys = StaticKeys::generate();
+        let controller = Identity::generate();
+        let stranger = Identity::generate();
+
+        for identity in [&controller, &stranger] {
+            GrantStore::open(&dir)
+                .unwrap()
+                .issue(
+                    *host.device_id(),
+                    *identity.device_id(),
+                    "Road laptop",
+                    view_and_control(),
+                    None,
+                )
+                .unwrap();
+        }
+
+        let ui = Arc::new(FixedHostUi::new(ConsentDecision::approved(
+            view_and_control(),
+        )));
+        let (hub, addr) = spawn_hub(
+            &dir,
+            host,
+            &host_keys,
+            ui,
+            Arc::new(NullFrameSource),
+            Arc::new(RecordingSink::new()),
+        );
+
+        let (mut session, consent) = establish(
+            &addr,
+            &controller,
+            host_key,
+            host_keys.public(),
+            &["view", "control"],
+        )
+        .unwrap();
+        assert!(consent.is_approved());
+
+        assert!(establish(&addr, &stranger, host_key, host_keys.public(), &["view"]).is_err());
+
+        // The warning arrives inside the running session. The pump drains the
+        // warning channel on its own pass, so the test reads until the record
+        // comes, bounded by a deadline.
+        let mut buffer = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut warning = None;
+        while warning.is_none() {
+            assert!(
+                Instant::now() < deadline,
+                "the warning did not reach the connected controller"
+            );
+            if session.recv(&mut buffer).is_ok() && buffer.first() == Some(&KIND_WARNING) {
+                warning = Some(serde_json::from_slice::<Warning>(&buffer[1..]).unwrap());
+            }
+        }
+        let warning = warning.unwrap();
+        assert_eq!(warning.reason, "somebody is already connected");
+        assert_eq!(warning.who, "Road laptop");
+        assert_eq!(warning.place, "on your own network");
 
         let _ = session.close();
         hub.stop();

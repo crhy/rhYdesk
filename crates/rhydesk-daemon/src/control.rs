@@ -955,6 +955,7 @@ mod tests {
         let peer = TcpStream::connect(addr).unwrap();
         let (stream, _) = listener.accept().unwrap();
         let (stop_tx, stop_rx) = mpsc::channel();
+        let (warnings_tx, _warnings_rx) = mpsc::channel();
         let identity = Identity::generate();
         hub.register(
             *identity.device_id(),
@@ -962,6 +963,7 @@ mod tests {
             stop_tx,
             stream.try_clone().unwrap(),
             Arc::new(AtomicBool::new(false)),
+            warnings_tx,
         )
         .unwrap();
 

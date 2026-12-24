@@ -107,6 +107,12 @@ pub trait HostUi: Send + Sync {
 
     /// Hide the host strip when the session ends.
     fn hide_strip(&self);
+
+    /// Show the host's red warning that somebody else is trying to connect
+    /// (issue #40 step 4): red, large, on top, stays until dismissed, never
+    /// taking the keyboard from the running session and never covering the Stop
+    /// sharing button. The default does nothing, for UIs that do not raise it.
+    fn show_warning(&self, _warning: &crate::protocol::Warning) {}
 }
 
 /// The stdin/stdout UI used when no desktop session is running. The reader is
@@ -203,12 +209,14 @@ impl HostUi for StdioHostUi {
 
 /// A UI with a fixed decision and a recorded strip, for the hub and session
 /// tests (task rd12: consent timeout denies, view-only drops input, revoke
-/// mid-session closes it).
+/// mid-session closes it). The red warnings it raised are recorded too
+/// (issue #40 step 4), so a test reads them instead of watching the screen.
 #[cfg(test)]
 pub struct FixedHostUi {
     pub decision: ConsentDecision,
     pub strip: Mutex<Vec<(String, Vec<String>)>>,
     pub hidden: AtomicUsize,
+    pub warnings: Mutex<Vec<crate::protocol::Warning>>,
 }
 
 #[cfg(test)]
@@ -218,6 +226,7 @@ impl FixedHostUi {
             decision,
             strip: Mutex::new(Vec::new()),
             hidden: AtomicUsize::new(0),
+            warnings: Mutex::new(Vec::new()),
         }
     }
 }
@@ -237,6 +246,10 @@ impl HostUi for FixedHostUi {
 
     fn hide_strip(&self) {
         self.hidden.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn show_warning(&self, warning: &crate::protocol::Warning) {
+        self.warnings.lock().unwrap().push(warning.clone());
     }
 }
 

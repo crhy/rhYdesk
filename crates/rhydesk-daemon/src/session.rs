@@ -38,9 +38,10 @@ use crate::notify::SessionMode;
 use crate::protocol::{
     clipboard_messages, clipboard_payload, endpoint_hints, hex_decode, message_kind, read_bounded,
     write_bounded, ClipboardReassembler, ConsentResult, EndpointList, Frame, Hello, HelloAck,
-    InputEvent, SessionRequest, TicketMessage, ENDPOINTS_MAX_BYTES, HELLO_MAX_BYTES, HELLO_VERSION,
-    KIND_CLIPBOARD, KIND_CONSENT, KIND_ENDPOINTS, KIND_FRAME, KIND_INPUT, KIND_KEYFRAME,
-    KIND_REQUEST, KIND_TICKET, TICKET_MESSAGE_MAX_BYTES,
+    InputEvent, SessionRequest, TicketMessage, Warning, ENDPOINTS_MAX_BYTES, HELLO_MAX_BYTES,
+    HELLO_VERSION, KIND_CLIPBOARD, KIND_CONSENT, KIND_ENDPOINTS, KIND_FRAME, KIND_INPUT,
+    KIND_KEYFRAME, KIND_REQUEST, KIND_TICKET, KIND_WARNING, TICKET_MESSAGE_MAX_BYTES,
+    WARNING_MAX_BYTES,
 };
 use crate::source::{FrameSource, FrameWakeSender, InputSink, PumpWake};
 use crate::ui::HostUi;
@@ -115,6 +116,7 @@ pub fn handle_connection(
     // so it works again the moment the switch is on, without pairing again.
     if !crate::notify::incoming_setting(hub.data_dir()) {
         return refuse_attempt(
+            ui.as_ref(),
             &hub,
             &mut stream,
             peer_addr,
@@ -128,6 +130,7 @@ pub fn handle_connection(
         .map_err(|_| DaemonError::Protocol("malformed hello".into()))?;
     if hello.v != HELLO_VERSION {
         return refuse_attempt(
+            ui.as_ref(),
             &hub,
             &mut stream,
             peer_addr,
@@ -143,6 +146,7 @@ pub fn handle_connection(
             .map_err(|_| DaemonError::Protocol("malformed public key".into()))?,
         _ => {
             return refuse_attempt(
+                ui.as_ref(),
                 &hub,
                 &mut stream,
                 peer_addr,
@@ -157,6 +161,7 @@ pub fn handle_connection(
         Ok(key) => key,
         Err(_) => {
             return refuse_attempt(
+                ui.as_ref(),
                 &hub,
                 &mut stream,
                 peer_addr,
@@ -175,6 +180,7 @@ pub fn handle_connection(
     // register (issue #40 step 1), so this refusal is for a stranger.
     if hub.active_device().is_some() {
         return refuse_attempt(
+            ui.as_ref(),
             &hub,
             &mut stream,
             peer_addr,
@@ -195,6 +201,7 @@ pub fn handle_connection(
         Ok(grant) => Some(grant),
         Err(AccessError::Directory(error)) => {
             return refuse_attempt(
+                ui.as_ref(),
                 &hub,
                 &mut stream,
                 peer_addr,
@@ -212,6 +219,7 @@ pub fn handle_connection(
                 _ => AttemptReason::WrongCredentials,
             };
             return refuse_attempt(
+                ui.as_ref(),
                 &hub,
                 &mut stream,
                 peer_addr,
@@ -276,11 +284,12 @@ pub fn handle_connection(
                         time: hub.now(),
                         peer: peer_addr.to_string(),
                         device: Some(device),
-                        name: None,
+                        name: hub.known_name(&device),
                         claimed: Some(message.name.clone()),
                         reason,
                     };
-                    hub.record_attempt(&attempt);
+                    let gate = hub.record_attempt(&attempt);
+                    hub.raise_warning(&attempt, gate, ui.as_ref());
                     Some(error.to_string())
                 }
             };
@@ -393,6 +402,7 @@ pub fn handle_connection(
         sink.as_ref(),
         &mut clipboard,
         &negotiated.stop_rx,
+        &negotiated.warnings_rx,
         &wake_rx,
         &mut tally,
     );
@@ -480,13 +490,16 @@ impl SessionRights {
 }
 
 /// What consent approved and the session runs with: the effective scope, the
-/// rights re-evaluated on every pump pass, the hub's stop receiver, and the
-/// flag the session thread sets when its pump ends (issue #40 step 1).
+/// rights re-evaluated on every pump pass, the hub's stop receiver, the flag
+/// the session thread sets when its pump ends (issue #40 step 1), and the
+/// receiver the pump drains to send the host's red warnings to the controller
+/// (issue #40 step 4).
 struct Negotiated {
     scope: ScopeFlags,
     rights: SessionRights,
     stop_rx: mpsc::Receiver<()>,
     done: Arc<AtomicBool>,
+    warnings_rx: mpsc::Receiver<Warning>,
 }
 
 /// Ask for consent and, on approval, register the session as the one active
@@ -517,7 +530,7 @@ fn consent_phase(
 
     // One controller at a time, re-checked after the handshake.
     if hub.active_device().is_some() {
-        record_busy(hub, peer_addr, device, None);
+        record_busy(hub, ui, peer_addr, device, None);
         send_consent(
             session,
             &ConsentResult::denied("Somebody is already connected"),
@@ -588,14 +601,24 @@ fn consent_phase(
 
     // Register before the approval is sent, so a revoke landing during the
     // prompt can never be approved into a session nobody is watching. The
-    // duplicate stream lets the hub cut the session directly (task rd22).
+    // duplicate stream lets the hub cut the session directly (task rd22), and
+    // the warning channel lets the hub send the host's red warnings to this
+    // controller while it is connected (issue #40 step 4).
     let (stop_tx, stop_rx) = mpsc::channel();
+    let (warnings_tx, warnings_rx) = mpsc::channel();
     let done = Arc::new(AtomicBool::new(false));
     if hub
-        .register(device, name.to_string(), stop_tx, stream, Arc::clone(&done))
+        .register(
+            device,
+            name.to_string(),
+            stop_tx,
+            stream,
+            Arc::clone(&done),
+            warnings_tx,
+        )
         .is_err()
     {
-        record_busy(hub, peer_addr, device, None);
+        record_busy(hub, ui, peer_addr, device, None);
         send_consent(
             session,
             &ConsentResult::denied("Somebody is already connected"),
@@ -610,23 +633,31 @@ fn consent_phase(
         rights,
         stop_rx,
         done,
+        warnings_rx,
     }))
 }
 
-/// Record a busy refusal (issue #40 step 2): the slot filled between the
-/// hello check and consent, or the register lost the race. The name is the
-/// grant's subject name when the session got that far, the hello's claim
-/// otherwise.
-fn record_busy(hub: &DaemonHub, peer_addr: SocketAddr, device: DeviceId, name: Option<String>) {
+/// Record a busy refusal and raise its red warning (issue #40 step 2): the
+/// slot filled between the hello check and consent, or the register lost the
+/// race. The name is the grant's subject name when the session got that far,
+/// the hello's claim otherwise.
+fn record_busy(
+    hub: &DaemonHub,
+    ui: &dyn HostUi,
+    peer_addr: SocketAddr,
+    device: DeviceId,
+    name: Option<String>,
+) {
     let attempt = Attempt {
         time: hub.now(),
         peer: peer_addr.to_string(),
         device: Some(device),
-        name,
+        name: name.or_else(|| hub.known_name(&device)),
         claimed: None,
         reason: AttemptReason::Busy,
     };
-    hub.record_attempt(&attempt);
+    let gate = hub.record_attempt(&attempt);
+    hub.raise_warning(&attempt, gate, ui);
 }
 
 /// Stream frames while View holds, apply granted input while Control holds,
@@ -655,6 +686,7 @@ fn pump(
     sink: &dyn InputSink,
     clipboard: &mut Option<ClipboardWorker>,
     stop_rx: &mpsc::Receiver<()>,
+    warnings_rx: &mpsc::Receiver<Warning>,
     wake_rx: &mpsc::Receiver<PumpWake>,
     tally: &mut SessionTally,
 ) -> Result<(), DaemonError> {
@@ -706,6 +738,14 @@ fn pump(
             }
         } else {
             clipboard.take();
+        }
+
+        // Issue #40 step 4: a refused attempt's red warning reaches the person
+        // already connected, so they see who tried while they are here. The
+        // hub throttles warnings per address, so draining them on every pass
+        // costs nothing when nothing was refused.
+        while let Ok(warning) = warnings_rx.try_recv() {
+            send_warning(session, &warning)?;
         }
 
         if scope.has(ScopeFlag::View) {
@@ -894,7 +934,21 @@ fn send_consent(
     Ok(())
 }
 
-/// Refuse a hello before the handshake and note the reason.
+/// Send the host's red warning to the connected controller (issue #40 step 4):
+/// who tried, from where, from what place, and why it was refused. Bounded like
+/// every other message; a warning too large to ride one message is dropped -
+/// the host's own screen still shows it.
+fn send_warning(session: &mut Session<TcpStream>, warning: &Warning) -> Result<(), DaemonError> {
+    let mut message = vec![KIND_WARNING];
+    message.extend_from_slice(&serde_json::to_vec(warning)?);
+    if message.len() > WARNING_MAX_BYTES {
+        return Ok(());
+    }
+    session.send(&message)?;
+    Ok(())
+}
+
+/// Refuse a hello before the handshake.
 fn refuse(stream: &mut TcpStream, reason: &str) -> Result<(), DaemonError> {
     let ack = serde_json::to_vec(&HelloAck::refused(reason))?;
     write_bounded(stream, &ack, HELLO_MAX_BYTES)?;
@@ -902,11 +956,13 @@ fn refuse(stream: &mut TcpStream, reason: &str) -> Result<(), DaemonError> {
     Ok(())
 }
 
-/// Refuse a hello and record the attempt in the seven-day list (issue #40
-/// step 2): when, from where, which device, the name it claimed, and why. The
-/// gate decides whether a warning is raised now; the refusal text is what the
-/// controller reads.
+/// Refuse a hello before the handshake and note the reason, then raise the
+/// host's red warning when the gate says so (issue #40 steps 2 and 4): when,
+/// from where, which device, the name it claimed, and why. The refusal text is
+/// what the controller reads; the warning is what the host sees.
+#[allow(clippy::too_many_arguments)]
 fn refuse_attempt(
+    ui: &dyn HostUi,
     hub: &DaemonHub,
     stream: &mut TcpStream,
     peer_addr: SocketAddr,
@@ -915,15 +971,20 @@ fn refuse_attempt(
     reason: AttemptReason,
     text: &str,
 ) -> Result<(), DaemonError> {
+    // The name the inbound list knows for the device, when it knows one: a
+    // known device is shown as the owner's own word for it, and that is what
+    // makes the warning offer "Revoke this device" (issue #40 step 4).
+    let name = device.and_then(|device| hub.known_name(&device));
     let attempt = Attempt {
         time: hub.now(),
         peer: peer_addr.to_string(),
         device,
-        name: None,
+        name,
         claimed,
         reason,
     };
-    hub.record_attempt(&attempt);
+    let gate = hub.record_attempt(&attempt);
+    hub.raise_warning(&attempt, gate, ui);
     refuse(stream, text)
 }
 
