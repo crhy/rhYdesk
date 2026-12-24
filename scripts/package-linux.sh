@@ -170,6 +170,7 @@ Architecture: amd64
 Maintainer: rhYdesk <crhy@users.noreply.github.com>
 Section: utils
 Priority: optional
+License: LicenseRef-rhY-1.0 OR GPL-3.0-or-later
 Depends: libc6, libgcc-s1, libstdc++6, libgtk-3-0t64, libx11-6, libxext6, libxtst6, libxdamage1
 Recommends: zenity
 Description: Remote desktop between your own computers, with no servers

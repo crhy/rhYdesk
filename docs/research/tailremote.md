@@ -93,8 +93,9 @@ still requires real desktop control in both directions without internet,
 immediate Stop/Revoke and packet-capture evidence of peer-only traffic. Codec
 benchmarks cannot substitute for that demonstration.
 
-Tailremote is [AGPL-3.0](https://github.com/LewisOrton/tailremote/blob/8a7defaa922f4c1b45e6cd5b68b4409a4d3c4b20/LICENSE),
-as is rhYdesk. Before copying anything, retain copyright and license notices,
+Tailremote is [AGPL-3.0](https://github.com/LewisOrton/tailremote/blob/8a7defaa922f4c1b45e6cd5b68b4409a4d3c4b20/LICENSE);
+rhYdesk is under the rhY License 1.0 (LICENSE), whose point 7 offers GPL-3.0-or-later, which satisfies the AGPL for a
+program containing TailRemote-derived code. Before copying anything, retain copyright and license notices,
 record the source path and pinned commit, and inspect the selected code's
 transitive dependencies and licenses. Keep any reuse small enough to maintain
 locally.

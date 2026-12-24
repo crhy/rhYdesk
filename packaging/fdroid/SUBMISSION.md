@@ -170,10 +170,12 @@ com.huawei.*).
   `com.google.*`/`com.huawei.*`; the QR stack is camera (Apache-2.0) + zxing2
   (BSD); `dependenciesInfo` is disabled because AGP otherwise hides a
   Play-encrypted blob the scanner can't inspect.
-* **License `AGPL-3.0-or-later`**: the workspace `Cargo.toml` and every
-  source header say AGPL; RustDesk-derived files carry "(AGPL-3.0)" and the
-  root LICENSE is the AGPL-3.0 text. `-or-later` is declared because the
-  project does not pin a later version; fdroiddata accepts the SPDX id.
+* **License `GPL-3.0-or-later`**: the root LICENSE is the rhY License 1.0, a
+  modified GPL 3 whose point 7 offers the work under GPL-3.0-or-later, which is
+  the SPDX id fdroiddata accepts; the workspace `Cargo.toml` names
+  `LicenseRef-rhY-1.0 OR GPL-3.0-or-later`. RustDesk-derived files carry
+  "(AGPL-3.0)" headers and keep their terms, and the AGPL text ships in
+  `LICENSES/AGPL-3.0.txt`.
 
 ## Pre-submission blockers left for rhY
 

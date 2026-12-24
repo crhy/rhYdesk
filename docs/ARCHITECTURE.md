@@ -44,8 +44,11 @@ the criteria for any reuse.
 
 ## Licensing
 
-Code copied from RustDesk is AGPL-3.0, so rhYdesk is AGPL-3.0 (see LICENSE). Every copied file keeps its original copyright
-notice and gets a header naming the RustDesk file and commit it came from. Headscale (BSD-3-Clause) is run as a separate,
+rhYdesk is under the rhY License 1.0 (see LICENSE), a modified GPL 3. Code copied from RustDesk is AGPL-3.0 and keeps
+its own terms; point 7 of the rhY License offers the program as a whole under the GNU GPL version 3 or later, which
+satisfies the AGPL for a program that contains those files (the AGPL text ships in `LICENSES/AGPL-3.0.txt`). Every
+copied file keeps its original copyright notice and gets a header naming the RustDesk file and commit it came from;
+the list is in [LICENSING.md](LICENSING.md). Headscale (BSD-3-Clause) is run as a separate,
 pinned program, not linked; its licence ships alongside it.
 
 ## Order of work
