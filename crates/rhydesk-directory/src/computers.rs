@@ -327,6 +327,18 @@ impl Computers {
         self.persist()
     }
 
+    /// Store the pairing ticket passed on with this peer (issue #39 step 3):
+    /// the client presents it on connect, so the host admits it on the grant
+    /// the ticket's own use issued, with no prompt.
+    pub fn set_ticket(
+        &mut self,
+        device_id: &DeviceId,
+        ticket: Vec<u8>,
+    ) -> Result<(), ComputersError> {
+        self.find_mut(device_id)?.ticket = Some(ticket);
+        self.persist()
+    }
+
     /// The address book export: names and public fingerprints only, never
     /// grants or keys that authorize anything.
     pub fn export_address_book(&self) -> AddressBook {
