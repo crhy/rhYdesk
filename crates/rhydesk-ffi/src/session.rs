@@ -1569,6 +1569,9 @@ mod tests {
     }
 
     /// The fake host's parameters for the reconnect tests (task rd28).
+    /// `second_gate` holds the host's second connection until the test sends
+    /// on it (qr4b step 8): the reconnecting state then lasts as long as the
+    /// test needs to see it, instead of racing the 500 ms reconnect window.
     struct FakeReconnectHost {
         identity: Identity,
         keys: StaticKeys,
@@ -1578,6 +1581,7 @@ mod tests {
         second_frame: Option<Vec<u8>>,
         input_seen: Option<mpsc::Sender<InputEvent>>,
         connections: Arc<AtomicUsize>,
+        second_gate: mpsc::Receiver<()>,
     }
 
     /// A fake host that takes two connections on one listener (task rd28):
@@ -1598,11 +1602,20 @@ mod tests {
             second_frame,
             input_seen,
             connections,
+            second_gate,
         } = setup;
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let handle = std::thread::spawn(move || {
             for connection in 0..2 {
+                if connection == 1 {
+                    // qr4b step 8: hold the second connection until the test
+                    // has seen the reconnecting state, so the test never races
+                    // the short reconnect window.
+                    second_gate
+                        .recv()
+                        .expect("the test releases the second connection");
+                }
                 let mut session =
                     fake_host_connection(&listener, &host_identity, &host_keys, &connections);
                 let mut buffer = Vec::new();
@@ -2027,6 +2040,7 @@ mod tests {
         let host_device = DeviceId::from_public_key(&host_public);
         let connections = Arc::new(AtomicUsize::new(0));
         let (input_tx, input_rx) = mpsc::channel();
+        let (gate_tx, gate_rx) = mpsc::channel();
         let (host_addr, host) = fake_two_connection_host(FakeReconnectHost {
             identity: host_identity,
             keys: host_keys,
@@ -2036,6 +2050,7 @@ mod tests {
             second_frame: Some(test_frame(22)),
             input_seen: Some(input_tx),
             connections: Arc::clone(&connections),
+            second_gate: gate_rx,
         });
         pair_host(&dir, host_device, host_public, host_static, host_addr);
 
@@ -2061,6 +2076,10 @@ mod tests {
             ))
         });
         assert!(refused);
+
+        // qr4b step 8: the host held the second connection; release it now so
+        // the reconnecting state was seen before the reconnect completed.
+        gate_tx.send(()).unwrap();
 
         // The second connection re-consents and delivers a fresh frame.
         spin_until("the session is viewing again", || {
@@ -2101,6 +2120,7 @@ mod tests {
         let host_device = DeviceId::from_public_key(&host_public);
         let connections = Arc::new(AtomicUsize::new(0));
         let (input_tx, _input_rx) = mpsc::channel();
+        let (gate_tx, gate_rx) = mpsc::channel();
         let (host_addr, host) = fake_two_connection_host(FakeReconnectHost {
             identity: host_identity,
             keys: host_keys,
@@ -2110,6 +2130,7 @@ mod tests {
             second_frame: None,
             input_seen: Some(input_tx),
             connections: Arc::clone(&connections),
+            second_gate: gate_rx,
         });
         pair_host(&dir, host_device, host_public, host_static, host_addr);
 
@@ -2118,6 +2139,10 @@ mod tests {
             session_status().unwrap().phase == SESSION_PHASE_VIEWING
         });
         spin_until_value("the frame", || session_frame().unwrap());
+
+        // qr4b step 8: release the host's second connection so the refusal
+        // arrives; the host held it until now.
+        gate_tx.send(()).unwrap();
 
         // The reconnect is refused: the session ends with the host's reason.
         spin_until("the session fails", || {
