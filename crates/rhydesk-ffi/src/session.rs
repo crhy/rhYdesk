@@ -33,7 +33,7 @@ use rhydesk_core::protocol::{
 };
 use rhydesk_core::CoreError;
 use rhydesk_daemon::attempts::sanitize_name;
-use rhydesk_directory::Computers;
+use rhydesk_directory::{Computers, Ticket};
 use rhydesk_identity::{Identity, Vault, VaultError};
 #[cfg(any(target_os = "windows", all(unix, not(target_os = "android"))))]
 use rhydesk_session::ClipboardSync;
@@ -413,8 +413,9 @@ fn run_session(
     // for its host; the connect presents it and the host admits the phone's
     // standing grant without asking. A record without a ticket carries none,
     // and the host asks as before.
-    let ticket = select_peer(&computers, &name)
-        .ok()
+    let peer = select_peer(&computers, &name).ok();
+    let ticket = peer
+        .as_ref()
         .and_then(|record| record.ticket().map(|bytes| bytes.to_vec()));
     // Issue #39 step 2: when every remembered address fails, the ticket's mesh
     // block joins the owner's mesh with its single-use key and dials the host's
@@ -422,6 +423,10 @@ fn run_session(
     // app's own otherwise; the record lives beside the vault, so a joined mesh
     // survives a restart. The key is spent here and never stored.
     let hostname = self_name.clone();
+    // Issue #39 step 4: whether the join ran, so the stored ticket can lose its
+    // spent mesh key as soon as the computer is on the mesh.
+    let joined = Arc::new(AtomicBool::new(false));
+    let joined_c = Arc::clone(&joined);
     let mesh_join: MeshJoinCallback =
         Arc::new(move |login_server: &str, auth_key: &str, _alias: &str| {
             let mesh: Arc<dyn crate::meshjoin::MeshClient> = if crate::meshjoin::daemon_running() {
@@ -431,6 +436,7 @@ fn run_session(
             };
             crate::meshjoin::ensure_mesh_joined(&dir, &mesh, login_server, auth_key, &hostname)
                 .map_err(|error| CoreError::Protocol(error.message()))?;
+            joined_c.store(true, Ordering::Relaxed);
             Ok(
                 Arc::new(move |addr: std::net::SocketAddr| mesh.dial_tcp(addr))
                     as Arc<
@@ -487,6 +493,22 @@ fn run_session(
         // Disconnected while connecting: drop the session quietly.
         let _ = established.session.close();
         return;
+    }
+    // Issue #39 step 4: the mesh key has been spent, so the ticket this client
+    // keeps loses its mesh block as soon as it has joined.
+    if joined.load(Ordering::Relaxed) {
+        if let Some(record) = peer.as_ref() {
+            let host_device = record.device_id();
+            if let Some(raw) = record.ticket().map(|bytes| bytes.to_vec()) {
+                if let Ok(ticket) = Ticket::parse(&raw) {
+                    if ticket.mesh().is_some() {
+                        let stripped = ticket.without_mesh(&identity);
+                        let _ =
+                            computers.set_ticket(&host_device, stripped.signed_bytes().to_vec());
+                    }
+                }
+            }
+        }
     }
     set_viewing(&state, &established, &clipboard);
     // A short read budget wakes the loop while the host is quiet so queued
@@ -1959,6 +1981,22 @@ mod tests {
         });
         let viewing = session_status().unwrap();
         assert_eq!(viewing.route.as_deref(), Some("100.64.0.7:21001"));
+
+        // Issue #39 step 4: the key has been spent, so the ticket the client
+        // keeps no longer carries it.
+        let stored = Computers::open(&dir)
+            .unwrap()
+            .get(&host_device)
+            .unwrap()
+            .ticket()
+            .unwrap()
+            .to_vec();
+        let parsed = Ticket::parse(&stored).expect("the stored ticket parses");
+        assert!(parsed.mesh().is_none());
+        assert!(!stored
+            .windows(b"nodekey-xyz".len())
+            .any(|window| window == b"nodekey-xyz"));
+
         disconnect_session().unwrap();
         host.join().unwrap();
         crate::meshjoin::set_daemon_control_override(None);
