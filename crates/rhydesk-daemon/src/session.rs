@@ -740,6 +740,10 @@ fn pump(
 ) -> Result<(), DaemonError> {
     let mut message = Vec::new();
     let mut first_pass = true;
+    // qr3c: a mesh key the owner's headscale issues on its own thread comes
+    // back through this channel; the pump sends the reply on its next pass,
+    // so the slow command never stops the session's frames.
+    let (mesh_tx, mesh_rx) = mpsc::channel();
     // Task rk3b step 6: a copy over the single-message bound arrives as
     // several chunked messages; the reassembler collects them into one text.
     let mut clipboard_reassembler = ClipboardReassembler::default();
@@ -794,6 +798,16 @@ fn pump(
         // costs nothing when nothing was refused.
         while let Ok(warning) = warnings_rx.try_recv() {
             send_warning(session, &warning)?;
+        }
+
+        // qr3c: a mesh reply the owner's headscale thread finished goes out
+        // here, never on the thread that ran the command.
+        while let Ok(reply) = mesh_rx.try_recv() {
+            let reply_payload = serde_json::to_vec(&reply)?;
+            let mut out = Vec::with_capacity(1 + reply_payload.len());
+            out.push(KIND_MESH_REPLY);
+            out.extend_from_slice(&reply_payload);
+            session.send(&out)?;
         }
 
         if scope.has(ScopeFlag::View) {
@@ -864,8 +878,10 @@ fn pump(
                         KIND_KEYFRAME => source.request_keyframe(),
                         // Issue #39: the controller asks for a single-use mesh
                         // key so it can join the owner's mesh and reach the host
-                        // from any network. The host issues one and sends back
-                        // the mesh block.
+                        // from any network. qr3c: only a device whose own grant
+                        // is live, standing and has no `via` - a phone paired
+                        // directly by QR - gets one; everybody else is refused
+                        // at once with "not allowed" and no key is created.
                         KIND_MESH_REQUEST => {
                             if message.len() > MESH_REQUEST_MAX_BYTES {
                                 return Err(DaemonError::Protocol("mesh request too large".into()));
@@ -874,31 +890,50 @@ fn pump(
                             let client_id = request.client.parse().map_err(|_| {
                                 DaemonError::Protocol("invalid client device id".into())
                             })?;
-                            let reply = match hub.issue_client_mesh_key(&client_id, &request.name) {
-                                Ok(Some(mesh)) => MeshReply {
-                                    login_server: Some(mesh.login_server),
-                                    auth_key: Some(mesh.auth_key),
-                                    host_addr: Some(mesh.host_addr.to_string()),
-                                    error: None,
-                                },
-                                Ok(None) => MeshReply {
+                            if !hub.is_qr_paired_phone(&device) {
+                                let reply = MeshReply {
                                     login_server: None,
                                     auth_key: None,
                                     host_addr: None,
-                                    error: Some("host has no mesh".into()),
-                                },
-                                Err(e) => MeshReply {
-                                    login_server: None,
-                                    auth_key: None,
-                                    host_addr: None,
-                                    error: Some(e.to_string()),
-                                },
-                            };
-                            let reply_payload = serde_json::to_vec(&reply)?;
-                            let mut out = Vec::with_capacity(1 + reply_payload.len());
-                            out.push(KIND_MESH_REPLY);
-                            out.extend_from_slice(&reply_payload);
-                            session.send(&out)?;
+                                    error: Some("not allowed".into()),
+                                };
+                                let reply_payload = serde_json::to_vec(&reply)?;
+                                let mut out = Vec::with_capacity(1 + reply_payload.len());
+                                out.push(KIND_MESH_REPLY);
+                                out.extend_from_slice(&reply_payload);
+                                session.send(&out)?;
+                                continue;
+                            }
+                            // The headscale command runs on its own thread so
+                            // the pump keeps streaming frames while it works;
+                            // the reply goes out on the pump's next pass.
+                            let hub_work = hub.clone();
+                            let reply_tx = mesh_tx.clone();
+                            std::thread::spawn(move || {
+                                let reply = match hub_work
+                                    .issue_client_mesh_key(&client_id, &request.name)
+                                {
+                                    Ok(Some(mesh)) => MeshReply {
+                                        login_server: Some(mesh.login_server),
+                                        auth_key: Some(mesh.auth_key),
+                                        host_addr: Some(mesh.host_addr.to_string()),
+                                        error: None,
+                                    },
+                                    Ok(None) => MeshReply {
+                                        login_server: None,
+                                        auth_key: None,
+                                        host_addr: None,
+                                        error: Some("host has no mesh".into()),
+                                    },
+                                    Err(e) => MeshReply {
+                                        login_server: None,
+                                        auth_key: None,
+                                        host_addr: None,
+                                        error: Some(e.to_string()),
+                                    },
+                                };
+                                let _ = reply_tx.send(reply);
+                            });
                         }
                         KIND_FRAME => {
                             return Err(DaemonError::Protocol(

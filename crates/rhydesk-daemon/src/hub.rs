@@ -11,6 +11,7 @@
 //! tick services [`DaemonHub::revoke_now`] (the direct signal) and
 //! [`DaemonHub::stop`] (the sysvinit stop path).
 
+use std::collections::HashMap;
 use std::io;
 use std::net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
@@ -87,6 +88,11 @@ struct GrantWatch {
 /// revoked, so neither can slip in between the other's steps.
 static TICKETS: Mutex<()> = Mutex::new(());
 
+/// At most this many mesh keys per phone in an hour (qr3c).
+const MESH_KEYS_PER_HOUR: usize = 10;
+/// The rate-limit window in seconds (qr3c).
+const MESH_KEY_WINDOW_SECS: u64 = 3600;
+
 /// The name a stranger gave itself, fit for a list: at most 40 characters, no
 /// control characters and none that turn the writing direction around.
 fn clean_name(name: &str, device: &DeviceId) -> String {
@@ -142,6 +148,12 @@ pub struct DaemonHub {
     /// means the daemon's own `$DISPLAY`. The binary leaves it alone; the
     /// end-to-end tests point it at a private Xvfb.
     display: Option<String>,
+    /// The sha256 the mesh invite pins the owner's headscale binary to
+    /// (qr3c): the pinned release in production, a fake CLI in the tests.
+    mesh_pin: Arc<Mutex<String>>,
+    /// The mesh keys each phone drew, by the second they were issued (qr3c):
+    /// at most ten per hour, counted on the hub's clock.
+    mesh_keys: Arc<Mutex<HashMap<DeviceId, Vec<u64>>>>,
 }
 
 impl DaemonHub {
@@ -182,6 +194,8 @@ impl DaemonHub {
             place,
             blocks,
             display: None,
+            mesh_pin: Arc::new(Mutex::new(rhydesk_mesh::HEADSCALE_SHA256.to_string())),
+            mesh_keys: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -189,6 +203,17 @@ impl DaemonHub {
     /// daemon's own `$DISPLAY`; a test passes a private Xvfb name.
     pub fn with_display(mut self, display: Option<String>) -> Self {
         self.display = display;
+        self
+    }
+
+    /// The sha256 the mesh invite pins the owner's headscale binary to
+    /// (qr3c): production keeps the pinned release; a test points it at a
+    /// fake CLI whose hash it computed.
+    pub fn with_mesh_pin(self, pin: impl Into<String>) -> Self {
+        *self
+            .mesh_pin
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = pin.into();
         self
     }
 
@@ -535,16 +560,54 @@ impl DaemonHub {
         Ok(grant)
     }
 
+    /// Whether the device is a phone paired directly by QR (qr3c): its own
+    /// grant is live - not revoked, not expired - standing, and carries no
+    /// `via`, so a client a phone passed its access on is not one.
+    pub fn is_qr_paired_phone(&self, device: &DeviceId) -> bool {
+        Access::open_with(&self.data_dir, self.clock.clone())
+            .ok()
+            .and_then(|access| access.get(device).cloned())
+            .is_some_and(|grant| {
+                !grant.is_revoked()
+                    && grant.is_standing()
+                    && grant.via().is_none()
+                    && grant.expiry().is_none_or(|expiry| self.now() < expiry)
+            })
+    }
+
     /// Issue a single-use mesh key for a client so it can join the owner's mesh
     /// and reach the host from any network (issue #39). Returns the mesh block
     /// the ticket carries: the login server, the single-use auth key, and the
     /// host's tailnet address. `None` when the host has no mesh or the owner
     /// pointer is missing.
+    ///
+    /// qr3c: only a device whose own grant is live, standing and has no `via`
+    /// - a phone paired directly by QR - gets a key. Everybody else is
+    /// refused with "not allowed" and no key is created, and a phone draws at
+    /// most [`MESH_KEYS_PER_HOUR`] keys in an hour.
     pub fn issue_client_mesh_key(
         &self,
-        _client: &DeviceId,
+        client: &DeviceId,
         _name: &str,
     ) -> Result<Option<MeshTicket>, DaemonError> {
+        if !self.is_qr_paired_phone(client) {
+            return Err(DaemonError::Protocol("not allowed".into()));
+        }
+        // At most ten keys in an hour per phone, counted on the hub's clock
+        // so an injected-clock test decides time without sleeping.
+        {
+            let now = self.now();
+            let mut keys = self
+                .mesh_keys
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            let times = keys.entry(*client).or_default();
+            times.retain(|issued| now < issued.saturating_add(MESH_KEY_WINDOW_SECS));
+            if times.len() >= MESH_KEYS_PER_HOUR {
+                return Err(DaemonError::Protocol("not allowed".into()));
+            }
+            times.push(now);
+        }
         // The host must have mesh membership.
         let member = mesh::load(&self.data_dir).ok_or(DaemonError::Protocol(
             "host has no mesh membership".to_string(),
@@ -555,7 +618,12 @@ impl DaemonHub {
             .ok_or(DaemonError::Protocol("no mesh owner pointer".to_string()))?;
         let (binary, config) = owner;
         // Create a tagged user + single-use key for the client.
-        let invite = rhydesk_mesh::invite_phone(&binary, &config, rhydesk_mesh::HEADSCALE_SHA256)
+        let pin = self
+            .mesh_pin
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone();
+        let invite = rhydesk_mesh::invite_phone(&binary, &config, &pin)
             .map_err(|e| DaemonError::Protocol(e.to_string()))?;
         // Parse the host's mesh address as IPv4.
         let host_addr: std::net::Ipv4Addr =
@@ -1150,6 +1218,365 @@ mod tests {
 
     fn view_and_control() -> ScopeFlags {
         ScopeFlags::from_flags([ScopeFlag::View, ScopeFlag::Control])
+    }
+
+    // ---- qr3c: only a phone paired directly by QR gets a mesh key ----
+    //
+    // The rule: the session's controller gets a key only when its own grant
+    // is live, standing and has no `via`; everybody else is refused with
+    // "not allowed" and no key is created. A phone draws at most ten keys in
+    // an hour, and the headscale command never stops the session's frames.
+
+    /// The mesh setup a phone invite needs inside the daemon's directory
+    /// (qr3c): a membership record, an owner pointer, the owner's settings
+    /// and config, and a fake headscale CLI that sleeps `delay_secs` before
+    /// answering. Returns the binary and the file the CLI records its
+    /// arguments in; the hub pins the binary through `with_mesh_pin`.
+    #[cfg(unix)]
+    fn mesh_invite_setup(dir: &Path, delay_secs: u64) -> (PathBuf, PathBuf) {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+
+        let owner = dir.join("owner");
+        std::fs::create_dir_all(&owner).unwrap();
+        std::fs::write(
+            owner.join("config.yaml"),
+            "server_url: \"https://owner.example:443\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            owner.join("mesh.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "enabled": true,
+                "server_url": "https://owner.example:443",
+                "listen_addr": "0.0.0.0:8080",
+                "headscale_version": rhydesk_mesh::HEADSCALE_VERSION,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let record = dir.join("headscale-args.txt");
+        let binary = dir.join("fake-headscale");
+        let contents = format!(
+            "#!/bin/sh\nsleep {}\nprintf '%s\\n' \"$@\" >> {}\ncase \"$*\" in\n  *\"users create\"*) echo '{{\"id\": 7, \"name\": \"phone-abc\"}}' ;;\n  *preauthkeys*) echo '{{\"id\": 3, \"key\": \"nodekey-xyz\", \"reusable\": false}}' ;;\nesac\n",
+            delay_secs,
+            record.display()
+        );
+        // Written through a short-lived subprocess, the pattern invite.rs
+        // uses: the test process never holds a write fd on the binary, so a
+        // parallel test's fork leaves no inherited writer behind.
+        let staging = dir.join("fake-headscale.staging");
+        let mut child = Command::new("/bin/sh")
+            .arg("-c")
+            .arg(r#"cat > "$1" && sync "$1" && chmod 755 "$1" && mv "$1" "$2""#)
+            .arg("sh")
+            .arg(&staging)
+            .arg(&binary)
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(contents.as_bytes())
+            .unwrap();
+        assert!(
+            child.wait().unwrap().success(),
+            "writing the fake CLI failed"
+        );
+
+        crate::mesh::save(
+            dir,
+            &crate::mesh::MeshMember {
+                version: crate::mesh::MESH_MEMBER_VERSION,
+                login_server: "https://owner.example".to_string(),
+                address: "100.64.0.5".to_string(),
+                hostname: "host".to_string(),
+            },
+        )
+        .unwrap();
+        rhydesk_mesh::MeshOwnerPointer::save(
+            dir,
+            &rhydesk_mesh::MeshOwnerPointer {
+                binary: binary.clone(),
+                data_dir: owner,
+            },
+        )
+        .unwrap();
+        (binary, record)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_phone_paired_by_qr_gets_a_mesh_key_even_view_only() {
+        // qr3c: the phone's own grant is live, standing and has no `via`, so
+        // it gets a key - the view-only scope changes nothing about the rule.
+        let dir = testutil::temp_dir("mesh-key-phone");
+        let host = Identity::generate();
+        let phone = Identity::generate();
+        GrantStore::open(&dir)
+            .unwrap()
+            .issue_standing(
+                *host.device_id(),
+                *phone.device_id(),
+                "Phone",
+                ScopeFlags::from_flags([ScopeFlag::View]),
+                None,
+                None,
+            )
+            .unwrap();
+        let (binary, _record) = mesh_invite_setup(&dir, 0);
+        let hub = DaemonHub::new_with_clock(
+            host,
+            StaticKeys::generate(),
+            dir.clone(),
+            Arc::new(SystemClock),
+        )
+        .with_mesh_pin(rhydesk_mesh::sha256_of(&binary).unwrap());
+        let ticket = hub
+            .issue_client_mesh_key(phone.device_id(), "Phone")
+            .expect("a paired phone gets a key")
+            .expect("the host has a mesh");
+        assert_eq!(ticket.auth_key, "nodekey-xyz");
+        assert_eq!(ticket.host_addr.to_string(), "100.64.0.5");
+        testutil::cleanup(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_client_a_phone_passed_on_gets_no_mesh_key() {
+        // qr3c: the client's grant carries a `via` - a phone passed its
+        // access on - so it is not a phone and gets no key; the headscale
+        // CLI never runs.
+        let dir = testutil::temp_dir("mesh-key-via");
+        let host = Identity::generate();
+        let phone = Identity::generate();
+        let client = Identity::generate();
+        GrantStore::open(&dir)
+            .unwrap()
+            .issue_standing(
+                *host.device_id(),
+                *client.device_id(),
+                "Client",
+                view_and_control(),
+                None,
+                Some(*phone.device_id()),
+            )
+            .unwrap();
+        let (binary, record) = mesh_invite_setup(&dir, 0);
+        let hub = DaemonHub::new_with_clock(
+            host,
+            StaticKeys::generate(),
+            dir.clone(),
+            Arc::new(SystemClock),
+        )
+        .with_mesh_pin(rhydesk_mesh::sha256_of(&binary).unwrap());
+        let error = hub
+            .issue_client_mesh_key(client.device_id(), "Client")
+            .expect_err("a client with a via is not a phone");
+        assert!(
+            error.to_string().contains("not allowed"),
+            "the refusal must say not allowed, got {error}"
+        );
+        assert!(!record.exists(), "the headscale CLI must never run");
+        testutil::cleanup(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_grant_that_is_not_standing_gets_no_mesh_key() {
+        // qr3c: a session grant (not standing) is not a phone pairing, so no
+        // key is created and the headscale CLI never runs.
+        let dir = testutil::temp_dir("mesh-key-not-standing");
+        let host = Identity::generate();
+        let client = Identity::generate();
+        GrantStore::open(&dir)
+            .unwrap()
+            .issue(
+                *host.device_id(),
+                *client.device_id(),
+                "Client",
+                view_and_control(),
+                None,
+            )
+            .unwrap();
+        let (binary, record) = mesh_invite_setup(&dir, 0);
+        let hub = DaemonHub::new_with_clock(
+            host,
+            StaticKeys::generate(),
+            dir.clone(),
+            Arc::new(SystemClock),
+        )
+        .with_mesh_pin(rhydesk_mesh::sha256_of(&binary).unwrap());
+        let error = hub
+            .issue_client_mesh_key(client.device_id(), "Client")
+            .expect_err("a non-standing grant is not a phone pairing");
+        assert!(
+            error.to_string().contains("not allowed"),
+            "the refusal must say not allowed, got {error}"
+        );
+        assert!(!record.exists(), "the headscale CLI must never run");
+        testutil::cleanup(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_eleventh_mesh_key_in_an_hour_gets_none() {
+        // qr3c: a phone draws at most ten keys in an hour; the eleventh in
+        // the same hour is refused with "not allowed" and no key is created.
+        // The injected clock keeps the hour deterministic (AGENTS.md).
+        let dir = testutil::temp_dir("mesh-key-rate");
+        let host = Identity::generate();
+        let phone = Identity::generate();
+        GrantStore::open(&dir)
+            .unwrap()
+            .issue_standing(
+                *host.device_id(),
+                *phone.device_id(),
+                "Phone",
+                view_and_control(),
+                None,
+                None,
+            )
+            .unwrap();
+        let (binary, _record) = mesh_invite_setup(&dir, 0);
+        let hub = DaemonHub::new_with_clock(
+            host,
+            StaticKeys::generate(),
+            dir.clone(),
+            Arc::new(FixedClock::new(1_700_000_000)),
+        )
+        .with_mesh_pin(rhydesk_mesh::sha256_of(&binary).unwrap());
+        for _ in 0..10 {
+            hub.issue_client_mesh_key(phone.device_id(), "Phone")
+                .expect("keys one to ten");
+        }
+        let error = hub
+            .issue_client_mesh_key(phone.device_id(), "Phone")
+            .expect_err("the eleventh in an hour is refused");
+        assert!(
+            error.to_string().contains("not allowed"),
+            "the refusal must say not allowed, got {error}"
+        );
+        testutil::cleanup(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn frames_go_on_while_a_slow_headscale_runs() {
+        // qr3c: the headscale command runs on its own thread, so the pump
+        // keeps streaming frames while a two-second command works; the reply
+        // lands once it is ready.
+        use crate::protocol::{MeshReply, MeshRequest, KIND_MESH_REPLY, KIND_MESH_REQUEST};
+
+        let dir = testutil::temp_dir("mesh-key-slow");
+        let host = Identity::generate();
+        let host_key = host.public_key();
+        let host_keys = StaticKeys::generate();
+        let host_public: [u8; 32] = *host_keys.public();
+        let phone = Identity::generate();
+        GrantStore::open(&dir)
+            .unwrap()
+            .issue_standing(
+                *host.device_id(),
+                *phone.device_id(),
+                "Phone",
+                view_and_control(),
+                None,
+                None,
+            )
+            .unwrap();
+        let (binary, _record) = mesh_invite_setup(&dir, 2);
+        let queue = Arc::new(FrameQueue::new());
+        let queue_for_hub = Arc::clone(&queue);
+        let ui = Arc::new(FixedHostUi::new(ConsentDecision::approved(
+            view_and_control(),
+        )));
+        let hub = DaemonHub::new_with_clock(host, host_keys, dir.clone(), Arc::new(SystemClock))
+            .with_mesh_pin(rhydesk_mesh::sha256_of(&binary).unwrap());
+        let listener = DaemonHub::bind(0).unwrap();
+        let mut addr = listener.local_addr().unwrap();
+        addr.set_ip(IpAddr::from(std::net::Ipv4Addr::LOCALHOST));
+        let thread_hub = hub.clone();
+        std::thread::spawn(move || {
+            let _ = thread_hub.run(
+                listener,
+                ui,
+                queue_for_hub as Arc<dyn FrameSource>,
+                Arc::new(NoopInputSink),
+            );
+        });
+
+        let stream = TcpStream::connect(addr).expect("the phone must reach the daemon");
+        let (mut session, _consent) =
+            establish_on(stream, &phone, host_key, &host_public, &["view", "control"])
+                .expect("the session must establish");
+        queue.push(Frame::new(0, 0, 640, 480, vec![0x5A; 40_000]));
+        let mut message = vec![KIND_MESH_REQUEST];
+        message.extend_from_slice(
+            &serde_json::to_vec(&MeshRequest {
+                client: phone.device_id().to_string(),
+                name: "Phone".to_string(),
+            })
+            .unwrap(),
+        );
+        session.send(&message).unwrap();
+
+        // The frame arrives while the two-second command still runs: the pump
+        // was never blocked by it.
+        let mut assembler = FrameAssembler::new();
+        let mut buffer = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let frame = loop {
+            if session.recv(&mut buffer).is_ok() {
+                match buffer.first().copied() {
+                    Some(KIND_FRAME) => {
+                        if let Some(frame) = assembler.feed(&buffer).unwrap() {
+                            break frame;
+                        }
+                    }
+                    Some(KIND_MESH_REPLY) => panic!("the reply must not precede the frame"),
+                    Some(KIND_ENDPOINTS) => {}
+                    other => panic!("unexpected message kind {other:?}"),
+                }
+            }
+            assert!(
+                Instant::now() < deadline,
+                "no frame arrived while the command runs"
+            );
+        };
+        assert_eq!(frame.seq, 0, "the frame must arrive during the command");
+
+        // Then the reply lands once the headscale is done.
+        let reply: MeshReply;
+        loop {
+            if session.recv(&mut buffer).is_ok() {
+                match buffer.first().copied() {
+                    Some(KIND_MESH_REPLY) => {
+                        reply = serde_json::from_slice(&buffer[1..]).unwrap();
+                        break;
+                    }
+                    Some(KIND_FRAME) => {
+                        let _ = assembler.feed(&buffer);
+                    }
+                    Some(KIND_ENDPOINTS) => {}
+                    other => panic!("unexpected message kind {other:?}"),
+                }
+            }
+            assert!(
+                Instant::now() < deadline + Duration::from_secs(30),
+                "no mesh reply arrived"
+            );
+        }
+        assert!(
+            reply.error.is_none(),
+            "the paired phone gets a key, got {reply:?}"
+        );
+        assert_eq!(reply.auth_key.as_deref(), Some("nodekey-xyz"));
+        hub.stop();
+        testutil::cleanup(&dir);
     }
 
     /// A notifier that records what the hub announces, so a test waits on a
