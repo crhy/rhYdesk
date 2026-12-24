@@ -82,6 +82,10 @@ pub struct ShareState {
     pub mesh_key_id: Option<u64>,
     /// Seconds the share window stays open.
     pub timeout_secs: Option<u64>,
+    /// Whether incoming connections are off (issue #39): the share window says
+    /// so before the QR is shown, because a scanned QR gets in only when the
+    /// switch is on.
+    pub incoming_off: bool,
     /// The claim waiting for the host's answer, when the prompt is open.
     pub claim: Option<ClaimInfo>,
     /// The last failure, when the flow failed.
@@ -242,6 +246,9 @@ fn apply_share_line(state: &mut ShareState, line: &str) {
         state.mesh_username = Some(rest.to_string());
     } else if let Some(rest) = line.strip_prefix("mesh-key-id: ") {
         state.mesh_key_id = rest.trim().parse().ok();
+    } else if line.starts_with("incoming off: ") {
+        // Issue #39: the CLI says so before the QR; the window shows it too.
+        state.incoming_off = true;
     } else if let Some(secs) = parse_window(line) {
         state.timeout_secs = Some(secs);
         if state.phase == PHASE_STARTING {
@@ -887,6 +894,25 @@ mod tests {
             state.words.as_deref(),
             Some("abandon abandon about crafty cash dog eagle easy fancy fall fetch field find")
         );
+    }
+
+    #[test]
+    fn the_incoming_off_line_is_said_before_the_qr() {
+        // Issue #39: with incoming connections off the CLI says so before the
+        // QR is shown; the share window carries the word so it can show the
+        // same warning next to the QR.
+        let mut state = ShareState {
+            phase: PHASE_STARTING.to_string(),
+            ..Default::default()
+        };
+        assert!(!state.incoming_off);
+        apply_share_line(
+            &mut state,
+            "incoming off: this computer is not accepting connections right now; a scanned QR gets in only when incoming connections are on",
+        );
+        assert!(state.incoming_off);
+        apply_share_line(&mut state, "qr: rhYdesk:payload");
+        assert_eq!(state.qr_text.as_deref(), Some("rhYdesk:payload"));
     }
 
     #[test]

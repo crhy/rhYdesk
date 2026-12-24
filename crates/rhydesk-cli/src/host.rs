@@ -168,6 +168,15 @@ pub fn run_share(
     writeln!(out, "listening on {addr}")?;
     writeln!(out, "host: {}", identity.device_id())?;
     writeln!(out, "name: {}", options.name)?;
+    // Issue #39: with incoming connections off the daemon refuses everyone,
+    // standing or not, so the QR opens nothing until the switch is on. Say so
+    // before the QR is shown, not after a claimant knocked in vain.
+    if !rhydesk_daemon::notify::incoming_setting(data_dir) {
+        writeln!(
+            out,
+            "incoming off: this computer is not accepting connections right now; a scanned QR gets in only when incoming connections are on"
+        )?;
+    }
     if options.words {
         // Protected transfer (design section 03): the words are fresh and are
         // not the pairing secret; they only unlock the envelope.

@@ -318,6 +318,11 @@ pub(crate) fn start_session_in(dir: &Path, name: &str) -> Result<SessionState, F
     );
     let prepared = SessionInputs {
         name: name.to_string(),
+        // Issue #39: what this computer calls itself in a pairing ticket; the
+        // host cleans it, so the display name rides as it is.
+        self_name: crate::machine::load_config(dir)?
+            .map(|config| config.display_name)
+            .unwrap_or_default(),
         identity,
         keys,
         computers,
@@ -357,6 +362,8 @@ pub(crate) fn start_session_in(dir: &Path, name: &str) -> Result<SessionState, F
 /// The prepared inputs for the session thread.
 struct SessionInputs {
     name: String,
+    /// What this computer calls itself in a pairing ticket (issue #39).
+    self_name: String,
     identity: Identity,
     keys: StaticKeys,
     computers: Computers,
@@ -376,6 +383,7 @@ fn run_session(
 ) {
     let SessionInputs {
         name,
+        self_name,
         identity,
         keys,
         mut computers,
@@ -397,6 +405,10 @@ fn run_session(
         // whose VP9 decoder reads I444 streams on Linux, Windows and Android;
         // an older host ignores the flag and sends I420.
         i444: true,
+        // Issue #39: the app's connect carries no ticket of its own yet; the
+        // host names the device by its fingerprint when the name is empty.
+        ticket: None,
+        self_name,
     };
     let mut progress = |phase: ConnectPhase| {
         let mut current = state.lock().unwrap();

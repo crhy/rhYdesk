@@ -5,7 +5,7 @@
 use std::io::Write;
 use std::path::Path;
 
-use rhydesk_directory::{parse_route, Access, Computers, GrantStore};
+use rhydesk_directory::{parse_route, Access, Computers, GrantStore, TicketEpoch};
 use rhydesk_identity::{DeviceId, Identity, Vault, VaultError};
 use rhydesk_transport::StaticKeys;
 
@@ -104,10 +104,14 @@ pub fn run_access(data_dir: &Path, out: &mut impl Write) -> Result<(), CliError>
 /// Run `rhydesk revoke <device-id>`: revoke a device's inbound grant now, after
 /// describing exactly what changes. The write goes through [`GrantStore`], the
 /// single writer: a list that changed under this command is refused, never
-/// overwritten.
+/// overwritten. A phone that passed grants on is offered "this phone and
+/// everything it passed on" (issue #39): accepting revokes the phone, every
+/// grant it passed on, and raises its ticket epoch so its unused tickets stay
+/// void. `confirm` is the owner's answer to the printed question.
 pub fn run_revoke(
     data_dir: &Path,
     device_id: &DeviceId,
+    confirm: &mut dyn FnMut(&str) -> std::io::Result<String>,
     out: &mut impl Write,
 ) -> Result<(), CliError> {
     let access = Access::open(data_dir)?;
@@ -118,6 +122,41 @@ pub fn run_revoke(
         return Ok(());
     }
     writeln!(out, "{}", plan.describe())?;
+
+    // Issue #39: a phone that passed grants on can be revoked together with
+    // everything it passed on. Its unused tickets go stale with it, so a phone
+    // paired again cannot reuse them.
+    let passed: Vec<_> = access
+        .list()
+        .into_iter()
+        .filter(|grant| grant.via() == Some(*device_id) && !grant.is_revoked())
+        .collect();
+    if !passed.is_empty() {
+        let question = format!(
+            "Revoke {} and everything it passed on ({} devices)?\nNobody else is touched. Type yes: ",
+            access
+                .get(device_id)
+                .map(|grant| grant.subject_name())
+                .unwrap_or("this phone"),
+            passed.len()
+        );
+        if confirm(&question)?.trim() == "yes" {
+            let store = GrantStore::open(data_dir)?;
+            let (closed, _) = store.revoke_phone(device_id)?;
+            TicketEpoch::open(data_dir)
+                .map_err(|error| CliError::Protocol(error.to_string()))?
+                .set(device_id, unix_now())
+                .map_err(|error| CliError::Protocol(error.to_string()))?;
+            writeln!(
+                out,
+                "revoked {device_id} and everything it passed on ({} devices)",
+                closed.len()
+            )?;
+            out.flush()?;
+            return Ok(());
+        }
+    }
+
     let store = GrantStore::open(data_dir)?;
     let (closed, _) = store.revoke(device_id)?;
     if closed.is_empty() {
@@ -390,5 +429,82 @@ mod tests {
         ));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn revoke_offers_the_phone_and_everything_it_passed_on() {
+        // Issue #39 step 3: revoking a phone that passed grants on offers
+        // "this phone and everything it passed on". Yes revokes the phone and
+        // everything it passed on and raises its ticket epoch; no revokes the
+        // phone alone and leaves what it passed on.
+        use rhydesk_directory::ScopeFlags;
+
+        let dir = std::env::temp_dir().join(format!(
+            "rhydesk-cli-revoke-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let host = DeviceId::from_public_key(&[1u8; 32]);
+        let phone = DeviceId::from_public_key(&[2u8; 32]);
+        let passed = DeviceId::from_public_key(&[3u8; 32]);
+
+        let seed = |dir: &std::path::Path| {
+            let store = GrantStore::open(dir).unwrap();
+            store
+                .issue_standing(host, phone, "Phone", ScopeFlags::VIEW, None, None)
+                .unwrap();
+            store
+                .issue_standing(
+                    host,
+                    passed,
+                    "Passed laptop",
+                    ScopeFlags::VIEW,
+                    None,
+                    Some(phone),
+                )
+                .unwrap();
+        };
+        seed(&dir);
+
+        // Yes: the phone and everything it passed on go, and the epoch rises.
+        let mut out = Vec::new();
+        let mut answers = vec!["yes".to_string()];
+        run_revoke(&dir, &phone, &mut |_: &str| Ok(answers.remove(0)), &mut out).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("everything it passed on"), "{text}");
+        let access = Access::open(&dir).unwrap();
+        assert!(access.get(&phone).unwrap().is_revoked());
+        assert!(access.get(&passed).unwrap().is_revoked());
+        let epoch = TicketEpoch::open(&dir).unwrap();
+        assert!(epoch.cutoff(&phone) > 0, "the epoch was raised");
+
+        // No: the phone alone goes, what it passed on stays.
+        let dir_no = std::env::temp_dir().join(format!(
+            "rhydesk-cli-revoke-no-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        seed(&dir_no);
+        let mut out = Vec::new();
+        let mut answers = vec!["no".to_string()];
+        run_revoke(
+            &dir_no,
+            &phone,
+            &mut |_: &str| Ok(answers.remove(0)),
+            &mut out,
+        )
+        .unwrap();
+        let access = Access::open(&dir_no).unwrap();
+        assert!(access.get(&phone).unwrap().is_revoked());
+        assert!(!access.get(&passed).unwrap().is_revoked());
+
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&dir_no);
     }
 }
