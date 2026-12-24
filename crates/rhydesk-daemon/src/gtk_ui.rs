@@ -21,26 +21,52 @@ use std::time::Duration;
 use gtk4::glib;
 use gtk4::prelude::*;
 
+use crate::attempts::local_time_text;
 use crate::consent::{
     resolve_consent, ConsentAnswer, ConsentDecision, ConsentRequest, CONSENT_TIMEOUT_SECS,
 };
+use crate::protocol::Warning;
 use crate::ui::HostUi;
 
 thread_local! {
     /// The strip window of the active session, on the main thread only.
     static STRIP: RefCell<Option<gtk4::Window>> = const { RefCell::new(None) };
+    /// The red warning window, on the main thread only: it stays until
+    /// dismissed, so it outlives the attempt that raised it (issue #40).
+    static WARNING: RefCell<Option<gtk4::Window>> = const { RefCell::new(None) };
 }
 
-/// The GTK4 host UI: consent prompt and host strip.
+/// The warning's red and white, from the design (issue #40 step 4): #C62828
+/// behind white text is 5.9:1, better than the 4.5:1 the design asks for, in
+/// both the light and the dark theme.
+const WARNING_CSS: &str = ".rhYdesk-warning { background: #C62828; color: #ffffff; }\n\
+                              .rhYdesk-warning label { font-size: 16pt; }";
+
+/// The GTK4 host UI: consent prompt, host strip and the red warning.
 pub struct GtkHostUi {
     stop: Arc<dyn Fn() + Send + Sync>,
+    revoke: Arc<dyn Fn(String) + Send + Sync>,
+    block: Arc<dyn Fn(String) + Send + Sync>,
+    block_device: Arc<dyn Fn(String) + Send + Sync>,
 }
 
 impl GtkHostUi {
     /// A UI whose strip's "Stop sharing" button calls `stop` (the hub's
-    /// [`crate::hub::DaemonHub::stop_active`]).
-    pub fn new(stop: Arc<dyn Fn() + Send + Sync>) -> Self {
-        Self { stop }
+    /// [`crate::hub::DaemonHub::stop_active`]); the warning's buttons call
+    /// `revoke` with the device ID, `block` with the address and
+    /// `block_device` with the device ID (qr4b step 1).
+    pub fn new(
+        stop: Arc<dyn Fn() + Send + Sync>,
+        revoke: Arc<dyn Fn(String) + Send + Sync>,
+        block: Arc<dyn Fn(String) + Send + Sync>,
+        block_device: Arc<dyn Fn(String) + Send + Sync>,
+    ) -> Self {
+        Self {
+            stop,
+            revoke,
+            block,
+            block_device,
+        }
     }
 }
 
@@ -164,6 +190,90 @@ impl HostUi for GtkHostUi {
                 if let Some(window) = strip.borrow_mut().take() {
                     window.destroy();
                 }
+            });
+            glib::ControlFlow::Break
+        });
+    }
+
+    /// Show the red warning (issue #40 step 4): a large window of its own, red
+    /// with white text, on top of everything and never taking the session's
+    /// keyboard. It sits above the strip's row, so the "Stop sharing" button
+    /// stays visible, and it stays until dismissed. Its buttons revoke a known
+    /// device or block an unknown address.
+    fn show_warning(&self, warning: &Warning) {
+        let warning = warning.clone();
+        let revoke = Arc::clone(&self.revoke);
+        let block = Arc::clone(&self.block);
+        let block_device = Arc::clone(&self.block_device);
+        glib::idle_add(move || {
+            WARNING.with(|warning_slot| {
+                if let Some(old) = warning_slot.borrow_mut().take() {
+                    old.destroy();
+                }
+                let provider = gtk4::CssProvider::new();
+                provider.load_from_data(WARNING_CSS);
+                gtk4::style_context_add_provider_for_display(
+                    &gtk4::Display::default().expect("a display"),
+                    &provider,
+                    gtk4::STYLE_PROVIDER_PRIORITY_APPLICATION,
+                );
+
+                let window = gtk4::Window::builder()
+                    .title("Someone else is trying to connect")
+                    .default_width(520)
+                    .default_height(260)
+                    .build();
+                window.set_resizable(false);
+                window.add_css_class("rhYdesk-warning");
+                window.set_keep_above(true);
+
+                let content = gtk4::Box::new(gtk4::Orientation::Vertical, 12);
+                let mut text = format!(
+                    "{} tried from {}{}\nat {}\n{}",
+                    warning.who,
+                    warning.address,
+                    if warning.place.is_empty() {
+                        String::new()
+                    } else {
+                        format!(", {}", warning.place)
+                    },
+                    local_time_text(warning.time),
+                    warning.reason,
+                );
+                if warning.more > 0 {
+                    text.push_str(&format!("\nand {} more attempts", warning.more));
+                }
+                let label = gtk4::Label::new(Some(&text));
+                label.set_wrap(true);
+                label.set_xalign(0.0);
+                content.append(&label);
+
+                let buttons = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+                let dismiss = gtk4::Button::with_label("Dismiss");
+                dismiss.connect_clicked(move |_| {});
+                buttons.append(&dismiss);
+                // qr4b step 1: a mesh visitor is blocked by device, a known
+                // device is revoked, an unknown visitor's address is blocked;
+                // a mesh visitor with no proven device has no block button.
+                let action = crate::ui::warning_action(&warning);
+                if action != crate::ui::WarningAction::None {
+                    let action_button = gtk4::Button::with_label(action.label());
+                    let (revoke, block, block_device) = (
+                        Arc::clone(&revoke),
+                        Arc::clone(&block),
+                        Arc::clone(&block_device),
+                    );
+                    let action = action.clone();
+                    action_button.connect_clicked(move |_| {
+                        action.clone().apply(&revoke, &block, &block_device);
+                    });
+                    buttons.append(&action_button);
+                }
+                content.append(&buttons);
+                window.set_child(Some(&content));
+
+                *warning_slot = Some(window.clone());
+                window.present();
             });
             glib::ControlFlow::Break
         });

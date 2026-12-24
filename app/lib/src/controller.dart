@@ -459,7 +459,9 @@ class Controller extends ChangeNotifier {
     try {
       return backend.startSharing(protected: protected, meshInvite: meshInvite);
     } on FfiError catch (error) {
-      return ShareState(phase: SharePhase.failed, error: error.message);
+      return ShareState(
+          phase: SharePhase.failed, error: error.message, incomingOff: false
+        );
     }
   }
 
@@ -491,7 +493,9 @@ class Controller extends ChangeNotifier {
     try {
       backend.cancelMeshInvite(keyId: keyId);
     } on FfiError catch (error) {
-      _share = ShareState(phase: SharePhase.failed, error: error.message);
+      _share = ShareState(
+        phase: SharePhase.failed, error: error.message, incomingOff: false
+      );
       notifyListeners();
       return;
     }
@@ -504,6 +508,7 @@ class Controller extends ChangeNotifier {
         hostDeviceId: current.hostDeviceId,
         hostName: current.hostName,
         timeoutSecs: current.timeoutSecs,
+        incomingOff: current.incomingOff,
         claim: current.claim,
         error: current.error,
       );
@@ -563,6 +568,30 @@ class Controller extends ChangeNotifier {
     backend.daemonUiStopSharing();
   });
 
+  /// The red warning's "Revoke this device" (issue #40): the named device
+  /// loses its grant now, and the warning goes with the answer.
+  void revokeDaemonDevice(String device) => _apply(() {
+    backend.daemonUiRevokeDevice(device: device);
+  });
+
+  /// The red warning's "Block this address" (issue #40): the address is
+  /// blocked for twenty-four hours.
+  void blockDaemonAddress(String address) => _apply(() {
+    backend.daemonUiBlockAddress(address: address);
+  });
+
+  /// The red warning's "Block this device" for a mesh visitor (qr4b step 1):
+  /// the device is blocked for twenty-four hours, not the loopback sentinel
+  /// address every mesh device shares.
+  void blockDaemonDevice(String device) => _apply(() {
+    backend.daemonUiBlockDevice(device: device);
+  });
+
+  /// Dismiss the red warning without acting on it.
+  void dismissDaemonWarning() => _apply(() {
+    backend.daemonUiDismissWarning();
+  });
+
   /// Double-click or Connect (task rd26): open the in-app session screen for
   /// `name` instead of spawning the CLI's X11 viewer. The session runs in
   /// process; the app polls its state for the flow.
@@ -572,6 +601,12 @@ class Controller extends ChangeNotifier {
     _phoneClipboard?.reset();
     _sessionTarget = name;
     _session = backend.connectComputer(name);
+  });
+
+  /// The session's red warning (qr4b step 5): one tap clears it; the
+  /// next poll carries the cleared state.
+  void dismissSessionWarning() => _apply(() {
+    backend.sessionDismissWarning();
   });
 
   /// One clear Disconnect (task rd26): end the session now; the screen

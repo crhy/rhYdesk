@@ -22,6 +22,14 @@
 //! the display cannot be opened, [`source::NullFrameSource`] and
 //! [`source::NoopInputSink`] keep the loop honest.
 
+// The seven-day record of refused connection attempts and the red warning they
+// raise (issue #40): one warning per address per minute, attempts counted, a
+// bounded persisted list, and the offline place estimate it shows.
+pub mod attempts;
+// The addresses the host blocked from the red warning's "Block this address"
+// button (issue #40 step 4): twenty-four hours, persisted in the data
+// directory, checked before the hello is read.
+pub mod block;
 pub mod consent;
 pub mod control;
 // The X11 desktop backends exist on the computer; Android is a controller
@@ -38,6 +46,9 @@ mod lock;
 // The host's "someone is connected" announcements (task rd44): the session
 // D-Bus backend is Unix desktop only; the seams themselves are pure std.
 pub mod notify;
+// The offline place of an address (issue #40 step 3): a database file on this
+// computer, never a request to a website.
+pub mod place;
 pub mod session;
 pub mod source;
 // The supervisor (task rd37): the restart loop runs on every platform since

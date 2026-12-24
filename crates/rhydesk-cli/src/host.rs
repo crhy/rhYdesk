@@ -6,19 +6,20 @@
 //! handshake. The host peeks the claimed invitation without consuming it,
 //! refuses a revoked device before anything else, pins exactly the key the
 //! client claims, and only then runs the handshake. Inside the encrypted
-//! session the client proves possession of the invitation secret; the host
-//! asks on stdin and, only on approval, consumes the invitation atomically,
-//! issues the inbound grant and saves the client — so a refused or failed
-//! claimant leaves the invitation usable until expiry.
+//! session the client proves possession of the invitation secret; a claim
+//! that proves it is approved at once with view, control and clipboard
+//! (issue #39: a valid QR code is the permission). The host consumes the
+//! invitation atomically, issues the inbound grant and saves the client — so
+//! a refused or failed claimant leaves the invitation usable until expiry.
 
-use std::io::{BufRead, Write};
+use std::io::Write;
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use rhydesk_directory::{
     validate_name, Access, Computers, ComputersError, GrantStore, PeerRecord, Platform, ScopeFlag,
-    ScopeFlags, SystemClock,
+    ScopeFlags, SystemClock, TicketEpoch,
 };
 use rhydesk_discovery::Announcer;
 use rhydesk_identity::{DeviceId, Identity, VerifyingKey};
@@ -167,6 +168,15 @@ pub fn run_share(
     writeln!(out, "listening on {addr}")?;
     writeln!(out, "host: {}", identity.device_id())?;
     writeln!(out, "name: {}", options.name)?;
+    // Issue #39: with incoming connections off the daemon refuses everyone,
+    // standing or not, so the QR opens nothing until the switch is on. Say so
+    // before the QR is shown, not after a claimant knocked in vain.
+    if !rhydesk_daemon::notify::incoming_setting(data_dir) {
+        writeln!(
+            out,
+            "incoming off: this computer is not accepting connections right now; a scanned QR gets in only when incoming connections are on"
+        )?;
+    }
     if options.words {
         // Protected transfer (design section 03): the words are fresh and are
         // not the pairing secret; they only unlock the envelope.
@@ -420,32 +430,10 @@ fn handle_claim(
         });
     }
 
-    writeln!(
-        out,
-        "Allow {name} (phrase {})? [y/N/view] ",
-        session.phrase()
-    )?;
-    out.flush()?;
-    let mut answer = String::new();
-    std::io::stdin().lock().read_line(&mut answer)?;
-    let scope = match answer.trim().to_lowercase().as_str() {
-        "y" | "yes" => ScopeFlags::from_flags([ScopeFlag::View, ScopeFlag::Control]),
-        "view" => ScopeFlags::VIEW,
-        _ => ScopeFlags::EMPTY,
-    };
-
-    if scope.is_empty() {
-        // Not approved: the invitation stays usable for another claimant.
-        let reason = "not approved";
-        let outcome = SessionOutcome::denied(reason);
-        session.send(&serde_json::to_vec(&outcome)?)?;
-        writeln!(out, "denied: {reason}")?;
-        out.flush()?;
-        let _ = session.close();
-        return Ok(ClaimOutcome::Denied {
-            reason: reason.to_string(),
-        });
-    }
+    // A valid QR code is the permission (issue #39): a claim that proved the
+    // secret is approved at once with view, control and clipboard. The host
+    // shows who was paired; it does not ask.
+    let scope = ScopeFlags::from_flags([ScopeFlag::View, ScopeFlag::Control, ScopeFlag::Clipboard]);
 
     // Approved: burn the invitation atomically now. A race lost here (another
     // claimant approved first) denies this claim without a grant.
@@ -461,7 +449,22 @@ fn handle_claim(
 
     // Issue the grant through the single writer and save the client, pinning
     // the static key the handshake proved the client holds.
-    GrantStore::open(data_dir)?.issue(*identity.device_id(), device_id, &name, scope, None)?;
+    GrantStore::open(data_dir)?.issue_standing(
+        *identity.device_id(),
+        device_id,
+        &name,
+        scope,
+        None,
+        None,
+    )?;
+    // Tickets a phone made before it was paired this time are void: it may have
+    // been revoked in between. Half a minute for clocks that disagree.
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs());
+    TicketEpoch::open(data_dir)
+        .and_then(|mut epoch| epoch.set(&device_id, now.saturating_sub(30)))
+        .map_err(|error| CliError::Argument(error.to_string()))?;
     let mut computers = Computers::open(data_dir)?;
     let record = PeerRecord::new(
         device_id,

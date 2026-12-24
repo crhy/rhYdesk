@@ -76,6 +76,35 @@ pub const KIND_KEYFRAME: u8 = 0x06;
 /// understand the kind ignores the record.
 pub const KIND_CLIPBOARD: u8 = 0x07;
 
+/// Kind byte: a pairing ticket, the first message of a controller whose hello
+/// said it brings one (issue #39).
+pub const KIND_TICKET: u8 = 0x08;
+
+/// Largest accepted ticket message, kind byte included: a ticket of at most 512
+/// bytes as hex, and the controller's name.
+pub const TICKET_MESSAGE_MAX_BYTES: usize = 2048;
+
+/// The body of a [`KIND_TICKET`] message.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TicketMessage {
+    /// The ticket's signed bytes, lowercase hex.
+    pub ticket: String,
+    /// What the controller calls itself. Untrusted: the host cleans it.
+    pub name: String,
+}
+
+/// Kind byte: the host's red warning that somebody else is trying to connect
+/// (issue #40). The host sends it to the running session's controller so the
+/// person already connected sees the attempt too; the payload is a bounded
+/// [`Warning`]. An older viewer that does not understand the kind ignores the
+/// record and the session carries on.
+pub const KIND_WARNING: u8 = 0x09;
+
+/// Largest warning message one [`KIND_WARNING`] carries, in bytes: the who,
+/// address, place, time and reason of one attempt, bounded before parsing.
+pub const WARNING_MAX_BYTES: usize = 2048;
+
 /// Largest clipboard text one [`KIND_CLIPBOARD`] message carries (issue #20):
 /// it fits one transport message with room for the kind byte, and larger texts
 /// stay local. The session's clipboard worker uses the same bound, so a text
@@ -150,6 +179,19 @@ pub const HELLO_STATUS_REFUSED: &str = "refused";
 pub struct Hello {
     pub v: u8,
     pub public_key: String,
+    /// Whether the controller brings a pairing ticket a phone handed on (issue
+    /// #39). Only this word travels in the clear: the ticket itself is the
+    /// first message inside the encrypted session ([`KIND_TICKET`]), after the
+    /// handshake has proved the controller's key. A ticket on the open network
+    /// could be copied and used by whoever read it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ticket: bool,
+    /// The name the controller claims for itself (issue #40), untrusted: the
+    /// host cuts it to 40 characters, drops control and direction characters
+    /// and shows it as "says it is ... (not verified)". `None` when the controller sends no
+    /// name, as every viewer before this field does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
 }
 
 /// The daemon's answer to a hello, sent before the handshake: `ok` starts it,
@@ -301,6 +343,47 @@ impl ConsentResult {
     pub fn is_approved(&self) -> bool {
         !self.granted.is_empty()
     }
+}
+
+/// The host's red warning that somebody else is trying to connect (issue
+/// #40), sent to the running session's controller as a [`KIND_WARNING`]
+/// message so the person already connected sees the attempt. Bounded before
+/// parsing: every field is display text the host built, never remote input.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Warning {
+    /// When the attempt happened, unix seconds.
+    pub time: u64,
+    /// Who tried: the known name for a post-handshake refusal, "says it is ...
+    /// (not verified)" for a hello's unproven claim, or "Unknown device".
+    pub who: String,
+    /// The peer's address as the host sees it.
+    pub address: String,
+    /// The offline place estimate ("approximately Dublin, Ireland"), "on your
+    /// own network", "over your mesh, <name>", or empty when no database is
+    /// present.
+    pub place: String,
+    /// Why the attempt was refused, in plain words.
+    pub reason: String,
+    /// Whether rhYdesk knows this device (a grant exists): a known device
+    /// offers "Revoke this device", an unknown one "Block this address".
+    pub known: bool,
+    /// Whether the visitor came over the mesh (the loopback sentinel the hub
+    /// hands a tsnet peer): its block names the device, not the address
+    /// (qr4b step 1).
+    #[serde(default)]
+    pub mesh: bool,
+    /// The device ID as hex, for the revoke action; `None` for a stranger.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device: Option<String>,
+    /// How many further attempts from this address were folded into this one
+    /// warning ("and 14 more"); zero shows nothing extra.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub more: u32,
+}
+
+fn is_zero(value: &u32) -> bool {
+    *value == 0
 }
 
 /// One side's copied text as a [`KIND_CLIPBOARD`] message (issue #20): the kind

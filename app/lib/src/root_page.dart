@@ -10,6 +10,7 @@ import 'native/api.dart';
 import 'session_overlay.dart';
 import 'theme.dart';
 import 'wallet_tab.dart';
+import 'warning_banner.dart';
 import 'widgets.dart';
 
 /// The window: first run, or the three tabs — Computers, Access and the
@@ -74,7 +75,12 @@ class _RootPageState extends State<RootPage> {
                 _BottomStrip(controller: controller),
               ],
             ),
-            body: LayoutBuilder(
+            body: Column(
+              children: [
+                if (controller.daemonUi?.warning != null)
+                  _HostWarning(controller: controller),
+                Expanded(
+                  child: LayoutBuilder(
           builder: (context, constraints) {
             final width = constraints.maxWidth;
             if (width >= 900) {
@@ -139,6 +145,9 @@ class _RootPageState extends State<RootPage> {
               ],
             );
           },
+                  ),
+                ),
+              ],
             ),
           ),
           if (controller.daemonUi?.consent != null)
@@ -243,6 +252,62 @@ class _ConsentOverlay extends StatelessWidget {
             ),
           ),
         ),
+      ),
+    );
+  }
+}
+
+/// The owner's answers on the red warning: a white outline, so they read as
+/// buttons on red.
+final ButtonStyle _answerButton = OutlinedButton.styleFrom(
+  foregroundColor: Colors.white,
+  side: const BorderSide(color: Colors.white),
+);
+
+/// The host's red warning (issue #40): somebody else tried to connect while a
+/// session runs, so their attempt was refused. It names who tried, from where
+/// and from what place, when and why, and offers the owner's answers -
+/// "Revoke this device" for a known device, "Block this address" for a
+/// stranger, "Block this device" for a mesh visitor - beside "Dismiss".
+class _HostWarning extends StatelessWidget {
+  const _HostWarning({required this.controller});
+
+  final Controller controller;
+
+  @override
+  Widget build(BuildContext context) {
+    final warning = controller.daemonUi?.warning;
+    if (warning == null) return const SizedBox.shrink();
+    // A mesh visitor's address is the loopback sentinel every mesh device
+    // shares, so the warning blocks the proven device instead; without a
+    // proven device ID there is nothing to block on (qr4b step 1), leaving
+    // only Dismiss.
+    final Widget? action = warning.mesh
+        ? (warning.device != null
+            ? OutlinedButton(
+                onPressed: () => controller.blockDaemonDevice(warning.device!),
+                style: _answerButton,
+                child: const Text('Block this device'),
+              )
+            : null)
+        : warning.known && warning.device != null
+            ? OutlinedButton(
+                onPressed: () =>
+                    controller.revokeDaemonDevice(warning.device!),
+                style: _answerButton,
+                child: const Text('Revoke this device'),
+              )
+            : OutlinedButton(
+                onPressed: () => controller.blockDaemonAddress(warning.address),
+                style: _answerButton,
+                child: const Text('Block this address'),
+              );
+    return SafeArea(
+      bottom: false,
+      child: WarningBanner(
+        warning: warning,
+        onDismiss: controller.dismissDaemonWarning,
+        action: action,
       ),
     );
   }
@@ -496,6 +561,14 @@ class _DetailsColumn extends StatelessWidget {
           ),
           Text(
             'Announces every session on the desktop; the indicator never turns off.',
+            style: Theme.of(context).textTheme.bodySmall,
+          ),
+          const SizedBox(height: 8),
+          // The warning's place comes from this database, on this computer
+          // only (issue #40 step 3); the credit belongs where the owner looks.
+          Text(
+            'Place data: DB-IP Country Lite, © DB-IP.com, CC BY 4.0. It ships '
+            'with the package and is never fetched at run time.',
             style: Theme.of(context).textTheme.bodySmall,
           ),
         ],

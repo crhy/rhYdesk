@@ -74,6 +74,10 @@ pub fn run_connect(
                 width: display.map(|(_, width, _)| width),
                 height: display.map(|(_, _, height)| height),
                 i444: true,
+                // Issue #39: the CLI has no ticket of its own; the host names
+                // the device by its fingerprint when the name is empty.
+                ticket: None,
+                self_name: String::new(),
             }
         },
         // The CLI prints nothing while connecting; the phases are for the

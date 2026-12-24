@@ -10,7 +10,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use flutter_rust_bridge::frb;
 use rhydesk_daemon::hub::DEFAULT_PORT;
-use rhydesk_directory::{Computers, GrantStore, PeerRecord, ScopeFlag};
+use rhydesk_directory::{Computers, GrantStore, PeerRecord, ScopeFlag, TicketEpoch};
 use rhydesk_identity::{Identity, Vault, VaultError};
 use rhydesk_invite::{
     encode_qr, seal, EndpointHint, InvitationBook, InvitationWords, IssueSpec, Mode,
@@ -297,21 +297,26 @@ pub fn set_android_data_dir(path: String) -> Result<(), FfiError> {
 /// incoming connections disabled (design 01).
 #[frb(sync)]
 pub fn complete_first_run(display_name: &str) -> Result<MachineInfo, FfiError> {
-    complete_first_run_in(&machine::data_dir()?, display_name)
+    complete_first_run_in(machine::data_dir()?, display_name)
 }
 
 /// First run against an explicit directory (tests).
-pub fn complete_first_run_in(dir: &Path, display_name: &str) -> Result<MachineInfo, FfiError> {
+pub fn complete_first_run_in(dir: PathBuf, display_name: &str) -> Result<MachineInfo, FfiError> {
     let name = rhydesk_directory::validate_name(display_name).map_err(FfiError::new)?;
-    let vault = Vault::new(dir);
+    // Before the identity is written, never between writing and reading it: a
+    // vault saved plain cannot be read once the sealer is there (Win32 error
+    // 13). `data_dir` does this for the app; a caller with its own directory
+    // did not, and raced with whoever called `data_dir` first.
+    rhydesk_identity::install_platform_sealer();
+    let vault = Vault::new(&dir);
     match vault.load() {
         Ok(_) => {
             // Already initialized: keep the identity, update the display name.
             let mut config =
-                machine::load_config(dir)?.unwrap_or_else(|| MachineConfig::first_run(&name));
+                machine::load_config(&dir)?.unwrap_or_else(|| MachineConfig::first_run(&name));
             config.display_name = name;
-            machine::save_config(dir, &config)?;
-            machine_info_in(dir, &config)
+            machine::save_config(&dir, &config)?;
+            machine_info_in(&dir, &config)
         }
         Err(VaultError::Missing) => {
             let identity = Identity::generate();
@@ -320,8 +325,8 @@ pub fn complete_first_run_in(dir: &Path, display_name: &str) -> Result<MachineIn
                 .save(&identity, keys.secret())
                 .map_err(FfiError::new)?;
             let config = MachineConfig::first_run(&name);
-            machine::save_config(dir, &config)?;
-            machine_info_in(dir, &config)
+            machine::save_config(&dir, &config)?;
+            machine_info_in(&dir, &config)
         }
         Err(error) => Err(FfiError::new(error)),
     }
@@ -469,6 +474,35 @@ pub(crate) fn revoke_access_in(dir: &Path, device_id: &str) -> Result<Vec<String
         .collect())
 }
 
+/// Revoke a phone and everything it passed on now (issue #39): the phone's own
+/// grant, every grant it passed on, and its ticket epoch, so the tickets it
+/// issued before now stay void. Returns the device IDs whose sessions must
+/// close. The app's revoke offers this for a phone that passed grants on; the
+/// Flutter binding regeneration wires it (as meshjoin's pending exports do).
+#[frb(sync)]
+#[allow(dead_code)]
+pub fn revoke_phone_access(device_id: &str) -> Result<Vec<String>, FfiError> {
+    revoke_phone_access_in(&machine::data_dir()?, device_id)
+}
+
+/// Revoke-phone against an explicit directory (tests).
+#[allow(dead_code)]
+pub(crate) fn revoke_phone_access_in(dir: &Path, device_id: &str) -> Result<Vec<String>, FfiError> {
+    let id = parse_device_id(device_id)?;
+    let (closed, _) = GrantStore::open(dir)
+        .map_err(FfiError::new)?
+        .revoke_phone(&id)
+        .map_err(FfiError::new)?;
+    TicketEpoch::open(dir)
+        .map_err(FfiError::new)?
+        .set(&id, now_unix_secs())
+        .map_err(FfiError::new)?;
+    Ok(closed
+        .iter()
+        .map(std::string::ToString::to_string)
+        .collect())
+}
+
 /// Revoke every client now; returns the device IDs whose sessions must close.
 #[frb(sync)]
 pub fn revoke_all_access() -> Result<Vec<String>, FfiError> {
@@ -477,10 +511,21 @@ pub fn revoke_all_access() -> Result<Vec<String>, FfiError> {
 
 /// Revoke-all against an explicit directory (tests).
 pub(crate) fn revoke_all_access_in(dir: &Path) -> Result<Vec<String>, FfiError> {
-    let (closed, _) = GrantStore::open(dir)
-        .map_err(FfiError::new)?
-        .revoke_all()
-        .map_err(FfiError::new)?;
+    let store = GrantStore::open(dir).map_err(FfiError::new)?;
+    // Issue #39: every phone's ticket epoch rises too, so the tickets they
+    // issued before now stay void when a phone is paired again.
+    let phones: Vec<rhydesk_identity::DeviceId> = store
+        .grants()
+        .iter()
+        .filter(|grant| grant.is_standing() && grant.via().is_none())
+        .map(|grant| grant.subject())
+        .collect();
+    let (closed, _) = store.revoke_all().map_err(FfiError::new)?;
+    let mut epoch = TicketEpoch::open(dir).map_err(FfiError::new)?;
+    let now = now_unix_secs();
+    for phone in phones {
+        epoch.set(&phone, now).map_err(FfiError::new)?;
+    }
     Ok(closed
         .iter()
         .map(std::string::ToString::to_string)
@@ -899,13 +944,13 @@ mod tests {
     #[test]
     fn first_run_creates_the_identity_and_starts_incoming_disabled() {
         let dir = temp_dir("first-run");
-        let info = complete_first_run_in(&dir, "Road laptop").unwrap();
+        let info = complete_first_run_in(dir.to_path_buf(), "Road laptop").unwrap();
         assert_eq!(info.display_name, "Road laptop");
         assert!(!info.incoming_enabled);
         assert_eq!(info.theme, "system");
         assert!(!info.device_id.is_empty());
         // The identity survives: a second first run keeps it.
-        let again = complete_first_run_in(&dir, "Road laptop 2").unwrap();
+        let again = complete_first_run_in(dir.to_path_buf(), "Road laptop 2").unwrap();
         assert_eq!(again.device_id, info.device_id);
         assert_eq!(again.display_name, "Road laptop 2");
         assert!(Vault::new(&dir).load().is_ok());
@@ -915,7 +960,7 @@ mod tests {
     #[test]
     fn a_blank_display_name_is_refused() {
         let dir = temp_dir("blank-name");
-        assert!(complete_first_run_in(&dir, "   ").is_err());
+        assert!(complete_first_run_in(dir.to_path_buf(), "   ").is_err());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -943,7 +988,7 @@ mod tests {
         // off and on in settings; the setting persists in machine.json and
         // starts On.
         let dir = temp_dir("notify-setting");
-        let info = complete_first_run_in(&dir, "Road").unwrap();
+        let info = complete_first_run_in(dir.to_path_buf(), "Road").unwrap();
         assert!(info.notify_connected, "the setting starts On");
         set_notify_connected_in(&dir, false).unwrap();
         assert!(!machine_info_for(&dir).unwrap().unwrap().notify_connected);
@@ -955,7 +1000,7 @@ mod tests {
     #[test]
     fn status_words_follow_the_record_and_the_clock() {
         let dir = temp_dir("status");
-        complete_first_run_in(&dir, "Road").unwrap();
+        complete_first_run_in(dir.to_path_buf(), "Road").unwrap();
         let clock = std::sync::Arc::new(rhydesk_directory::FixedClock::new(1_000_000));
         let (id, record) = peer("Studio");
         let mut computers = Computers::open_with(&dir, clock.clone()).unwrap();
@@ -1006,7 +1051,7 @@ mod tests {
     #[test]
     fn rename_pin_and_forget_go_through_the_directory() {
         let dir = temp_dir("rename");
-        complete_first_run_in(&dir, "Road").unwrap();
+        complete_first_run_in(dir.to_path_buf(), "Road").unwrap();
         let (id, record) = peer("Studio PC");
         Computers::open(&dir).unwrap().add(record).unwrap();
         let word = id.to_string();
@@ -1029,7 +1074,7 @@ mod tests {
         // route — the shape is validated when stored, the stored form comes
         // back, and a malformed route is refused.
         let dir = temp_dir("manual-route");
-        complete_first_run_in(&dir, "Road").unwrap();
+        complete_first_run_in(dir.to_path_buf(), "Road").unwrap();
         let (id, record) = peer("Studio PC");
         Computers::open(&dir).unwrap().add(record).unwrap();
         let word = id.to_string();
@@ -1050,7 +1095,7 @@ mod tests {
     #[test]
     fn access_lists_scopes_and_revoke_reports_closed_devices() {
         let dir = temp_dir("access");
-        complete_first_run_in(&dir, "Road").unwrap();
+        complete_first_run_in(dir.to_path_buf(), "Road").unwrap();
         let issuer = Identity::generate();
         let subject = Identity::generate();
         GrantStore::open(&dir)
@@ -1083,9 +1128,76 @@ mod tests {
     }
 
     #[test]
+    fn revoke_phone_takes_the_phone_and_everything_it_passed_on() {
+        // Issue #39 steps 3-4 in the app path: revoking a phone revokes it and
+        // every grant it passed on and raises its ticket epoch; revoke-all
+        // raises the epoch of every phone too, so old tickets stay void.
+        let dir = temp_dir("revoke-phone");
+        complete_first_run_in(dir.to_path_buf(), "Road").unwrap();
+        let issuer = Identity::generate();
+        let phone = Identity::generate();
+        let passed = Identity::generate();
+        let view = rhydesk_directory::ScopeFlags::from_flags([ScopeFlag::View]);
+        let store = GrantStore::open(&dir).unwrap();
+        store
+            .issue_standing(
+                *issuer.device_id(),
+                *phone.device_id(),
+                "Phone",
+                view,
+                None,
+                None,
+            )
+            .unwrap();
+        store
+            .issue_standing(
+                *issuer.device_id(),
+                *passed.device_id(),
+                "Passed laptop",
+                view,
+                None,
+                Some(*phone.device_id()),
+            )
+            .unwrap();
+
+        let phone_word = phone.device_id().to_string();
+        let passed_word = passed.device_id().to_string();
+        let closed = revoke_phone_access_in(&dir, &phone_word).unwrap();
+        assert_eq!(closed, vec![phone_word.clone(), passed_word.clone()]);
+        let rows = list_access_in(&dir).unwrap();
+        assert!(rows.iter().all(|row| row.revoked));
+        let epoch = TicketEpoch::open(&dir).unwrap();
+        assert!(epoch.cutoff(phone.device_id()) > 0, "the epoch was raised");
+
+        // Revoke-all raises the epoch of every phone.
+        let dir_all = temp_dir("revoke-all-epoch");
+        complete_first_run_in(dir_all.to_path_buf(), "Road").unwrap();
+        GrantStore::open(&dir_all)
+            .unwrap()
+            .issue_standing(
+                *issuer.device_id(),
+                *phone.device_id(),
+                "Phone",
+                view,
+                None,
+                None,
+            )
+            .unwrap();
+        assert_eq!(revoke_all_access_in(&dir_all).unwrap().len(), 1);
+        let epoch_all = TicketEpoch::open(&dir_all).unwrap();
+        assert!(
+            epoch_all.cutoff(phone.device_id()) > 0,
+            "the epoch was raised"
+        );
+
+        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::remove_dir_all(&dir_all).unwrap();
+    }
+
+    #[test]
     fn unattended_access_is_set_and_withdrawn_per_device() {
         let dir = temp_dir("unattended");
-        complete_first_run_in(&dir, "Road").unwrap();
+        complete_first_run_in(dir.to_path_buf(), "Road").unwrap();
         let issuer = Identity::generate();
         let subject = Identity::generate();
         GrantStore::open(&dir)
@@ -1125,7 +1237,7 @@ mod tests {
         // Issue #20: the owner switches clipboard for an already-approved
         // device; the Access list reflects it and a missing grant is refused.
         let dir = temp_dir("clipboard");
-        complete_first_run_in(&dir, "Road").unwrap();
+        complete_first_run_in(dir.to_path_buf(), "Road").unwrap();
         let issuer = Identity::generate();
         let subject = Identity::generate();
         GrantStore::open(&dir)
@@ -1157,7 +1269,7 @@ mod tests {
     #[test]
     fn sharing_issues_a_qr_and_protected_shares_the_words_separately() {
         let dir = temp_dir("share");
-        complete_first_run_in(&dir, "Studio").unwrap();
+        complete_first_run_in(dir.to_path_buf(), "Studio").unwrap();
         let quick = issue_invitation_in(&dir, false, false).unwrap();
         assert!(quick.qr_text.starts_with(rhydesk_invite::QR_PREFIX));
         assert!(quick.words.is_none());

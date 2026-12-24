@@ -141,6 +141,9 @@ class FfiBackend implements Backend {
   SessionState sessionStatus() => session.sessionStatus();
 
   @override
+  void sessionDismissWarning() => session.sessionDismissWarning();
+
+  @override
   SessionFrame? sessionFrame() {
     final lent = session.sessionFrame();
     if (lent == null) return null;
@@ -247,6 +250,21 @@ class FfiBackend implements Backend {
 
   @override
   void daemonUiStopSharing() => flows.daemonUiStopSharing();
+
+  @override
+  void daemonUiRevokeDevice({required String device}) =>
+      flows.daemonUiRevokeDevice(device: device);
+
+  @override
+  void daemonUiBlockAddress({required String address}) =>
+      flows.daemonUiBlockAddress(address: address);
+
+  @override
+  void daemonUiBlockDevice({required String device}) =>
+      flows.daemonUiBlockDevice(device: device);
+
+  @override
+  void daemonUiDismissWarning() => flows.daemonUiDismissWarning();
 
   @override
   List<WalletRow> walletList() => wallet.walletList();

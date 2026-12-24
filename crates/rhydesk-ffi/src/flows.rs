@@ -82,6 +82,10 @@ pub struct ShareState {
     pub mesh_key_id: Option<u64>,
     /// Seconds the share window stays open.
     pub timeout_secs: Option<u64>,
+    /// Whether incoming connections are off (issue #39): the share window says
+    /// so before the QR is shown, because a scanned QR gets in only when the
+    /// switch is on.
+    pub incoming_off: bool,
     /// The claim waiting for the host's answer, when the prompt is open.
     pub claim: Option<ClaimInfo>,
     /// The last failure, when the flow failed.
@@ -129,6 +133,33 @@ pub struct StripInfo {
     pub scope: Vec<String>,
 }
 
+/// The host's red warning (issue #40): somebody else tried to connect while a
+/// session runs, so their attempt was refused.
+#[derive(Clone, Debug)]
+pub struct WarningInfo {
+    /// When the attempt happened, unix seconds.
+    pub time: u64,
+    /// Who tried: the known name for a post-handshake refusal, "says it is ...
+    /// (not verified)" for a hello's unproven claim, or "Unknown device".
+    pub who: String,
+    /// The peer's address as the host sees it.
+    pub address: String,
+    /// The offline place estimate, empty when no database is present.
+    pub place: String,
+    /// Why the attempt was refused, in plain words.
+    pub reason: String,
+    /// Whether rhYdesk knows this device: a known one offers "Revoke this
+    /// device", an unknown one "Block this address".
+    pub known: bool,
+    /// Whether the visitor came over the mesh: its block names the device,
+    /// not the sentinel address every mesh device shares (qr4b step 1).
+    pub mesh: bool,
+    /// The device ID as hex, for the revoke action; `None` for a stranger.
+    pub device: Option<String>,
+    /// How many further attempts from this address were folded into this one.
+    pub more: u32,
+}
+
 /// What the app has from the daemon right now.
 #[derive(Clone, Debug, Default)]
 pub struct UiState {
@@ -138,6 +169,8 @@ pub struct UiState {
     pub consent: Option<ConsentPrompt>,
     /// The host strip, when a session is running.
     pub strip: Option<StripInfo>,
+    /// The host's red warning, until the owner dismisses it or acts (issue #40).
+    pub warning: Option<WarningInfo>,
 }
 
 /// Read one newline-terminated line, bounded by [`MAX_LINE_BYTES`]; `None` at
@@ -216,6 +249,9 @@ fn apply_share_line(state: &mut ShareState, line: &str) {
         state.mesh_username = Some(rest.to_string());
     } else if let Some(rest) = line.strip_prefix("mesh-key-id: ") {
         state.mesh_key_id = rest.trim().parse().ok();
+    } else if line.starts_with("incoming off: ") {
+        // Issue #39: the CLI says so before the QR; the window shows it too.
+        state.incoming_off = true;
     } else if let Some(secs) = parse_window(line) {
         state.timeout_secs = Some(secs);
         if state.phase == PHASE_STARTING {
@@ -607,6 +643,20 @@ fn apply_ui_line(
         rhydesk_daemon::control::UiEvent::StripHide => {
             state.lock().unwrap().strip = None;
         }
+        rhydesk_daemon::control::UiEvent::Warning { warning } => {
+            let mut guard = state.lock().unwrap();
+            guard.warning = Some(WarningInfo {
+                time: warning.time,
+                who: warning.who,
+                address: warning.address,
+                place: warning.place,
+                reason: warning.reason,
+                known: warning.known,
+                mesh: warning.mesh,
+                device: warning.device,
+                more: warning.more,
+            });
+        }
     }
 }
 
@@ -677,6 +727,57 @@ pub fn daemon_ui_answer(id: u64, answer: &str) -> Result<(), FfiError> {
 #[frb(sync)]
 pub fn daemon_ui_stop_sharing() -> Result<(), FfiError> {
     send_ui_command(&rhydesk_daemon::control::UiCommand::StopSharing)
+}
+
+/// Press the red warning's "Revoke this device" (issue #40 step 4): the named
+/// device loses its grant now, and the warning goes with the answer.
+#[frb(sync)]
+pub fn daemon_ui_revoke_device(device: &str) -> Result<(), FfiError> {
+    send_ui_command(&rhydesk_daemon::control::UiCommand::RevokeDevice {
+        device: device.to_string(),
+    })?;
+    dismiss_warning();
+    Ok(())
+}
+
+/// Press the red warning's "Block this address" (issue #40 step 4): the address
+/// is blocked for twenty-four hours, and the warning goes with the answer.
+#[frb(sync)]
+pub fn daemon_ui_block_address(address: &str) -> Result<(), FfiError> {
+    send_ui_command(&rhydesk_daemon::control::UiCommand::BlockAddress {
+        address: address.to_string(),
+    })?;
+    dismiss_warning();
+    Ok(())
+}
+
+/// Press the red warning's "Block this device" for a mesh visitor (qr4b step
+/// 1): the device is blocked for twenty-four hours, and the warning goes with
+/// the answer. Its address is the loopback sentinel every mesh device shares,
+/// so blocking it by address would lock out the whole mesh.
+#[frb(sync)]
+pub fn daemon_ui_block_device(device: &str) -> Result<(), FfiError> {
+    send_ui_command(&rhydesk_daemon::control::UiCommand::BlockDevice {
+        device: device.to_string(),
+    })?;
+    dismiss_warning();
+    Ok(())
+}
+
+/// Dismiss the red warning without acting on it. The warning is the app's own
+/// state - the daemon raises it once and keeps no copy - so dismissing is local.
+#[frb(sync)]
+pub fn daemon_ui_dismiss_warning() -> Result<(), FfiError> {
+    dismiss_warning();
+    Ok(())
+}
+
+/// Forget the raised warning in the app's state.
+fn dismiss_warning() {
+    let guard = UI_CONNECTION.lock().unwrap();
+    if let Some(connection) = guard.as_ref() {
+        connection.state.lock().unwrap().warning = None;
+    }
 }
 
 /// Write one command to the connected app's control channel.
@@ -810,6 +911,25 @@ mod tests {
             state.words.as_deref(),
             Some("abandon abandon about crafty cash dog eagle easy fancy fall fetch field find")
         );
+    }
+
+    #[test]
+    fn the_incoming_off_line_is_said_before_the_qr() {
+        // Issue #39: with incoming connections off the CLI says so before the
+        // QR is shown; the share window carries the word so it can show the
+        // same warning next to the QR.
+        let mut state = ShareState {
+            phase: PHASE_STARTING.to_string(),
+            ..Default::default()
+        };
+        assert!(!state.incoming_off);
+        apply_share_line(
+            &mut state,
+            "incoming off: this computer is not accepting connections right now; a scanned QR gets in only when incoming connections are on",
+        );
+        assert!(state.incoming_off);
+        apply_share_line(&mut state, "qr: rhYdesk:payload");
+        assert_eq!(state.qr_text.as_deref(), Some("rhYdesk:payload"));
     }
 
     #[test]

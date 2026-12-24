@@ -82,6 +82,7 @@ void main() {
       phase: 'waiting_for_approval',
       granted: [],
       control: false,
+      clipboard: false,
     );
     await tester.pump(const Duration(seconds: 1));
     expect(find.text('Waiting for host approval on Studio PC'), findsOneWidget);
@@ -98,6 +99,7 @@ void main() {
       route: '192.168.1.20:21001',
       granted: ['view', 'control'],
       control: true,
+      clipboard: false,
     );
     backend.frames.add(tinyFrame());
     await tester.pump(const Duration(seconds: 1));
@@ -161,6 +163,7 @@ void main() {
       route: '192.168.1.20:21001',
       granted: ['view'],
       control: false,
+      clipboard: false,
     );
     backend.frames.add(tinyFrame());
     await tester.pump(const Duration(seconds: 1));
@@ -202,6 +205,7 @@ void main() {
       route: '192.168.1.20:21001',
       granted: ['view', 'control'],
       control: true,
+      clipboard: false,
     );
     backend.frames.add(tinyFrame());
     await tester.pump(const Duration(seconds: 1));
@@ -251,6 +255,7 @@ void main() {
       error: 'host denied: not today',
       granted: [],
       control: false,
+      clipboard: false,
     );
     await tester.pump(const Duration(seconds: 1));
     expect(

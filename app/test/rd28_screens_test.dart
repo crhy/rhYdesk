@@ -92,6 +92,7 @@ void main() {
       route: '192.168.1.20:21001',
       granted: ['view', 'control'],
       control: true,
+      clipboard: false,
     );
     backend.frames.add(solidFrame(1280, 800, 70, 130, 180));
     controller.refresh();
@@ -137,6 +138,7 @@ void main() {
       route: '192.168.1.20:21001',
       granted: ['view', 'control'],
       control: true,
+      clipboard: false,
     );
     backend.frames.add(solidFrame(1280, 800, 70, 130, 180));
     controller.refresh();
@@ -180,7 +182,9 @@ void main() {
         phase: 'failed',
         error: 'invalid input: no route for Studio PC: pair it first',
         granted: [],
-        control: false);
+        control: false,
+        clipboard: false,
+    );
     controller.refresh();
     await tester.pump();
     expect(find.text('Ended: No direct route from here.'), findsOneWidget);

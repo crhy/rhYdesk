@@ -36,6 +36,7 @@ ShareState waiting({
       hostDeviceId: 'host-device-id',
       hostName: 'Road laptop',
       timeoutSecs: BigInt.from(timeoutSecs),
+      incomingOff: false,
     );
 
 /// Open the share dialog from the bottom strip and settle.
@@ -180,6 +181,7 @@ void main() {
         hostDeviceId: 'host-device-id',
         hostName: 'Road laptop',
         timeoutSecs: BigInt.from(300),
+        incomingOff: false,
         claim: const ClaimInfo(name: 'Studio PC', phrase: '1234-5678'),
       ),
     );
@@ -206,6 +208,7 @@ void main() {
         hostDeviceId: 'host-device-id',
         hostName: 'Road laptop',
         timeoutSecs: BigInt.from(300),
+        incomingOff: false,
         claim: const ClaimInfo(name: 'Studio PC', phrase: '1234-5678'),
       ),
     );

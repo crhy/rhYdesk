@@ -33,8 +33,8 @@ use std::ptr;
 
 use rhydesk_daemon::protocol::{
     clipboard_messages, clipboard_payload, message_kind, ClipboardReassembler, FrameAssembler,
-    InputEvent, MouseButton, CODEC_H264, CODEC_VP8, CODEC_VP9, KIND_CLIPBOARD, KIND_FRAME,
-    KIND_INPUT,
+    InputEvent, MouseButton, Warning, CODEC_H264, CODEC_VP8, CODEC_VP9, KIND_CLIPBOARD, KIND_FRAME,
+    KIND_INPUT, KIND_WARNING, WARNING_MAX_BYTES,
 };
 use rhydesk_session::{ClipboardSync, DecodedFrame, StreamCodec, VideoDecoder, PUMP_INTERVAL};
 use rhydesk_transport::{Session, TransportError};
@@ -645,6 +645,30 @@ impl Window {
                                 let payload = clipboard_payload(&message).map_err(session_error)?;
                                 if let Some(text) = clipboard_reassembler.push(payload) {
                                     worker.set_remote(text);
+                                }
+                            }
+                            continue;
+                        }
+                        if message_kind(&message).map_err(session_error)? == KIND_WARNING {
+                            // qr4b step 5: the host's red warning for a refused
+                            // attempt prints one line; over-bound or malformed
+                            // JSON is ignored, never fatal. The line goes to fd 1
+                            // directly, the way println! does in production, so a
+                            // test can capture it through a pipe even while the
+                            // test harness holds Rust's own stdout.
+                            if message.len() <= 1 + WARNING_MAX_BYTES {
+                                if let Ok(warning) =
+                                    serde_json::from_slice::<Warning>(&message[1..])
+                                {
+                                    let line = format!(
+                                        "{} tried from {} - {}\n",
+                                        warning.who, warning.address, warning.reason
+                                    );
+                                    // SAFETY: fd 1 is the process's stdout, open
+                                    // for the whole run; the line is ASCII.
+                                    unsafe {
+                                        libc::write(1, line.as_ptr().cast(), line.len());
+                                    }
                                 }
                             }
                             continue;
@@ -1538,6 +1562,8 @@ mod tests {
         let hello = Hello {
             v: HELLO_VERSION,
             public_key: hex_encode(fixture.controller.public_key().as_bytes()),
+            ticket: false,
+            name: None,
         };
         write_bounded(
             &mut stream,

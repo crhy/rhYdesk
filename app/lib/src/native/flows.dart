@@ -8,9 +8,9 @@ import 'frb_generated.dart';
 
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
-// These functions are ignored because they are not marked as `pub`: `apply_pair_line`, `apply_share_line`, `apply_ui_line`, `connect_ui`, `consent_expired`, `drain_stderr`, `parse_allow`, `parse_approved`, `parse_paired`, `parse_window`, `read_bounded_line`, `send_ui_command`, `spawn_reader`, `split_trailing_parens`
+// These functions are ignored because they are not marked as `pub`: `apply_pair_line`, `apply_share_line`, `apply_ui_line`, `connect_ui`, `consent_expired`, `dismiss_warning`, `drain_stderr`, `parse_allow`, `parse_approved`, `parse_paired`, `parse_window`, `read_bounded_line`, `send_control_hello`, `send_ui_command`, `spawn_reader`, `split_trailing_parens`
 // These types are ignored because they are neither used by any `pub` functions nor (for structs and enums) marked `#[frb(unignore)]`: `PairRun`, `ShareRun`, `UiConnection`
-// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`
+// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`
 
 /// "Share this computer": spawn `rhydesk share`, the real host flow (design
 /// 03). `protected` seals the invitation into an envelope and shows the twelve
@@ -66,6 +66,28 @@ void daemonUiAnswer({required BigInt id, required String answer}) =>
 /// Press the host strip's "Stop sharing": close the active session now.
 void daemonUiStopSharing() =>
     RustLib.instance.api.crateFlowsDaemonUiStopSharing();
+
+/// Press the red warning's "Revoke this device" (issue #40 step 4): the named
+/// device loses its grant now, and the warning goes with the answer.
+void daemonUiRevokeDevice({required String device}) =>
+    RustLib.instance.api.crateFlowsDaemonUiRevokeDevice(device: device);
+
+/// Press the red warning's "Block this address" (issue #40 step 4): the address
+/// is blocked for twenty-four hours, and the warning goes with the answer.
+void daemonUiBlockAddress({required String address}) =>
+    RustLib.instance.api.crateFlowsDaemonUiBlockAddress(address: address);
+
+/// Press the red warning's "Block this device" for a mesh visitor (qr4b step
+/// 1): the device is blocked for twenty-four hours, and the warning goes with
+/// the answer. Its address is the loopback sentinel every mesh device shares,
+/// so blocking it by address would lock out the whole mesh.
+void daemonUiBlockDevice({required String device}) =>
+    RustLib.instance.api.crateFlowsDaemonUiBlockDevice(device: device);
+
+/// Dismiss the red warning without acting on it. The warning is the app's own
+/// state - the daemon raises it once and keeps no copy - so dismissing is local.
+void daemonUiDismissWarning() =>
+    RustLib.instance.api.crateFlowsDaemonUiDismissWarning();
 
 /// One claim waiting for the host's answer (design 03 and 06).
 class ClaimInfo {
@@ -216,6 +238,11 @@ class ShareState {
   /// Seconds the share window stays open.
   final BigInt? timeoutSecs;
 
+  /// Whether incoming connections are off (issue #39): the share window says
+  /// so before the QR is shown, because a scanned QR gets in only when the
+  /// switch is on.
+  final bool incomingOff;
+
   /// The claim waiting for the host's answer, when the prompt is open.
   final ClaimInfo? claim;
 
@@ -231,6 +258,7 @@ class ShareState {
     this.meshUsername,
     this.meshKeyId,
     this.timeoutSecs,
+    required this.incomingOff,
     this.claim,
     this.error,
   });
@@ -248,6 +276,7 @@ class ShareState {
       meshUsername.hashCode ^
       meshKeyId.hashCode ^
       timeoutSecs.hashCode ^
+      incomingOff.hashCode ^
       claim.hashCode ^
       error.hashCode;
 
@@ -264,6 +293,7 @@ class ShareState {
           meshUsername == other.meshUsername &&
           meshKeyId == other.meshKeyId &&
           timeoutSecs == other.timeoutSecs &&
+          incomingOff == other.incomingOff &&
           claim == other.claim &&
           error == other.error;
 }
@@ -301,13 +331,22 @@ class UiState {
   /// The host strip, when a session is running.
   final StripInfo? strip;
 
-  const UiState({required this.connected, this.consent, this.strip});
+  /// The host's red warning, until the owner dismisses it or acts (issue #40).
+  final WarningInfo? warning;
+
+  const UiState({
+    required this.connected,
+    this.consent,
+    this.strip,
+    this.warning,
+  });
 
   static Future<UiState> default_() =>
       RustLib.instance.api.crateFlowsUiStateDefault();
 
   @override
-  int get hashCode => connected.hashCode ^ consent.hashCode ^ strip.hashCode;
+  int get hashCode =>
+      connected.hashCode ^ consent.hashCode ^ strip.hashCode ^ warning.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -316,5 +355,79 @@ class UiState {
           runtimeType == other.runtimeType &&
           connected == other.connected &&
           consent == other.consent &&
-          strip == other.strip;
+          strip == other.strip &&
+          warning == other.warning;
+}
+
+/// The host's red warning (issue #40): somebody else tried to connect while a
+/// session runs, so their attempt was refused.
+class WarningInfo {
+  /// When the attempt happened, unix seconds.
+  final BigInt time;
+
+  /// Who tried: the known name for a post-handshake refusal, "says it is ...
+  /// (not verified)" for a hello's unproven claim, or "Unknown device".
+  final String who;
+
+  /// The peer's address as the host sees it.
+  final String address;
+
+  /// The offline place estimate, empty when no database is present.
+  final String place;
+
+  /// Why the attempt was refused, in plain words.
+  final String reason;
+
+  /// Whether rhYdesk knows this device: a known one offers "Revoke this
+  /// device", an unknown one "Block this address".
+  final bool known;
+
+  /// Whether the visitor came over the mesh: its block names the device,
+  /// not the sentinel address every mesh device shares (qr4b step 1).
+  final bool mesh;
+
+  /// The device ID as hex, for the revoke action; `None` for a stranger.
+  final String? device;
+
+  /// How many further attempts from this address were folded into this one.
+  final int more;
+
+  const WarningInfo({
+    required this.time,
+    required this.who,
+    required this.address,
+    required this.place,
+    required this.reason,
+    required this.known,
+    required this.mesh,
+    this.device,
+    required this.more,
+  });
+
+  @override
+  int get hashCode =>
+      time.hashCode ^
+      who.hashCode ^
+      address.hashCode ^
+      place.hashCode ^
+      reason.hashCode ^
+      known.hashCode ^
+      mesh.hashCode ^
+      device.hashCode ^
+      more.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is WarningInfo &&
+          runtimeType == other.runtimeType &&
+          time == other.time &&
+          who == other.who &&
+          address == other.address &&
+          place == other.place &&
+          reason == other.reason &&
+          known == other.known &&
+          mesh == other.mesh &&
+          device == other.device &&
+          more == other.more;
 }

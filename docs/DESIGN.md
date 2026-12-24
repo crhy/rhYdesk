@@ -35,6 +35,8 @@ Create the identity locally. Ask for a display name. Incoming connections start 
 
 ## 02 One scan, one destination
 
+> Section 09 replaces the "Studio approves Road" prompt here: a proved invitation is approved at once.
+
 Example Add Studio PC to Road laptop using Android. The image shows the quick invitation before transfer. The QR is illustrative.
 1. On Road, choose Add computer → Link phone once. Scan its temporary code, compare the verification phrase on both devices and confirm. The phone may deliver invitations only. Repeat for any other destination.
 2. On Studio, choose Show QR code. Scan inside rhYdesk. Android decodes in memory, shows the claimed name and lets you choose Road from linked computers. Tap Send invitation.
@@ -91,6 +93,8 @@ Retain RustDesk’s Rust session engine, capture, encoding, input and Flutter UI
 
 ## 06 Access and session behavior
 
+> Section 09 replaces "Ask every time is the default" and the consent prompt for proved invitations: a standing grant is served without the prompt.
+
 ### Host authority
 
 The Access tab lists approved controllers, key fingerprints, permissions, last use and expiry. A separate section lists delivery-only phones. The host checks its current grant on every new session and every change in requested permissions. Ask every time is the default. Show the requesting computer’s locally verified name, identity suffix and requested actions. Offer Deny, View only and Allow control. Timeout after 60 seconds denies - rhY asked for 60 s, kept as one shared value across every host UI rather than forked per platform, so the host's deny window and the controller's wait stay on a single constant. Never accept a request using input originating from a remote session. Unattended control requires a separate local administrator confirmation per controller, an explicit expiry choice and a working protected key store. No global password. Start with screen viewing and optional pointer and keyboard input. Clipboard text is separately approved and session-scoped. File transfer, audio, terminal access, tunneling and remote privilege elevation stay disabled in the first release.
@@ -125,6 +129,8 @@ RustDesk source and license / Headscale project / Deployment requirements / Dire
 
 ## 08 The Android wallet (rhY, 11 December 2026)
 
+> Section 09 replaces "The host still asks" below: the host approves a proved invitation at once and the grant is standing.
+
 This section changes section 02 and the phone rules in section 06, and wins where they disagree.
 
 The Android app is a **wallet of remote desktops**. Add a desktop to the wallet by scanning its Show QR code (or a transfer QR,
@@ -157,3 +163,48 @@ On every host, the Access tab and the bottom strip offer **Revoke** (one client,
 "Every outstanding QR code and 12-word invitation stops working"). On Yes it happens at once: revoked clients' sessions close
 immediately and their next connection is refused; a new QR cancels every outstanding invitation and shows a fresh one.
 Cancel changes nothing. Wallets that still hold this desktop's public card keep it; they simply cannot get a revoked client in.
+
+## 09 A valid QR code is the permission (rhY, 23 December 2026)
+
+This section replaces "the host still asks" in section 08, the prompt rules in section 06 and the pairing steps in section
+02. It wins where they disagree.
+
+**The host shows who was paired; it does not ask.** When a client proves it holds the secret of a live invitation - the QR
+the host showed, or one the phone passed on - the host approves it at once, with screen viewing, pointer and keyboard, and
+clipboard. The host displays the name and identity suffix it just paired. Expired, used, cancelled or wrong secrets are
+refused as before, one claimant only, the invitation consumed exactly once. Pairing by device ID or "connect" without an
+invitation keeps the prompt: only a proved invitation is the permission.
+
+**The grant is standing.** A QR-paired grant is marked standing and records the phone that passed it on, if any. The host
+serves a standing device without the consent prompt, with the grant's own scope, until it is revoked or expires. Grants
+written before this stay as they are.
+
+**Online mode decides.** With incoming connections off, nobody gets in, standing or not; the client reads "This computer is
+not accepting connections right now", and it works again the moment the switch is on, without pairing again.
+
+**The phone can pass a grant on.** A phone that holds a standing grant from a QR can sign a short ticket - its own identity
+key, the host it is for, a scope, an optional client device, an expiry of at most one day - and hand it to another device.
+The host accepts the ticket when the signature is right, the phone still holds a live standing grant here that came from a
+QR (not from another phone: no chains), the ticket is for this host, not expired, not used, and the scope is not larger than
+the phone's. It then writes a standing grant with `via` = the phone and consumes the ticket ID in a durable replay list, so
+the ticket opens the door exactly once. The ticket travels in the client's hello, a transfer QR or a file.
+
+**Revoking.** Revoke one client, revoke a phone (the phone, every grant it passed on, and its unused tickets), or revoke
+all. Running sessions end within a second. A revoked client cannot come back with an old ticket. "New QR code" ends open
+invitations and unused tickets, not existing grants.
+
+**What a lost, unlocked phone can do now.** A phone that holds a standing grant can pass it on: anyone who gets the
+unlocked phone can sign tickets and walk into every desktop the phone's grant reaches, without the host asking. The phone
+holds no keys to the PCs, but its standing grant is a key. Revoke the phone (Access tab → Revoke the phone) to kill its
+grant, every grant it passed on and its unused tickets at once; running sessions close within a second. A new QR ends its
+unused tickets too. Until then, the phone's screen lock and the Android Keystore are the only thing between a thief and the
+desktops.
+
+**One at a time, and a red warning about anybody else (issue #40).** Only one controller is served at a time: every other
+attempt is refused before the handshake with "Somebody is already connected", and the same device arriving after its line
+broke replaces its own dead session within five seconds and raises no warning. Each refusal is an event the host shows as
+one red warning (#C62828, white text, large, on top, until dismissed) per address in sixty seconds, naming who tried, the
+address, its offline place from the shipped DB-IP Country Lite database, the time and the reason, with Dismiss, "Revoke this
+device" for a known one and "Block this address" for twenty-four hours for a stranger whose claimed name is cut to forty
+characters and shown as "calls itself ...". The warning rides to the viewer as a bounded message kind an older viewer
+ignores, and never covers the Stop sharing button.

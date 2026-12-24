@@ -54,6 +54,7 @@ SessionState viewing() => SessionState(
       route: '192.168.1.20:21001',
       granted: const ['view', 'control'],
       control: true,
+      clipboard: false,
     );
 
 /// A frame of [width]x[height] opaque pixels, numbered [seq].

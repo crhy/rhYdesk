@@ -364,6 +364,31 @@ pub fn notify_setting(data_dir: &Path) -> bool {
         .is_none_or(|settings| settings.notify_connected)
 }
 
+/// The minimal view of `machine.json` the connection gate reads: the incoming
+/// connections setting alone. The daemon does not depend on the FFI crate, so
+/// it parses the record with its own struct; a record written before the field
+/// existed, or no record at all, loads as on (the daemon has been serving
+/// regardless).
+#[derive(serde::Deserialize)]
+struct IncomingSettings {
+    #[serde(default = "default_incoming_enabled")]
+    incoming_enabled: bool,
+}
+
+fn default_incoming_enabled() -> bool {
+    true
+}
+
+/// Whether incoming connections are on: the `machine.json` setting, read
+/// fresh on every connection so the app can turn it off while the daemon runs
+/// (issue #39 step 3). A missing or unreadable record is on.
+pub fn incoming_setting(data_dir: &Path) -> bool {
+    std::fs::read(data_dir.join(MACHINE_FILE))
+        .ok()
+        .and_then(|contents| serde_json::from_slice::<IncomingSettings>(&contents).ok())
+        .is_none_or(|settings| settings.incoming_enabled)
+}
+
 /// The session D-Bus notification backend (task rd44): the freedesktop
 /// Notifications service over zbus. It connects lazily - a headless sysvinit
 /// host has no session bus, and the connection is paid on the first
@@ -1005,5 +1030,42 @@ mod tests {
         let dir = testutil::temp_dir("notify-setting-missing");
         assert!(notify_setting(&dir));
         testutil::cleanup(&dir);
+    }
+
+    #[test]
+    fn the_incoming_setting_reads_the_record_fresh() {
+        // Issue #39 step 3: online mode is read fresh on every connection, so
+        // the app can turn it off and on while the daemon runs.
+        let dir = testutil::temp_dir("incoming-setting");
+        std::fs::write(
+            dir.join(MACHINE_FILE),
+            br#"{"version":1,"display_name":"x","incoming_enabled":false,"theme":"system"}"#,
+        )
+        .unwrap();
+        assert!(!incoming_setting(&dir));
+        std::fs::write(
+            dir.join(MACHINE_FILE),
+            br#"{"version":1,"display_name":"x","incoming_enabled":true,"theme":"system"}"#,
+        )
+        .unwrap();
+        assert!(incoming_setting(&dir));
+        testutil::cleanup(&dir);
+    }
+
+    #[test]
+    fn a_record_without_the_incoming_field_or_no_record_loads_on() {
+        // A record written before the field existed, and no record at all,
+        // load as on: the daemon has been serving regardless.
+        let dir = testutil::temp_dir("incoming-setting-default");
+        std::fs::write(
+            dir.join(MACHINE_FILE),
+            br#"{"version":1,"display_name":"x","theme":"system"}"#,
+        )
+        .unwrap();
+        assert!(incoming_setting(&dir));
+        testutil::cleanup(&dir);
+        let missing = testutil::temp_dir("incoming-setting-missing");
+        assert!(incoming_setting(&missing));
+        testutil::cleanup(&missing);
     }
 }

@@ -4,12 +4,13 @@
 // ignore_for_file: invalid_use_of_internal_member, unused_import, unnecessary_import
 
 import 'api.dart';
+import 'flows.dart';
 import 'frb_generated.dart';
 
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
-// These functions are ignored because they are not marked as `pub`: `bounded_coordinate`, `cancel_session_run`, `drain`, `establish_is_final`, `fail`, `lend`, `load_identity`, `loss_is_retryable`, `new`, `pump`, `push`, `reconnect`, `replace_if_changed`, `run_session`, `send_input`, `set_reconnecting`, `set_viewing`, `sleep_slices`, `start_session_in`, `store_frame`
-// These types are ignored because they are neither used by any `pub` functions nor (for structs and enums) marked `#[frb(unignore)]`: `InputQueue`, `PumpOutcome`, `Reconnect`, `SessionInputs`, `SessionRun`, `ShownFrame`
+// These functions are ignored because they are not marked as `pub`: `active`, `bounded_coordinate`, `cancel_session_run`, `drain`, `establish_is_final`, `fail`, `follow_switch`, `lend`, `load_identity`, `loss_is_retryable`, `new`, `new`, `note_too_large`, `pump`, `push`, `reconnect`, `replace_if_changed`, `run_session`, `send_input`, `session_warning`, `set_reconnecting`, `set_viewing`, `sleep_slices`, `start_session_in`, `store_frame`
+// These types are ignored because they are neither used by any `pub` functions nor (for structs and enums) marked `#[frb(unignore)]`: `ClipboardHandle`, `InputQueue`, `PumpOutcome`, `Reconnect`, `SessionInputs`, `SessionRun`, `ShownFrame`
 // These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `clone`, `clone`, `fmt`, `fmt`
 // These functions are ignored (category: IgnoreBecauseOwnerTyShouldIgnore): `default`
 
@@ -17,6 +18,11 @@ import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 /// Connecting -> Waiting for host approval -> Viewing flow.
 SessionState sessionStatus() =>
     RustLib.instance.api.crateSessionSessionStatus();
+
+/// Clear the session's red warning (qr4b step 5): the banner's one Dismiss.
+/// The warning is the session's own state, so dismissing needs no round trip.
+void sessionDismissWarning() =>
+    RustLib.instance.api.crateSessionSessionDismissWarning();
 
 /// The newest decoded frame, once per frame (task rd26): `None` when no new
 /// frame has arrived since the last call. The pixels are lent, not copied:
@@ -45,19 +51,24 @@ void sessionKey({required int keysym, required bool down}) =>
 void sessionText({required String text}) =>
     RustLib.instance.api.crateSessionSessionText(text: text);
 
-/// Switch the viewer's clipboard sharing on or off during a session
-/// (task rk3b, issue #20): starts or stops the clipboard worker for this
-/// viewer. The host's grant decides whether it can run at all.
+/// The session-bar clipboard switch (task rk3b step 3): stops or starts this
+/// viewer's clipboard worker during the session. On desktop the worker owns the
+/// X11 selection (stopping frees it); on Android the switch gates what the app
+/// does with the phone's clipboard. Refused when the session is not live.
 void sessionClipboardSet({required bool enabled}) =>
     RustLib.instance.api.crateSessionSessionClipboardSet(enabled: enabled);
 
-/// The newest text the host copied, for the phone to put on its own clipboard
-/// while the app is in front (task rk3b step 4); null when there is none.
+/// Android (task rk3b step 4): text the host copied, for the app to put on the
+/// phone's clipboard while it is in front. Pops the newest; `None` when there
+/// is none. On desktop the worker puts host text on the X11 clipboard itself,
+/// so this is normally unused there.
 String? sessionClipboardTakeRemote() =>
     RustLib.instance.api.crateSessionSessionClipboardTakeRemote();
 
-/// The text the phone copied while the app is in front, for the host
-/// (task rk3b step 4). Text over the 1 MB total is noted, not sent.
+/// Android (task rk3b step 4): the phone copied text while the app is in front.
+/// It rides the session to the host; text over the 1 MB total stays local and
+/// the session bar is noted. Refused when the session is not live or the
+/// clipboard switch is off.
 void sessionClipboardSendLocal({required String text}) =>
     RustLib.instance.api.crateSessionSessionClipboardSendLocal(text: text);
 
@@ -67,23 +78,22 @@ void sessionClipboardSendLocal({required String text}) =>
 void disconnectSession() =>
     RustLib.instance.api.crateSessionDisconnectSession();
 
-/// One frame waiting to be delivered to the app.
+/// One frame waiting to be delivered to the app: its pixels sit in the
+/// slot's spare buffer until the lend (issue #36), so the delivery names
+/// only what the app needs to wrap them.
 class FrameDelivery {
   final BigInt seq;
   final int width;
   final int height;
-  final Uint8List bgra;
 
   const FrameDelivery({
     required this.seq,
     required this.width,
     required this.height,
-    required this.bgra,
   });
 
   @override
-  int get hashCode =>
-      seq.hashCode ^ width.hashCode ^ height.hashCode ^ bgra.hashCode;
+  int get hashCode => seq.hashCode ^ width.hashCode ^ height.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -92,8 +102,7 @@ class FrameDelivery {
           runtimeType == other.runtimeType &&
           seq == other.seq &&
           width == other.width &&
-          height == other.height &&
-          bgra == other.bgra;
+          height == other.height;
 }
 
 /// One decoded frame, lent to the app in place (task rd26): `address` and
@@ -147,20 +156,27 @@ class FrameImage {
 }
 
 /// The newest frame for the app: each stored frame is delivered once, and a
-/// newer frame supersedes an undelivered one.
+/// newer frame supersedes an undelivered one. The BGRA pixels are converted
+/// into `spare` - the buffer a previous lend freed (issue #36) - so a steady
+/// session keeps two frame buffers alive instead of allocating one per
+/// delivered frame.
 class FrameSlot {
   final FrameDelivery? latest;
 
   /// The pixels last lent to the app; kept alive until the next lend.
   final Uint8List lent;
 
-  const FrameSlot({this.latest, required this.lent});
+  /// The converted pixels waiting for the next lend: the loan that ended
+  /// there becomes the next conversion's buffer (issue #36).
+  final Uint8List spare;
+
+  const FrameSlot({this.latest, required this.lent, required this.spare});
 
   static Future<FrameSlot> default_() =>
       RustLib.instance.api.crateSessionFrameSlotDefault();
 
   @override
-  int get hashCode => latest.hashCode ^ lent.hashCode;
+  int get hashCode => latest.hashCode ^ lent.hashCode ^ spare.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -168,7 +184,8 @@ class FrameSlot {
       other is FrameSlot &&
           runtimeType == other.runtimeType &&
           latest == other.latest &&
-          lent == other.lent;
+          lent == other.lent &&
+          spare == other.spare;
 }
 
 /// The state of the one in-app remote-control session (task rd26).
@@ -199,6 +216,11 @@ class SessionState {
   /// copy is too large to sync, so the text does not vanish silently.
   final String? clipboardNote;
 
+  /// The host's red warning for a refused attempt that reached this session
+  /// (qr4b step 5): the session page shows it as a red banner with one
+  /// Dismiss; [`session_dismiss_warning`] clears it.
+  final WarningInfo? warning;
+
   /// The last failure, when the flow failed.
   final String? error;
 
@@ -209,8 +231,9 @@ class SessionState {
     this.route,
     required this.granted,
     required this.control,
-    this.clipboard = false,
+    required this.clipboard,
     this.clipboardNote,
+    this.warning,
     this.error,
   });
 
@@ -227,6 +250,7 @@ class SessionState {
       control.hashCode ^
       clipboard.hashCode ^
       clipboardNote.hashCode ^
+      warning.hashCode ^
       error.hashCode;
 
   @override
@@ -242,5 +266,6 @@ class SessionState {
           control == other.control &&
           clipboard == other.clipboard &&
           clipboardNote == other.clipboardNote &&
+          warning == other.warning &&
           error == other.error;
 }

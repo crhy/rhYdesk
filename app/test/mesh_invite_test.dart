@@ -25,6 +25,7 @@ ShareState waiting() => ShareState(
       hostDeviceId: 'host-device-id',
       hostName: 'Road laptop',
       timeoutSecs: BigInt.from(300),
+      incomingOff: false,
     );
 
 ShareState waitingWithInvite() => ShareState(
@@ -33,6 +34,7 @@ ShareState waitingWithInvite() => ShareState(
       hostDeviceId: 'host-device-id',
       hostName: 'Road laptop',
       timeoutSecs: BigInt.from(300),
+      incomingOff: false,
       meshUsername: 'phone-abc123',
       meshKeyId: BigInt.from(7),
     );

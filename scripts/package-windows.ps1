@@ -111,6 +111,29 @@ Copy-Item $tsnetDll (Join-Path $stage "app") -Force
 Copy-Item $tsnetDll (Join-Path $stage "bin") -Force
 Write-Host "  tailscale.dll -> app\ and bin\ (embedded mesh client)"
 
+# The red warning's place (issue #40 step 3): the pinned DB-IP Country Lite
+# database, fetched and sha256-verified here at build time and shipped
+# app-local. The daemon reads it offline and never asks a website; the
+# installer points RHYDESK_GEOLITE at it (packaging/windows/rhydesk.iss).
+$pin = Get-Content "crates\rhydesk-daemon\geolite.pin"
+$geoUrl = ($pin | Where-Object { $_ -like 'url = *' }) -replace '^url = ', ''
+$geoSha = ($pin | Where-Object { $_ -like 'sha256 = *' }) -replace '^sha256 = ', ''
+if (-not $geoUrl -or -not $geoSha) { throw "crates\rhydesk-daemon\geolite.pin is incomplete" }
+$geoGz = Join-Path $stage "app\dbip-country-lite.mmdb.gz"
+Write-Host "  fetching $geoUrl"
+Invoke-WebRequest -Uri $geoUrl -OutFile $geoGz -UseBasicParsing
+$geoActual = (Get-FileHash $geoGz -Algorithm SHA256).Hash.ToLower()
+if ($geoActual -ne $geoSha) { throw "geolite sha256 mismatch: $geoActual" }
+$geoMmdb = Join-Path $stage "app\dbip-country-lite.mmdb"
+# .NET resolves relative paths against the process, not PowerShell's location.
+$inFs = [IO.File]::OpenRead((Resolve-Path $geoGz).ProviderPath)
+$gunzip = New-Object IO.Compression.GzipStream($inFs, [IO.Compression.CompressionMode]::Decompress)
+$outFs = [IO.File]::Create((Join-Path (Resolve-Path (Split-Path $geoMmdb)).ProviderPath (Split-Path $geoMmdb -Leaf)))
+try { $gunzip.CopyTo($outFs) } finally { $outFs.Close(); $gunzip.Close(); $inFs.Close() }
+if ((Get-Item $geoMmdb).Length -lt 1MB) { throw "the unpacked place database is too small" }
+Remove-Item $geoGz -Force
+Write-Host "  dbip-country-lite.mmdb -> app\ (the warning's place, CC BY 4.0)"
+
 # The VC++ runtime ships app-local (issue #4, task rd46c). The MSVC-built
 # binaries in this bundle - the Flutter runner rhydesk.exe, the CLI, the
 # daemon and the rhydesk_ffi.dll bridge - import VCRUNTIME140.dll,

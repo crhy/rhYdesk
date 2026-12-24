@@ -8,6 +8,7 @@ import 'native/session.dart';
 import 'session_frame.dart';
 import 'session_keyboard.dart';
 import 'session_toolbar.dart';
+import 'warning_banner.dart';
 
 // The session screen's pieces live in their own modules (issue #21): the
 // pointer/keyboard mapping, the toolbar, the on-screen keyboard and the frame
@@ -532,6 +533,9 @@ class _ViewingScreenState extends State<_ViewingScreen> {
     // rd45: full screen and the phone draw the bar as an overlay that slides
     // away; windowed mode keeps it attached above the frame.
     final overlay = _fullscreen || widget.phone;
+    // The host's red warning for a refused attempt that reached this session
+    // (qr4b step 5): one line above the bar, one Dismiss, no focus taken.
+    final warning = session.warning;
 
     final bar = SessionBar(
       name: name,
@@ -561,6 +565,10 @@ class _ViewingScreenState extends State<_ViewingScreen> {
       onDisconnect: () => _barAction(controller.disconnectSession),
     );
 
+    // The banner is a fixed-height block; in overlay mode the bar sits below
+    // it so the warning stays visible while the bar slides away.
+    final bannerTop = warning != null ? WarningBanner.height : 0.0;
+
     return Focus(
       onKeyEvent: _shortcut,
       child: ColoredBox(
@@ -573,6 +581,16 @@ class _ViewingScreenState extends State<_ViewingScreen> {
             children: [
               if (overlay) ...[
                 _frameOrWaiting(frame, session),
+                if (warning != null)
+                  Positioned(
+                    top: 0,
+                    left: 0,
+                    right: 0,
+                    child: WarningBanner(
+                      warning: warning,
+                      onDismiss: controller.dismissSessionWarning,
+                    ),
+                  ),
                 // The bar: one piece, sliding as one. The Stack clips it away
                 // when it is hidden; its shadow paints over the frame. While
                 // it is hidden its own zone must not take pointers either, or
@@ -580,7 +598,7 @@ class _ViewingScreenState extends State<_ViewingScreen> {
                 // full-screen top-edge dwell could never start, and on the
                 // phone the pull tab under it would be unreachable.
                 Positioned(
-                  top: 0,
+                  top: bannerTop,
                   left: 0,
                   right: 0,
                   child: IgnorePointer(
@@ -618,6 +636,11 @@ class _ViewingScreenState extends State<_ViewingScreen> {
               ] else ...[
                 Column(
                   children: [
+                    if (warning != null)
+                      WarningBanner(
+                        warning: warning,
+                        onDismiss: controller.dismissSessionWarning,
+                      ),
                     bar,
                     Expanded(child: _frameOrWaiting(frame, session)),
                     if (_keyboardOpen && session.control)

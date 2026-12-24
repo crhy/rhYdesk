@@ -216,6 +216,7 @@ void main() {
       route: '192.168.1.20:21001',
       granted: ['view', 'control'],
       control: true,
+      clipboard: false,
     );
     backend.frames.add(tinyFrame());
     await tester.pump(const Duration(seconds: 1));

@@ -20,8 +20,8 @@ use rhydesk_transport::{connect, Session, SessionConfig, StaticKeys, TransportEr
 
 use crate::protocol::{
     message_kind, read_bounded, write_bounded, ConsentResult, EndpointList, Hello, HelloAck,
-    SessionRequest, CONSENT_TIMEOUT_SECS, ENDPOINTS_MAX_BYTES, HELLO_MAX_BYTES, HELLO_VERSION,
-    KIND_CONSENT, KIND_ENDPOINTS, KIND_REQUEST,
+    SessionRequest, TicketMessage, CONSENT_TIMEOUT_SECS, ENDPOINTS_MAX_BYTES, HELLO_MAX_BYTES,
+    HELLO_VERSION, KIND_CONSENT, KIND_ENDPOINTS, KIND_REQUEST, KIND_TICKET,
 };
 use crate::routes::{
     connect_bounded, interface_addresses, manual_route_candidates, RouteResolver,
@@ -55,6 +55,15 @@ pub struct ClientOptions {
     pub height: Option<u32>,
     /// The viewer decodes VP9 I444 (full-resolution chroma, issue #38).
     pub i444: bool,
+    /// The phone's pairing ticket, its signed bytes (issue #39): when present
+    /// the hello says the controller brings a ticket, and the signed ticket is
+    /// the first message inside the encrypted session, after the handshake has
+    /// proved this controller's key.
+    pub ticket: Option<Vec<u8>>,
+    /// What the controller calls itself in the ticket message (issue #39):
+    /// untrusted, the host cleans it; empty lets the host name the device by
+    /// its fingerprint.
+    pub self_name: String,
 }
 
 /// What [`establish`] is doing right now, so the caller can show progress while
@@ -173,6 +182,8 @@ pub fn establish_with_dial(
             keys,
             &pinned_key,
             record.static_key(),
+            options.ticket.as_deref(),
+            &options.self_name,
             dial,
         ) {
             Ok((session, viewer_stream)) => {
@@ -353,15 +364,20 @@ fn remember_hints(
 
 /// Introduce and authenticate against one candidate route: the bounded
 /// plaintext hello, then the Noise XK handshake pinning exactly the stored host
-/// static key (task rd20). Returns the session plus a duplicate of the stream
-/// for the viewer's poll loop. Any failure here means this candidate lost the
-/// race; the caller moves to the next candidate.
+/// static key (task rd20). A ticket the controller brings (issue #39) rides as
+/// the first message inside the encrypted session, right after the handshake
+/// has proved the controller's key. Returns the session plus a duplicate of the
+/// stream for the viewer's poll loop. Any failure here means this candidate
+/// lost the race; the caller moves to the next candidate.
+#[allow(clippy::too_many_arguments)]
 fn handshake_candidate(
     addr: SocketAddr,
     identity: &Identity,
     keys: &StaticKeys,
     pinned_key: &VerifyingKey,
     pinned_static: &[u8; 32],
+    ticket: Option<&[u8]>,
+    self_name: &str,
     dial: &dyn Fn(SocketAddr) -> std::io::Result<TcpStream>,
 ) -> Result<(Session<TcpStream>, TcpStream), CoreError> {
     let mut stream = dial(addr)?;
@@ -370,10 +386,13 @@ fn handshake_candidate(
     // the original; the duplicate's descriptor is only polled, never read.
     let viewer_stream = stream.try_clone()?;
 
-    // The bounded plaintext hello: claim this machine's identity key.
+    // The bounded plaintext hello: claim this machine's identity key, and say
+    // whether a pairing ticket follows inside the session (issue #39).
     let hello = Hello {
         v: HELLO_VERSION,
         public_key: hex_encode(identity.public_key().as_bytes()),
+        ticket: ticket.is_some(),
+        name: None,
     };
     write_bounded(&mut stream, &serde_json::to_vec(&hello)?, HELLO_MAX_BYTES)?;
     let ack_bytes = read_bounded(&mut stream, HELLO_MAX_BYTES)?;
@@ -387,7 +406,20 @@ fn handshake_candidate(
     // Handshake over Noise XK, pinning exactly the stored host static key:
     // the handshake authenticates that exact host and a different one fails.
     let config = SessionConfig::new(*pinned_key).with_remote_static_key(pinned_static);
-    let session = connect(identity, keys, &config, stream)?;
+    let mut session = connect(identity, keys, &config, stream)?;
+
+    // The ticket itself is the first message inside the encrypted session: the
+    // handshake proved the controller's key, so the ticket can no longer be
+    // copied off the open network.
+    if let Some(raw) = ticket {
+        let message = TicketMessage {
+            ticket: hex_encode(raw),
+            name: self_name.to_string(),
+        };
+        let mut bytes = vec![KIND_TICKET];
+        bytes.extend_from_slice(&serde_json::to_vec(&message)?);
+        session.send(&bytes)?;
+    }
     Ok((session, viewer_stream))
 }
 
@@ -506,6 +538,8 @@ mod tests {
             width: None,
             height: None,
             i444: false,
+            ticket: None,
+            self_name: String::new(),
         };
         assert_eq!(
             connect_candidates(&record, &options).unwrap(),
@@ -525,6 +559,8 @@ mod tests {
             width: None,
             height: None,
             i444: false,
+            ticket: None,
+            self_name: String::new(),
         };
         let candidates = connect_candidates(&record, &options).unwrap();
         assert!(candidates.contains(&addr("10.0.0.5:3000")));
@@ -539,6 +575,8 @@ mod tests {
             width: None,
             height: None,
             i444: false,
+            ticket: None,
+            self_name: String::new(),
         };
         assert_eq!(
             connect_candidates(&record, &options).unwrap(),
@@ -580,6 +618,8 @@ mod tests {
             width: None,
             height: None,
             i444: false,
+            ticket: None,
+            self_name: String::new(),
         };
         assert_eq!(
             connect_candidates(&record, &options).unwrap(),
@@ -595,6 +635,8 @@ mod tests {
             width: None,
             height: None,
             i444: false,
+            ticket: None,
+            self_name: String::new(),
         };
         assert_eq!(
             connect_candidates(&record, &options).unwrap(),
@@ -679,6 +721,8 @@ mod tests {
             width: None,
             height: None,
             i444: false,
+            ticket: None,
+            self_name: String::new(),
         };
         assert!(matches!(
             connect_candidates(&record, &options),
@@ -797,6 +841,8 @@ mod tests {
                 width: None,
                 height: None,
                 i444: false,
+                ticket: None,
+                self_name: String::new(),
             },
             &mut |phase| phases.push(phase),
         )
@@ -849,6 +895,8 @@ mod tests {
                 width: None,
                 height: None,
                 i444: false,
+                ticket: None,
+                self_name: String::new(),
             },
             &mut |phase| phases.push(phase),
         ) {

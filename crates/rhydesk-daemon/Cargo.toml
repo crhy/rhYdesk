@@ -37,6 +37,9 @@ rhydesk-tsnet = { path = "../rhydesk-tsnet" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
+# The offline place of an address (issue #40 step 3): a database file on this
+# computer, never a request to a website.
+maxminddb = "0.34"
 # The control channel's hello token (task rk3o step 1): the OS random source
 # fills it and the comparison against the stored token is constant time.
 rand_core = { version = "0.6", features = ["std"] }

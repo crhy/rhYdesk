@@ -12,7 +12,7 @@
 //! [`DaemonHub::stop`] (the sysvinit stop path).
 
 use std::io;
-use std::net::{Shutdown, TcpListener, TcpStream};
+use std::net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
@@ -20,12 +20,20 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, SystemTime};
 
-use rhydesk_directory::{Access, AccessError, Clock, Grant, GrantStore, SystemClock};
+use rhydesk_directory::{
+    Access, AccessError, Clock, Grant, GrantStore, ReplayLog, SystemClock, Ticket, TicketEpoch,
+    TicketError,
+};
 use rhydesk_identity::{DeviceId, Identity};
 use rhydesk_transport::StaticKeys;
 
+use crate::attempts::{warning_for, Attempt, AttemptLog, Gate};
+use crate::block::BlockList;
 use crate::lock::lock_state;
+use crate::mesh;
 use crate::notify::HostNotifier;
+use crate::place::Place;
+use crate::protocol::Warning;
 use crate::session;
 use crate::source::{FrameSource, InputSink};
 use crate::ui::HostUi;
@@ -55,6 +63,15 @@ pub struct ActiveSession {
     /// well under 300 ms even while the pump is blocked on a send over a slow
     /// link.
     pub stream: TcpStream,
+    /// Set by the session thread when its pump ends (issue #40 step 1): the
+    /// slot still holds the session until `unregister` runs, so a reconnect
+    /// from the same device in that window replaces its own dead session
+    /// instead of being refused as busy.
+    pub done: Arc<AtomicBool>,
+    /// The host's red warnings for this session (issue #40 step 4): the pump
+    /// drains it and sends each to the controller as a [`KIND_WARNING`]
+    /// message, so the person already connected sees the attempt too.
+    pub warnings: mpsc::Sender<Warning>,
 }
 
 /// The last loaded view of `access.json`: the grant list plus the file time
@@ -63,6 +80,29 @@ pub struct ActiveSession {
 struct GrantWatch {
     access: Option<Access>,
     mtime: Option<SystemTime>,
+}
+
+/// Held while a ticket is checked and written down, and while a phone is
+/// revoked, so neither can slip in between the other's steps.
+static TICKETS: Mutex<()> = Mutex::new(());
+
+/// The name a stranger gave itself, fit for a list: at most 40 characters, no
+/// control characters and none that turn the writing direction around.
+fn clean_name(name: &str, device: &DeviceId) -> String {
+    let kept: String = name
+        .chars()
+        .filter(|c| {
+            !c.is_control()
+                && !matches!(c, '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{feff}')
+        })
+        .take(40)
+        .collect();
+    let kept = kept.trim();
+    if kept.is_empty() {
+        format!("Device {}", device.short_fingerprint())
+    } else {
+        kept.to_string()
+    }
 }
 
 /// The listening hub. Clone it to hand to connection threads.
@@ -89,6 +129,14 @@ pub struct DaemonHub {
     /// listener hands them over one by one, and the accept loop below picks
     /// them up between LAN polls. `None` when the machine is not on a mesh.
     mesh: Arc<Mutex<Option<mpsc::Receiver<TcpStream>>>>,
+    /// The seven-day record of refused connection attempts (issue #40 step 2).
+    attempts: Arc<AttemptLog>,
+    /// The offline place lookup (issue #40 step 3): the user's city database
+    /// when present, else the shipped country one, else nothing.
+    place: Arc<Place>,
+    /// The addresses the owner blocked from the red warning (issue #40 step 4):
+    /// twenty-four hours each, checked before the hello is read.
+    blocks: Arc<BlockList>,
     /// The X11 display the host's clipboard worker owns (issue #20): `None`
     /// means the daemon's own `$DISPLAY`. The binary leaves it alone; the
     /// end-to-end tests point it at a private Xvfb.
@@ -111,6 +159,12 @@ impl DaemonHub {
         data_dir: PathBuf,
         clock: Arc<dyn Clock>,
     ) -> Self {
+        let attempts = Arc::new(AttemptLog::open(&data_dir));
+        let place = Arc::new(Place::open(
+            &data_dir,
+            crate::place::shipped_path().as_deref(),
+        ));
+        let blocks = Arc::new(BlockList::open(&data_dir));
         Self {
             identity: Arc::new(identity),
             keys: Arc::new(keys),
@@ -123,6 +177,9 @@ impl DaemonHub {
             unattended_snapshot: Arc::new(Mutex::new(None)),
             notifier: Arc::new(Mutex::new(None)),
             mesh: Arc::new(Mutex::new(None)),
+            attempts,
+            place,
+            blocks,
             display: None,
         }
     }
@@ -230,6 +287,9 @@ impl DaemonHub {
     /// Signal the hub to stop its accept loop (the sysvinit stop path).
     pub fn stop(&self) {
         self.stop.store(true, Ordering::Relaxed);
+        // qr4b step 4: the shutdown write lands what the five-second throttle
+        // held back.
+        self.attempts.flush();
     }
 
     /// Close the active session now: the strip's "Stop sharing" shortcut.
@@ -355,6 +415,190 @@ impl DaemonHub {
             .is_ok_and(|grant| grant.is_unattended_at(self.clock.now_unix_secs()))
     }
 
+    /// The live standing grant for `device` (issue #39), if it holds one: a
+    /// fresh read that is live (no grant, revoked or expired fails) and marked
+    /// standing. The consent phase serves it without the prompt, with the
+    /// grant's own scope.
+    pub fn standing_grant(&self, device: &DeviceId) -> Option<Grant> {
+        self.authorize_fresh(device)
+            .ok()
+            .filter(|grant| grant.is_standing())
+    }
+
+    /// The name the inbound list knows for `device`, whatever its state: a
+    /// refused attempt shows the owner's own word for the device, and a name
+    /// means rhYdesk knows it (issue #40 step 4).
+    pub fn known_name(&self, device: &DeviceId) -> Option<String> {
+        Access::open_with(&self.data_dir, self.clock.clone())
+            .ok()
+            .and_then(|access| {
+                access
+                    .get(device)
+                    .map(|grant| grant.subject_name().to_string())
+            })
+    }
+
+    /// The hub's clock reading, so a ticket's expiry is checked on the same
+    /// clock as every grant check (tests inject it).
+    pub fn now(&self) -> u64 {
+        self.clock.now_unix_secs()
+    }
+
+    /// Accept a pairing ticket a phone handed the presenting device (issue
+    /// #39): verify the signature, check the phone still holds a live standing
+    /// grant that came from a QR (no chains), reject a wrong host, an expired
+    /// ticket, a replay and scope the phone does not have, then issue a
+    /// standing grant for the ticket's client (or the presenting device) and
+    /// record the ticket ID so it opens the door exactly once.
+    pub fn accept_ticket(
+        &self,
+        raw: &[u8],
+        presenting: &DeviceId,
+        name: &str,
+    ) -> Result<Grant, TicketError> {
+        // One ticket at a time: two devices with the same ticket would both
+        // pass the replay check before either is written down.
+        let _one = TICKETS.lock().unwrap_or_else(|error| error.into_inner());
+        let ticket = Ticket::parse(raw)?;
+        if ticket.host_device_id() != *self.identity.device_id() {
+            return Err(TicketError::WrongHost);
+        }
+        // Five minutes for clocks that disagree; more is a ticket from the
+        // future, which would outlive its day.
+        if self.now() >= ticket.expires_secs()
+            || ticket.issued_secs() > self.now().saturating_add(300)
+        {
+            return Err(TicketError::Expired);
+        }
+        let mut log = ReplayLog::open(&self.data_dir)?;
+        if log.contains(ticket.ticket_id()) {
+            return Err(TicketError::Replay);
+        }
+        let phone_device = DeviceId::from_public_key(ticket.phone_public_key());
+        let access = Access::open_with(&self.data_dir, self.clock.clone())?;
+        if ticket.client().is_some_and(|client| client != *presenting) {
+            return Err(TicketError::WrongClient);
+        }
+        // The phone's own live standing grant comes first: a revoked phone has
+        // nothing to pass on, even when the presenting device is not revoked.
+        let phone_grant = access
+            .get(&phone_device)
+            .filter(|grant| {
+                !grant.is_revoked()
+                    && grant.is_standing()
+                    && grant.via().is_none()
+                    && grant.expiry().is_none_or(|expiry| self.now() < expiry)
+            })
+            .cloned();
+        let Some(phone_grant) = phone_grant else {
+            return Err(TicketError::NoStandingGrant);
+        };
+        // A revoked presenting device does not come back with any ticket, even
+        // from a phone that still holds its grant.
+        if access.get(presenting).is_some_and(Grant::is_revoked) {
+            return Err(TicketError::ClientRevoked);
+        }
+        // A revoked phone or a new QR raises the epoch: tickets the phone
+        // issued before that moment are stale, even though the grant list no
+        // longer remembers them individually.
+        let epoch = TicketEpoch::open(&self.data_dir)?;
+        if ticket.issued_secs() < epoch.cutoff(&phone_device) {
+            return Err(TicketError::Stale);
+        }
+        if ticket.scope().intersect(phone_grant.scope()) != ticket.scope() {
+            return Err(TicketError::ScopeTooWide);
+        }
+        let grant = GrantStore::open(&self.data_dir)
+            .map_err(|error| TicketError::GrantStore(error.to_string()))?
+            .issue_standing(
+                *self.identity.device_id(),
+                *presenting,
+                &clean_name(name, presenting),
+                ticket.scope(),
+                None,
+                Some(phone_device),
+            )
+            .map_err(|error| TicketError::GrantStore(error.to_string()))?;
+        log.record(*ticket.ticket_id())?;
+        Ok(grant)
+    }
+
+    /// Revoke one client now and close its session (issue #39 step 5). The
+    /// tick also catches the change through `access.json`, so the session ends
+    /// within a second either way.
+    pub fn revoke_client(&self, device: DeviceId) -> Result<(), DaemonError> {
+        let (closed, _) = GrantStore::open(&self.data_dir)
+            .map_err(|error| DaemonError::Protocol(error.to_string()))?
+            .revoke(&device)
+            .map_err(|error| DaemonError::Protocol(error.to_string()))?;
+        for device in closed {
+            self.revoke_now(device);
+        }
+        Ok(())
+    }
+
+    /// Revoke a phone and everything it passed on, and raise its ticket epoch
+    /// so its unused tickets are stale (issue #39 step 5). Existing grants of
+    /// other phones stay.
+    pub fn revoke_phone(&self, phone: DeviceId) -> Result<(), DaemonError> {
+        let _one = TICKETS.lock().unwrap_or_else(|error| error.into_inner());
+        let (closed, _) = GrantStore::open(&self.data_dir)
+            .map_err(|error| DaemonError::Protocol(error.to_string()))?
+            .revoke_phone(&phone)
+            .map_err(|error| DaemonError::Protocol(error.to_string()))?;
+        for device in closed {
+            self.revoke_now(device);
+        }
+        TicketEpoch::open(&self.data_dir)
+            .map_err(|error| DaemonError::Protocol(error.to_string()))?
+            .set(&phone, self.now())
+            .map_err(|error| DaemonError::Protocol(error.to_string()))?;
+        Ok(())
+    }
+
+    /// Revoke every grant now and close the active session (issue #39 step 5).
+    /// Every phone's ticket epoch rises too, so the tickets it issued before
+    /// now stay void when a phone is paired again.
+    pub fn revoke_all(&self) -> Result<(), DaemonError> {
+        let _one = TICKETS.lock().unwrap_or_else(|error| error.into_inner());
+        let store = GrantStore::open(&self.data_dir)
+            .map_err(|error| DaemonError::Protocol(error.to_string()))?;
+        // A phone is a standing grant that came from a QR (no via). Its epoch
+        // rises with the rest, so its old tickets do not come back.
+        let phones: Vec<DeviceId> = store
+            .grants()
+            .iter()
+            .filter(|grant| grant.is_standing() && grant.via().is_none())
+            .map(|grant| grant.subject())
+            .collect();
+        let (closed, _) = store
+            .revoke_all()
+            .map_err(|error| DaemonError::Protocol(error.to_string()))?;
+        for device in closed {
+            self.revoke_now(device);
+        }
+        let mut epoch = TicketEpoch::open(&self.data_dir)
+            .map_err(|error| DaemonError::Protocol(error.to_string()))?;
+        let now = self.now();
+        for phone in phones {
+            epoch
+                .set(&phone, now)
+                .map_err(|error| DaemonError::Protocol(error.to_string()))?;
+        }
+        Ok(())
+    }
+
+    /// Issue a new QR for `phone`: raise its ticket epoch so tickets it issued
+    /// before now are stale. Existing grants stay (issue #39 step 5: "new QR
+    /// code ends open invitations and unused tickets, not existing grants").
+    pub fn new_qr(&self, phone: DeviceId) -> Result<(), DaemonError> {
+        TicketEpoch::open(&self.data_dir)
+            .map_err(|error| DaemonError::Protocol(error.to_string()))?
+            .set(&phone, self.now())
+            .map_err(|error| DaemonError::Protocol(error.to_string()))?;
+        Ok(())
+    }
+
     /// Every grant's unattended window, read fresh from disk.
     fn unattended_windows(&self) -> UnattendedWindows {
         Access::open_with(&self.data_dir, self.clock.clone())
@@ -399,37 +643,54 @@ impl DaemonHub {
 
     /// Become the one active controller; fails when a session is active.
     /// `stream` is a duplicate of the session's TCP stream, kept so the hub
-    /// can cut it directly (task rd22).
+    /// can cut it directly (task rd22). `done` is the flag the session thread
+    /// sets when its pump ends: a reconnect from the same device while the
+    /// old session is dead replaces it - one connection at a time with no gap
+    /// (issue #40 step 1) - and any other device is refused. `warnings` is the
+    /// channel the pump drains to send the host's red warnings to the
+    /// controller (issue #40 step 4).
     pub fn register(
         &self,
         device: DeviceId,
         name: String,
         stop: mpsc::Sender<()>,
         stream: TcpStream,
+        done: Arc<AtomicBool>,
+        warnings: mpsc::Sender<Warning>,
     ) -> Result<(), DaemonError> {
         let mut active = lock_state(&self.active, "active session");
-        if active.is_some() {
-            return Err(DaemonError::Argument(
-                "another controller is connected".into(),
-            ));
+        if let Some(current) = active.as_ref() {
+            if current.device != device || !current.done.load(Ordering::Acquire) {
+                return Err(DaemonError::Argument(
+                    "Somebody is already connected".into(),
+                ));
+            }
+            // The same device's line broke: cut its dead session and take the
+            // new one in the same critical section, so no gap and no warning.
+            signal_close(current);
         }
         *active = Some(ActiveSession {
             device,
             name,
             stop,
             stream,
+            done,
+            warnings,
         });
         *lock_state(&self.unattended_snapshot, "unattended snapshot") =
             Some(self.unattended_windows());
         Ok(())
     }
 
-    /// Drop the active slot once `device`'s session ends.
+    /// Drop the active slot once `device`'s session ends. Only its own dead
+    /// session is dropped: a reconnect that already replaced it (its `done` is
+    /// false) stays, so the old thread never clears the new session
+    /// (issue #40 step 1).
     pub fn unregister(&self, device: &DeviceId) {
         let mut active = lock_state(&self.active, "active session");
         if active
             .as_ref()
-            .is_some_and(|active| active.device == *device)
+            .is_some_and(|active| active.device == *device && active.done.load(Ordering::Acquire))
         {
             *active = None;
             drop(active);
@@ -437,6 +698,102 @@ impl DaemonHub {
             self.withdraw_unattended_added_during_session();
             *lock_state(&self.unattended_snapshot, "unattended snapshot") = None;
         }
+    }
+
+    /// Record one refused connection attempt and decide whether to raise a
+    /// warning now (issue #40 step 2): at most one per address per minute,
+    /// the rest folded into "and N more".
+    pub fn record_attempt(&self, attempt: &Attempt) -> Gate {
+        self.attempts.record(attempt, self.now())
+    }
+
+    /// Whether `peer` is blocked by the owner for twenty-four hours (issue
+    /// #40 step 4): the IP is the key, the port never is.
+    pub fn is_blocked(&self, peer: SocketAddr) -> bool {
+        self.blocks.is_blocked(&peer.ip().to_string(), self.now())
+    }
+
+    /// Block `address` for twenty-four hours (the warning's "Block this
+    /// address", issue #40 step 4). "ip" or "ip:port": the IP is what is
+    /// blocked, the port never is. A malformed address changes nothing.
+    pub fn block_ip(&self, address: &str) {
+        let ip = address
+            .parse::<IpAddr>()
+            .ok()
+            .or_else(|| address.parse::<SocketAddr>().ok().map(|addr| addr.ip()));
+        if let Some(ip) = ip {
+            self.blocks.block(&ip.to_string(), self.now());
+        }
+    }
+
+    /// Whether `device` is blocked by the owner for twenty-four hours (qr4b
+    /// step 1): a mesh visitor's block names the device, checked after the
+    /// handshake proved the key.
+    pub fn is_device_blocked(&self, device: &DeviceId) -> bool {
+        self.blocks
+            .is_device_blocked(&device.to_string(), self.now())
+    }
+
+    /// Block the device ID `device` for twenty-four hours (the warning's "Block
+    /// this device" for a mesh visitor, qr4b step 1). A malformed ID changes
+    /// nothing, like every other malformed input.
+    pub fn block_device(&self, device: &str) -> Result<(), DaemonError> {
+        let parsed = device
+            .parse::<DeviceId>()
+            .map_err(|error| DaemonError::Argument(error.to_string()))?;
+        self.blocks.block_device(&parsed.to_string(), self.now());
+        Ok(())
+    }
+
+    /// Revoke the device the warning named, from the hex ID it carries (issue
+    /// #40 step 4, the warning's "Revoke this device"). A malformed ID changes
+    /// nothing, like every other malformed input.
+    pub fn revoke_device_hex(&self, device: &str) -> Result<(), DaemonError> {
+        let bytes = crate::protocol::hex_decode(device)
+            .filter(|bytes| bytes.len() == 32)
+            .ok_or_else(|| DaemonError::Argument("malformed device ID".into()))?;
+        let mut array = [0u8; 32];
+        array.copy_from_slice(&bytes);
+        self.revoke_client(DeviceId::from_public_key(&array))
+    }
+
+    /// The kept attempt list, oldest first (issue #40 step 2).
+    pub fn attempts(&self) -> Vec<Attempt> {
+        self.attempts.entries()
+    }
+
+    /// The live session's warning channel, when somebody is connected: the
+    /// pump drains it and sends each warning to the controller as a
+    /// [`KIND_WARNING`] message (issue #40 step 4).
+    pub fn warning_sender(&self) -> Option<mpsc::Sender<Warning>> {
+        lock_state(&self.active, "active session")
+            .as_ref()
+            .map(|active| active.warnings.clone())
+    }
+
+    /// Raise the red warning for one refused attempt (issue #40 step 4): the
+    /// words from the attempt, the place from the offline database, then the
+    /// warning to the connected controller and to the host's screen. The gate
+    /// decides when: a folded attempt is counted in the next warning, not shown.
+    pub fn raise_warning(&self, attempt: &Attempt, gate: Gate, ui: &dyn HostUi) {
+        if !gate.warn {
+            return;
+        }
+        let peer = attempt.peer.parse::<SocketAddr>().ok();
+        // A tailnet peer arrives as the loopback sentinel (task rk3m): the hub
+        // knows it came over the mesh, so its place names the mesh.
+        let mesh_name = peer
+            .filter(|addr| addr.ip().is_loopback() && addr.port() == 0)
+            .and_then(|_| mesh::load(&self.data_dir).map(|member| member.hostname));
+        let place = match peer.map(|addr| addr.ip()) {
+            Some(ip) => self.place.place(ip, mesh_name.as_deref()),
+            None => String::new(),
+        };
+        let warning = warning_for(attempt, gate.more, &place);
+        if let Some(sender) = self.warning_sender() {
+            let _ = sender.send(warning.clone());
+        }
+        ui.show_warning(&warning);
     }
 
     /// Close the active session when it belongs to `device`.
@@ -509,7 +866,7 @@ fn file_mtime(data_dir: &Path) -> Option<SystemTime> {
 
 #[cfg(test)]
 mod tests {
-    use std::net::{SocketAddr, TcpStream};
+    use std::net::{SocketAddr, TcpListener, TcpStream};
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::mpsc;
@@ -517,11 +874,16 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use rhydesk_directory::{
-        Access, AccessError, Clock, FixedClock, GrantStore, ScopeFlag, ScopeFlags, SystemClock,
+        Access, AccessError, Clock, Computers, FixedClock, GrantStore, PeerRecord, Platform,
+        ScopeFlag, ScopeFlags, SystemClock, TicketId,
     };
     use rhydesk_identity::{DeviceId, Identity, VerifyingKey};
+    // The real controller flow (issue #39 step 2): the same code the CLI and
+    // the app's bridge run, against the real daemon on loopback.
+    use rhydesk_core::client::{establish_with_dial, ClientOptions, Established};
     use rhydesk_transport::{connect, Session, SessionConfig, StaticKeys, TransportError};
 
+    use crate::attempts::AttemptReason;
     use crate::consent::{ConsentDecision, ConsentRequest};
     // Only the Xvfb end-to-end tests read the age budget, and there is no X
     // server on Windows to drive (the same gate the desktop tests use).
@@ -530,9 +892,9 @@ mod tests {
     use crate::notify::SessionMode;
     use crate::protocol::{
         hex_encode, ConsentResult, EndpointList, Frame, FrameAssembler, Hello, HelloAck,
-        InputEvent, MouseButton, SessionRequest, CODEC_VP9, HELLO_MAX_BYTES, HELLO_VERSION,
-        KIND_CONSENT, KIND_ENDPOINTS, KIND_INPUT, KIND_KEYFRAME, KIND_REQUEST, MAX_CHUNK_BODY,
-        MAX_ENDPOINTS,
+        InputEvent, MouseButton, SessionRequest, TicketMessage, Warning, CODEC_VP9,
+        HELLO_MAX_BYTES, HELLO_VERSION, KIND_CONSENT, KIND_ENDPOINTS, KIND_FRAME, KIND_INPUT,
+        KIND_KEYFRAME, KIND_REQUEST, KIND_TICKET, KIND_WARNING, MAX_CHUNK_BODY, MAX_ENDPOINTS,
     };
     use crate::source::{
         FrameQueue, FrameSource, InputSink, NoopInputSink, NullFrameSource, RecordingSink,
@@ -651,6 +1013,8 @@ mod tests {
         let hello = Hello {
             v: HELLO_VERSION,
             public_key: hex_encode(controller.public_key().as_bytes()),
+            ticket: false,
+            name: None,
         };
         writehello(&mut stream, &hello)?;
         let ack = readack(&mut stream)?;
@@ -1070,6 +1434,8 @@ mod tests {
         let hello = Hello {
             v: HELLO_VERSION,
             public_key: hex_encode(controller.public_key().as_bytes()),
+            ticket: false,
+            name: None,
         };
         writehello(&mut stream, &hello).unwrap();
         let ack = readack(&mut stream).unwrap();
@@ -1121,6 +1487,8 @@ mod tests {
             &Hello {
                 v: HELLO_VERSION,
                 public_key: hex_encode(controller.public_key().as_bytes()),
+                ticket: false,
+                name: None,
             },
         )
         .unwrap();
@@ -1378,6 +1746,903 @@ mod tests {
             std::thread::yield_now();
         }
         assert!(!hub.is_unattended(&controller_id));
+
+        let _ = session.close();
+        hub.stop();
+        testutil::cleanup(&dir);
+    }
+
+    #[test]
+    fn a_standing_grant_is_served_without_the_prompt_with_its_own_scope() {
+        // Issue #39: a QR-paired device is served without the consent prompt,
+        // with the grant's own scope — view only here, not the unattended set.
+        let dir = testutil::temp_dir("standing");
+        let host = Identity::generate();
+        let host_key = host.public_key();
+        let host_keys = StaticKeys::generate();
+        let controller = Identity::generate();
+        let controller_id = *controller.device_id();
+
+        GrantStore::open(&dir)
+            .unwrap()
+            .issue_standing(
+                *host.device_id(),
+                controller_id,
+                "Road laptop",
+                ScopeFlags::VIEW,
+                None,
+                None,
+            )
+            .unwrap();
+
+        let (tx, _rx) = mpsc::channel();
+        // A UI that would deny if asked: the standing grant must skip it.
+        let ui = Arc::new(FixedHostUi::new(ConsentDecision::denied("the host asked")));
+        let (hub, addr) = spawn_hub(
+            &dir,
+            host,
+            &host_keys,
+            ui,
+            Arc::new(NullFrameSource),
+            Arc::new(ChannelSink { tx }),
+        );
+        let (mut session, consent) = establish(
+            &addr,
+            &controller,
+            host_key,
+            host_keys.public(),
+            &["view", "control"],
+        )
+        .unwrap();
+        assert!(consent.is_approved(), "{consent:?}");
+        assert_eq!(consent.granted, vec!["view".to_string()]);
+
+        let _ = session.close();
+        hub.stop();
+        testutil::cleanup(&dir);
+    }
+
+    /// Connect a controller whose hello carries a pairing ticket (issue #39):
+    /// the same flow as [`establish`], with the ticket in the hello.
+    fn establish_with_ticket(
+        addr: &SocketAddr,
+        controller: &Identity,
+        host_key: VerifyingKey,
+        host_static: &[u8; 32],
+        scope: &[&str],
+        ticket_hex: &str,
+    ) -> Result<(Session<TcpStream>, ConsentResult), String> {
+        let mut stream = TcpStream::connect(addr).map_err(|error| error.to_string())?;
+        stream
+            .set_read_timeout(Some(Duration::from_secs(30)))
+            .map_err(|error| error.to_string())?;
+        let hello = Hello {
+            v: HELLO_VERSION,
+            public_key: hex_encode(controller.public_key().as_bytes()),
+            ticket: true,
+            name: None,
+        };
+        writehello(&mut stream, &hello)?;
+        let ack = readack(&mut stream)?;
+        if !ack.is_ok() {
+            return Err(ack.reason.unwrap_or_else(|| "refused".to_string()));
+        }
+        let mut session = connect(
+            controller,
+            &StaticKeys::generate(),
+            &SessionConfig::new(host_key).with_remote_static_key(host_static),
+            stream,
+        )
+        .map_err(|error| error.to_string())?;
+        let ticket = TicketMessage {
+            ticket: ticket_hex.to_string(),
+            name: "Road\u{202e} laptop\n".to_string(),
+        };
+        let mut message = vec![KIND_TICKET];
+        message.extend_from_slice(&serde_json::to_vec(&ticket).map_err(|e| e.to_string())?);
+        session.send(&message).map_err(|error| error.to_string())?;
+        let request = SessionRequest::new(
+            &scope
+                .iter()
+                .map(|name| name.to_string())
+                .collect::<Vec<_>>(),
+        );
+        let mut message = vec![KIND_REQUEST];
+        message.extend_from_slice(&serde_json::to_vec(&request).map_err(|e| e.to_string())?);
+        session.send(&message).map_err(|error| error.to_string())?;
+        let consent = recv_consent(&mut session)?;
+        Ok((session, consent))
+    }
+
+    #[test]
+    fn a_phone_ticket_issues_a_standing_grant_for_the_presenting_device() {
+        // Issue #39: the phone hands a ticket; the host verifies the phone's
+        // standing grant (from a QR, no chains), issues a standing grant for
+        // the presenting device, and records the ticket so it opens once.
+        let dir = testutil::temp_dir("ticket-accept");
+        let host = Identity::generate();
+        let phone = Identity::generate();
+        let presenter = Identity::generate();
+        let presenter_id = *presenter.device_id();
+
+        GrantStore::open(&dir)
+            .unwrap()
+            .issue_standing(
+                *host.device_id(),
+                *phone.device_id(),
+                "Phone",
+                ScopeFlags::from_flags([ScopeFlag::View, ScopeFlag::Control]),
+                None,
+                None,
+            )
+            .unwrap();
+
+        let hub = DaemonHub::new(host.clone(), StaticKeys::generate(), dir.to_path_buf());
+        let mut ticket_id_bytes = [0u8; 16];
+        ticket_id_bytes[0] = 9;
+        let ticket = Ticket::issue(
+            TicketId::from_bytes(ticket_id_bytes),
+            &phone,
+            *host.device_id(),
+            ScopeFlags::from_flags([ScopeFlag::View, ScopeFlag::Control]),
+            None,
+            SystemClock.now_unix_secs(),
+        );
+        let grant = hub
+            .accept_ticket(ticket.signed_bytes(), &presenter_id, "Road laptop")
+            .expect("ticket accepted");
+        assert!(grant.is_standing());
+        assert_eq!(grant.subject(), presenter_id);
+        assert_eq!(grant.via(), Some(*phone.device_id()));
+        assert_eq!(
+            grant.scope(),
+            ScopeFlags::from_flags([ScopeFlag::View, ScopeFlag::Control])
+        );
+
+        // The same ticket again is a replay.
+        let replay = hub.accept_ticket(ticket.signed_bytes(), &presenter_id, "Road laptop");
+        assert!(matches!(replay, Err(TicketError::Replay)));
+
+        hub.stop();
+        testutil::cleanup(&dir);
+    }
+
+    #[test]
+    fn a_ticket_in_the_hello_serves_the_device_without_the_prompt() {
+        // Issue #39 end to end: a device the phone passed a ticket to is
+        // served without the consent prompt, with the ticket's scope.
+        let dir = testutil::temp_dir("ticket-hello");
+        let host = Identity::generate();
+        let host_key = host.public_key();
+        let host_keys = StaticKeys::generate();
+        let phone = Identity::generate();
+        let visitor = Identity::generate();
+        let visitor_id = *visitor.device_id();
+
+        GrantStore::open(&dir)
+            .unwrap()
+            .issue_standing(
+                *host.device_id(),
+                *phone.device_id(),
+                "Phone",
+                ScopeFlags::from_flags([ScopeFlag::View, ScopeFlag::Control]),
+                None,
+                None,
+            )
+            .unwrap();
+
+        let mut ticket_id_bytes = [0u8; 16];
+        ticket_id_bytes[0] = 11;
+        let ticket = Ticket::issue(
+            TicketId::from_bytes(ticket_id_bytes),
+            &phone,
+            *host.device_id(),
+            ScopeFlags::VIEW,
+            Some(visitor_id),
+            SystemClock.now_unix_secs(),
+        );
+        let ticket_hex = hex_encode(ticket.signed_bytes());
+
+        let (tx, _rx) = mpsc::channel();
+        // A UI that would deny if asked: the ticket must skip it.
+        let ui = Arc::new(FixedHostUi::new(ConsentDecision::denied("the host asked")));
+        let (hub, addr) = spawn_hub(
+            &dir,
+            host,
+            &host_keys,
+            ui,
+            Arc::new(NullFrameSource),
+            Arc::new(ChannelSink { tx }),
+        );
+        let (mut session, consent) = establish_with_ticket(
+            &addr,
+            &visitor,
+            host_key,
+            host_keys.public(),
+            &["view"],
+            &ticket_hex,
+        )
+        .unwrap();
+        assert!(consent.is_approved(), "{consent:?}");
+        assert_eq!(consent.granted, vec!["view".to_string()]);
+
+        let _ = session.close();
+        hub.stop();
+        testutil::cleanup(&dir);
+    }
+
+    /// The real controller flow against the real daemon: a ticket in
+    /// [`ClientOptions`], the controller's own name, and a plain dial. The
+    /// client's hello says it brings a ticket; the signed ticket is the first
+    /// message inside the encrypted session (issue #39 step 2).
+    fn establish_with_core_client(
+        addr: &SocketAddr,
+        controller: &Identity,
+        host_device: DeviceId,
+        host_public: [u8; 32],
+        host_static: [u8; 32],
+        ticket: Option<Vec<u8>>,
+        self_name: &str,
+    ) -> Result<Established, String> {
+        let client_dir = testutil::temp_dir("core-client-list");
+        let mut computers = Computers::open(&client_dir).unwrap();
+        computers
+            .add(PeerRecord::new(
+                host_device,
+                host_public,
+                host_static,
+                "Road",
+                "Road",
+                Platform::Linux,
+            ))
+            .unwrap();
+        computers
+            .add_route(&host_device, &addr.to_string())
+            .unwrap();
+        let established = establish_with_dial(
+            &mut computers,
+            controller,
+            &StaticKeys::generate(),
+            &ClientOptions {
+                name: "Road".to_string(),
+                host: None,
+                port: None,
+                rate_hz: None,
+                width: None,
+                height: None,
+                i444: false,
+                ticket,
+                self_name: self_name.to_string(),
+            },
+            &mut |_| {},
+            &|addr| TcpStream::connect(addr),
+        )
+        .map_err(|error| error.to_string());
+        testutil::cleanup(&client_dir);
+        established
+    }
+
+    #[test]
+    fn the_real_client_presents_a_ticket_for_this_device() {
+        // Issue #39 step 2: the real client with a ticket (no client field:
+        // the grant is for the presenting device) is served without the
+        // prompt, with the ticket's scope.
+        let dir = testutil::temp_dir("core-client-ticket");
+        let host = Identity::generate();
+        let host_device = *host.device_id();
+        let host_public = *host.public_key().as_bytes();
+        let host_keys = StaticKeys::generate();
+        let host_static = *host_keys.public();
+        let phone = Identity::generate();
+        let controller = Identity::generate();
+
+        GrantStore::open(&dir)
+            .unwrap()
+            .issue_standing(
+                host_device,
+                *phone.device_id(),
+                "Phone",
+                ScopeFlags::VIEW,
+                None,
+                None,
+            )
+            .unwrap();
+
+        let mut ticket_id_bytes = [0u8; 16];
+        ticket_id_bytes[0] = 51;
+        let ticket = Ticket::issue(
+            TicketId::from_bytes(ticket_id_bytes),
+            &phone,
+            host_device,
+            ScopeFlags::VIEW,
+            None,
+            SystemClock.now_unix_secs(),
+        );
+
+        let (tx, _rx) = mpsc::channel();
+        // A UI that would deny if asked: the ticket must skip it.
+        let ui = Arc::new(FixedHostUi::new(ConsentDecision::denied("the host asked")));
+        let (hub, addr) = spawn_hub(
+            &dir,
+            host.clone(),
+            &host_keys,
+            ui,
+            Arc::new(NullFrameSource),
+            Arc::new(ChannelSink { tx }),
+        );
+
+        let mut established = establish_with_core_client(
+            &addr,
+            &controller,
+            host_device,
+            host_public,
+            host_static,
+            Some(ticket.signed_bytes().to_vec()),
+            "Road laptop",
+        )
+        .unwrap();
+        assert!(established.granted.contains(&"view".to_string()));
+        assert!(!established.control);
+
+        let _ = established.session.close();
+        hub.stop();
+        testutil::cleanup(&dir);
+    }
+
+    #[test]
+    fn the_real_client_presents_a_transfer_ticket() {
+        // Issue #39: a ticket the phone made for another device transfers its
+        // grant to that device. The real client presents it as the target and
+        // is served without the prompt; the phone's own grant stays.
+        let dir = testutil::temp_dir("core-client-transfer");
+        let host = Identity::generate();
+        let host_device = *host.device_id();
+        let host_public = *host.public_key().as_bytes();
+        let host_keys = StaticKeys::generate();
+        let host_static = *host_keys.public();
+        let phone = Identity::generate();
+        let target = Identity::generate();
+
+        GrantStore::open(&dir)
+            .unwrap()
+            .issue_standing(
+                host_device,
+                *phone.device_id(),
+                "Phone",
+                ScopeFlags::VIEW,
+                None,
+                None,
+            )
+            .unwrap();
+
+        let mut ticket_id_bytes = [0u8; 16];
+        ticket_id_bytes[0] = 52;
+        let ticket = Ticket::issue(
+            TicketId::from_bytes(ticket_id_bytes),
+            &phone,
+            host_device,
+            ScopeFlags::VIEW,
+            Some(*target.device_id()),
+            SystemClock.now_unix_secs(),
+        );
+
+        let (tx, _rx) = mpsc::channel();
+        let ui = Arc::new(FixedHostUi::new(ConsentDecision::denied("the host asked")));
+        let (hub, addr) = spawn_hub(
+            &dir,
+            host.clone(),
+            &host_keys,
+            ui,
+            Arc::new(NullFrameSource),
+            Arc::new(ChannelSink { tx }),
+        );
+
+        let mut established = establish_with_core_client(
+            &addr,
+            &target,
+            host_device,
+            host_public,
+            host_static,
+            Some(ticket.signed_bytes().to_vec()),
+            "Transferred laptop",
+        )
+        .unwrap();
+        assert!(established.granted.contains(&"view".to_string()));
+
+        // The grant went to the target, passed on by the phone; the phone's
+        // own grant is untouched.
+        let access = Access::open(&dir).unwrap();
+        let grant = access.get(target.device_id()).unwrap();
+        assert!(grant.is_standing());
+        assert_eq!(grant.via(), Some(*phone.device_id()));
+        assert!(!access.get(phone.device_id()).unwrap().is_revoked());
+
+        let _ = established.session.close();
+        hub.stop();
+        testutil::cleanup(&dir);
+    }
+
+    #[test]
+    fn a_ticket_for_another_host_is_refused() {
+        // Issue #39: a ticket naming a different host does not open this one.
+        let dir = testutil::temp_dir("ticket-wrong-host");
+        let host = Identity::generate();
+        let other_host = Identity::generate();
+        let phone = Identity::generate();
+        let presenter = Identity::generate();
+
+        GrantStore::open(&dir)
+            .unwrap()
+            .issue_standing(
+                *host.device_id(),
+                *phone.device_id(),
+                "Phone",
+                ScopeFlags::VIEW,
+                None,
+                None,
+            )
+            .unwrap();
+
+        let hub = DaemonHub::new(host.clone(), StaticKeys::generate(), dir.to_path_buf());
+        let mut ticket_id_bytes = [0u8; 16];
+        ticket_id_bytes[0] = 13;
+        let ticket = Ticket::issue(
+            TicketId::from_bytes(ticket_id_bytes),
+            &phone,
+            *other_host.device_id(),
+            ScopeFlags::VIEW,
+            None,
+            SystemClock.now_unix_secs(),
+        );
+        let error = hub
+            .accept_ticket(ticket.signed_bytes(), presenter.device_id(), "Road laptop")
+            .expect_err("a ticket for another host is refused");
+        assert!(matches!(error, TicketError::WrongHost));
+
+        hub.stop();
+        testutil::cleanup(&dir);
+    }
+
+    #[test]
+    fn revoke_phone_revokes_the_phone_and_every_grant_it_passed_on() {
+        // Issue #39 step 5: revoking a phone revokes the phone, every grant
+        // with via = it, and raises its ticket epoch so its unused tickets are
+        // stale. Grants of other phones stay.
+        let dir = testutil::temp_dir("revoke-phone");
+        let host = Identity::generate();
+        let phone = Identity::generate();
+        let passed = Identity::generate();
+        let other_phone = Identity::generate();
+
+        let store = GrantStore::open(&dir).unwrap();
+        store
+            .issue_standing(
+                *host.device_id(),
+                *phone.device_id(),
+                "Phone",
+                ScopeFlags::VIEW,
+                None,
+                None,
+            )
+            .unwrap();
+        store
+            .issue_standing(
+                *host.device_id(),
+                *passed.device_id(),
+                "Passed laptop",
+                ScopeFlags::VIEW,
+                None,
+                Some(*phone.device_id()),
+            )
+            .unwrap();
+        store
+            .issue_standing(
+                *host.device_id(),
+                *other_phone.device_id(),
+                "Other phone",
+                ScopeFlags::VIEW,
+                None,
+                None,
+            )
+            .unwrap();
+
+        let hub = DaemonHub::new(host.clone(), StaticKeys::generate(), dir.to_path_buf());
+        hub.revoke_phone(*phone.device_id()).unwrap();
+
+        let access = Access::open(&dir).unwrap();
+        assert!(access.get(phone.device_id()).unwrap().is_revoked());
+        assert!(access.get(passed.device_id()).unwrap().is_revoked());
+        assert!(!access.get(other_phone.device_id()).unwrap().is_revoked());
+
+        // The phone's own grant is revoked, so its ticket is refused; the
+        // epoch also moved past it, so even a fresh ticket is stale. The
+        // presenter is a stranger with no grant, so the refusal is the phone's
+        // (NoStandingGrant), not the presenter's (ClientRevoked).
+        let mut ticket_id_bytes = [0u8; 16];
+        ticket_id_bytes[0] = 21;
+        let ticket = Ticket::issue(
+            TicketId::from_bytes(ticket_id_bytes),
+            &phone,
+            *host.device_id(),
+            ScopeFlags::VIEW,
+            None,
+            SystemClock.now_unix_secs() - 10,
+        );
+        let stranger = Identity::generate();
+        let error = hub
+            .accept_ticket(ticket.signed_bytes(), stranger.device_id(), "Passed laptop")
+            .expect_err("a revoked phone's ticket is refused");
+        assert!(matches!(error, TicketError::NoStandingGrant));
+        let epoch = TicketEpoch::open(&dir).unwrap();
+        assert!(epoch.cutoff(phone.device_id()) > 0, "the epoch was raised");
+
+        hub.stop();
+        testutil::cleanup(&dir);
+    }
+
+    #[test]
+    fn revoke_all_raises_the_ticket_epoch_of_every_phone() {
+        // Issue #39 step 4: "Revoke all" raises the ticket epoch of every
+        // phone, so the tickets they issued before stay void when a phone is
+        // paired again. Grants of every kind are revoked.
+        let dir = testutil::temp_dir("revoke-all-epoch");
+        let host = Identity::generate();
+        let phone_a = Identity::generate();
+        let phone_b = Identity::generate();
+        let laptop = Identity::generate();
+
+        let store = GrantStore::open(&dir).unwrap();
+        store
+            .issue_standing(
+                *host.device_id(),
+                *phone_a.device_id(),
+                "Phone A",
+                ScopeFlags::VIEW,
+                None,
+                None,
+            )
+            .unwrap();
+        store
+            .issue_standing(
+                *host.device_id(),
+                *phone_b.device_id(),
+                "Phone B",
+                ScopeFlags::VIEW,
+                None,
+                None,
+            )
+            .unwrap();
+        store
+            .issue_standing(
+                *host.device_id(),
+                *laptop.device_id(),
+                "Laptop",
+                ScopeFlags::VIEW,
+                None,
+                Some(*phone_a.device_id()),
+            )
+            .unwrap();
+
+        let hub = DaemonHub::new(host.clone(), StaticKeys::generate(), dir.to_path_buf());
+        hub.revoke_all().unwrap();
+
+        let access = Access::open(&dir).unwrap();
+        assert!(access.get(phone_a.device_id()).unwrap().is_revoked());
+        assert!(access.get(phone_b.device_id()).unwrap().is_revoked());
+        assert!(access.get(laptop.device_id()).unwrap().is_revoked());
+
+        // Both phones' epochs rose past now.
+        let epoch = TicketEpoch::open(&dir).unwrap();
+        assert!(
+            epoch.cutoff(phone_a.device_id()) > 0,
+            "phone A's epoch rose"
+        );
+        assert!(
+            epoch.cutoff(phone_b.device_id()) > 0,
+            "phone B's epoch rose"
+        );
+
+        // Phone A is paired again with a fresh QR grant; a ticket it issued
+        // before the revoke-all is still stale.
+        GrantStore::open(&dir)
+            .unwrap()
+            .issue_standing(
+                *host.device_id(),
+                *phone_a.device_id(),
+                "Phone A",
+                ScopeFlags::VIEW,
+                None,
+                None,
+            )
+            .unwrap();
+        let mut ticket_id_bytes = [0u8; 16];
+        ticket_id_bytes[0] = 61;
+        let ticket = Ticket::issue(
+            TicketId::from_bytes(ticket_id_bytes),
+            &phone_a,
+            *host.device_id(),
+            ScopeFlags::VIEW,
+            None,
+            SystemClock.now_unix_secs() - 10,
+        );
+        let error = hub
+            .accept_ticket(ticket.signed_bytes(), phone_a.device_id(), "Phone A")
+            .expect_err("a ticket before the revoke-all is stale");
+        assert!(matches!(error, TicketError::Stale));
+
+        hub.stop();
+        testutil::cleanup(&dir);
+    }
+
+    /// A host with one phone that was paired by QR, and a ticket maker.
+    fn ticket_host(name: &str) -> (std::path::PathBuf, DaemonHub, Identity, Identity) {
+        let dir = testutil::temp_dir(name);
+        let host = Identity::generate();
+        let phone = Identity::generate();
+        GrantStore::open(&dir)
+            .unwrap()
+            .issue_standing(
+                *host.device_id(),
+                *phone.device_id(),
+                "Phone",
+                ScopeFlags::VIEW,
+                None,
+                None,
+            )
+            .unwrap();
+        let hub = DaemonHub::new(host.clone(), StaticKeys::generate(), dir.to_path_buf());
+        (dir, hub, host, phone)
+    }
+
+    #[test]
+    fn one_ticket_lets_in_one_of_twenty_devices_at_the_same_moment() {
+        let (dir, hub, host, phone) = ticket_host("ticket-crowd");
+        let ticket = Ticket::issue(
+            TicketId::from_bytes([31; 16]),
+            &phone,
+            *host.device_id(),
+            ScopeFlags::VIEW,
+            None,
+            SystemClock.now_unix_secs(),
+        );
+        let start = Arc::new(std::sync::Barrier::new(20));
+        let tries: Vec<_> = (0..20)
+            .map(|_| {
+                let (hub, start) = (hub.clone(), Arc::clone(&start));
+                let raw = ticket.signed_bytes().to_vec();
+                std::thread::spawn(move || {
+                    let device = *Identity::generate().device_id();
+                    start.wait();
+                    hub.accept_ticket(&raw, &device, "Laptop").is_ok()
+                })
+            })
+            .collect();
+        let let_in = tries.into_iter();
+        assert_eq!(
+            let_in.map(|t| t.join().unwrap()).filter(|ok| *ok).count(),
+            1
+        );
+        hub.stop();
+        testutil::cleanup(&dir);
+    }
+
+    #[test]
+    fn a_ticket_for_one_device_is_not_spent_by_another_nor_dated_ahead() {
+        let (dir, hub, host, phone) = ticket_host("ticket-bound");
+        let (meant, other) = (Identity::generate(), Identity::generate());
+        let now = SystemClock.now_unix_secs();
+        let ticket = |id: u8, issued| {
+            Ticket::issue(
+                TicketId::from_bytes([id; 16]),
+                &phone,
+                *host.device_id(),
+                ScopeFlags::VIEW,
+                Some(*meant.device_id()),
+                issued,
+            )
+        };
+        let bound = ticket(41, now);
+        assert!(matches!(
+            hub.accept_ticket(bound.signed_bytes(), other.device_id(), "Other"),
+            Err(TicketError::WrongClient)
+        ));
+        let grant = hub
+            .accept_ticket(bound.signed_bytes(), meant.device_id(), "\u{202e}\u{7}")
+            .expect("the device it was made for still gets in");
+        assert!(grant.subject_name().starts_with("Device "));
+        let ahead = ticket(42, now + 3600);
+        assert!(matches!(
+            hub.accept_ticket(ahead.signed_bytes(), meant.device_id(), "Meant"),
+            Err(TicketError::Expired)
+        ));
+        hub.stop();
+        testutil::cleanup(&dir);
+    }
+
+    #[test]
+    fn a_revoked_client_cannot_come_back_with_an_old_ticket() {
+        // Issue #39 step 5: a revoked client's old ticket is a replay; a new
+        // ticket issued before the epoch is stale.
+        let dir = testutil::temp_dir("revoke-client-ticket");
+        let host = Identity::generate();
+        let phone = Identity::generate();
+        let client = Identity::generate();
+
+        GrantStore::open(&dir)
+            .unwrap()
+            .issue_standing(
+                *host.device_id(),
+                *phone.device_id(),
+                "Phone",
+                ScopeFlags::VIEW,
+                None,
+                None,
+            )
+            .unwrap();
+
+        let hub = DaemonHub::new(host.clone(), StaticKeys::generate(), dir.to_path_buf());
+        let mut ticket_id_bytes = [0u8; 16];
+        ticket_id_bytes[0] = 23;
+        let issued = SystemClock.now_unix_secs();
+        let ticket = Ticket::issue(
+            TicketId::from_bytes(ticket_id_bytes),
+            &phone,
+            *host.device_id(),
+            ScopeFlags::VIEW,
+            Some(*client.device_id()),
+            issued,
+        );
+        hub.accept_ticket(ticket.signed_bytes(), client.device_id(), "Client")
+            .expect("first ticket accepted");
+
+        // Revoke the client; the same ticket is a replay.
+        hub.revoke_client(*client.device_id()).unwrap();
+        let replay = hub
+            .accept_ticket(ticket.signed_bytes(), client.device_id(), "Client")
+            .expect_err("the old ticket is a replay");
+        assert!(matches!(replay, TicketError::Replay));
+
+        // Nor does a brand-new ticket of a phone that may still pass on:
+        // revoked means revoked, until the computer's own QR code is scanned.
+        let mut new_id = [0u8; 16];
+        new_id[0] = 24;
+        let newer = Ticket::issue(
+            TicketId::from_bytes(new_id),
+            &phone,
+            *host.device_id(),
+            ScopeFlags::VIEW,
+            Some(*client.device_id()),
+            issued + 1,
+        );
+        let refused = hub
+            .accept_ticket(newer.signed_bytes(), client.device_id(), "Client")
+            .expect_err("a ticket does not undo a revocation");
+        assert!(matches!(refused, TicketError::ClientRevoked));
+
+        hub.stop();
+        testutil::cleanup(&dir);
+    }
+
+    #[test]
+    fn new_qr_raises_the_epoch_and_keeps_existing_grants() {
+        // Issue #39 step 5: "new QR code ends open invitations and unused
+        // tickets, not existing grants."
+        let dir = testutil::temp_dir("new-qr");
+        let host = Identity::generate();
+        let phone = Identity::generate();
+        let client = Identity::generate();
+
+        GrantStore::open(&dir)
+            .unwrap()
+            .issue_standing(
+                *host.device_id(),
+                *phone.device_id(),
+                "Phone",
+                ScopeFlags::VIEW,
+                None,
+                None,
+            )
+            .unwrap();
+        GrantStore::open(&dir)
+            .unwrap()
+            .issue_standing(
+                *host.device_id(),
+                *client.device_id(),
+                "Client",
+                ScopeFlags::VIEW,
+                None,
+                Some(*phone.device_id()),
+            )
+            .unwrap();
+
+        let hub = DaemonHub::new(host.clone(), StaticKeys::generate(), dir.to_path_buf());
+        hub.new_qr(*phone.device_id()).unwrap();
+
+        // The existing grants are still live.
+        let access = Access::open(&dir).unwrap();
+        assert!(!access.get(phone.device_id()).unwrap().is_revoked());
+        assert!(!access.get(client.device_id()).unwrap().is_revoked());
+
+        // A ticket the phone issued before the new QR is stale.
+        let mut ticket_id_bytes = [0u8; 16];
+        ticket_id_bytes[0] = 25;
+        let ticket = Ticket::issue(
+            TicketId::from_bytes(ticket_id_bytes),
+            &phone,
+            *host.device_id(),
+            ScopeFlags::VIEW,
+            None,
+            SystemClock.now_unix_secs() - 10,
+        );
+        let error = hub
+            .accept_ticket(ticket.signed_bytes(), client.device_id(), "Client")
+            .expect_err("a ticket before the new QR is stale");
+        assert!(matches!(error, TicketError::Stale));
+
+        hub.stop();
+        testutil::cleanup(&dir);
+    }
+
+    #[test]
+    fn incoming_off_refuses_every_connection_until_the_switch_is_on() {
+        // Issue #39 step 3: online mode decides. With incoming connections off
+        // nobody gets in, standing or not; the client reads the message, and it
+        // works again the moment the switch is on, without pairing again.
+        let dir = testutil::temp_dir("incoming-off");
+        let host = Identity::generate();
+        let host_key = host.public_key();
+        let host_keys = StaticKeys::generate();
+        let controller = Identity::generate();
+        let controller_id = *controller.device_id();
+
+        GrantStore::open(&dir)
+            .unwrap()
+            .issue_standing(
+                *host.device_id(),
+                controller_id,
+                "Road laptop",
+                ScopeFlags::VIEW,
+                None,
+                None,
+            )
+            .unwrap();
+        std::fs::write(
+            dir.join("machine.json"),
+            br#"{"version":1,"display_name":"x","incoming_enabled":false,"theme":"system"}"#,
+        )
+        .unwrap();
+
+        let (tx, _rx) = mpsc::channel();
+        let ui = Arc::new(FixedHostUi::new(ConsentDecision::approved(
+            ScopeFlags::VIEW,
+        )));
+        let (hub, addr) = spawn_hub(
+            &dir,
+            host,
+            &host_keys,
+            ui,
+            Arc::new(NullFrameSource),
+            Arc::new(ChannelSink { tx }),
+        );
+
+        let error = match establish(&addr, &controller, host_key, host_keys.public(), &["view"]) {
+            Ok(_) => panic!("the connection must be refused while incoming is off"),
+            Err(error) => error,
+        };
+        assert_eq!(
+            error,
+            "This computer is not accepting connections right now"
+        );
+
+        // The switch on: the same standing grant serves at once, no re-pairing.
+        std::fs::write(
+            dir.join("machine.json"),
+            br#"{"version":1,"display_name":"x","incoming_enabled":true,"theme":"system"}"#,
+        )
+        .unwrap();
+        let (mut session, consent) =
+            establish(&addr, &controller, host_key, host_keys.public(), &["view"]).unwrap();
+        assert!(consent.is_approved());
 
         let _ = session.close();
         hub.stop();
@@ -1646,14 +2911,644 @@ mod tests {
         let hello = Hello {
             v: HELLO_VERSION,
             public_key: hex_encode(second.public_key().as_bytes()),
+            ticket: false,
+            name: None,
         };
         writehello(&mut stream, &hello).unwrap();
         let ack = readack(&mut stream).unwrap();
         assert!(!ack.is_ok());
-        assert_eq!(
-            ack.reason.as_deref(),
-            Some("another controller is connected")
+        assert_eq!(ack.reason.as_deref(), Some("Somebody is already connected"));
+
+        let _ = session.close();
+        hub.stop();
+        testutil::cleanup(&dir);
+    }
+
+    /// Issue #40 step 1: twenty controllers connect at once while one session
+    /// is live - exactly one is in, the other nineteen read "Somebody is
+    /// already connected", and the running session loses no frame and no key
+    /// press. The nineteen refusals land in the attempt log, counted.
+    #[test]
+    fn twenty_simultaneous_connections_admit_exactly_one_and_refuse_the_rest() {
+        let dir = testutil::temp_dir("storm");
+        let host = Identity::generate();
+        let host_key = host.public_key();
+        let host_keys = StaticKeys::generate();
+
+        // One controller gets in; nineteen more hold grants, so the refusal is
+        // the busy one, never a grant reason.
+        let controller = Identity::generate();
+        let controllers: Vec<Identity> = (0..19).map(|_| Identity::generate()).collect();
+        for identity in std::iter::once(&controller).chain(controllers.iter()) {
+            GrantStore::open(&dir)
+                .unwrap()
+                .issue(
+                    *host.device_id(),
+                    *identity.device_id(),
+                    "Road laptop",
+                    view_and_control(),
+                    None,
+                )
+                .unwrap();
+        }
+
+        let (input_tx, input_rx) = mpsc::channel();
+        let sink = Arc::new(ChannelSink { tx: input_tx });
+        let ui = Arc::new(FixedHostUi::new(ConsentDecision::approved(
+            view_and_control(),
+        )));
+        let queue = Arc::new(FrameQueue::new());
+        let host_static = *host_keys.public();
+        let (hub, addr) = spawn_hub(
+            &dir,
+            host,
+            &host_keys,
+            ui,
+            Arc::clone(&queue) as Arc<dyn FrameSource>,
+            sink,
         );
+
+        let (mut session, consent) = establish(
+            &addr,
+            &controller,
+            host_key,
+            &host_static,
+            &["view", "control"],
+        )
+        .unwrap();
+        assert!(consent.is_approved());
+
+        // Nineteen connections at once, each reading its own refusal.
+        let handles: Vec<_> = controllers
+            .into_iter()
+            .map(|identity| {
+                std::thread::spawn(move || {
+                    establish(&addr, &identity, host_key, &host_static, &["view"])
+                })
+            })
+            .collect();
+        for handle in handles {
+            match handle.join().unwrap() {
+                Err(reason) => assert_eq!(
+                    reason, "Somebody is already connected",
+                    "every stranger reads the busy refusal"
+                ),
+                Ok(_) => panic!("exactly one controller is admitted"),
+            }
+        }
+
+        // The running session loses no frame and no key press: a frame pushed
+        // during the storm streams, and input is applied.
+        let pushed = Frame::with_codec(CODEC_VP9, 1, 100, 64, 64, vec![0xAB; 16]);
+        queue.push(pushed.clone());
+        let mut assembler = FrameAssembler::new();
+        let mut buffer = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut received = None;
+        while received.is_none() {
+            assert!(
+                Instant::now() < deadline,
+                "the frame did not arrive within the deadline"
+            );
+            // The refused visitors' red warnings ride the same session
+            // (issue #40 step 4); only frames are fed to the assembler.
+            if session.recv(&mut buffer).is_ok() && buffer.first() == Some(&KIND_FRAME) {
+                received = assembler.feed(&buffer).unwrap();
+            }
+        }
+        assert_eq!(received, Some(pushed));
+
+        send_input(&mut session, &InputEvent::PointerMove { x: 5, y: 6 });
+        assert!(
+            input_rx.recv_timeout(Duration::from_secs(5)).is_ok(),
+            "the running session keeps applying input"
+        );
+
+        // The nineteen refusals are counted in the attempt log (issue #40
+        // step 2), all busy.
+        let attempts = hub.attempts();
+        assert_eq!(attempts.len(), 19);
+        assert!(
+            attempts
+                .iter()
+                .all(|entry| entry.reason == AttemptReason::Busy),
+            "every refusal is a busy attempt"
+        );
+
+        let _ = session.close();
+        hub.stop();
+        testutil::cleanup(&dir);
+    }
+
+    /// Issue #40 step 1: the same device reconnecting after a broken line
+    /// replaces its own dead session within five seconds, with no warning and
+    /// no busy refusal - the replacement is silent.
+    #[test]
+    fn the_same_device_replaces_its_own_dead_session_within_five_seconds_no_warning() {
+        let dir = testutil::temp_dir("replace");
+        let host = Identity::generate();
+        let host_key = host.public_key();
+        let host_keys = StaticKeys::generate();
+        let controller = Identity::generate();
+
+        GrantStore::open(&dir)
+            .unwrap()
+            .issue(
+                *host.device_id(),
+                *controller.device_id(),
+                "Road laptop",
+                ScopeFlags::VIEW,
+                None,
+            )
+            .unwrap();
+
+        let ui = Arc::new(FixedHostUi::new(ConsentDecision::approved(
+            ScopeFlags::VIEW,
+        )));
+        let (hub, addr) = spawn_hub(
+            &dir,
+            host,
+            &host_keys,
+            ui,
+            Arc::new(NullFrameSource),
+            Arc::new(RecordingSink::new()),
+        );
+
+        let (session, consent) =
+            establish(&addr, &controller, host_key, host_keys.public(), &["view"]).unwrap();
+        assert!(consent.is_approved());
+        // The line breaks: the peer's stream closes.
+        drop(session);
+
+        // The device reconnects at once - well within five seconds on the
+        // hub's clock - and takes its own dead session's place. The loop ends
+        // as soon as the replacement lands; the deadline only bounds a bug.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let (mut session, consent) = loop {
+            match establish(&addr, &controller, host_key, host_keys.public(), &["view"]) {
+                Ok(pair) => break pair,
+                Err(_) => {
+                    assert!(
+                        Instant::now() < deadline,
+                        "the same device did not replace its dead session within five seconds"
+                    );
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
+        };
+        assert!(consent.is_approved());
+
+        // No warning, no busy refusal: a same-device replacement records no
+        // attempt at all.
+        assert!(
+            hub.attempts().is_empty(),
+            "a same-device replacement is silent, not an attempt"
+        );
+
+        let _ = session.close();
+        hub.stop();
+        testutil::cleanup(&dir);
+    }
+
+    /// Issue #40 step 4: a refused second visitor raises the host's red
+    /// warning - who tried, from where, from what place, and why - on the host's
+    /// screen, while the running session keeps running.
+    #[test]
+    fn a_refused_visitor_raises_the_hosts_red_warning_with_its_place_and_reason() {
+        let dir = testutil::temp_dir("warning-host");
+        let host = Identity::generate();
+        let host_key = host.public_key();
+        let host_keys = StaticKeys::generate();
+        let controller = Identity::generate();
+        let stranger = Identity::generate();
+
+        // Both hold grants, so the refusal is the busy one, never a grant
+        // reason, and the warning knows the device.
+        for identity in [&controller, &stranger] {
+            GrantStore::open(&dir)
+                .unwrap()
+                .issue(
+                    *host.device_id(),
+                    *identity.device_id(),
+                    "Road laptop",
+                    view_and_control(),
+                    None,
+                )
+                .unwrap();
+        }
+
+        let ui = Arc::new(FixedHostUi::new(ConsentDecision::approved(
+            view_and_control(),
+        )));
+        let (hub, addr) = spawn_hub(
+            &dir,
+            host,
+            &host_keys,
+            Arc::clone(&ui) as Arc<dyn HostUi>,
+            Arc::new(NullFrameSource),
+            Arc::new(RecordingSink::new()),
+        );
+
+        let (mut session, consent) = establish(
+            &addr,
+            &controller,
+            host_key,
+            host_keys.public(),
+            &["view", "control"],
+        )
+        .unwrap();
+        assert!(consent.is_approved());
+
+        // The stranger is refused before the handshake.
+        assert_eq!(
+            establish(&addr, &stranger, host_key, host_keys.public(), &["view"])
+                .err()
+                .unwrap(),
+            "Somebody is already connected"
+        );
+
+        let warnings = ui.warnings.lock().unwrap().clone();
+        assert_eq!(warnings.len(), 1, "one warning per refused visitor");
+        let warning = &warnings[0];
+        assert_eq!(warning.reason, "somebody is already connected");
+        // qr4b step 2: the hello runs before the handshake, so even a granted
+        // device's key is a claim: the warning shows no known name and carries
+        // no device ID.
+        assert!(!warning.known, "a hello claim is not proof");
+        assert_eq!(
+            warning.who, "Unknown device",
+            "the stranger claimed no name"
+        );
+        assert_eq!(
+            warning.place, "on your own network",
+            "a loopback peer is on the user's own network"
+        );
+        assert!(
+            warning.address.starts_with("127.0.0.1:"),
+            "the warning shows the address as the host sees it"
+        );
+        assert_eq!(
+            warning.device, None,
+            "an unproven device ID rides no warning"
+        );
+        assert_eq!(warning.more, 0, "nothing was folded into the first warning");
+
+        // The running session is untouched by the warning.
+        assert_eq!(hub.active_device(), Some(*controller.device_id()));
+
+        let _ = session.close();
+        hub.stop();
+        testutil::cleanup(&dir);
+    }
+
+    /// qr4b step 2: a hello whose key belongs to a granted device, sent by a
+    /// stranger holding no private key, is a claim. The warning names it as
+    /// unverified - "says it is Dad's phone (not verified)" - and carries no
+    /// device ID, because the handshake never proved the key.
+    #[test]
+    fn a_hello_claiming_a_known_device_is_an_unverified_claim() {
+        let dir = testutil::temp_dir("warning-claim");
+        let host = Identity::generate();
+        let host_key = host.public_key();
+        let host_keys = StaticKeys::generate();
+        let controller = Identity::generate();
+        let claimant = Identity::generate();
+
+        // The device the hello claims belongs to the inbound list as "Dad's
+        // phone"; the claimant holds its public key but not its private one.
+        GrantStore::open(&dir)
+            .unwrap()
+            .issue(
+                *host.device_id(),
+                *claimant.device_id(),
+                "Dad's phone",
+                view_and_control(),
+                None,
+            )
+            .unwrap();
+        GrantStore::open(&dir)
+            .unwrap()
+            .issue(
+                *host.device_id(),
+                *controller.device_id(),
+                "Road laptop",
+                view_and_control(),
+                None,
+            )
+            .unwrap();
+
+        let ui = Arc::new(FixedHostUi::new(ConsentDecision::approved(
+            view_and_control(),
+        )));
+        let (hub, addr) = spawn_hub(
+            &dir,
+            host,
+            &host_keys,
+            Arc::clone(&ui) as Arc<dyn HostUi>,
+            Arc::new(NullFrameSource),
+            Arc::new(RecordingSink::new()),
+        );
+
+        let (mut session, consent) = establish(
+            &addr,
+            &controller,
+            host_key,
+            host_keys.public(),
+            &["view", "control"],
+        )
+        .unwrap();
+        assert!(consent.is_approved());
+
+        // The claimant sends the granted device's public key and its name, then
+        // vanishes: no handshake, no proof.
+        let mut stream = TcpStream::connect(addr).unwrap();
+        let hello = Hello {
+            v: HELLO_VERSION,
+            public_key: hex_encode(claimant.public_key().as_bytes()),
+            ticket: false,
+            name: Some("Dad's phone".to_string()),
+        };
+        writehello(&mut stream, &hello).unwrap();
+        let ack = readack(&mut stream).unwrap();
+        assert!(!ack.is_ok());
+        assert_eq!(ack.reason.as_deref(), Some("Somebody is already connected"));
+
+        let warnings = ui.warnings.lock().unwrap().clone();
+        assert_eq!(warnings.len(), 1, "one warning per refused visitor");
+        let warning = &warnings[0];
+        assert!(!warning.known, "a hello claim is not proof");
+        assert_eq!(
+            warning.who, "says it is Dad's phone (not verified)",
+            "the claim is named as a claim"
+        );
+        assert_eq!(
+            warning.device, None,
+            "an unproven device ID rides no warning"
+        );
+
+        let _ = session.close();
+        hub.stop();
+        testutil::cleanup(&dir);
+    }
+
+    /// The machine's outbound IPv4, as the kernel would route it: a UDP
+    /// connect sets the destination without sending a packet, so local_addr
+    /// names the interface a real peer would arrive on.
+    fn lan_ipv4() -> std::net::Ipv4Addr {
+        let socket = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
+        socket.connect("10.255.255.255:1").unwrap();
+        match socket.local_addr().unwrap().ip() {
+            std::net::IpAddr::V4(v4) => v4,
+            std::net::IpAddr::V6(_) => unreachable!("the outbound route is IPv4"),
+        }
+    }
+
+    /// Issue #40 step 4: an address the owner blocked from the red warning is
+    /// refused at hello, before the handshake, for its twenty-four hours. The
+    /// IP is the key, so the port the warning printed never matters. qr4b step
+    /// 1: the address is a real one, not the loopback sentinel - a loopback
+    /// address is never blocked, because that would lock out rhY's own devices.
+    #[test]
+    fn a_blocked_address_is_refused_at_hello_before_the_handshake() {
+        let dir = testutil::temp_dir("blocked-hello");
+        let host = Identity::generate();
+        let host_key = host.public_key();
+        let host_keys = StaticKeys::generate();
+        let controller = Identity::generate();
+
+        GrantStore::open(&dir)
+            .unwrap()
+            .issue(
+                *host.device_id(),
+                *controller.device_id(),
+                "Road laptop",
+                view_and_control(),
+                None,
+            )
+            .unwrap();
+
+        let ui = Arc::new(FixedHostUi::new(ConsentDecision::approved(
+            view_and_control(),
+        )));
+        let (hub, addr) = spawn_hub(
+            &dir,
+            host,
+            &host_keys,
+            Arc::clone(&ui) as Arc<dyn HostUi>,
+            Arc::new(NullFrameSource),
+            Arc::new(RecordingSink::new()),
+        );
+
+        // The warning's "Block this address" on the machine's own LAN address:
+        // the port the warning printed is dropped.
+        let lan = lan_ipv4();
+        hub.block_ip(&lan.to_string());
+        let lan_addr = SocketAddr::from((lan, addr.port()));
+
+        assert_eq!(
+            establish(
+                &lan_addr,
+                &controller,
+                host_key,
+                host_keys.public(),
+                &["view"]
+            )
+            .err()
+            .unwrap(),
+            "This address is blocked"
+        );
+
+        let attempts = hub.attempts();
+        assert_eq!(attempts.len(), 1, "the block is one attempt");
+        assert_eq!(attempts[0].reason, AttemptReason::Blocked);
+        assert!(
+            attempts[0].peer.starts_with(&lan.to_string()),
+            "the attempt names the peer the host sees, port and all"
+        );
+
+        let warnings = ui.warnings.lock().unwrap().clone();
+        assert!(
+            warnings.is_empty(),
+            "qr4b step 3: a blocked address is recorded but raises no warning - \
+             the owner already answered it"
+        );
+
+        hub.stop();
+        testutil::cleanup(&dir);
+    }
+
+    /// qr4b step 1: a mesh visitor arrives as 127.0.0.1 with port 0, so its
+    /// block is by device ID, checked after the handshake proved the key: the
+    /// blocked visitor is refused while another mesh visitor still gets in, and
+    /// block_ip on the sentinel changes nothing.
+    #[test]
+    fn a_mesh_visitor_whose_device_is_blocked_is_refused_while_another_gets_in() {
+        let dir = testutil::temp_dir("mesh-device-block");
+        let host = Identity::generate();
+        let host_key = host.public_key();
+        let host_keys = StaticKeys::generate();
+        let blocked_visitor = Identity::generate();
+        let free_visitor = Identity::generate();
+
+        // Both hold grants, so the refusal is the device block, never a grant
+        // reason.
+        for identity in [&blocked_visitor, &free_visitor] {
+            GrantStore::open(&dir)
+                .unwrap()
+                .issue(
+                    *host.device_id(),
+                    *identity.device_id(),
+                    "Phone",
+                    view_and_control(),
+                    None,
+                )
+                .unwrap();
+        }
+
+        let ui = Arc::new(FixedHostUi::new(ConsentDecision::approved(
+            view_and_control(),
+        )));
+        let (hub, addr) = spawn_hub(
+            &dir,
+            host,
+            &host_keys,
+            Arc::clone(&ui) as Arc<dyn HostUi>,
+            Arc::new(NullFrameSource),
+            Arc::new(RecordingSink::new()),
+        );
+
+        // The owner pressed "Block this device" on the blocked visitor's
+        // warning. Blocking the mesh sentinel by address changes nothing: the
+        // list holds the device, not the address.
+        hub.block_device(&blocked_visitor.device_id().to_string())
+            .unwrap();
+        hub.block_ip("127.0.0.1:0");
+        let bytes = std::fs::read(dir.join("blocks.json")).unwrap();
+        let file: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert!(
+            file["entries"].as_array().unwrap().is_empty(),
+            "the sentinel is never blocked by address"
+        );
+        assert_eq!(
+            file["devices"].as_array().unwrap().len(),
+            1,
+            "the block is by device ID"
+        );
+
+        // Both visitors arrive over the mesh: the hub hands handle_connection
+        // the loopback sentinel, as the real tsnet socketpair does.
+        let mesh_addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        for (visitor, blocked) in [(&blocked_visitor, true), (&free_visitor, false)] {
+            let stream = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            let (server, _) = listener.accept().unwrap();
+            let thread_hub = hub.clone();
+            let thread_ui = Arc::clone(&ui);
+            std::thread::spawn(move || {
+                let _ = crate::session::handle_connection(
+                    server,
+                    mesh_addr,
+                    addr.port(),
+                    thread_hub,
+                    thread_ui,
+                    Arc::new(NullFrameSource),
+                    Arc::new(RecordingSink::new()),
+                );
+            });
+            let (_, consent) =
+                establish_on(stream, visitor, host_key, host_keys.public(), &["view"]).unwrap();
+            if blocked {
+                assert!(
+                    !consent.is_approved(),
+                    "the blocked mesh visitor is refused after the handshake"
+                );
+                assert_eq!(
+                    consent.reason.as_deref(),
+                    Some("This device is blocked"),
+                    "the refusal names the device block"
+                );
+            } else {
+                assert!(
+                    consent.is_approved(),
+                    "the other mesh visitor still gets in"
+                );
+            }
+        }
+
+        hub.stop();
+        testutil::cleanup(&dir);
+    }
+
+    /// Issue #40 step 4: the person already connected receives the warning as a
+    /// [`KIND_WARNING`] message inside their own session, so they see the
+    /// attempt too. An older viewer ignores the unknown kind.
+    #[test]
+    fn the_connected_controller_receives_the_warning_in_its_own_session() {
+        let dir = testutil::temp_dir("warning-session");
+        let host = Identity::generate();
+        let host_key = host.public_key();
+        let host_keys = StaticKeys::generate();
+        let controller = Identity::generate();
+        let stranger = Identity::generate();
+
+        for identity in [&controller, &stranger] {
+            GrantStore::open(&dir)
+                .unwrap()
+                .issue(
+                    *host.device_id(),
+                    *identity.device_id(),
+                    "Road laptop",
+                    view_and_control(),
+                    None,
+                )
+                .unwrap();
+        }
+
+        let ui = Arc::new(FixedHostUi::new(ConsentDecision::approved(
+            view_and_control(),
+        )));
+        let (hub, addr) = spawn_hub(
+            &dir,
+            host,
+            &host_keys,
+            ui,
+            Arc::new(NullFrameSource),
+            Arc::new(RecordingSink::new()),
+        );
+
+        let (mut session, consent) = establish(
+            &addr,
+            &controller,
+            host_key,
+            host_keys.public(),
+            &["view", "control"],
+        )
+        .unwrap();
+        assert!(consent.is_approved());
+
+        assert!(establish(&addr, &stranger, host_key, host_keys.public(), &["view"]).is_err());
+
+        // The warning arrives inside the running session. The pump drains the
+        // warning channel on its own pass, so the test reads until the record
+        // comes, bounded by a deadline.
+        let mut buffer = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut warning = None;
+        while warning.is_none() {
+            assert!(
+                Instant::now() < deadline,
+                "the warning did not reach the connected controller"
+            );
+            if session.recv(&mut buffer).is_ok() && buffer.first() == Some(&KIND_WARNING) {
+                warning = Some(serde_json::from_slice::<Warning>(&buffer[1..]).unwrap());
+            }
+        }
+        let warning = warning.unwrap();
+        assert_eq!(warning.reason, "somebody is already connected");
+        // qr4b step 2: the stranger's hello is a claim; it claimed no name, so
+        // the warning shows no known name.
+        assert_eq!(warning.who, "Unknown device");
+        assert_eq!(warning.place, "on your own network");
 
         let _ = session.close();
         hub.stop();
@@ -3034,6 +4929,8 @@ mod tests {
         let hello = crate::protocol::Hello {
             v: crate::protocol::HELLO_VERSION,
             public_key: crate::protocol::hex_encode(stranger.public_key().as_bytes()),
+            ticket: false,
+            name: None,
         };
         writehello(&mut probe, &hello).unwrap();
         let ack = readack(&mut probe).unwrap();

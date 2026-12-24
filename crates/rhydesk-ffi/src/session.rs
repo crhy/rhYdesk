@@ -25,10 +25,12 @@ use flutter_rust_bridge::frb;
 use rhydesk_core::client::{establish_with_dial, ClientOptions, ConnectPhase, Established};
 use rhydesk_core::protocol::{
     clipboard_messages, clipboard_payload, message_kind, ClipboardReassembler, FrameAssembler,
-    InputEvent, MouseButton, CLIPBOARD_TOTAL_MAX_BYTES, CODEC_H264, CODEC_VP8, CODEC_VP9,
-    INPUT_TEXT_MAX_BYTES, KIND_CLIPBOARD, KIND_FRAME, KIND_INPUT, KIND_KEYFRAME,
+    InputEvent, MouseButton, Warning, CLIPBOARD_TOTAL_MAX_BYTES, CODEC_H264, CODEC_VP8, CODEC_VP9,
+    INPUT_TEXT_MAX_BYTES, KIND_CLIPBOARD, KIND_FRAME, KIND_INPUT, KIND_KEYFRAME, KIND_WARNING,
+    WARNING_MAX_BYTES,
 };
 use rhydesk_core::CoreError;
+use rhydesk_daemon::attempts::sanitize_name;
 use rhydesk_directory::Computers;
 use rhydesk_identity::{Identity, Vault, VaultError};
 #[cfg(any(target_os = "windows", all(unix, not(target_os = "android"))))]
@@ -38,6 +40,7 @@ use rhydesk_transport::{StaticKeys, TransportError};
 use zeroize::Zeroize;
 
 use crate::api::FfiError;
+use crate::flows::WarningInfo;
 
 /// The short note the session bar shows when a copy is too large to sync (task
 /// rk3b step 6): text over [`CLIPBOARD_TOTAL_MAX_BYTES`] rides several chunked
@@ -92,6 +95,10 @@ pub struct SessionState {
     /// A short note for the session bar (task rk3b step 6): set when a local
     /// copy is too large to sync, so the text does not vanish silently.
     pub clipboard_note: Option<String>,
+    /// The host's red warning for a refused attempt that reached this session
+    /// (qr4b step 5): the session page shows it as a red banner with one
+    /// Dismiss; [`session_dismiss_warning`] clears it.
+    pub warning: Option<WarningInfo>,
     /// The last failure, when the flow failed.
     pub error: Option<String>,
 }
@@ -107,6 +114,7 @@ impl Default for SessionState {
             control: false,
             clipboard: false,
             clipboard_note: None,
+            warning: None,
             error: None,
         }
     }
@@ -318,6 +326,11 @@ pub(crate) fn start_session_in(dir: &Path, name: &str) -> Result<SessionState, F
     );
     let prepared = SessionInputs {
         name: name.to_string(),
+        // Issue #39: what this computer calls itself in a pairing ticket; the
+        // host cleans it, so the display name rides as it is.
+        self_name: crate::machine::load_config(dir)?
+            .map(|config| config.display_name)
+            .unwrap_or_default(),
         identity,
         keys,
         computers,
@@ -357,6 +370,8 @@ pub(crate) fn start_session_in(dir: &Path, name: &str) -> Result<SessionState, F
 /// The prepared inputs for the session thread.
 struct SessionInputs {
     name: String,
+    /// What this computer calls itself in a pairing ticket (issue #39).
+    self_name: String,
     identity: Identity,
     keys: StaticKeys,
     computers: Computers,
@@ -376,6 +391,7 @@ fn run_session(
 ) {
     let SessionInputs {
         name,
+        self_name,
         identity,
         keys,
         mut computers,
@@ -397,6 +413,10 @@ fn run_session(
         // whose VP9 decoder reads I444 streams on Linux, Windows and Android;
         // an older host ignores the flag and sends I420.
         i444: true,
+        // Issue #39: the app's connect carries no ticket of its own yet; the
+        // host names the device by its fingerprint when the name is empty.
+        ticket: None,
+        self_name,
     };
     let mut progress = |phase: ConnectPhase| {
         let mut current = state.lock().unwrap();
@@ -760,6 +780,17 @@ fn pump(
                     }
                     continue;
                 }
+                if kind == KIND_WARNING {
+                    // qr4b step 5: the host's red warning for a refused attempt
+                    // reached the running session. Bounded by
+                    // WARNING_MAX_BYTES; bad JSON is ignored, never fatal.
+                    if buffer.len() <= 1 + WARNING_MAX_BYTES {
+                        if let Ok(warning) = serde_json::from_slice::<Warning>(&buffer[1..]) {
+                            state.lock().unwrap().warning = Some(session_warning(&warning));
+                        }
+                    }
+                    continue;
+                }
                 if kind != KIND_FRAME {
                     // Endpoint hints and other in-session messages are not frames.
                     continue;
@@ -900,6 +931,35 @@ pub fn session_status() -> Result<SessionState, FfiError> {
     match SESSION_RUN.lock().unwrap().as_ref() {
         Some(run) => Ok(run.state.lock().unwrap().clone()),
         None => Ok(SessionState::default()),
+    }
+}
+
+/// The host's warning as the session state carries it (qr4b step 5): the
+/// names are cleaned again here, so a hostile host's words stay display-safe.
+fn session_warning(warning: &Warning) -> WarningInfo {
+    WarningInfo {
+        time: warning.time,
+        who: sanitize_name(&warning.who),
+        address: warning.address.clone(),
+        place: sanitize_name(&warning.place),
+        reason: warning.reason.clone(),
+        known: warning.known,
+        mesh: warning.mesh,
+        device: warning.device.clone(),
+        more: warning.more,
+    }
+}
+
+/// Clear the session's red warning (qr4b step 5): the banner's one Dismiss.
+/// The warning is the session's own state, so dismissing needs no round trip.
+#[frb(sync)]
+pub fn session_dismiss_warning() -> Result<(), FfiError> {
+    match SESSION_RUN.lock().unwrap().as_ref() {
+        Some(run) => {
+            run.state.lock().unwrap().warning = None;
+            Ok(())
+        }
+        None => Ok(()),
     }
 }
 
@@ -1327,6 +1387,19 @@ mod tests {
         Frame::with_codec(CODEC_VP8, seq, 0, 64, 48, packets[0].data.clone()).encode()
     }
 
+    /// The fake view host's parameters: the granted scopes, the frame it ends
+    /// with, the input channel, whether it waits for the controller's input,
+    /// extra messages sent after the consent, and a gap slept before the last
+    /// frame so a test can observe the extras first (qr4b step 6).
+    struct FakeViewHost {
+        scopes: Vec<String>,
+        frame: Vec<u8>,
+        input_seen: mpsc::Sender<InputEvent>,
+        expect_input: bool,
+        after_consent: Vec<Vec<u8>>,
+        gap: Duration,
+    }
+
     /// A fake host on 127.0.0.1 mirroring the daemon's side: the bounded
     /// hello, the ack, Noise XK pinning the claimed identity key, the consent
     /// decision with `scopes`, and one encoded frame. With `expect_input` it
@@ -1335,11 +1408,16 @@ mod tests {
     fn fake_view_host(
         host_identity: Identity,
         host_keys: StaticKeys,
-        scopes: Vec<String>,
-        frame: Vec<u8>,
-        input_seen: mpsc::Sender<InputEvent>,
-        expect_input: bool,
+        setup: FakeViewHost,
     ) -> (std::net::SocketAddr, std::thread::JoinHandle<()>) {
+        let FakeViewHost {
+            scopes,
+            frame,
+            input_seen,
+            expect_input,
+            after_consent,
+            gap,
+        } = setup;
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let handle = std::thread::spawn(move || {
@@ -1386,6 +1464,14 @@ mod tests {
             message
                 .extend_from_slice(&serde_json::to_vec(&ConsentResult::approved(&scopes)).unwrap());
             session.send(&message).unwrap();
+            for extra in &after_consent {
+                session.send(extra).unwrap();
+            }
+            // The gap paces the last frame after the extras, so a test can
+            // observe them before the frame slot moves on (qr4b step 6).
+            if !gap.is_zero() {
+                std::thread::sleep(gap);
+            }
             session.send(&frame).unwrap();
 
             if expect_input {
@@ -1483,6 +1569,9 @@ mod tests {
     }
 
     /// The fake host's parameters for the reconnect tests (task rd28).
+    /// `second_gate` holds the host's second connection until the test sends
+    /// on it (qr4b step 8): the reconnecting state then lasts as long as the
+    /// test needs to see it, instead of racing the 500 ms reconnect window.
     struct FakeReconnectHost {
         identity: Identity,
         keys: StaticKeys,
@@ -1492,6 +1581,7 @@ mod tests {
         second_frame: Option<Vec<u8>>,
         input_seen: Option<mpsc::Sender<InputEvent>>,
         connections: Arc<AtomicUsize>,
+        second_gate: mpsc::Receiver<()>,
     }
 
     /// A fake host that takes two connections on one listener (task rd28):
@@ -1512,11 +1602,20 @@ mod tests {
             second_frame,
             input_seen,
             connections,
+            second_gate,
         } = setup;
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let handle = std::thread::spawn(move || {
             for connection in 0..2 {
+                if connection == 1 {
+                    // qr4b step 8: hold the second connection until the test
+                    // has seen the reconnecting state, so the test never races
+                    // the short reconnect window.
+                    second_gate
+                        .recv()
+                        .expect("the test releases the second connection");
+                }
                 let mut session =
                     fake_host_connection(&listener, &host_identity, &host_keys, &connections);
                 let mut buffer = Vec::new();
@@ -1615,7 +1714,7 @@ mod tests {
         // and one clear Disconnect.
         let _lock = run_lock();
         let dir = temp_dir("lifecycle");
-        crate::api::complete_first_run_in(&dir, "Phone").unwrap();
+        crate::api::complete_first_run_in(dir.to_path_buf(), "Phone").unwrap();
 
         let host_identity = Identity::generate();
         let host_keys = StaticKeys::generate();
@@ -1626,10 +1725,14 @@ mod tests {
         let (host_addr, host) = fake_view_host(
             host_identity,
             host_keys,
-            vec!["view".to_string(), "control".to_string()],
-            test_frame(7),
-            input_tx,
-            true,
+            FakeViewHost {
+                scopes: vec!["view".to_string(), "control".to_string()],
+                frame: test_frame(7),
+                input_seen: input_tx,
+                expect_input: true,
+                after_consent: vec![],
+                gap: Duration::ZERO,
+            },
         );
         pair_host(&dir, host_device, host_public, host_static, host_addr);
 
@@ -1666,6 +1769,175 @@ mod tests {
         cleanup(&dir);
     }
 
+    /// qr4b step 5: the host's red warning reaches the running session as its
+    /// state, names cleaned again, and the one Dismiss clears it.
+    #[test]
+    fn the_host_warning_reaches_the_session_state_with_cleaned_names() {
+        let _lock = run_lock();
+        let dir = temp_dir("session-warning");
+        crate::api::complete_first_run_in(dir.to_path_buf(), "Phone").unwrap();
+
+        let host_identity = Identity::generate();
+        let host_keys = StaticKeys::generate();
+        let host_public = *host_identity.public_key().as_bytes();
+        let host_static = *host_keys.public();
+        let host_device = DeviceId::from_public_key(&host_public);
+        let (input_tx, _input_rx) = mpsc::channel();
+        let mut message = vec![KIND_WARNING];
+        let warning = Warning {
+            time: 1_700_000_000,
+            who: "Dad's\u{202E} phone".to_string(),
+            address: "203.0.113.9:51234".to_string(),
+            place: "Dublin\u{2066}".to_string(),
+            reason: "somebody is already connected".to_string(),
+            known: false,
+            mesh: false,
+            device: None,
+            more: 2,
+        };
+        message.extend_from_slice(&serde_json::to_vec(&warning).unwrap());
+        let (host_addr, host) = fake_view_host(
+            host_identity,
+            host_keys,
+            FakeViewHost {
+                scopes: vec!["view".to_string()],
+                frame: test_frame(7),
+                input_seen: input_tx,
+                expect_input: false,
+                after_consent: vec![message],
+                gap: Duration::ZERO,
+            },
+        );
+        pair_host(&dir, host_device, host_public, host_static, host_addr);
+
+        start_session_in(&dir, "Road").unwrap();
+        spin_until("the session reaches viewing", || {
+            session_status().unwrap().phase == SESSION_PHASE_VIEWING
+        });
+        // The warning rides after the consent, so the pump needs one more pass.
+        spin_until("the warning reaches the state", || {
+            session_status().unwrap().warning.is_some()
+        });
+        let viewing = session_status().unwrap();
+        let reached = viewing
+            .warning
+            .expect("the warning reached the session state");
+        assert_eq!(reached.who, "Dad's phone", "the name is cleaned");
+        assert_eq!(reached.place, "Dublin", "the place is cleaned");
+        assert_eq!(reached.reason, "somebody is already connected");
+        assert_eq!(reached.more, 2);
+
+        session_dismiss_warning().unwrap();
+        assert!(
+            session_status().unwrap().warning.is_none(),
+            "Dismiss clears it"
+        );
+
+        disconnect_session().unwrap();
+        host.join().unwrap();
+        cleanup(&dir);
+    }
+
+    /// qr4b step 5: a malformed or over-bound warning is ignored, never fatal;
+    /// the session keeps running and carries no warning.
+    #[test]
+    fn a_bad_or_over_bound_warning_is_ignored() {
+        let _lock = run_lock();
+        let dir = temp_dir("session-warning-bad");
+        crate::api::complete_first_run_in(dir.to_path_buf(), "Phone").unwrap();
+
+        let host_identity = Identity::generate();
+        let host_keys = StaticKeys::generate();
+        let host_public = *host_identity.public_key().as_bytes();
+        let host_static = *host_keys.public();
+        let host_device = DeviceId::from_public_key(&host_public);
+        let (input_tx, _input_rx) = mpsc::channel();
+        let mut bad = vec![KIND_WARNING];
+        bad.extend_from_slice(b"not json at all");
+        let mut over = vec![KIND_WARNING];
+        over.extend_from_slice(&vec![b'x'; WARNING_MAX_BYTES + 1]);
+        let (host_addr, host) = fake_view_host(
+            host_identity,
+            host_keys,
+            FakeViewHost {
+                scopes: vec!["view".to_string()],
+                frame: test_frame(7),
+                input_seen: input_tx,
+                expect_input: false,
+                after_consent: vec![bad, over],
+                gap: Duration::ZERO,
+            },
+        );
+        pair_host(&dir, host_device, host_public, host_static, host_addr);
+
+        start_session_in(&dir, "Road").unwrap();
+        spin_until("the session reaches viewing", || {
+            session_status().unwrap().phase == SESSION_PHASE_VIEWING
+        });
+        assert!(
+            session_status().unwrap().warning.is_none(),
+            "bad and over-bound warnings are ignored"
+        );
+
+        disconnect_session().unwrap();
+        host.join().unwrap();
+        cleanup(&dir);
+    }
+
+    /// qr4b step 6: an older viewer ignores a message kind it does not know.
+    /// The host sends kind 0x7F with 100 bytes between two frames; the session
+    /// goes on and both frames arrive, in order.
+    #[test]
+    fn an_unknown_kind_between_frames_is_ignored_and_both_frames_arrive() {
+        let _lock = run_lock();
+        let dir = temp_dir("session-unknown-kind");
+        crate::api::complete_first_run_in(dir.to_path_buf(), "Phone").unwrap();
+
+        let host_identity = Identity::generate();
+        let host_keys = StaticKeys::generate();
+        let host_public = *host_identity.public_key().as_bytes();
+        let host_static = *host_keys.public();
+        let host_device = DeviceId::from_public_key(&host_public);
+        let (input_tx, _input_rx) = mpsc::channel();
+
+        // A frame brighter than the first, so the second differs and is
+        // delivered: the slot keeps only the newest picture.
+        let brighter = |seq: u32| {
+            let mut encoder = Encoder::vp8(64, 48, 500).unwrap();
+            let packets = encoder.encode(0, &vec![200u8; 64 * 48 * 4]).unwrap();
+            Frame::with_codec(CODEC_VP8, seq, 0, 64, 48, packets[0].data.clone()).encode()
+        };
+        let mut unknown = vec![0x7Fu8];
+        unknown.extend_from_slice(&[b'q'; 100]);
+
+        let (host_addr, host) = fake_view_host(
+            host_identity,
+            host_keys,
+            FakeViewHost {
+                scopes: vec!["view".to_string()],
+                frame: brighter(8),
+                input_seen: input_tx,
+                expect_input: false,
+                after_consent: vec![test_frame(7), unknown],
+                gap: Duration::from_millis(300),
+            },
+        );
+        pair_host(&dir, host_device, host_public, host_static, host_addr);
+
+        start_session_in(&dir, "Road").unwrap();
+        spin_until("the session reaches viewing", || {
+            session_status().unwrap().phase == SESSION_PHASE_VIEWING
+        });
+        let first = spin_until_value("the first frame", || session_frame().unwrap());
+        assert_eq!(first.seq, 7, "the frame before the unknown kind arrives");
+        let second = spin_until_value("the second frame", || session_frame().unwrap());
+        assert_eq!(second.seq, 8, "the frame after the unknown kind arrives");
+
+        disconnect_session().unwrap();
+        host.join().unwrap();
+        cleanup(&dir);
+    }
+
     #[test]
     fn input_is_refused_when_the_host_granted_no_control() {
         // design 06 / task rd26: remote-control authorization stays separate
@@ -1673,7 +1945,7 @@ mod tests {
         // still arrive.
         let _lock = run_lock();
         let dir = temp_dir("view-only");
-        crate::api::complete_first_run_in(&dir, "Phone").unwrap();
+        crate::api::complete_first_run_in(dir.to_path_buf(), "Phone").unwrap();
 
         let host_identity = Identity::generate();
         let host_keys = StaticKeys::generate();
@@ -1684,10 +1956,14 @@ mod tests {
         let (host_addr, host) = fake_view_host(
             host_identity,
             host_keys,
-            vec!["view".to_string()],
-            test_frame(1),
-            input_tx,
-            false,
+            FakeViewHost {
+                scopes: vec!["view".to_string()],
+                frame: test_frame(1),
+                input_seen: input_tx,
+                expect_input: false,
+                after_consent: vec![],
+                gap: Duration::ZERO,
+            },
         );
         pair_host(&dir, host_device, host_public, host_static, host_addr);
 
@@ -1755,7 +2031,7 @@ mod tests {
         // fresh frame, and input flows again.
         let _lock = run_lock();
         let dir = temp_dir("reconnect");
-        crate::api::complete_first_run_in(&dir, "Phone").unwrap();
+        crate::api::complete_first_run_in(dir.to_path_buf(), "Phone").unwrap();
 
         let host_identity = Identity::generate();
         let host_keys = StaticKeys::generate();
@@ -1764,6 +2040,7 @@ mod tests {
         let host_device = DeviceId::from_public_key(&host_public);
         let connections = Arc::new(AtomicUsize::new(0));
         let (input_tx, input_rx) = mpsc::channel();
+        let (gate_tx, gate_rx) = mpsc::channel();
         let (host_addr, host) = fake_two_connection_host(FakeReconnectHost {
             identity: host_identity,
             keys: host_keys,
@@ -1773,6 +2050,7 @@ mod tests {
             second_frame: Some(test_frame(22)),
             input_seen: Some(input_tx),
             connections: Arc::clone(&connections),
+            second_gate: gate_rx,
         });
         pair_host(&dir, host_device, host_public, host_static, host_addr);
 
@@ -1798,6 +2076,10 @@ mod tests {
             ))
         });
         assert!(refused);
+
+        // qr4b step 8: the host held the second connection; release it now so
+        // the reconnecting state was seen before the reconnect completed.
+        gate_tx.send(()).unwrap();
 
         // The second connection re-consents and delivers a fresh frame.
         spin_until("the session is viewing again", || {
@@ -1829,7 +2111,7 @@ mod tests {
         // input on the ended session is refused.
         let _lock = run_lock();
         let dir = temp_dir("revoked");
-        crate::api::complete_first_run_in(&dir, "Phone").unwrap();
+        crate::api::complete_first_run_in(dir.to_path_buf(), "Phone").unwrap();
 
         let host_identity = Identity::generate();
         let host_keys = StaticKeys::generate();
@@ -1838,6 +2120,7 @@ mod tests {
         let host_device = DeviceId::from_public_key(&host_public);
         let connections = Arc::new(AtomicUsize::new(0));
         let (input_tx, _input_rx) = mpsc::channel();
+        let (gate_tx, gate_rx) = mpsc::channel();
         let (host_addr, host) = fake_two_connection_host(FakeReconnectHost {
             identity: host_identity,
             keys: host_keys,
@@ -1847,6 +2130,7 @@ mod tests {
             second_frame: None,
             input_seen: Some(input_tx),
             connections: Arc::clone(&connections),
+            second_gate: gate_rx,
         });
         pair_host(&dir, host_device, host_public, host_static, host_addr);
 
@@ -1855,6 +2139,10 @@ mod tests {
             session_status().unwrap().phase == SESSION_PHASE_VIEWING
         });
         spin_until_value("the frame", || session_frame().unwrap());
+
+        // qr4b step 8: release the host's second connection so the refusal
+        // arrives; the host held it until now.
+        gate_tx.send(()).unwrap();
 
         // The reconnect is refused: the session ends with the host's reason.
         spin_until("the session fails", || {
@@ -1991,7 +2279,7 @@ mod tests {
         // The app's clipboard worker polls `$DISPLAY`; point it at the app Xvfb.
         std::env::set_var("DISPLAY", &app_xvfb.display);
         let dir = temp_dir("clipboard-e2e");
-        crate::api::complete_first_run_in(&dir, "Phone").unwrap();
+        crate::api::complete_first_run_in(dir.to_path_buf(), "Phone").unwrap();
 
         let host_identity = Identity::generate();
         let host_keys = StaticKeys::generate();

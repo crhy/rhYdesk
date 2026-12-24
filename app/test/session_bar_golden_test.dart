@@ -69,6 +69,7 @@ SessionState viewing() => const SessionState(
   route: '192.168.1.20:21001',
   granted: ['view', 'control'],
   control: true,
+  clipboard: false,
 );
 
 /// Mount the session overlay alone at an exact size in the given theme, already

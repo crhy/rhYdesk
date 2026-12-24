@@ -106,6 +106,10 @@ abstract class Backend {
   /// The session's current state (the app polls this while it is live).
   SessionState sessionStatus();
 
+  /// Clear the session's red warning (qr4b step 5): the banner's one
+  /// Dismiss. The warning is the session's own state.
+  void sessionDismissWarning();
+
   /// The newest decoded frame, once per frame; null when no new frame has
   /// arrived since the last call (task rd26). Its pixels may be lent by the
   /// session and are valid only until the next call: upload them at once.
@@ -206,6 +210,22 @@ abstract class Backend {
 
   /// Press the host strip's "Stop sharing": close the active session now.
   void daemonUiStopSharing();
+
+  /// Press the red warning's "Revoke this device" (issue #40): the named
+  /// device loses its grant now.
+  void daemonUiRevokeDevice({required String device});
+
+  /// Press the red warning's "Block this address" (issue #40): the address is
+  /// blocked for twenty-four hours.
+  void daemonUiBlockAddress({required String address});
+
+  /// Press the red warning's "Block this device" for a mesh visitor (qr4b step 1):
+  /// the device is blocked for twenty-four hours; its address is the loopback
+  /// sentinel every mesh device shares.
+  void daemonUiBlockDevice({required String device});
+
+  /// Dismiss the red warning without acting on it.
+  void daemonUiDismissWarning();
 
   /// The desktops in the wallet: their public cards only (design 08).
   List<WalletRow> walletList();
