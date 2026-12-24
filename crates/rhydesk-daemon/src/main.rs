@@ -44,12 +44,34 @@ use rhydesk_transport::StaticKeys;
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    match run(&args) {
-        Ok(()) => ExitCode::SUCCESS,
+    let failed = match run(&args) {
+        Ok(()) => false,
         Err(error) => {
             eprintln!("error: {error}");
-            ExitCode::FAILURE
+            true
         }
+    };
+    leave(failed)
+}
+
+/// End the process now that the hub has stopped and released everything. Not
+/// through `exit()`: after a session NVIDIA's libnvcuvid can deadlock in its
+/// own exit handler, and a host that never ends is never started again.
+#[cfg(unix)]
+fn leave(failed: bool) -> ExitCode {
+    use std::io::Write;
+    let _ = std::io::stdout().flush();
+    let _ = std::io::stderr().flush();
+    // SAFETY: `_exit` only ends the process; nothing is left to clean up.
+    unsafe { libc::_exit(i32::from(failed)) }
+}
+
+#[cfg(not(unix))]
+fn leave(failed: bool) -> ExitCode {
+    if failed {
+        ExitCode::FAILURE
+    } else {
+        ExitCode::SUCCESS
     }
 }
 
