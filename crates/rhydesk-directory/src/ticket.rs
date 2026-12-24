@@ -407,8 +407,8 @@ impl Ticket {
         let mesh = match mesh_presence {
             0 => None,
             1 => {
-                let server_len = u16::from_be_bytes(raw[offset..offset + 2].try_into().unwrap())
-                    as usize;
+                let server_len =
+                    u16::from_be_bytes(raw[offset..offset + 2].try_into().unwrap()) as usize;
                 offset += 2;
                 if server_len > MAX_MESH_SERVER_BYTES {
                     return Err(TicketError::CannotParse);
@@ -417,8 +417,8 @@ impl Ticket {
                     .map_err(|_| TicketError::CannotParse)?
                     .to_string();
                 offset += server_len;
-                let key_len = u16::from_be_bytes(raw[offset..offset + 2].try_into().unwrap())
-                    as usize;
+                let key_len =
+                    u16::from_be_bytes(raw[offset..offset + 2].try_into().unwrap()) as usize;
                 offset += 2;
                 if key_len > MAX_MESH_KEY_BYTES {
                     return Err(TicketError::CannotParse);
@@ -498,6 +498,7 @@ impl Ticket {
 /// ```
 ///
 /// The phone signs exactly these bytes; the 64-byte signature is appended.
+#[allow(clippy::too_many_arguments)]
 fn canonical_bytes(
     ticket_id: &TicketId,
     phone_public_key: &[u8; 32],
@@ -738,7 +739,10 @@ mod tests {
         let parsed_mesh = parsed.mesh().expect("mesh present");
         assert_eq!(parsed_mesh.login_server, "https://hs.example.com");
         assert_eq!(parsed_mesh.auth_key, "keysrv1-authkey123");
-        assert_eq!(parsed_mesh.host_addr, std::net::Ipv4Addr::new(100, 64, 1, 2));
+        assert_eq!(
+            parsed_mesh.host_addr,
+            std::net::Ipv4Addr::new(100, 64, 1, 2)
+        );
         assert!(parsed.verify());
     }
 
