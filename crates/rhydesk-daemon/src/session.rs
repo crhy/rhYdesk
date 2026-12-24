@@ -45,7 +45,7 @@ use crate::protocol::{
     WARNING_MAX_BYTES,
 };
 use crate::source::{FrameSource, FrameWakeSender, InputSink, PumpWake};
-use crate::ui::HostUi;
+use crate::ui::{HostUi, ReplaceDecision, ReplaceRequest};
 use crate::DaemonError;
 
 /// How long the handshake and the session request may block on a stream wait
@@ -123,6 +123,7 @@ pub fn handle_connection(
             None,
             AttemptReason::Blocked,
             "This address is blocked",
+            false,
         );
     }
     // Online mode (issue #39 step 3): with incoming connections off, nobody
@@ -137,6 +138,7 @@ pub fn handle_connection(
             None,
             AttemptReason::NotAccepting,
             "This computer is not accepting connections right now",
+            false,
         );
     }
     let hello: Hello = serde_json::from_slice(&hello_bytes)
@@ -150,6 +152,7 @@ pub fn handle_connection(
             hello.name.clone(),
             AttemptReason::WrongCredentials,
             "unsupported hello version",
+            hello.probe,
         );
     }
     let key_array: [u8; 32] = match hex_decode(&hello.public_key) {
@@ -165,6 +168,7 @@ pub fn handle_connection(
                 hello.name.clone(),
                 AttemptReason::WrongCredentials,
                 "malformed public key",
+                hello.probe,
             )
         }
     };
@@ -179,16 +183,30 @@ pub fn handle_connection(
                 hello.name.clone(),
                 AttemptReason::WrongCredentials,
                 "malformed public key",
+                hello.probe,
             )
         }
     };
     let device = DeviceId::from_public_key(&key_array);
 
+    // Task qr4c: a probe is an online check, not an attempt. It is silent only
+    // when the key belongs to a device with a live grant; a stranger who sets
+    // the flag is treated as a real attempt. `show_replace` is one of the
+    // owner's own devices (a live grant) really trying to connect while a
+    // different device is connected: after the handshake proves its key the
+    // host shows a calm line instead of the red warning (step 2).
+    let live_grant = hub.authorize_fresh(&device).ok();
+    let probe_silent = hello.probe && live_grant.is_some();
+    let active = hub.active_device();
+    let show_replace =
+        active.is_some() && active != Some(device) && !probe_silent && live_grant.is_some();
+
     // One controller at a time (task rd12): a second connection is refused
     // before the handshake while any session is active. The same device
     // reconnecting after a broken line replaces its own dead session at
-    // register (issue #40 step 1), so this refusal is for a stranger.
-    if hub.active_device().is_some() {
+    // register (issue #40 step 1), so this refusal is for a stranger. A probe
+    // and an owner's own device asking to connect too pass through.
+    if active.is_some() && !probe_silent && !show_replace {
         return refuse_attempt(
             ui.as_ref(),
             &hub,
@@ -197,6 +215,7 @@ pub fn handle_connection(
             hello.name.clone(),
             AttemptReason::Busy,
             "Somebody is already connected",
+            hello.probe,
         );
     }
 
@@ -217,6 +236,7 @@ pub fn handle_connection(
                 hello.name.clone(),
                 AttemptReason::WrongCredentials,
                 &format!("access list unavailable: {error}"),
+                hello.probe,
             )
         }
         Err(_) if hello.ticket => None,
@@ -234,6 +254,7 @@ pub fn handle_connection(
                 hello.name.clone(),
                 reason,
                 &grant_reason(&error),
+                hello.probe,
             );
         }
     };
@@ -265,6 +286,16 @@ pub fn handle_connection(
         stream,
     )?;
 
+    // Task qr4c step 1: a probe from one of the owner's devices answers what a
+    // real connection answers - the ack above and the handshake just proved -
+    // then closes. Nothing is recorded, nobody is warned, no session, no slot,
+    // no consent. A stranger never reaches here: it has no live grant, so it is
+    // refused at the hello or the grant check as a real attempt.
+    if probe_silent {
+        let _ = session.close();
+        return Ok(());
+    }
+
     // qr4b step 1: a mesh visitor arrives as 127.0.0.1 with port 0, so its
     // block names the device, checked now that the handshake proved the key.
     // A blocked device is refused over the encrypted session; the attempt is
@@ -277,6 +308,7 @@ pub fn handle_connection(
             name: hub.known_name(&device),
             claimed: hello.name.clone(),
             reason: AttemptReason::Blocked,
+            probe: false,
         };
         // qr4b step 3: the owner already answered this device - the attempt is
         // recorded, no red warning is raised.
@@ -288,6 +320,49 @@ pub fn handle_connection(
         let _ = session.close();
         println!("denied {device}: blocked by the owner");
         return Ok(());
+    }
+
+    // Task qr4c step 2: one of the owner's own devices really trying to connect
+    // while a different device is connected. The handshake proved its key, so
+    // the host shows a calm line instead of the red warning. "Let it in" ends
+    // the running session and serves this one; "Dismiss" keeps the running
+    // session and turns this one away, recorded without a warning. A stranger
+    // (no live grant) never reaches here: it is refused at the hello, red.
+    if show_replace {
+        let name = hub
+            .known_name(&device)
+            .or_else(|| hello.name.clone())
+            .unwrap_or_else(|| device.to_string());
+        match ui.ask_replace(&ReplaceRequest {
+            name: name.clone(),
+            fingerprint: device.short_fingerprint(),
+        }) {
+            ReplaceDecision::LetItIn => {
+                hub.end_active_for_replacement();
+                println!("let {name} ({device}) in: the running session ended");
+            }
+            ReplaceDecision::Dismiss => {
+                let attempt = Attempt {
+                    time: hub.now(),
+                    peer: peer_addr.to_string(),
+                    device: Some(device),
+                    name: hub.known_name(&device),
+                    claimed: hello.name.clone(),
+                    reason: AttemptReason::Busy,
+                    probe: false,
+                };
+                // The owner answered the calm line: the attempt is recorded, no
+                // red warning is raised.
+                hub.record_attempt(&attempt);
+                send_consent(
+                    &mut session,
+                    &ConsentResult::denied("Somebody is already connected"),
+                )?;
+                let _ = session.close();
+                println!("denied {name} ({device}): the running session was kept");
+                return Ok(());
+            }
+        }
     }
 
     let mut buffer = Vec::new();
@@ -333,6 +408,7 @@ pub fn handle_connection(
                                 name: hub.known_name(&device),
                                 claimed: Some(message.name.clone()),
                                 reason,
+                                probe: false,
                             };
                             let gate = hub.record_attempt(&attempt);
                             hub.raise_warning(&attempt, gate, ui.as_ref());
@@ -703,6 +779,7 @@ fn record_busy(
         name: name.or_else(|| hub.known_name(&device)),
         claimed: None,
         reason: AttemptReason::Busy,
+        probe: false,
     };
     let gate = hub.record_attempt(&attempt);
     hub.raise_warning(&attempt, gate, ui);
@@ -1097,6 +1174,7 @@ fn refuse_attempt(
     claimed: Option<String>,
     reason: AttemptReason,
     text: &str,
+    probe: bool,
 ) -> Result<(), DaemonError> {
     let attempt = Attempt {
         time: hub.now(),
@@ -1105,6 +1183,7 @@ fn refuse_attempt(
         name: None,
         claimed,
         reason,
+        probe,
     };
     let gate = hub.record_attempt(&attempt);
     // qr4b step 3: a blocked address is the owner's own answer already given -

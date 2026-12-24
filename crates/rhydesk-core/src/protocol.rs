@@ -240,6 +240,15 @@ pub struct Hello {
     /// name, as every viewer before this field does.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
+    /// Whether this connection is only an online check (task qr4c step 1): the
+    /// status probe sends the same hello a real controller does, but the host
+    /// answers it without recording an attempt, warning anybody, opening a
+    /// session, taking the one-controller slot or asking consent - and only when
+    /// the key belongs to a device with a live grant. A stranger who sets the
+    /// flag is treated as a real attempt. Absent (every controller before this
+    /// field) means a real attempt, as before.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub probe: bool,
 }
 
 /// The daemon's answer to a hello, sent before the handshake: `ok` starts it,

@@ -563,6 +563,7 @@ fn establish(
         public_key: hex_encode(controller.public_key().as_bytes()),
         ticket: false,
         name: None,
+        probe: false,
     };
     write_bounded(
         &mut stream,

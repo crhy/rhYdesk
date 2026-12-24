@@ -69,12 +69,15 @@ pub fn probe_route(
         return ProbeOutcome::Unreachable;
     }
 
-    // The bounded plaintext hello, exactly what the daemon expects.
+    // The bounded plaintext hello, exactly what the daemon expects, marked as an
+    // online check (task qr4c step 1): the host answers it without recording an
+    // attempt or raising the red warning, and only when this key has a live grant.
     let hello = Hello {
         v: HELLO_VERSION,
         public_key: hex_encode(identity.public_key().as_bytes()),
         ticket: false,
         name: None,
+        probe: true,
     };
     let hello_bytes = match serde_json::to_vec(&hello) {
         Ok(bytes) => bytes,

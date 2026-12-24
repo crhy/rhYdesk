@@ -565,8 +565,7 @@ impl DaemonHub {
     }
 
     /// Treat a visitor from this computer like one from elsewhere (tests).
-    #[cfg(test)]
-    fn with_warnings_about_itself(mut self) -> Self {
+    pub fn with_warnings_about_itself(mut self) -> Self {
         self.warn_about_itself = true;
         self
     }
@@ -828,6 +827,19 @@ impl DaemonHub {
         }
     }
 
+    /// End whatever session is active so a replacement can take the slot (task
+    /// qr4c step 2): the owner chose "Let it in" for one of the owner's devices
+    /// asking to connect too. The running session is signalled to close and the
+    /// slot is cleared; that session's thread finds the slot already gone at
+    /// unregister and leaves the newcomer's session alone.
+    pub fn end_active_for_replacement(&self) {
+        let mut active = lock_state(&self.active, "active session");
+        if let Some(current) = active.as_ref() {
+            signal_close(current);
+        }
+        *active = None;
+    }
+
     /// Record one refused connection attempt and decide whether to raise a
     /// warning now (issue #40 step 2): at most one per address per minute,
     /// the rest folded into "and N more".
@@ -1057,7 +1069,7 @@ mod tests {
         FrameQueue, FrameSource, InputSink, NoopInputSink, NullFrameSource, RecordingSink,
     };
     use crate::testutil;
-    use crate::ui::{FixedHostUi, HostUi};
+    use crate::ui::{FixedHostUi, HostUi, ReplaceDecision};
 
     use super::*;
 
@@ -1174,6 +1186,7 @@ mod tests {
             public_key: hex_encode(controller.public_key().as_bytes()),
             ticket: false,
             name: None,
+            probe: false,
         };
         writehello(&mut stream, &hello)?;
         let ack = readack(&mut stream)?;
@@ -1957,6 +1970,7 @@ mod tests {
             public_key: hex_encode(controller.public_key().as_bytes()),
             ticket: false,
             name: None,
+            probe: false,
         };
         writehello(&mut stream, &hello).unwrap();
         let ack = readack(&mut stream).unwrap();
@@ -2010,6 +2024,7 @@ mod tests {
                 public_key: hex_encode(controller.public_key().as_bytes()),
                 ticket: false,
                 name: None,
+                probe: false,
             },
         )
         .unwrap();
@@ -2342,6 +2357,7 @@ mod tests {
             public_key: hex_encode(controller.public_key().as_bytes()),
             ticket: true,
             name: None,
+            probe: false,
         };
         writehello(&mut stream, &hello)?;
         let ack = readack(&mut stream)?;
@@ -2551,6 +2567,7 @@ mod tests {
             public_key: hex_encode(device.public_key().as_bytes()),
             ticket: true,
             name: None,
+            probe: false,
         };
         let mut stream_a = TcpStream::connect(addr).unwrap();
         stream_a
@@ -4416,12 +4433,445 @@ mod tests {
             public_key: hex_encode(second.public_key().as_bytes()),
             ticket: false,
             name: None,
+            probe: false,
         };
         writehello(&mut stream, &hello).unwrap();
         let ack = readack(&mut stream).unwrap();
         assert!(!ack.is_ok());
         assert_eq!(ack.reason.as_deref(), Some("Somebody is already connected"));
 
+        let _ = session.close();
+        hub.stop();
+        testutil::cleanup(&dir);
+    }
+
+    /// Task qr4c step 1: a probe from one of the owner's devices (a live grant)
+    /// is answered what a real connection is - the ack and the handshake - then
+    /// closed. It records nothing, warns nobody, takes no slot and asks no
+    /// consent.
+    #[test]
+    fn a_probe_from_a_granted_device_is_answered_and_records_nothing() {
+        let dir = testutil::temp_dir("probe-silent");
+        let host = Identity::generate();
+        let host_key = host.public_key();
+        let host_keys = StaticKeys::generate();
+        let controller = Identity::generate();
+        GrantStore::open(&dir)
+            .unwrap()
+            .issue(
+                *host.device_id(),
+                *controller.device_id(),
+                "Road laptop",
+                ScopeFlags::VIEW,
+                None,
+            )
+            .unwrap();
+
+        let ui = Arc::new(FixedHostUi::new(ConsentDecision::approved(
+            ScopeFlags::VIEW,
+        )));
+        let sink = Arc::new(RecordingSink::new());
+        let (hub, addr) = spawn_hub(
+            &dir,
+            host,
+            &host_keys,
+            ui.clone() as Arc<dyn HostUi>,
+            Arc::new(NullFrameSource),
+            sink,
+        );
+
+        let mut stream = TcpStream::connect(addr).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(30)))
+            .unwrap();
+        let hello = Hello {
+            v: HELLO_VERSION,
+            public_key: hex_encode(controller.public_key().as_bytes()),
+            ticket: false,
+            name: None,
+            probe: true,
+        };
+        writehello(&mut stream, &hello).unwrap();
+        let ack = readack(&mut stream).unwrap();
+        assert!(ack.is_ok(), "a probe from a granted device is acked");
+        let mut session = connect(
+            &controller,
+            &StaticKeys::generate(),
+            &SessionConfig::new(host_key).with_remote_static_key(host_keys.public()),
+            stream,
+        )
+        .unwrap();
+        // The daemon closes right after the handshake: no consent follows.
+        let mut buffer = Vec::new();
+        assert!(
+            session.recv(&mut buffer).is_err(),
+            "the probe connection is closed after the handshake"
+        );
+        assert!(hub.attempts().is_empty(), "a probe records nothing");
+        assert!(
+            ui.warnings.lock().unwrap().is_empty(),
+            "a probe warns nobody"
+        );
+        assert!(hub.active_device().is_none(), "a probe takes no slot");
+        hub.stop();
+        testutil::cleanup(&dir);
+    }
+
+    /// Task qr4c step 1 the other way: the same granted device without the
+    /// probe flag gets a real session - the one-controller slot is taken, and
+    /// the consent the host decides lands.
+    #[test]
+    fn a_granted_device_without_the_probe_flag_gets_a_real_session() {
+        let dir = testutil::temp_dir("probe-off-real");
+        let host = Identity::generate();
+        let host_key = host.public_key();
+        let host_keys = StaticKeys::generate();
+        let controller = Identity::generate();
+        GrantStore::open(&dir)
+            .unwrap()
+            .issue(
+                *host.device_id(),
+                *controller.device_id(),
+                "Road laptop",
+                ScopeFlags::VIEW,
+                None,
+            )
+            .unwrap();
+
+        let ui = Arc::new(FixedHostUi::new(ConsentDecision::approved(
+            ScopeFlags::VIEW,
+        )));
+        let sink = Arc::new(RecordingSink::new());
+        let (hub, addr) = spawn_hub(
+            &dir,
+            host,
+            &host_keys,
+            ui.clone() as Arc<dyn HostUi>,
+            Arc::new(NullFrameSource),
+            sink,
+        );
+
+        let (mut session, consent) =
+            establish(&addr, &controller, host_key, host_keys.public(), &["view"]).unwrap();
+        assert!(consent.is_approved(), "the real session is consented");
+        assert_eq!(
+            hub.active_device(),
+            Some(*controller.device_id()),
+            "the real session takes the slot"
+        );
+        assert!(
+            hub.attempts().is_empty(),
+            "an approved session records no attempt"
+        );
+        let _ = session.close();
+        hub.stop();
+        testutil::cleanup(&dir);
+    }
+
+    /// Task qr4c step 1: a stranger who sets the probe flag has no live grant,
+    /// so it is treated as a real attempt - refused, recorded with the probe
+    /// mark, and the red warning rises.
+    #[test]
+    fn a_probe_from_a_stranger_is_a_real_attempt() {
+        let dir = testutil::temp_dir("probe-stranger");
+        let host = Identity::generate();
+        let host_keys = StaticKeys::generate();
+        let stranger = Identity::generate();
+
+        let ui = Arc::new(FixedHostUi::new(ConsentDecision::approved(
+            ScopeFlags::VIEW,
+        )));
+        let sink = Arc::new(RecordingSink::new());
+        let (hub, addr) = spawn_hub(
+            &dir,
+            host,
+            &host_keys,
+            ui.clone() as Arc<dyn HostUi>,
+            Arc::new(NullFrameSource),
+            sink,
+        );
+
+        let mut stream = TcpStream::connect(addr).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(30)))
+            .unwrap();
+        let hello = Hello {
+            v: HELLO_VERSION,
+            public_key: hex_encode(stranger.public_key().as_bytes()),
+            ticket: false,
+            name: None,
+            probe: true,
+        };
+        writehello(&mut stream, &hello).unwrap();
+        let ack = readack(&mut stream).unwrap();
+        assert!(
+            !ack.is_ok(),
+            "a stranger is refused even with the probe flag"
+        );
+
+        let attempts = hub.attempts();
+        assert_eq!(attempts.len(), 1, "the stranger's probe is recorded");
+        assert!(
+            attempts[0].probe,
+            "the recorded attempt carries the probe mark"
+        );
+        assert_eq!(
+            ui.warnings.lock().unwrap().len(),
+            1,
+            "the stranger raises the red warning"
+        );
+        hub.stop();
+        testutil::cleanup(&dir);
+    }
+
+    /// Task qr4c step 2: one of the owner's devices really trying to connect
+    /// while another is connected. The handshake proved its key, so the host
+    /// shows the calm line, not the red warning. "Let it in" ends the running
+    /// session and serves the newcomer.
+    #[test]
+    fn an_owner_device_connecting_too_gets_the_calm_line_not_the_red_warning() {
+        let dir = testutil::temp_dir("replace-let-in");
+        let host = Identity::generate();
+        let host_key = host.public_key();
+        let host_keys = StaticKeys::generate();
+        let first = Identity::generate();
+        let second = Identity::generate();
+        for device in [&first, &second] {
+            GrantStore::open(&dir)
+                .unwrap()
+                .issue(
+                    *host.device_id(),
+                    *device.device_id(),
+                    "Office PC",
+                    view_and_control(),
+                    None,
+                )
+                .unwrap();
+        }
+
+        let mut ui = FixedHostUi::new(ConsentDecision::approved(view_and_control()));
+        ui.replace = ReplaceDecision::LetItIn;
+        let ui = Arc::new(ui);
+        let sink = Arc::new(RecordingSink::new());
+        let (hub, addr) = spawn_hub(
+            &dir,
+            host,
+            &host_keys,
+            ui.clone() as Arc<dyn HostUi>,
+            Arc::new(NullFrameSource),
+            sink,
+        );
+
+        let (mut session, consent) = establish(
+            &addr,
+            &first,
+            host_key,
+            host_keys.public(),
+            &["view", "control"],
+        )
+        .unwrap();
+        assert!(consent.is_approved());
+        assert_eq!(hub.active_device(), Some(*first.device_id()));
+
+        // The second owner device connects while the first is live.
+        let (mut second_session, second_consent) = establish(
+            &addr,
+            &second,
+            host_key,
+            host_keys.public(),
+            &["view", "control"],
+        )
+        .unwrap();
+        assert!(
+            second_consent.is_approved(),
+            "Let it in serves the newcomer"
+        );
+        assert_eq!(
+            ui.replaces.lock().unwrap().len(),
+            1,
+            "the calm line was raised once"
+        );
+        assert!(
+            ui.warnings.lock().unwrap().is_empty(),
+            "the calm line replaces the red warning"
+        );
+        assert_eq!(
+            hub.active_device(),
+            Some(*second.device_id()),
+            "the newcomer took the slot"
+        );
+        let _ = session.close();
+        let _ = second_session.close();
+        hub.stop();
+        testutil::cleanup(&dir);
+    }
+
+    /// Task qr4c step 2: "Dismiss" keeps the running session and turns the
+    /// newcomer away. The attempt is recorded, the red warning is not raised -
+    /// the owner answered the calm line.
+    #[test]
+    fn dismissing_the_calm_line_keeps_the_running_session() {
+        let dir = testutil::temp_dir("replace-dismiss");
+        let host = Identity::generate();
+        let host_key = host.public_key();
+        let host_keys = StaticKeys::generate();
+        let first = Identity::generate();
+        let second = Identity::generate();
+        for device in [&first, &second] {
+            GrantStore::open(&dir)
+                .unwrap()
+                .issue(
+                    *host.device_id(),
+                    *device.device_id(),
+                    "Office PC",
+                    view_and_control(),
+                    None,
+                )
+                .unwrap();
+        }
+
+        let mut ui = FixedHostUi::new(ConsentDecision::approved(view_and_control()));
+        ui.replace = ReplaceDecision::Dismiss;
+        let ui = Arc::new(ui);
+        let sink = Arc::new(RecordingSink::new());
+        let (hub, addr) = spawn_hub(
+            &dir,
+            host,
+            &host_keys,
+            ui.clone() as Arc<dyn HostUi>,
+            Arc::new(NullFrameSource),
+            sink,
+        );
+
+        let (mut session, consent) = establish(
+            &addr,
+            &first,
+            host_key,
+            host_keys.public(),
+            &["view", "control"],
+        )
+        .unwrap();
+        assert!(consent.is_approved());
+
+        // The second owner device connects; the host dismisses the calm line.
+        let mut stream = TcpStream::connect(addr).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(30)))
+            .unwrap();
+        let hello = Hello {
+            v: HELLO_VERSION,
+            public_key: hex_encode(second.public_key().as_bytes()),
+            ticket: false,
+            name: Some("Office PC".to_string()),
+            probe: false,
+        };
+        writehello(&mut stream, &hello).unwrap();
+        let ack = readack(&mut stream).unwrap();
+        assert!(ack.is_ok(), "the owner's device is acked, then turned away");
+        let mut second_session = connect(
+            &second,
+            &StaticKeys::generate(),
+            &SessionConfig::new(host_key).with_remote_static_key(host_keys.public()),
+            stream,
+        )
+        .unwrap();
+        let second_consent = recv_consent(&mut second_session).unwrap();
+        assert!(
+            !second_consent.is_approved(),
+            "Dismiss turns the newcomer away"
+        );
+        assert_eq!(
+            ui.replaces.lock().unwrap().len(),
+            1,
+            "the calm line was raised once"
+        );
+        assert!(
+            ui.warnings.lock().unwrap().is_empty(),
+            "the owner answered, so no red warning"
+        );
+        assert_eq!(
+            hub.active_device(),
+            Some(*first.device_id()),
+            "the running session was kept"
+        );
+        let attempts = hub.attempts();
+        assert_eq!(attempts.len(), 1, "the dismissed attempt is recorded");
+        assert_eq!(attempts[0].reason, AttemptReason::Busy);
+        let _ = session.close();
+        let _ = second_session.close();
+        hub.stop();
+        testutil::cleanup(&dir);
+    }
+
+    /// Task qr4c step 2: without the proof - a stranger with no live grant -
+    /// the calm line does not appear and the red warning stays.
+    #[test]
+    fn a_stranger_with_no_grant_gets_the_red_warning_while_one_session_is_live() {
+        let dir = testutil::temp_dir("replace-stranger-red");
+        let host = Identity::generate();
+        let host_key = host.public_key();
+        let host_keys = StaticKeys::generate();
+        let first = Identity::generate();
+        let stranger = Identity::generate();
+        GrantStore::open(&dir)
+            .unwrap()
+            .issue(
+                *host.device_id(),
+                *first.device_id(),
+                "Road laptop",
+                view_and_control(),
+                None,
+            )
+            .unwrap();
+
+        let ui = Arc::new(FixedHostUi::new(ConsentDecision::approved(
+            view_and_control(),
+        )));
+        let sink = Arc::new(RecordingSink::new());
+        let (hub, addr) = spawn_hub(
+            &dir,
+            host,
+            &host_keys,
+            ui.clone() as Arc<dyn HostUi>,
+            Arc::new(NullFrameSource),
+            sink,
+        );
+
+        let (mut session, consent) = establish(
+            &addr,
+            &first,
+            host_key,
+            host_keys.public(),
+            &["view", "control"],
+        )
+        .unwrap();
+        assert!(consent.is_approved());
+
+        let mut stream = TcpStream::connect(addr).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(30)))
+            .unwrap();
+        let hello = Hello {
+            v: HELLO_VERSION,
+            public_key: hex_encode(stranger.public_key().as_bytes()),
+            ticket: false,
+            name: None,
+            probe: false,
+        };
+        writehello(&mut stream, &hello).unwrap();
+        let ack = readack(&mut stream).unwrap();
+        assert!(!ack.is_ok());
+        assert_eq!(ack.reason.as_deref(), Some("Somebody is already connected"));
+        assert_eq!(
+            ui.replaces.lock().unwrap().len(),
+            0,
+            "a stranger gets no calm line"
+        );
+        assert_eq!(
+            ui.warnings.lock().unwrap().len(),
+            1,
+            "the stranger stays red"
+        );
         let _ = session.close();
         hub.stop();
         testutil::cleanup(&dir);
@@ -4438,22 +4888,20 @@ mod tests {
         let host_key = host.public_key();
         let host_keys = StaticKeys::generate();
 
-        // One controller gets in; nineteen more hold grants, so the refusal is
-        // the busy one, never a grant reason.
+        // One controller gets in with a grant; nineteen strangers hold none, so
+        // each is refused the busy one while the controller is connected.
         let controller = Identity::generate();
         let controllers: Vec<Identity> = (0..19).map(|_| Identity::generate()).collect();
-        for identity in std::iter::once(&controller).chain(controllers.iter()) {
-            GrantStore::open(&dir)
-                .unwrap()
-                .issue(
-                    *host.device_id(),
-                    *identity.device_id(),
-                    "Road laptop",
-                    view_and_control(),
-                    None,
-                )
-                .unwrap();
-        }
+        GrantStore::open(&dir)
+            .unwrap()
+            .issue(
+                *host.device_id(),
+                *controller.device_id(),
+                "Road laptop",
+                view_and_control(),
+                None,
+            )
+            .unwrap();
 
         let (input_tx, input_rx) = mpsc::channel();
         let sink = Arc::new(ChannelSink { tx: input_tx });
@@ -4625,20 +5073,19 @@ mod tests {
         let controller = Identity::generate();
         let stranger = Identity::generate();
 
-        // Both hold grants, so the refusal is the busy one, never a grant
-        // reason, and the warning knows the device.
-        for identity in [&controller, &stranger] {
-            GrantStore::open(&dir)
-                .unwrap()
-                .issue(
-                    *host.device_id(),
-                    *identity.device_id(),
-                    "Road laptop",
-                    view_and_control(),
-                    None,
-                )
-                .unwrap();
-        }
+        // The controller holds a grant and is the connected session; the
+        // stranger holds none, so it is refused the busy one and the warning
+        // knows no device.
+        GrantStore::open(&dir)
+            .unwrap()
+            .issue(
+                *host.device_id(),
+                *controller.device_id(),
+                "Road laptop",
+                view_and_control(),
+                None,
+            )
+            .unwrap();
 
         let ui = Arc::new(FixedHostUi::new(ConsentDecision::approved(
             view_and_control(),
@@ -4717,18 +5164,8 @@ mod tests {
         let controller = Identity::generate();
         let claimant = Identity::generate();
 
-        // The device the hello claims belongs to the inbound list as "Dad's
-        // phone"; the claimant holds its public key but not its private one.
-        GrantStore::open(&dir)
-            .unwrap()
-            .issue(
-                *host.device_id(),
-                *claimant.device_id(),
-                "Dad's phone",
-                view_and_control(),
-                None,
-            )
-            .unwrap();
+        // The claimant is a stranger holding a copied public key and no grant of
+        // its own; the controller holds one and is the connected session.
         GrantStore::open(&dir)
             .unwrap()
             .issue(
@@ -4770,6 +5207,7 @@ mod tests {
             public_key: hex_encode(claimant.public_key().as_bytes()),
             ticket: false,
             name: Some("Dad's phone".to_string()),
+            probe: false,
         };
         writehello(&mut stream, &hello).unwrap();
         let ack = readack(&mut stream).unwrap();
@@ -4809,6 +5247,7 @@ mod tests {
                 name: None,
                 claimed: None,
                 reason: AttemptReason::Busy,
+                probe: false,
             };
             let gate = hub.record_attempt(&attempt);
             hub.raise_warning(&attempt, gate, &ui);
@@ -5032,18 +5471,16 @@ mod tests {
         let controller = Identity::generate();
         let stranger = Identity::generate();
 
-        for identity in [&controller, &stranger] {
-            GrantStore::open(&dir)
-                .unwrap()
-                .issue(
-                    *host.device_id(),
-                    *identity.device_id(),
-                    "Road laptop",
-                    view_and_control(),
-                    None,
-                )
-                .unwrap();
-        }
+        GrantStore::open(&dir)
+            .unwrap()
+            .issue(
+                *host.device_id(),
+                *controller.device_id(),
+                "Road laptop",
+                view_and_control(),
+                None,
+            )
+            .unwrap();
 
         let ui = Arc::new(FixedHostUi::new(ConsentDecision::approved(
             view_and_control(),
@@ -6472,6 +6909,7 @@ mod tests {
             public_key: crate::protocol::hex_encode(stranger.public_key().as_bytes()),
             ticket: false,
             name: None,
+            probe: false,
         };
         writehello(&mut probe, &hello).unwrap();
         let ack = readack(&mut probe).unwrap();
