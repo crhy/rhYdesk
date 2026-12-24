@@ -395,9 +395,9 @@ mod tests {
     fn connect_bounded_reports_a_refused_peer_without_waiting() {
         // A closed port on the loopback refuses immediately: a dead candidate
         // costs no wait, so the resolver moves to the next candidate at once.
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let dead = listener.local_addr().unwrap();
-        drop(listener);
+        // Port 1 is never opened here; a port just freed can be taken by a test
+        // running beside this one.
+        let dead = SocketAddr::from(([127, 0, 0, 1], 1));
         assert!(connect_bounded(dead, Duration::from_secs(5)).is_err());
     }
 }
