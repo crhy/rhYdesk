@@ -125,11 +125,12 @@ Invoke-WebRequest -Uri $geoUrl -OutFile $geoGz -UseBasicParsing
 $geoActual = (Get-FileHash $geoGz -Algorithm SHA256).Hash.ToLower()
 if ($geoActual -ne $geoSha) { throw "geolite sha256 mismatch: $geoActual" }
 $geoMmdb = Join-Path $stage "app\dbip-country-lite.mmdb"
-$outFs = [IO.File]::Create($geoMmdb)
-$gunzip = New-Object IO.Compression.GzipStream($outFs, [IO.Compression.CompressionMode]::Decompress)
-$inFs = [IO.File]::OpenRead($geoGz)
-$inFs.CopyTo($gunzip)
-$gunzip.Close(); $inFs.Close(); $outFs.Close()
+# .NET resolves relative paths against the process, not PowerShell's location.
+$inFs = [IO.File]::OpenRead((Resolve-Path $geoGz).ProviderPath)
+$gunzip = New-Object IO.Compression.GzipStream($inFs, [IO.Compression.CompressionMode]::Decompress)
+$outFs = [IO.File]::Create((Join-Path (Resolve-Path (Split-Path $geoMmdb)).ProviderPath (Split-Path $geoMmdb -Leaf)))
+try { $gunzip.CopyTo($outFs) } finally { $outFs.Close(); $gunzip.Close(); $inFs.Close() }
+if ((Get-Item $geoMmdb).Length -lt 1MB) { throw "the unpacked place database is too small" }
 Remove-Item $geoGz -Force
 Write-Host "  dbip-country-lite.mmdb -> app\ (the warning's place, CC BY 4.0)"
 
