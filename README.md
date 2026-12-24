@@ -30,6 +30,6 @@ This is a test release. See [the design](docs/DESIGN.md), [architecture](docs/AR
 
 Licence: the rhY License 1.0 ([LICENSE](LICENSE)), a modified GPL 3. rhYdesk reuses code from
 [RustDesk](https://github.com/rustdesk/rustdesk) (AGPL-3.0), which keeps its own terms and headers; point 7 of the
-rhY License offers the program as a whole under the GNU GPL version 3 or later, which satisfies the AGPL for a
-program that contains them. rhYdesk also runs [Headscale](https://github.com/juanfont/headscale) (BSD-3-Clause)
+rhY License also offers our code under the GNU GPL version 3 or later, which may be combined with AGPL files; the
+AGPL goes on applying to those files. rhYdesk also runs [Headscale](https://github.com/juanfont/headscale) (BSD-3-Clause)
 as a separate pinned program. The borrowed files are listed in [docs/LICENSING.md](docs/LICENSING.md).

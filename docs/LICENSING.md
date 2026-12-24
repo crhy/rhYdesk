@@ -1,8 +1,9 @@
 # Licensing
 
-rhYdesk is under the rhY License 1.0 ([../LICENSE](../LICENSE)), a modified GPL 3. Its point 7 offers the
-work under the GNU GPL version 3 or later, which satisfies the AGPL for a program that contains the files
-below; the AGPL-3.0 text ships in [../LICENSES/AGPL-3.0.txt](../LICENSES/AGPL-3.0.txt) for them.
+rhYdesk is under the rhY License 1.0 ([../LICENSE](../LICENSE)), a modified GPL 3. Its point 7 also offers our
+code under the GNU GPL version 3 or later, which may be combined with AGPL files (GPL 3, section 13). The
+AGPL goes on applying to the files below, also when the program is used over a network; its text ships in
+[../LICENSES/AGPL-3.0.txt](../LICENSES/AGPL-3.0.txt).
 
 ## Borrowed files
 
