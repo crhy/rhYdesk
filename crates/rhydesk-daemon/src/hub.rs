@@ -4949,6 +4949,58 @@ mod tests {
         testutil::cleanup(&dir);
     }
 
+    /// A controller dials all of the host's addresses at once: the slower ones
+    /// arrive while the first is served. That is the owner's own laptop, not
+    /// somebody else; a stranger at the same moment still raises the warning.
+    #[test]
+    fn a_second_route_of_the_connected_device_raises_no_warning() {
+        let dir = testutil::temp_dir("second-route");
+        let host = Identity::generate();
+        let host_key = host.public_key();
+        let host_keys = StaticKeys::generate();
+        let controller = Identity::generate();
+        GrantStore::open(&dir)
+            .unwrap()
+            .issue(
+                *host.device_id(),
+                *controller.device_id(),
+                "Road laptop",
+                ScopeFlags::VIEW,
+                None,
+            )
+            .unwrap();
+        let ui = Arc::new(FixedHostUi::new(ConsentDecision::approved(
+            ScopeFlags::VIEW,
+        )));
+        let seen = Arc::clone(&ui);
+        let (hub, addr) = spawn_hub(
+            &dir,
+            host,
+            &host_keys,
+            ui,
+            Arc::new(NullFrameSource),
+            Arc::new(RecordingSink::new()),
+        );
+        let (mut session, consent) =
+            establish(&addr, &controller, host_key, host_keys.public(), &["view"]).unwrap();
+        assert!(consent.is_approved());
+
+        // The second route is refused, or answered with a denial: silently.
+        let second = establish(&addr, &controller, host_key, host_keys.public(), &["view"]);
+        assert!(second.map_or(true, |(_, consent)| !consent.is_approved()));
+        assert!(hub.attempts().is_empty());
+        assert!(seen.warnings.lock().unwrap().is_empty());
+        assert_eq!(hub.active_device(), Some(*controller.device_id()));
+
+        let stranger = Identity::generate();
+        assert!(establish(&addr, &stranger, host_key, host_keys.public(), &["view"]).is_err());
+        assert_eq!(seen.warnings.lock().unwrap().len(), 1);
+
+        let _ = session.close();
+        hub.stop();
+        testutil::cleanup(&dir);
+    }
+
     /// Issue #40 step 1: the same device reconnecting after a broken line
     /// replaces its own dead session within five seconds, with no warning and
     /// no busy refusal - the replacement is silent.

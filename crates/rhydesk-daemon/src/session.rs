@@ -190,7 +190,11 @@ pub fn handle_connection(
     // register (issue #40 step 1), so this refusal is for a stranger. A hello
     // that says "mesh key only" (issue #39) is not a session: it is served
     // without the slot, so the phone gets its key while somebody is connected.
-    if hub.active_device().is_some() && !hello.mesh_only {
+    // Nor is the connected device itself somebody else: it dials all of the
+    // host's addresses at once, and the slower ones arrive while the first is
+    // served already. They go on to the handshake, which proves the key.
+    let taken_by_another = hub.active_device().is_some_and(|active| active != device);
+    if taken_by_another && !hello.mesh_only {
         return refuse_attempt(
             ui.as_ref(),
             &hub,
@@ -630,8 +634,11 @@ fn consent_phase(
     };
 
     // One controller at a time, re-checked after the handshake.
-    if hub.active_device().is_some() {
-        record_busy(hub, ui, peer_addr, device, None);
+    if let Some(active) = hub.active_device() {
+        // The connected device a second time, its key proven: no stranger.
+        if active != device {
+            record_busy(hub, ui, peer_addr, device, None);
+        }
         send_consent(
             session,
             &ConsentResult::denied("Somebody is already connected"),
@@ -719,7 +726,9 @@ fn consent_phase(
         )
         .is_err()
     {
-        record_busy(hub, ui, peer_addr, device, None);
+        if hub.active_device() != Some(device) {
+            record_busy(hub, ui, peer_addr, device, None);
+        }
         send_consent(
             session,
             &ConsentResult::denied("Somebody is already connected"),
