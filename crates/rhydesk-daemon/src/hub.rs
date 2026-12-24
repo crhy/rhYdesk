@@ -432,9 +432,8 @@ impl DaemonHub {
         if ticket.client().is_some_and(|client| client != *presenting) {
             return Err(TicketError::WrongClient);
         }
-        if access.get(presenting).is_some_and(Grant::is_revoked) {
-            return Err(TicketError::ClientRevoked);
-        }
+        // The phone's own live standing grant comes first: a revoked phone has
+        // nothing to pass on, even when the presenting device is not revoked.
         let phone_grant = access
             .get(&phone_device)
             .filter(|grant| {
@@ -447,6 +446,11 @@ impl DaemonHub {
         let Some(phone_grant) = phone_grant else {
             return Err(TicketError::NoStandingGrant);
         };
+        // A revoked presenting device does not come back with any ticket, even
+        // from a phone that still holds its grant.
+        if access.get(presenting).is_some_and(Grant::is_revoked) {
+            return Err(TicketError::ClientRevoked);
+        }
         // A revoked phone or a new QR raises the epoch: tickets the phone
         // issued before that moment are stale, even though the grant list no
         // longer remembers them individually.
