@@ -287,6 +287,9 @@ impl DaemonHub {
     /// Signal the hub to stop its accept loop (the sysvinit stop path).
     pub fn stop(&self) {
         self.stop.store(true, Ordering::Relaxed);
+        // qr4b step 4: the shutdown write lands what the five-second throttle
+        // held back.
+        self.attempts.flush();
     }
 
     /// Close the active session now: the strip's "Stop sharing" shortcut.

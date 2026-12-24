@@ -38,6 +38,16 @@ pub const ATTEMPT_KEEP_SECS: u64 = 7 * 24 * 60 * 60;
 /// #40 step 2). Attempts inside the window are folded into the next warning.
 pub const WARN_WINDOW_SECS: u64 = 60;
 
+/// How many addresses the warning gate remembers at once (qr4b step 4): an
+/// entry whose window has passed is dropped, and the map is capped, so a scan
+/// from thousands of addresses cannot grow it without bound.
+const WARNED_MAX: usize = 1000;
+
+/// How long attempts.json waits between two writes (qr4b step 4): five seconds,
+/// plus one final write at shutdown, so a scan does not turn every attempt into
+/// a file write.
+const SAVE_INTERVAL_SECS: u64 = 5;
+
 /// Why one connection attempt was refused (issue #40 step 2).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -109,6 +119,10 @@ struct WarnState {
 struct LogFile {
     entries: Vec<Attempt>,
     warned: HashMap<String, WarnState>,
+    /// When the file was last written, unix seconds (qr4b step 4): the write
+    /// is throttled to [`SAVE_INTERVAL_SECS`], plus one at shutdown.
+    #[serde(default)]
+    saved_at: u64,
 }
 
 /// The bounded, seven-day record of refused attempts and the warning gate.
@@ -174,14 +188,43 @@ impl AttemptLog {
                 Gate { warn: true, more }
             }
         };
+        // qr4b step 4: the gate's map stays bounded. Entries whose window has
+        // passed are stale; past the cap, the oldest go first.
+        log.warned
+            .retain(|_, state| now.saturating_sub(state.last) < WARN_WINDOW_SECS);
+        if log.warned.len() > WARNED_MAX {
+            let mut order: Vec<(u64, String)> = log
+                .warned
+                .iter()
+                .map(|(key, state)| (state.last, key.clone()))
+                .collect();
+            order.sort();
+            for (_, key) in order.drain(..log.warned.len() - WARNED_MAX) {
+                log.warned.remove(&key);
+            }
+        }
+        // qr4b step 4: the file is written at most once per five seconds; the
+        // shutdown flush ([`AttemptLog::flush`]) writes what the throttle held.
+        let due = now.saturating_sub(log.saved_at) >= SAVE_INTERVAL_SECS;
+        if due {
+            log.saved_at = now;
+        }
         drop(log);
-        self.save();
+        if due {
+            self.save();
+        }
         gate
     }
 
     /// The attempts kept, oldest first.
     pub fn entries(&self) -> Vec<Attempt> {
         lock_state(&self.inner, "attempt log").entries.clone()
+    }
+
+    /// Write the list now, regardless of the throttle (qr4b step 4): the
+    /// shutdown path calls this so the last attempts are not held back.
+    pub fn flush(&self) {
+        self.save();
     }
 
     /// Persist the list, best effort: a failed write never breaks a session.
@@ -346,6 +389,81 @@ mod tests {
         assert!(
             entries.iter().all(|entry| entry.time >= 1_001),
             "entries older than seven days are pruned"
+        );
+        testutil::cleanup(&dir);
+    }
+
+    /// qr4b step 4: the warning gate's map is bounded to [`WARNED_MAX`]
+    /// entries, and entries whose window has passed are dropped, so a scan from
+    /// thousands of addresses cannot grow it without bound.
+    #[test]
+    fn the_warned_map_is_bounded_and_drops_stale_entries() {
+        let dir = testutil::temp_dir("attempts-warned-bound");
+        let log = AttemptLog::open(&dir);
+        // Five thousand distinct addresses warn in the same second: the map
+        // stays capped at 1000.
+        for index in 0..5000 {
+            log.record(
+                &attempt(&format!("203.0.113.{index}:4000"), AttemptReason::Busy),
+                1_000,
+            );
+        }
+        log.flush();
+        let file: LogFile =
+            serde_json::from_slice(&std::fs::read(dir.join("attempts.json")).unwrap()).unwrap();
+        assert_eq!(
+            file.warned.len(),
+            WARNED_MAX,
+            "the warned map is capped at 1000 entries"
+        );
+        // Past the window, the stale entries drop: only the newest address
+        // remains.
+        log.record(
+            &attempt("198.51.100.9:4000", AttemptReason::Busy),
+            1_000 + WARN_WINDOW_SECS + 1,
+        );
+        log.flush();
+        let file: LogFile =
+            serde_json::from_slice(&std::fs::read(dir.join("attempts.json")).unwrap()).unwrap();
+        assert_eq!(
+            file.warned.len(),
+            1,
+            "warned entries past their window are dropped"
+        );
+        testutil::cleanup(&dir);
+    }
+
+    /// qr4b step 4: attempts.json is written at most once per five seconds and
+    /// on shutdown, so a scan does not turn every attempt into a file write.
+    #[test]
+    fn attempts_json_is_written_at_most_once_per_five_secs_and_on_shutdown() {
+        let dir = testutil::temp_dir("attempts-throttle");
+        let log = AttemptLog::open(&dir);
+        let read = |_: &AttemptLog| -> LogFile {
+            serde_json::from_slice(&std::fs::read(dir.join("attempts.json")).unwrap()).unwrap()
+        };
+        log.record(&attempt("203.0.113.9:4000", AttemptReason::Busy), 1_000);
+        for _ in 0..4 {
+            log.record(&attempt("203.0.113.9:4001", AttemptReason::Busy), 1_001);
+        }
+        assert_eq!(
+            read(&log).entries.len(),
+            1,
+            "within five seconds the file is written once"
+        );
+        log.record(&attempt("203.0.113.9:4002", AttemptReason::Busy), 1_005);
+        assert_eq!(
+            read(&log).entries.len(),
+            6,
+            "five seconds later the file catches up"
+        );
+        // Shutdown: the flush writes what the throttle held back.
+        log.record(&attempt("198.51.100.4:4000", AttemptReason::Busy), 1_006);
+        log.flush();
+        assert_eq!(
+            read(&log).entries.len(),
+            7,
+            "the shutdown flush writes the held-back attempt"
         );
         testutil::cleanup(&dir);
     }
