@@ -340,28 +340,8 @@ fn local_offset_secs(_now: i64) -> i64 {
 /// both fill the current instant, so their civil difference is the offset.
 #[cfg(windows)]
 fn local_offset_secs(_now: i64) -> i64 {
-    #[repr(C)]
-    struct SystemTimeWin {
-        w_year: u16,
-        w_month: u16,
-        w_day_of_week: u16,
-        w_day: u16,
-        w_hour: u16,
-        w_minute: u16,
-        w_second: u16,
-        w_milliseconds: u16,
-    }
-    let mut local = SystemTimeWin {
-        w_year: 0,
-        w_month: 0,
-        w_day_of_week: 0,
-        w_day: 0,
-        w_hour: 0,
-        w_minute: 0,
-        w_second: 0,
-        w_milliseconds: 0,
-    };
-    let mut utc = local;
+    let mut local = SystemTimeWin::default();
+    let mut utc = SystemTimeWin::default();
     unsafe {
         // SAFETY: kernel32 is linked for the Windows target; both structs are
         // initialized integers and live across the calls.
@@ -370,25 +350,44 @@ fn local_offset_secs(_now: i64) -> i64 {
     }
     let local_secs = days_from_civil(
         i64::from(local.w_year),
-        local.w_month as u32,
-        local.w_day as u32,
+        u32::from(local.w_month),
+        u32::from(local.w_day),
     ) * 86_400
         + i64::from(local.w_hour) * 3_600
         + i64::from(local.w_minute) * 60
         + i64::from(local.w_second);
-    let utc_secs = days_from_civil(i64::from(utc.w_year), utc.w_month as u32, utc.w_day as u32)
-        * 86_400
+    let utc_secs = days_from_civil(
+        i64::from(utc.w_year),
+        u32::from(utc.w_month),
+        u32::from(utc.w_day),
+    ) * 86_400
         + i64::from(utc.w_hour) * 3_600
         + i64::from(utc.w_minute) * 60
         + i64::from(utc.w_second);
-    local_secs - utc_secs
+    // The two reads can straddle a second; every real offset is whole minutes.
+    (local_secs - utc_secs + 30).div_euclid(60) * 60
+}
+
+/// `SYSTEMTIME` (minwinbase.h).
+#[cfg(windows)]
+#[repr(C)]
+#[derive(Default)]
+struct SystemTimeWin {
+    w_year: u16,
+    w_month: u16,
+    w_day_of_week: u16,
+    w_day: u16,
+    w_hour: u16,
+    w_minute: u16,
+    w_second: u16,
+    w_milliseconds: u16,
 }
 
 #[cfg(windows)]
 #[link(name = "kernel32")]
 extern "system" {
-    fn GetLocalTime(lp_system_time: *mut std::ffi::c_void);
-    fn GetSystemTime(lp_system_time: *mut std::ffi::c_void);
+    fn GetLocalTime(lp_system_time: *mut SystemTimeWin);
+    fn GetSystemTime(lp_system_time: *mut SystemTimeWin);
 }
 
 /// The civil date `days` after 1970-01-01 (Howard Hinnant's algorithm): exact
@@ -495,6 +494,15 @@ mod tests {
             claimed: None,
             reason,
         }
+    }
+
+    /// The real system calls on every platform: an offset is whole quarter
+    /// hours and within the range the world uses (-12 to +14 hours).
+    #[test]
+    fn the_machines_offset_is_a_real_one() {
+        let offset = local_offset_secs(0);
+        assert_eq!(offset % 900, 0, "{offset}");
+        assert!((-12 * 3_600..=14 * 3_600).contains(&offset), "{offset}");
     }
 
     /// Issue #40 step 2: the list is bounded to [`ATTEMPTS_MAX`] and keeps
