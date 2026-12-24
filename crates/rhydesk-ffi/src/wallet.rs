@@ -35,6 +35,7 @@ pub use std::net::TcpListener;
 pub use std::path::{Path, PathBuf};
 
 use flutter_rust_bridge::frb;
+use rand_core::{OsRng, RngCore};
 use rhydesk_cli::messages::{SessionMessage, SessionOutcome};
 use rhydesk_cli::preface::{
     parse_client_preface, read_preface, write_preface, ClientPreface, HostError, HostPreface,
@@ -43,7 +44,10 @@ use rhydesk_cli::preface::{
 #[cfg(test)]
 use rhydesk_cli::{connect_bounded, CONNECT_TIMEOUT_SECS};
 use rhydesk_cli::{interface_addresses, RouteResolver};
-use rhydesk_directory::{validate_name, Computers, PeerRecord, Platform, SystemClock};
+use rhydesk_directory::{
+    validate_name, Clock, Computers, PeerRecord, Platform, ScopeFlag, ScopeFlags, SystemClock,
+    Ticket, TicketId, TICKET_ID_LEN,
+};
 use rhydesk_identity::{DeviceId, Vault, VaultError, VerifyingKey};
 use rhydesk_invite::{
     decode_qr, encode_qr, open_envelope_qr, open_proof, parse_signed, parse_words, seal_proof,
@@ -104,6 +108,10 @@ pub struct WalletRow {
     pub platform: String,
     /// Endpoint hints as "ip:port" strings.
     pub hints: Vec<String>,
+    /// Whether the phone claimed this host's invitation (issue #39 step 1):
+    /// a paired entry carries a ticket on send and connects without the
+    /// host asking.
+    pub paired: bool,
 }
 
 /// What was added to the wallet.
@@ -115,6 +123,10 @@ pub struct WalletAdded {
     pub fingerprint: String,
     /// The display name the desktop advertises.
     pub display_name: String,
+    /// Whether the claim against the host succeeded at add time (issue #39
+    /// step 1): `false` means the host was unreachable and the entry waits
+    /// unpaired, so a send carries no ticket for it.
+    pub paired: bool,
 }
 
 /// What one send produced (design section 08).
@@ -139,6 +151,9 @@ pub struct ImportInfo {
     pub added: u64,
     /// Desktops already in the client's list.
     pub already_present: u64,
+    /// Desktops the bundle carried a ticket for, so they connect without the
+    /// host asking (issue #39 step 2).
+    pub ready: u64,
     /// Known device IDs whose key changed, reported without overwriting.
     pub identity_changed: Vec<String>,
 }
@@ -270,6 +285,7 @@ struct DeliveryOutcome {
     r#type: String,
     added: usize,
     already_present: usize,
+    ready: usize,
     identity_changed: Vec<String>,
     detail: Option<String>,
 }
@@ -366,16 +382,18 @@ fn wallet_row(entry: &WalletEntry) -> WalletRow {
             .iter()
             .map(|hint| format!("{}:{}", hint.addr(), hint.port()))
             .collect(),
+        paired: entry.is_paired(),
     }
 }
 
 /// What a decoded invitation added to the wallet.
-fn wallet_added_from(invitation: &Invitation) -> WalletAdded {
+fn wallet_added_from(invitation: &Invitation, paired: bool) -> WalletAdded {
     let device_id = DeviceId::from_public_key(invitation.host_public_key().as_bytes());
     WalletAdded {
         device_id: device_id.to_string(),
         fingerprint: device_id.short_fingerprint(),
         display_name: invitation.display_name().to_string(),
+        paired,
     }
 }
 
@@ -389,6 +407,7 @@ fn import_info(summary: &ImportSummary) -> ImportInfo {
     ImportInfo {
         added: summary.added() as u64,
         already_present: summary.already_present() as u64,
+        ready: summary.ready() as u64,
         identity_changed: summary
             .identity_changed()
             .iter()
@@ -622,7 +641,67 @@ pub(crate) fn wallet_add_qr_in(
     wallet
         .add_from_invitation(&invitation)
         .map_err(FfiError::new)?;
-    Ok(wallet_added_from(&invitation))
+    // Issue #39 step 1: claim against the host right after the add - the
+    // host's share listener approves a proving claim and issues the phone's
+    // standing grant. An unreachable host leaves the entry in the wallet
+    // unpaired; the row says so and a send carries no ticket for it.
+    let device_id = DeviceId::from_public_key(invitation.host_public_key().as_bytes());
+    let paired = match claim_pair(dir, &invitation, &machine_name(dir)) {
+        Ok(()) => {
+            wallet.mark_paired(&device_id).map_err(FfiError::new)?;
+            true
+        }
+        Err(_) => false,
+    };
+    Ok(wallet_added_from(&invitation, paired))
+}
+
+/// How long the add-time claim waits on one candidate, in seconds. The link
+/// flow waits the whole window; the add must not hang the camera.
+const CLAIM_TIMEOUT_SECS: u64 = 5;
+
+/// Claim the invitation against the host (issue #39 step 1): dial each hint
+/// with a short budget, prove possession of the pairing secret inside the
+/// session and take the host's decision. The host's share listener approves a
+/// proving claim at once and issues the phone's standing grant; an
+/// unreachable host is the error the caller turns into "unpaired". The whole
+/// list is tried twice - the invitation stays good for its whole window, so
+/// a host that missed the first pass gets a second before the entry stays
+/// unpaired.
+fn claim_pair(dir: &Path, invitation: &Invitation, name: &str) -> Result<(), FfiError> {
+    let (identity, mut secret) = load_vault_identity(dir)?;
+    let keys = StaticKeys::from_secret_bytes(secret);
+    secret.zeroize();
+    let mut last = String::from("the host did not answer");
+    for _attempt in 0..2 {
+        for hint in invitation.hints() {
+            let addr = SocketAddr::from((hint.addr(), hint.port()));
+            let stream =
+                match TcpStream::connect_timeout(&addr, Duration::from_secs(CLAIM_TIMEOUT_SECS)) {
+                    Ok(stream) => stream,
+                    Err(error) => {
+                        last = format!("cannot reach {addr}: {error}");
+                        continue;
+                    }
+                };
+            let state = Arc::new(Mutex::new(LinkState::default()));
+            match join_over_stream(
+                stream,
+                addr,
+                &identity,
+                &keys,
+                invitation,
+                name,
+                &state,
+                Duration::from_secs(CLAIM_TIMEOUT_SECS),
+            ) {
+                JoinResult::Linked(_) => return Ok(()),
+                JoinResult::Decided(reason) => return Err(FfiError::new(reason)),
+                JoinResult::Failed(reason) => last = reason,
+            }
+        }
+    }
+    Err(FfiError::new(last))
 }
 
 /// Add a desktop from an invitation file (design section 08).
@@ -682,8 +761,9 @@ pub(crate) fn wipe_wallet_in(dir: &Path) -> Result<(), FfiError> {
 }
 
 /// Send one, a selection or all desktops to any rhYdesk client (design
-/// section 08). The host still asks - a desktop the wallet sent needs the
-/// host's approval on first connect; nothing here grants access.
+/// section 08). Every entry the phone paired with carries a pairing ticket,
+/// so its client connects without the host asking (issue #39 step 2); an
+/// unpaired entry still needs the host's approval on first connect.
 #[frb(sync)]
 pub fn wallet_send(request: &WalletSendRequest) -> Result<SendInfo, FfiError> {
     wallet_send_in(&machine::data_dir()?, request)
@@ -699,8 +779,44 @@ pub(crate) fn wallet_send_in(
     static_secret.zeroize();
     let wallet = Wallet::open(dir).map_err(FfiError::new)?;
     let selection = selection_from(request)?;
+    // Issue #39 step 2: one ticket per paired entry, parallel to the resolved
+    // entries; the rest carry none. A ticket binds the phone's identity, the
+    // host, the scope the phone holds and - for a linked-computer delivery -
+    // the linked computer as the client.
+    let ids = wallet.resolve_ids(&selection).map_err(FfiError::new)?;
+    let client = match request.target_kind.as_str() {
+        TARGET_COMPUTER => request
+            .target_device_id
+            .as_deref()
+            .map(parse_device_id)
+            .transpose()?,
+        _ => None,
+    };
+    let entries = wallet.list();
+    let mut tickets: Vec<Option<Vec<u8>>> = Vec::with_capacity(ids.len());
+    for id in &ids {
+        let paired = entries
+            .iter()
+            .any(|entry| entry.device_id() == id && entry.is_paired());
+        if !paired {
+            tickets.push(None);
+            continue;
+        }
+        let mut ticket_id = [0u8; TICKET_ID_LEN];
+        OsRng.fill_bytes(&mut ticket_id);
+        let ticket = Ticket::issue(
+            TicketId::from_bytes(ticket_id),
+            &identity,
+            *id,
+            ScopeFlags::from_flags([ScopeFlag::View, ScopeFlag::Control]),
+            client,
+            SystemClock.now_unix_secs(),
+            None,
+        );
+        tickets.push(Some(ticket.signed_bytes().to_vec()));
+    }
     let bundle = wallet
-        .bundle(selection, &identity, &SystemClock)
+        .bundle(selection, tickets, &identity, &SystemClock)
         .map_err(FfiError::new)?;
     let delivered_to = match request.target_kind.as_str() {
         TARGET_FILE => {
@@ -827,6 +943,7 @@ fn receive_handoff(state: &Mutex<LinkState>, bytes: &[u8]) -> DeliveryOutcome {
         .to_string(),
         added: 0,
         already_present: 0,
+        ready: 0,
         identity_changed: Vec::new(),
         detail: result.err().map(|e| e.message),
     }
@@ -1353,6 +1470,7 @@ fn run_link(
                         guard.last_delivery = Some(ImportInfo {
                             added: outcome.added as u64,
                             already_present: outcome.already_present as u64,
+                            ready: outcome.ready as u64,
                             identity_changed: outcome.identity_changed.clone(),
                         });
                     }
@@ -1626,6 +1744,7 @@ fn run_join(
         &invitation,
         &name,
         &state,
+        Duration::from_secs(LINK_WINDOW_SECS),
     ) {
         JoinResult::Linked(card) => {
             if let Err(error) = finish(card, winner_addr) {
@@ -1722,7 +1841,16 @@ fn attempt_join(
         Ok(stream) => stream,
         Err(error) => return JoinResult::Failed(format!("cannot reach {addr}: {error}")),
     };
-    join_over_stream(stream, addr, identity, keys, invitation, name, state)
+    join_over_stream(
+        stream,
+        addr,
+        identity,
+        keys,
+        invitation,
+        name,
+        state,
+        Duration::from_secs(LINK_WINDOW_SECS),
+    )
 }
 
 /// The pairing flow over one connected candidate's stream: preface, pinned
@@ -1738,10 +1866,9 @@ fn join_over_stream(
     invitation: &Invitation,
     name: &str,
     state: &Arc<Mutex<LinkState>>,
+    timeout: Duration,
 ) -> JoinResult {
-    stream
-        .set_read_timeout(Some(Duration::from_secs(LINK_WINDOW_SECS)))
-        .ok();
+    stream.set_read_timeout(Some(timeout)).ok();
     let preface = ClientPreface {
         v: PREFACE_VERSION,
         public_key: hex_encode(identity.public_key().as_bytes()),
@@ -1873,6 +2000,7 @@ fn import_delivery(dir: &Path, raw: &[u8]) -> DeliveryOutcome {
                 r#type: "rejected".to_string(),
                 added: 0,
                 already_present: 0,
+                ready: 0,
                 identity_changed: Vec::new(),
                 detail: Some(error.to_string()),
             };
@@ -1883,6 +2011,7 @@ fn import_delivery(dir: &Path, raw: &[u8]) -> DeliveryOutcome {
             r#type: "imported".to_string(),
             added: summary.added(),
             already_present: summary.already_present(),
+            ready: summary.ready(),
             identity_changed: summary
                 .identity_changed()
                 .iter()
@@ -1894,6 +2023,7 @@ fn import_delivery(dir: &Path, raw: &[u8]) -> DeliveryOutcome {
             r#type: "rejected".to_string(),
             added: 0,
             already_present: 0,
+            ready: 0,
             identity_changed: Vec::new(),
             detail: Some(error.to_string()),
         },
@@ -2086,6 +2216,43 @@ mod tests {
         cleanup(&host_a);
         cleanup(&host_b);
         cleanup(&phone_dir);
+        cleanup(&bundle_dir);
+    }
+
+    #[test]
+    fn a_paired_entry_carries_a_ticket_and_the_import_counts_it_ready() {
+        let host_dir = temp_dir("ticket-host");
+        let phone_dir = temp_dir("ticket-phone");
+        let computer_dir = temp_dir("ticket-computer");
+        let bundle_dir = temp_dir("ticket-bundle");
+        crate::api::complete_first_run_in(phone_dir.to_path_buf(), "Pixel").unwrap();
+        let bundle_path = bundle_dir.join("bundle.bin");
+        let (host_identity, invitation) = issue_host_invitation(&host_dir, "Studio PC", vec![]);
+        let added =
+            wallet_add_qr_in(&phone_dir, &encode_qr(&invitation, &host_identity), None).unwrap();
+        assert!(!added.paired, "the invitation carries no reachable address");
+
+        // Pair the entry directly, as the successful add-time claim would.
+        let id = parse_device_id(&added.device_id).unwrap();
+        Wallet::open(&phone_dir).unwrap().mark_paired(&id).unwrap();
+
+        let sent = wallet_send_in(
+            &phone_dir,
+            &file_request(&bundle_path, Some(vec![added.device_id.clone()])),
+        )
+        .unwrap();
+        assert_eq!(sent.entry_count, 1);
+
+        let raw = std::fs::read(&bundle_path).unwrap();
+        let mut computers = Computers::open(&computer_dir).unwrap();
+        let summary = import_bundle(&raw, &mut computers, &SystemClock).unwrap();
+        assert_eq!(summary.added(), 1);
+        assert_eq!(summary.ready(), 1, "the paired entry carries a ticket");
+        assert!(computers.get(&id).unwrap().ticket().is_some());
+
+        cleanup(&host_dir);
+        cleanup(&phone_dir);
+        cleanup(&computer_dir);
         cleanup(&bundle_dir);
     }
 

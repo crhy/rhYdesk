@@ -93,6 +93,25 @@ impl Wallet {
         self.entries.clone()
     }
 
+    /// The device IDs the selection resolves to, in bundle order (issue #39
+    /// step 2: the caller issues one ticket per id, in the same order).
+    pub fn resolve_ids(&self, selection: &Selection) -> Result<Vec<DeviceId>, BundleError> {
+        Ok(selection
+            .resolve(&self.entries)?
+            .into_iter()
+            .map(|entry| *entry.device_id())
+            .collect())
+    }
+
+    /// Record that the phone claimed this host's invitation (issue #39 step
+    /// 1): a paired entry is one the phone proved against, so a send carries
+    /// a ticket for it. An unknown device ID is [`WalletError::NotFound`].
+    pub fn mark_paired(&mut self, device_id: &DeviceId) -> Result<(), WalletError> {
+        let entry = self.find_mut(device_id)?;
+        entry.set_paired(true);
+        self.persist()
+    }
+
     /// Rename an entry. Only the display name changes: the device ID, the
     /// public key, the platform and the hints stay untouched.
     pub fn rename(&mut self, device_id: &DeviceId, candidate: &str) -> Result<(), WalletError> {
@@ -129,10 +148,14 @@ impl Wallet {
     /// Build a signed bundle for the phone's identity (design section 08):
     /// the selected public cards, a random bundle ID, an issue time on the
     /// injected clock and an expiry of at most 300 seconds, signed with the
-    /// phone's own identity key.
+    /// phone's own identity key. `tickets` is parallel to the resolved
+    /// entries: the pairing ticket for each host the phone is paired with
+    /// (issue #39 step 2), `None` for the rest. The bundle's own five-minute
+    /// limit stays for the bundle; the ticket's limit is the ticket's.
     pub fn bundle(
         &self,
         selection: Selection,
+        tickets: Vec<Option<Vec<u8>>>,
         phone_identity: &Identity,
         clock: &dyn Clock,
     ) -> Result<WalletBundle, BundleError> {
@@ -151,6 +174,7 @@ impl Wallet {
             issued_secs,
             expires_secs,
             entries,
+            tickets,
             phone_identity,
         )
     }
@@ -186,6 +210,11 @@ mod tests {
     use crate::bundle::{Selection, MAX_QR_BYTES};
 
     const HOST_STATIC_KEY: [u8; STATIC_KEY_LEN] = [7u8; STATIC_KEY_LEN];
+
+    /// `count` ticketless slots, for bundles built without tickets.
+    fn no_tickets(count: usize) -> Vec<Option<Vec<u8>>> {
+        (0..count).map(|_| None).collect()
+    }
 
     fn temp_dir(name: &str) -> PathBuf {
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -449,6 +478,54 @@ mod tests {
     }
 
     #[test]
+    fn a_version_2_bundle_carries_the_ticket_of_each_paired_entry() {
+        use rhydesk_directory::{ScopeFlag, ScopeFlags, Ticket, TicketId};
+
+        let dir = temp_dir("bundle-tickets");
+        let mut wallet = Wallet::open(&dir).unwrap();
+        let (host, invitation) = issue_invitation("Studio PC", one_hint());
+        wallet.add_from_invitation(&invitation).unwrap();
+        wallet.mark_paired(host.device_id()).unwrap();
+        assert!(wallet.list()[0].is_paired());
+
+        let phone = Identity::generate();
+        let clock = Arc::new(FixedClock::new(1000));
+        let mut id_bytes = [0u8; 16];
+        id_bytes[0] = 42;
+        let ticket = Ticket::issue(
+            TicketId::from_bytes(id_bytes),
+            &phone,
+            *host.device_id(),
+            ScopeFlags::from_flags([ScopeFlag::View, ScopeFlag::Control]),
+            None,
+            1000,
+            None,
+        );
+        let bundle = wallet
+            .bundle(
+                Selection::All,
+                vec![Some(ticket.signed_bytes().to_vec())],
+                &phone,
+                &*clock,
+            )
+            .unwrap();
+
+        // The bundle's own limit stays five minutes; the ticket's limit is
+        // the ticket's: a full day, not the bundle's window.
+        assert_eq!(bundle.version(), 2);
+        assert_eq!(bundle.expires_secs(), 1300);
+        let stored = bundle
+            .tickets()
+            .first()
+            .and_then(|ticket| ticket.as_ref())
+            .expect("the paired entry carries its ticket");
+        let parsed = Ticket::parse(stored).expect("the carried ticket parses");
+        assert_eq!(parsed.host_device_id(), *host.device_id());
+        assert_eq!(parsed.expires_secs(), 1000 + 86_400);
+        cleanup(&dir);
+    }
+
+    #[test]
     fn send_one_sends_only_the_selected_entry() {
         let dir = temp_dir("send-one");
         let mut wallet = Wallet::open(&dir).unwrap();
@@ -460,7 +537,12 @@ mod tests {
         let phone = Identity::generate();
         let clock = Arc::new(FixedClock::new(1000));
         let bundle = wallet
-            .bundle(Selection::One(*host_a.device_id()), &phone, &*clock)
+            .bundle(
+                Selection::One(*host_a.device_id()),
+                no_tickets(1),
+                &phone,
+                &*clock,
+            )
             .unwrap();
 
         assert_eq!(bundle.entries().len(), 1);
@@ -485,7 +567,7 @@ mod tests {
         let clock = Arc::new(FixedClock::new(0));
         let picked = vec![*hosts[2].0.device_id(), *hosts[0].0.device_id()];
         let bundle = wallet
-            .bundle(Selection::Some(picked), &phone, &*clock)
+            .bundle(Selection::Some(picked), no_tickets(2), &phone, &*clock)
             .unwrap();
 
         assert_eq!(bundle.entries().len(), 2);
@@ -495,7 +577,12 @@ mod tests {
         // An unknown device ID in the selection is refused.
         let stranger = Identity::generate();
         assert!(matches!(
-            wallet.bundle(Selection::One(*stranger.device_id()), &phone, &*clock),
+            wallet.bundle(
+                Selection::One(*stranger.device_id()),
+                no_tickets(1),
+                &phone,
+                &*clock,
+            ),
             Err(BundleError::NotFound(_))
         ));
         cleanup(&dir);
@@ -514,7 +601,9 @@ mod tests {
 
         let phone = Identity::generate();
         let clock = Arc::new(FixedClock::new(50));
-        let bundle = wallet.bundle(Selection::All, &phone, &*clock).unwrap();
+        let bundle = wallet
+            .bundle(Selection::All, no_tickets(4), &phone, &*clock)
+            .unwrap();
         assert_eq!(bundle.entries().len(), 4);
         assert_eq!(bundle.entries()[0].display_name(), "Desk 0");
         cleanup(&dir);
@@ -534,7 +623,9 @@ mod tests {
 
         let phone = Identity::generate();
         let clock = Arc::new(FixedClock::new(0));
-        let bundle = wallet.bundle(Selection::All, &phone, &*clock).unwrap();
+        let bundle = wallet
+            .bundle(Selection::All, no_tickets(1), &phone, &*clock)
+            .unwrap();
 
         let wallet_text = std::fs::read_to_string(wallet.path()).unwrap();
         let bundle_hex: String = bundle
@@ -559,7 +650,9 @@ mod tests {
 
         let phone = Identity::generate();
         let clock = Arc::new(FixedClock::new(0));
-        let small = wallet.bundle(Selection::All, &phone, &*clock).unwrap();
+        let small = wallet
+            .bundle(Selection::All, no_tickets(1), &phone, &*clock)
+            .unwrap();
         let text = small.qr_text().expect("a one-entry bundle fits in one QR");
         assert!(text.starts_with("RHYDW1:"));
         assert!(text.len() <= MAX_QR_BYTES);
@@ -581,7 +674,9 @@ mod tests {
             let (_, invitation) = issue_invitation(&long_name, fat_hints.clone());
             fat_wallet.add_from_invitation(&invitation).unwrap();
         }
-        let big = fat_wallet.bundle(Selection::All, &phone, &*clock).unwrap();
+        let big = fat_wallet
+            .bundle(Selection::All, no_tickets(20), &phone, &*clock)
+            .unwrap();
         assert!(big.qr_text().is_none());
         assert!(big.signed_bytes().len() <= 64 * 1024);
 

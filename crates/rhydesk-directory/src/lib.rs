@@ -49,8 +49,9 @@ pub use plan::{PlannedClient, RevokePlan};
 pub use rename::{validate_name, RenameError};
 pub use route::{parse_route, ManualRoute, RouteError, MAX_ROUTE_LEN};
 pub use ticket::{
-    ReplayLog, Ticket, TicketEpoch, TicketError, TicketId, MAX_EXPIRY_SECS, MAX_TICKET_BYTES,
-    SIGNATURE_LEN, TICKET_EPOCH_FILE, TICKET_ID_LEN, TICKET_LOG_FILE, TICKET_VERSION,
+    MeshTicket, ReplayLog, Ticket, TicketEpoch, TicketError, TicketId, MAX_EXPIRY_SECS,
+    MAX_MESH_KEY_BYTES, MAX_MESH_SERVER_BYTES, MAX_TICKET_BYTES, SIGNATURE_LEN, TICKET_EPOCH_FILE,
+    TICKET_ID_LEN, TICKET_LOG_FILE, TICKET_VERSION,
 };
 
 /// The directory format version written into every persisted file.

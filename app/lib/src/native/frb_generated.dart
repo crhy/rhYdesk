@@ -2791,8 +2791,8 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   AccessRow dco_decode_access_row(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     final arr = raw as List<dynamic>;
-    if (arr.length != 7)
-      throw Exception('unexpected arr length: expect 7 but see ${arr.length}');
+    if (arr.length != 8)
+      throw Exception('unexpected arr length: expect 8 but see ${arr.length}');
     return AccessRow(
       subject: dco_decode_String(arr[0]),
       subjectName: dco_decode_String(arr[1]),
@@ -2801,6 +2801,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       expiresAtSecs: dco_decode_opt_box_autoadd_u_32(arr[4]),
       revoked: dco_decode_bool(arr[5]),
       unattendedUntilSecs: dco_decode_opt_box_autoadd_u_32(arr[6]),
+      via: dco_decode_opt_String(arr[7]),
     );
   }
 
@@ -2999,12 +3000,13 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   ImportInfo dco_decode_import_info(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     final arr = raw as List<dynamic>;
-    if (arr.length != 3)
-      throw Exception('unexpected arr length: expect 3 but see ${arr.length}');
+    if (arr.length != 4)
+      throw Exception('unexpected arr length: expect 4 but see ${arr.length}');
     return ImportInfo(
       added: dco_decode_u_64(arr[0]),
       alreadyPresent: dco_decode_u_64(arr[1]),
-      identityChanged: dco_decode_list_String(arr[2]),
+      ready: dco_decode_u_64(arr[2]),
+      identityChanged: dco_decode_list_String(arr[3]),
     );
   }
 
@@ -3374,12 +3376,13 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   WalletAdded dco_decode_wallet_added(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     final arr = raw as List<dynamic>;
-    if (arr.length != 3)
-      throw Exception('unexpected arr length: expect 3 but see ${arr.length}');
+    if (arr.length != 4)
+      throw Exception('unexpected arr length: expect 4 but see ${arr.length}');
     return WalletAdded(
       deviceId: dco_decode_String(arr[0]),
       fingerprint: dco_decode_String(arr[1]),
       displayName: dco_decode_String(arr[2]),
+      paired: dco_decode_bool(arr[3]),
     );
   }
 
@@ -3387,14 +3390,15 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   WalletRow dco_decode_wallet_row(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     final arr = raw as List<dynamic>;
-    if (arr.length != 5)
-      throw Exception('unexpected arr length: expect 5 but see ${arr.length}');
+    if (arr.length != 6)
+      throw Exception('unexpected arr length: expect 6 but see ${arr.length}');
     return WalletRow(
       deviceId: dco_decode_String(arr[0]),
       fingerprint: dco_decode_String(arr[1]),
       displayName: dco_decode_String(arr[2]),
       platform: dco_decode_String(arr[3]),
       hints: dco_decode_list_String(arr[4]),
+      paired: dco_decode_bool(arr[5]),
     );
   }
 
@@ -3592,6 +3596,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     var var_expiresAtSecs = sse_decode_opt_box_autoadd_u_32(deserializer);
     var var_revoked = sse_decode_bool(deserializer);
     var var_unattendedUntilSecs = sse_decode_opt_box_autoadd_u_32(deserializer);
+    var var_via = sse_decode_opt_String(deserializer);
     return AccessRow(
       subject: var_subject,
       subjectName: var_subjectName,
@@ -3600,6 +3605,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       expiresAtSecs: var_expiresAtSecs,
       revoked: var_revoked,
       unattendedUntilSecs: var_unattendedUntilSecs,
+      via: var_via,
     );
   }
 
@@ -3807,10 +3813,12 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     // Codec=Sse (Serialization based), see doc to use other codecs
     var var_added = sse_decode_u_64(deserializer);
     var var_alreadyPresent = sse_decode_u_64(deserializer);
+    var var_ready = sse_decode_u_64(deserializer);
     var var_identityChanged = sse_decode_list_String(deserializer);
     return ImportInfo(
       added: var_added,
       alreadyPresent: var_alreadyPresent,
+      ready: var_ready,
       identityChanged: var_identityChanged,
     );
   }
@@ -4328,10 +4336,12 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     var var_deviceId = sse_decode_String(deserializer);
     var var_fingerprint = sse_decode_String(deserializer);
     var var_displayName = sse_decode_String(deserializer);
+    var var_paired = sse_decode_bool(deserializer);
     return WalletAdded(
       deviceId: var_deviceId,
       fingerprint: var_fingerprint,
       displayName: var_displayName,
+      paired: var_paired,
     );
   }
 
@@ -4343,12 +4353,14 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     var var_displayName = sse_decode_String(deserializer);
     var var_platform = sse_decode_String(deserializer);
     var var_hints = sse_decode_list_String(deserializer);
+    var var_paired = sse_decode_bool(deserializer);
     return WalletRow(
       deviceId: var_deviceId,
       fingerprint: var_fingerprint,
       displayName: var_displayName,
       platform: var_platform,
       hints: var_hints,
+      paired: var_paired,
     );
   }
 
@@ -4566,6 +4578,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     sse_encode_opt_box_autoadd_u_32(self.expiresAtSecs, serializer);
     sse_encode_bool(self.revoked, serializer);
     sse_encode_opt_box_autoadd_u_32(self.unattendedUntilSecs, serializer);
+    sse_encode_opt_String(self.via, serializer);
   }
 
   @protected

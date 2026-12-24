@@ -128,12 +128,17 @@ class ImportInfo {
   /// Desktops already in the client's list.
   final BigInt alreadyPresent;
 
+  /// Desktops the bundle carried a ticket for, so they connect without the
+  /// host asking (issue #39 step 2).
+  final BigInt ready;
+
   /// Known device IDs whose key changed, reported without overwriting.
   final List<String> identityChanged;
 
   const ImportInfo({
     required this.added,
     required this.alreadyPresent,
+    required this.ready,
     required this.identityChanged,
   });
 
@@ -142,7 +147,10 @@ class ImportInfo {
 
   @override
   int get hashCode =>
-      added.hashCode ^ alreadyPresent.hashCode ^ identityChanged.hashCode;
+      added.hashCode ^
+      alreadyPresent.hashCode ^
+      ready.hashCode ^
+      identityChanged.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -151,6 +159,7 @@ class ImportInfo {
           runtimeType == other.runtimeType &&
           added == other.added &&
           alreadyPresent == other.alreadyPresent &&
+          ready == other.ready &&
           identityChanged == other.identityChanged;
 }
 
@@ -301,15 +310,24 @@ class WalletAdded {
   /// The display name the desktop advertises.
   final String displayName;
 
+  /// Whether the claim against the host succeeded at add time (issue #39
+  /// step 1): false means the host was unreachable and the entry waits
+  /// unpaired.
+  final bool paired;
+
   const WalletAdded({
     required this.deviceId,
     required this.fingerprint,
     required this.displayName,
+    required this.paired,
   });
 
   @override
   int get hashCode =>
-      deviceId.hashCode ^ fingerprint.hashCode ^ displayName.hashCode;
+      deviceId.hashCode ^
+      fingerprint.hashCode ^
+      displayName.hashCode ^
+      paired.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -318,7 +336,8 @@ class WalletAdded {
           runtimeType == other.runtimeType &&
           deviceId == other.deviceId &&
           fingerprint == other.fingerprint &&
-          displayName == other.displayName;
+          displayName == other.displayName &&
+          paired == other.paired;
 }
 
 /// One desktop in the wallet: its public card only (design section 08).
@@ -338,12 +357,18 @@ class WalletRow {
   /// Endpoint hints as "ip:port" strings.
   final List<String> hints;
 
+  /// Whether the phone claimed this host's invitation (issue #39 step 1): a
+  /// paired entry carries a ticket on send and connects without the host
+  /// asking.
+  final bool paired;
+
   const WalletRow({
     required this.deviceId,
     required this.fingerprint,
     required this.displayName,
     required this.platform,
     required this.hints,
+    required this.paired,
   });
 
   @override
@@ -352,7 +377,8 @@ class WalletRow {
       fingerprint.hashCode ^
       displayName.hashCode ^
       platform.hashCode ^
-      hints.hashCode;
+      hints.hashCode ^
+      paired.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -363,7 +389,8 @@ class WalletRow {
           fingerprint == other.fingerprint &&
           displayName == other.displayName &&
           platform == other.platform &&
-          hints == other.hints;
+          hints == other.hints &&
+          paired == other.paired;
 }
 
 /// What the app asks [`wallet_send`] to do.

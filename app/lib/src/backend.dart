@@ -74,6 +74,10 @@ abstract class Backend {
   /// Revoke one client now; returns the device IDs whose sessions close.
   List<String> revokeAccess(String deviceId);
 
+  /// Revoke the phone and every client it passed on (issue #39); returns
+  /// the device IDs whose sessions close.
+  List<String> revokePhoneAccess(String deviceId);
+
   /// Revoke every client now; returns the device IDs whose sessions close.
   List<String> revokeAllAccess();
 

@@ -7,6 +7,9 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.provider.Settings
+import androidx.biometric.BiometricManager
+import androidx.biometric.BiometricPrompt
+import androidx.core.content.ContextCompat
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
@@ -15,6 +18,7 @@ class MainActivity : FlutterActivity() {
     private val storageChannel = "rhydesk/storage"
     private val permissionsChannel = "rhydesk/permissions"
     private val clipboardChannel = "rhydesk/clipboard"
+    private val lockChannel = "rhydesk/lock"
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
@@ -71,6 +75,51 @@ class MainActivity : FlutterActivity() {
                             val sensitive = clipboardManager?.primaryClipDescription?.extras
                                 ?.getBoolean(ClipDescription.EXTRA_IS_SENSITIVE) ?: false
                             result.success(sensitive)
+                        }
+                        else -> result.notImplemented()
+                    }
+                }
+                // The wallet's screen-lock gate (issue #39 step 4): the wallet
+                // opens only after the phone's lock - biometrics or the device
+                // credential - accepts; a phone without one is told so.
+                MethodChannel(messenger, lockChannel).setMethodCallHandler { call, result ->
+                    val auths = BiometricManager.Authenticators.BIOMETRIC_STRINGS or
+                        BiometricManager.Authenticators.DEVICE_CREDENTIAL
+                    when (call.method) {
+                        "hasLock" -> result.success(
+                            BiometricManager.from(this).canAuthenticate(auths) ==
+                                BiometricManager.BIOMETRIC_SUCCESS
+                        )
+                        "authenticate" -> {
+                            val prompt = BiometricPrompt(
+                                this,
+                                ContextCompat.getMainExecutor(this),
+                                object : BiometricPrompt.AuthenticationCallback() {
+                                    override fun onAuthenticationSucceeded(
+                                        authResult: BiometricPrompt.AuthenticationResult,
+                                    ) {
+                                        result.success(true)
+                                    }
+                                    override fun onAuthenticationError(
+                                        errorCode: Int,
+                                        errString: CharSequence,
+                                    ) {
+                                        // Cancelled or no credential: the wallet stays closed.
+                                        result.success(false)
+                                    }
+                                    override fun onAuthenticationFailed() {
+                                        // One attempt failed; the prompt stays up.
+                                    }
+                                },
+                            )
+                            prompt.authenticate(
+                                BiometricPrompt.PromptInfo.Builder()
+                                    .setTitle("Open rhYdesk wallet")
+                                    .setSubtitle("Confirm with the phone's screen lock.")
+                                    .setAllowedAuthenticators(auths)
+                                    .setConfirmationRequired(false)
+                                    .build(),
+                            )
                         }
                         else -> result.notImplemented()
                     }

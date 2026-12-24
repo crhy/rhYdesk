@@ -113,6 +113,10 @@ class FfiBackend implements Backend {
       api.revokeAccess(deviceId: deviceId);
 
   @override
+  List<String> revokePhoneAccess(String deviceId) =>
+      api.revokePhoneAccess(deviceId: deviceId);
+
+  @override
   List<String> revokeAllAccess() => api.revokeAllAccess();
 
   @override

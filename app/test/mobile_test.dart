@@ -3,6 +3,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:rhydesk/src/app.dart';
 import 'package:rhydesk/src/controller.dart';
 import 'package:rhydesk/src/fake_backend.dart';
+import 'package:rhydesk/src/lock.dart';
 import 'package:rhydesk/src/native/api.dart';
 import 'package:rhydesk/src/native/wallet.dart';
 import 'package:rhydesk/src/scanner_page.dart';
@@ -49,6 +50,51 @@ void main() {
     await tester.pump();
     expect(backend.spawned, [['forward-invitation', 'road-id']]);
     expect(find.byType(QrScanner), findsNothing);
+  });
+
+  testWidgets('the wallet opens only after the phone\'s screen lock',
+      (tester) async {
+    final lock = FakeScreenLock();
+    final controller = Controller(
+      backend: FakeBackend(machine: phoneMachine()),
+      clock: () => now,
+      screenLock: lock,
+    )..refresh();
+    addTearDown(controller.dispose);
+    await tester.pumpWidget(RhYdeskApp(controller: controller, mobile: true));
+    await tester.pumpAndSettle();
+
+    // The wallet is closed until the lock accepts.
+    expect(find.text("Scan a computer's QR code"), findsNothing);
+    expect(
+      find.text('The wallet opens with the phone\'s screen lock.'),
+      findsOneWidget,
+    );
+    await tester.tap(find.widgetWithText(FilledButton, 'Unlock with screen lock'));
+    await tester.pumpAndSettle();
+
+    expect(lock.prompts, 1);
+    expect(find.text("Scan a computer's QR code"), findsOneWidget);
+  });
+
+  testWidgets('a phone without a screen lock says passing on needs one',
+      (tester) async {
+    final lock = FakeScreenLock(locked: false);
+    final controller = Controller(
+      backend: FakeBackend(machine: phoneMachine()),
+      clock: () => now,
+      screenLock: lock,
+    )..refresh();
+    addTearDown(controller.dispose);
+    await tester.pumpWidget(RhYdeskApp(controller: controller, mobile: true));
+    await tester.pumpAndSettle();
+
+    expect(
+      find.textContaining('Passing on needs a screen lock'),
+      findsOneWidget,
+    );
+    expect(find.text("Scan a computer's QR code"), findsNothing);
+    expect(lock.prompts, 0);
   });
 
   testWidgets('first run names the phone and creates the identity',

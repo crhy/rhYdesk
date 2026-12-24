@@ -20,7 +20,7 @@ use crate::grant::{ScopeFlag, ScopeFlags};
 use crate::store::{read_json, write_json, StoreError};
 
 /// The ticket format version this crate writes and accepts.
-pub const TICKET_VERSION: u8 = 1;
+pub const TICKET_VERSION: u8 = 2;
 
 /// Length of the random ticket ID.
 pub const TICKET_ID_LEN: usize = 16;
@@ -34,6 +34,12 @@ pub const MAX_TICKET_BYTES: usize = 512;
 /// A ticket lives at most one day (issue #39: the phone's grant is standing,
 /// but a handed-on ticket only opens the door for a day).
 pub const MAX_EXPIRY_SECS: u64 = 86_400;
+
+/// Maximum length of the mesh login server string in a ticket.
+pub const MAX_MESH_SERVER_BYTES: usize = 100;
+
+/// Maximum length of the mesh auth key in a ticket.
+pub const MAX_MESH_KEY_BYTES: usize = 128;
 
 /// The domain string prepended to every ticket's canonical bytes before
 /// signing, so a ticket signature never verifies as another kind of message.
@@ -197,6 +203,32 @@ fn scope_from_bits(bits: u8) -> Option<ScopeFlags> {
     Some(ScopeFlags::from_flags(flags))
 }
 
+/// The mesh block a ticket carries: the phone's single-use mesh key and the
+/// host's tailnet address, so the client can join the owner's mesh and reach
+/// the host from any network.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct MeshTicket {
+    /// The Headscale login server URL.
+    pub login_server: String,
+    /// The single-use auth key for the client's mesh node.
+    pub auth_key: String,
+    /// The host's mesh address (IPv4) the client should dial after joining.
+    pub host_addr: std::net::Ipv4Addr,
+}
+
+impl MeshTicket {
+    /// Validate lengths.
+    pub fn validate(&self) -> Result<(), TicketError> {
+        if self.login_server.len() > MAX_MESH_SERVER_BYTES {
+            return Err(TicketError::CannotParse);
+        }
+        if self.auth_key.len() > MAX_MESH_KEY_BYTES {
+            return Err(TicketError::CannotParse);
+        }
+        Ok(())
+    }
+}
+
 /// A signed pairing ticket (issue #39): the phone signs its own identity key
 /// over a host, a scope, an optional client device and an expiry of at most one
 /// day. The host verifies the signature and the phone's standing grant, then
@@ -211,6 +243,9 @@ pub struct Ticket {
     expires_secs: u64,
     scope: ScopeFlags,
     client: Option<DeviceId>,
+    /// The mesh block: the client's single-use mesh key and the host's tailnet
+    /// address. `None` when the host is unreachable or has no mesh.
+    mesh: Option<MeshTicket>,
     /// The exact bytes to deliver: canonical encoding plus the 64-byte
     /// signature over exactly those canonical bytes (with the domain prefix).
     signed_payload: Vec<u8>,
@@ -219,7 +254,8 @@ pub struct Ticket {
 impl Ticket {
     /// Build and sign a ticket for `host_device_id` with `phone_identity`.
     /// `client` is `None` when the grant is for the presenting device. The
-    /// expiry is `issued + MAX_EXPIRY_SECS` at most.
+    /// expiry is `issued + MAX_EXPIRY_SECS` at most. `mesh` carries the
+    /// client's single-use mesh key and the host's tailnet address.
     pub fn issue(
         ticket_id: TicketId,
         phone_identity: &Identity,
@@ -227,6 +263,7 @@ impl Ticket {
         scope: ScopeFlags,
         client: Option<DeviceId>,
         issued_secs: u64,
+        mesh: Option<MeshTicket>,
     ) -> Self {
         let expires_secs = issued_secs.saturating_add(MAX_EXPIRY_SECS);
         let canonical = canonical_bytes(
@@ -237,6 +274,7 @@ impl Ticket {
             expires_secs,
             scope,
             client,
+            mesh.as_ref(),
         );
         let signature = phone_identity.sign(&canonical);
         let mut signed_payload = Vec::with_capacity(canonical.len() + SIGNATURE_LEN);
@@ -251,6 +289,7 @@ impl Ticket {
             expires_secs,
             scope,
             client,
+            mesh,
             signed_payload,
         }
     }
@@ -296,6 +335,12 @@ impl Ticket {
         self.client
     }
 
+    /// The mesh block: the client's single-use mesh key and the host's tailnet
+    /// address. `None` when the host is unreachable or has no mesh.
+    pub fn mesh(&self) -> Option<&MeshTicket> {
+        self.mesh.as_ref()
+    }
+
     /// The exact bytes to deliver (QR payload, file contents or hello field).
     pub fn signed_bytes(&self) -> &[u8] {
         &self.signed_payload
@@ -315,8 +360,9 @@ impl Ticket {
         }
         // canonical = domain + version + ticket_id(16) + phone_key(32) +
         //             host(32) + issued(8) + expires(8) + scope(1) + client
-        //             presence(1) + client(32 when present)
-        let fixed = TICKET_DOMAIN.len() + 1 + TICKET_ID_LEN + 32 + 32 + 8 + 8 + 1 + 1;
+        //             presence(1) + client(32 when present) + mesh presence(1)
+        //             + mesh block when present
+        let fixed = TICKET_DOMAIN.len() + 1 + TICKET_ID_LEN + 32 + 32 + 8 + 8 + 1 + 1 + 1;
         if raw.len() < fixed + SIGNATURE_LEN {
             return Err(TicketError::CannotParse);
         }
@@ -356,6 +402,42 @@ impl Ticket {
             }
             _ => return Err(TicketError::CannotParse),
         };
+        let mesh_presence = raw[offset];
+        offset += 1;
+        let mesh = match mesh_presence {
+            0 => None,
+            1 => {
+                let server_len =
+                    u16::from_be_bytes(raw[offset..offset + 2].try_into().unwrap()) as usize;
+                offset += 2;
+                if server_len > MAX_MESH_SERVER_BYTES {
+                    return Err(TicketError::CannotParse);
+                }
+                let server = std::str::from_utf8(&raw[offset..offset + server_len])
+                    .map_err(|_| TicketError::CannotParse)?
+                    .to_string();
+                offset += server_len;
+                let key_len =
+                    u16::from_be_bytes(raw[offset..offset + 2].try_into().unwrap()) as usize;
+                offset += 2;
+                if key_len > MAX_MESH_KEY_BYTES {
+                    return Err(TicketError::CannotParse);
+                }
+                let key = std::str::from_utf8(&raw[offset..offset + key_len])
+                    .map_err(|_| TicketError::CannotParse)?
+                    .to_string();
+                offset += key_len;
+                let addr_bytes: [u8; 4] = raw[offset..offset + 4].try_into().unwrap();
+                let host_addr = std::net::Ipv4Addr::from(addr_bytes);
+                offset += 4;
+                Some(MeshTicket {
+                    login_server: server,
+                    auth_key: key,
+                    host_addr,
+                })
+            }
+            _ => return Err(TicketError::CannotParse),
+        };
         let sig_start = raw.len() - SIGNATURE_LEN;
         if offset != sig_start {
             return Err(TicketError::CannotParse);
@@ -376,6 +458,7 @@ impl Ticket {
             expires_secs,
             scope,
             client,
+            mesh,
             signed_payload: raw.to_vec(),
         })
     }
@@ -396,8 +479,8 @@ impl Ticket {
 /// The canonical byte encoding: big-endian, fixed field order, domain prefix.
 ///
 /// ```text
-/// bytes      "rhYdesk pairing ticket v1" domain string
-/// u8         version (1)
+/// bytes      "rhYdesk pairing ticket v2" domain string
+/// u8         version (2)
 /// [u8; 16]   ticket ID
 /// [u8; 32]   phone public key
 /// [u8; 32]   host device ID as compact base32 display characters
@@ -406,9 +489,16 @@ impl Ticket {
 /// u8         scope bits (View 1, Control 2, Clipboard 4)
 /// u8         client presence (0 = presenting device, 1 = explicit client)
 /// [u8; 32]   client device ID as compact base32 display characters, when present
+/// u8         mesh presence (0 = no mesh, 1 = mesh block present)
+/// u16        login server length
+/// bytes      login server string, when mesh present
+/// u16        auth key length
+/// bytes      auth key string, when mesh present
+/// [u8; 4]    host mesh address (IPv4), when mesh present
 /// ```
 ///
 /// The phone signs exactly these bytes; the 64-byte signature is appended.
+#[allow(clippy::too_many_arguments)]
 fn canonical_bytes(
     ticket_id: &TicketId,
     phone_public_key: &[u8; 32],
@@ -417,6 +507,7 @@ fn canonical_bytes(
     expires_secs: u64,
     scope: ScopeFlags,
     client: Option<DeviceId>,
+    mesh: Option<&MeshTicket>,
 ) -> Vec<u8> {
     let mut out = Vec::new();
     out.extend_from_slice(TICKET_DOMAIN);
@@ -432,6 +523,19 @@ fn canonical_bytes(
         Some(client) => {
             out.push(1);
             out.extend_from_slice(compact_device_id(&client).as_bytes());
+        }
+    }
+    match mesh {
+        None => out.push(0),
+        Some(mesh) => {
+            out.push(1);
+            let server = mesh.login_server.as_bytes();
+            out.extend_from_slice(&(server.len() as u16).to_be_bytes());
+            out.extend_from_slice(server);
+            let key = mesh.auth_key.as_bytes();
+            out.extend_from_slice(&(key.len() as u16).to_be_bytes());
+            out.extend_from_slice(key);
+            out.extend_from_slice(&mesh.host_addr.octets());
         }
     }
     out
@@ -575,12 +679,21 @@ mod tests {
         let phone = Identity::generate();
         let host = Identity::generate();
         let scope = ScopeFlags::from_flags([ScopeFlag::View, ScopeFlag::Control]);
-        let ticket = Ticket::issue(ticket_id(1), &phone, *host.device_id(), scope, None, 1_000);
+        let ticket = Ticket::issue(
+            ticket_id(1),
+            &phone,
+            *host.device_id(),
+            scope,
+            None,
+            1_000,
+            None,
+        );
         let parsed = Ticket::parse(ticket.signed_bytes()).expect("ticket parses");
         assert_eq!(parsed.ticket_id(), ticket.ticket_id());
         assert_eq!(parsed.host_device_id(), *host.device_id());
         assert_eq!(parsed.scope(), scope);
         assert_eq!(parsed.client(), None);
+        assert_eq!(parsed.mesh(), None);
         assert!(parsed.verify());
     }
 
@@ -597,9 +710,40 @@ mod tests {
             scope,
             Some(*client.device_id()),
             1_000,
+            None,
         );
         let parsed = Ticket::parse(ticket.signed_bytes()).expect("ticket parses");
         assert_eq!(parsed.client(), Some(*client.device_id()));
+    }
+
+    #[test]
+    fn a_ticket_carries_the_mesh_block_when_present() {
+        let phone = Identity::generate();
+        let host = Identity::generate();
+        let scope = ScopeFlags::VIEW;
+        let mesh = MeshTicket {
+            login_server: "https://hs.example.com".to_string(),
+            auth_key: "keysrv1-authkey123".to_string(),
+            host_addr: std::net::Ipv4Addr::new(100, 64, 1, 2),
+        };
+        let ticket = Ticket::issue(
+            ticket_id(20),
+            &phone,
+            *host.device_id(),
+            scope,
+            None,
+            1_000,
+            Some(mesh),
+        );
+        let parsed = Ticket::parse(ticket.signed_bytes()).expect("ticket parses");
+        let parsed_mesh = parsed.mesh().expect("mesh present");
+        assert_eq!(parsed_mesh.login_server, "https://hs.example.com");
+        assert_eq!(parsed_mesh.auth_key, "keysrv1-authkey123");
+        assert_eq!(
+            parsed_mesh.host_addr,
+            std::net::Ipv4Addr::new(100, 64, 1, 2)
+        );
+        assert!(parsed.verify());
     }
 
     #[test]
@@ -613,6 +757,7 @@ mod tests {
             ScopeFlags::VIEW,
             None,
             1_000,
+            None,
         );
         assert_eq!(
             ticket.expires_secs() - ticket.issued_secs(),
@@ -631,6 +776,7 @@ mod tests {
             ScopeFlags::VIEW,
             None,
             1_000,
+            None,
         );
         let mut raw = ticket.signed_bytes().to_vec();
         let scope_offset = TICKET_DOMAIN.len() + 1 + TICKET_ID_LEN + 32 + 32 + 8 + 8;
@@ -649,6 +795,7 @@ mod tests {
             ScopeFlags::VIEW,
             None,
             1_000,
+            None,
         );
         let mut raw = ticket.signed_bytes().to_vec();
         raw.resize(MAX_TICKET_BYTES + 1, 0);
@@ -694,6 +841,7 @@ mod tests {
             ScopeFlags::VIEW,
             None,
             1_000,
+            None,
         );
         assert!(Ticket::parse(good.signed_bytes()).is_ok());
         let body = &good.signed_bytes()[..good.signed_bytes().len() - SIGNATURE_LEN];

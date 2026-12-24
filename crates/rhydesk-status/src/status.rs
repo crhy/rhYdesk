@@ -40,10 +40,19 @@ impl fmt::Display for Path {
 /// Offline and Unreachable "Show last contact".
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Status {
-    Online { path: Path },
+    Online {
+        path: Path,
+    },
+    /// Carries a pairing ticket and has never authenticated: the client can
+    /// connect without the host asking (issue #39 step 2).
+    Ready,
     Checking,
-    Offline { last_contact: Option<Duration> },
-    Unreachable { last_contact: Option<Duration> },
+    Offline {
+        last_contact: Option<Duration>,
+    },
+    Unreachable {
+        last_contact: Option<Duration>,
+    },
     Pending,
     AccessRevoked,
     IdentityChanged,
@@ -70,6 +79,7 @@ impl fmt::Display for Status {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let word = match self {
             Status::Online { .. } => "Online",
+            Status::Ready => "Ready",
             Status::Checking => "Checking",
             Status::Offline { .. } => "Offline",
             Status::Unreachable { .. } => "Unreachable",

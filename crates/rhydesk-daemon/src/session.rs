@@ -38,9 +38,10 @@ use crate::notify::SessionMode;
 use crate::protocol::{
     clipboard_messages, clipboard_payload, endpoint_hints, hex_decode, message_kind, read_bounded,
     write_bounded, ClipboardReassembler, ConsentResult, EndpointList, Frame, Hello, HelloAck,
-    InputEvent, SessionRequest, TicketMessage, Warning, ENDPOINTS_MAX_BYTES, HELLO_MAX_BYTES,
-    HELLO_VERSION, KIND_CLIPBOARD, KIND_CONSENT, KIND_ENDPOINTS, KIND_FRAME, KIND_INPUT,
-    KIND_KEYFRAME, KIND_REQUEST, KIND_TICKET, KIND_WARNING, TICKET_MESSAGE_MAX_BYTES,
+    InputEvent, MeshReply, MeshRequest, SessionRequest, TicketMessage, Warning,
+    ENDPOINTS_MAX_BYTES, HELLO_MAX_BYTES, HELLO_VERSION, KIND_CLIPBOARD, KIND_CONSENT,
+    KIND_ENDPOINTS, KIND_FRAME, KIND_INPUT, KIND_KEYFRAME, KIND_MESH_REPLY, KIND_MESH_REQUEST,
+    KIND_REQUEST, KIND_TICKET, KIND_WARNING, MESH_REQUEST_MAX_BYTES, TICKET_MESSAGE_MAX_BYTES,
     WARNING_MAX_BYTES,
 };
 use crate::source::{FrameSource, FrameWakeSender, InputSink, PumpWake};
@@ -205,7 +206,7 @@ pub fn handle_connection(
     // A controller that brings a phone's ticket (issue #39) has no grant yet:
     // it goes on to the handshake, which proves its key, and hands the ticket
     // over inside the encrypted session.
-    let known = match hub.authorize_fresh(&device) {
+    let mut known = match hub.authorize_fresh(&device) {
         Ok(grant) => Some(grant),
         Err(AccessError::Directory(error)) => {
             return refuse_attempt(
@@ -305,23 +306,39 @@ pub fn handle_connection(
             refused = match hub.accept_ticket(&raw, &device, &message.name) {
                 Ok(_) => None,
                 Err(error) => {
-                    // Issue #40 step 2: a refused ticket is a refused attempt,
-                    // recorded with the name the controller claimed.
-                    let reason = match error {
-                        rhydesk_directory::TicketError::Expired => AttemptReason::Expired,
-                        _ => AttemptReason::WrongCredentials,
-                    };
-                    let attempt = Attempt {
-                        time: hub.now(),
-                        peer: peer_addr.to_string(),
-                        device: Some(device),
-                        name: hub.known_name(&device),
-                        claimed: Some(message.name.clone()),
-                        reason,
-                    };
-                    let gate = hub.record_attempt(&attempt);
-                    hub.raise_warning(&attempt, gate, ui.as_ref());
-                    Some(error.to_string())
+                    // The broken line (issue #39): the same device presents
+                    // the same ticket again because its first connection died
+                    // after the host spent the ticket, or several of the
+                    // host's addresses were tried at once and each got the
+                    // ticket. The device gets in on the grant its own use
+                    // already issued; another device with the ticket holds
+                    // none and stays out.
+                    match hub.authorize_fresh(&device) {
+                        Ok(grant) => {
+                            known = Some(grant);
+                            None
+                        }
+                        Err(_) => {
+                            // Issue #40 step 2: a refused ticket is a refused
+                            // attempt, recorded with the name the controller
+                            // claimed.
+                            let reason = match error {
+                                rhydesk_directory::TicketError::Expired => AttemptReason::Expired,
+                                _ => AttemptReason::WrongCredentials,
+                            };
+                            let attempt = Attempt {
+                                time: hub.now(),
+                                peer: peer_addr.to_string(),
+                                device: Some(device),
+                                name: hub.known_name(&device),
+                                claimed: Some(message.name.clone()),
+                                reason,
+                            };
+                            let gate = hub.record_attempt(&attempt);
+                            hub.raise_warning(&attempt, gate, ui.as_ref());
+                            Some(error.to_string())
+                        }
+                    }
                 }
             };
         }
@@ -845,6 +862,44 @@ fn pump(
                         // the host forces a keyframe on the next frame. The
                         // record carries no payload and never ends the session.
                         KIND_KEYFRAME => source.request_keyframe(),
+                        // Issue #39: the controller asks for a single-use mesh
+                        // key so it can join the owner's mesh and reach the host
+                        // from any network. The host issues one and sends back
+                        // the mesh block.
+                        KIND_MESH_REQUEST => {
+                            if message.len() > MESH_REQUEST_MAX_BYTES {
+                                return Err(DaemonError::Protocol("mesh request too large".into()));
+                            }
+                            let request: MeshRequest = serde_json::from_slice(&message[1..])?;
+                            let client_id = request.client.parse().map_err(|_| {
+                                DaemonError::Protocol("invalid client device id".into())
+                            })?;
+                            let reply = match hub.issue_client_mesh_key(&client_id, &request.name) {
+                                Ok(Some(mesh)) => MeshReply {
+                                    login_server: Some(mesh.login_server),
+                                    auth_key: Some(mesh.auth_key),
+                                    host_addr: Some(mesh.host_addr.to_string()),
+                                    error: None,
+                                },
+                                Ok(None) => MeshReply {
+                                    login_server: None,
+                                    auth_key: None,
+                                    host_addr: None,
+                                    error: Some("host has no mesh".into()),
+                                },
+                                Err(e) => MeshReply {
+                                    login_server: None,
+                                    auth_key: None,
+                                    host_addr: None,
+                                    error: Some(e.to_string()),
+                                },
+                            };
+                            let reply_payload = serde_json::to_vec(&reply)?;
+                            let mut out = Vec::with_capacity(1 + reply_payload.len());
+                            out.push(KIND_MESH_REPLY);
+                            out.extend_from_slice(&reply_payload);
+                            session.send(&out)?;
+                        }
                         KIND_FRAME => {
                             return Err(DaemonError::Protocol(
                                 "the controller sent a frame".into(),
