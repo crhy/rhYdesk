@@ -723,7 +723,9 @@ mod tests {
         let baseline = rhydesk_tsnet::open_handles();
         let mut peak = 0usize;
         let deadline = std::time::Instant::now() + Duration::from_secs(150);
-        while control.attempts() < 2 && std::time::Instant::now() < deadline {
+        // A build without the mesh client says so once; there is nothing to retry.
+        let wanted = if rhydesk_tsnet::AVAILABLE { 2 } else { 1 };
+        while control.attempts() < wanted && std::time::Instant::now() < deadline {
             peak = peak.max(rhydesk_tsnet::open_handles().saturating_sub(baseline));
             // The host serves the LAN while the mesh retries: accept and drop.
             match lan.accept() {
@@ -739,7 +741,7 @@ mod tests {
             peak
         );
         assert!(
-            control.attempts() >= 2,
+            control.attempts() >= wanted,
             "the mesh supervisor must retry after a dead control server"
         );
         let _ = std::fs::remove_dir_all(&dir);

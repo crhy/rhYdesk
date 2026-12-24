@@ -89,12 +89,10 @@ jobs:
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: 1.27.5
-      # build-tsnet.sh only needs the NDK path for the Android ABIs, but its
-      # toolchain search runs anyway; the runner's NDK satisfies it.
       - name: Build the pinned libtailscale Windows ABI
-        env:
-          ANDROID_NDK_ROOT: ${{ env.ANDROID_NDK_LATEST_HOME }}
-        run: bash scripts/build-tsnet.sh --only x86_64-windows
+        run: |
+          export RHYDESK_GO="$(command -v go)" RHYDESK_TSNET_CACHE="$RUNNER_TEMP/rhYdesk-tsnet"
+          bash scripts/build-tsnet.sh --only x86_64-windows
       - name: cargo check (Windows)
         run: cargo check -p rhydesk-tsnet -p rhydesk-daemon --target x86_64-pc-windows-gnu
 

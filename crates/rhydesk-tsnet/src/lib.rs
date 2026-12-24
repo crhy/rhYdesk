@@ -103,6 +103,9 @@ mod ffi {
 #[cfg(has_libtailscale)]
 const TCP: &CStr = c"tcp";
 
+/// Whether this build carries the embedded mesh client.
+pub const AVAILABLE: bool = cfg!(has_libtailscale);
+
 /// A libtailscale failure. The message comes from libtailscale's own error
 /// record (`TsnetErrmsg`), which never contains the auth key.
 #[derive(Debug, Error)]
@@ -240,6 +243,31 @@ pub fn start(
     Err(TsnetError(
         "this build has no embedded mesh client; build libtailscale for this platform".to_string(),
     ))
+}
+
+/// As [`start`]: no embedded mesh in this build, so there is no handle.
+#[cfg(not(has_libtailscale))]
+pub fn node(
+    state_dir: &Path,
+    hostname: &str,
+    control_url: &str,
+    auth_key: &str,
+) -> Result<Node, TsnetError> {
+    start(state_dir, hostname, control_url, auth_key)
+}
+
+/// As [`start`]: nothing to bring up in this build.
+#[cfg(not(has_libtailscale))]
+pub fn up(_node: &Node) -> Result<(), TsnetError> {
+    Err(TsnetError(
+        "this build has no embedded mesh client".to_string(),
+    ))
+}
+
+/// No handle is ever open in this build.
+#[cfg(not(has_libtailscale))]
+pub fn open_handles() -> usize {
+    0
 }
 
 #[cfg(has_libtailscale)]
@@ -444,6 +472,16 @@ pub struct Listener {
 /// exists so the app's embedded-mesh client compiles everywhere.
 #[cfg(not(has_libtailscale))]
 pub struct Listener;
+
+#[cfg(not(has_libtailscale))]
+impl Listener {
+    /// Accept the next tailnet connection: never, in this build.
+    pub fn accept(&self) -> Result<TcpStream, TsnetError> {
+        Err(TsnetError(
+            "this build has no embedded mesh client".to_string(),
+        ))
+    }
+}
 
 #[cfg(has_libtailscale)]
 impl Listener {

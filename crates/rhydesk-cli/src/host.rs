@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 
 use rhydesk_directory::{
     validate_name, Access, Computers, ComputersError, GrantStore, PeerRecord, Platform, ScopeFlag,
-    ScopeFlags, SystemClock,
+    ScopeFlags, SystemClock, TicketEpoch,
 };
 use rhydesk_discovery::Announcer;
 use rhydesk_identity::{DeviceId, Identity, VerifyingKey};
@@ -448,6 +448,14 @@ fn handle_claim(
         None,
         None,
     )?;
+    // Tickets a phone made before it was paired this time are void: it may have
+    // been revoked in between. Half a minute for clocks that disagree.
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs());
+    TicketEpoch::open(data_dir)
+        .and_then(|mut epoch| epoch.set(&device_id, now.saturating_sub(30)))
+        .map_err(|error| CliError::Argument(error.to_string()))?;
     let mut computers = Computers::open(data_dir)?;
     let record = PeerRecord::new(
         device_id,

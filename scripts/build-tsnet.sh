@@ -66,11 +66,11 @@ needs_ndk() {
         *) return 1 ;;
     esac
 }
+want_abi=""
 if [ "${1:-}" = "--only" ]; then
     want_abi="${2:-}"
-    [ -z "$want_abi" ] || needs_ndk "$want_abi" || want_abi=""
 fi
-if [ -z "${want_abi:-}" ]; then
+if [ -z "$want_abi" ] || needs_ndk "$want_abi"; then
     NDK_BIN=$(find_ndk) || {
         echo "build-tsnet: no Android NDK clang found (set NDK_ROOT or ANDROID_NDK_ROOT)" >&2
         exit 1

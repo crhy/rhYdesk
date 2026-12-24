@@ -64,6 +64,12 @@ pub enum TicketError {
     /// The ticket predates the phone's revocation or a new QR.
     #[error("pairing ticket predates the phone's revocation")]
     Stale,
+    /// The ticket was made for another device.
+    #[error("this pairing ticket was made for another device")]
+    WrongClient,
+    /// The presenting device was revoked here; a ticket does not undo that.
+    #[error("this device was revoked; pair it again with the computer's own QR code")]
+    ClientRevoked,
     /// The phone does not hold a live standing grant from a QR.
     #[error("phone does not hold a standing grant from a QR")]
     NoStandingGrant,
@@ -302,6 +308,11 @@ impl Ticket {
         if raw.is_empty() || raw.len() > MAX_TICKET_BYTES {
             return Err(TicketError::CannotParse);
         }
+        // Without this, anything else the phone ever signed with the same
+        // layout behind another domain string would pass for a ticket.
+        if !raw.starts_with(TICKET_DOMAIN) {
+            return Err(TicketError::CannotParse);
+        }
         // canonical = domain + version + ticket_id(16) + phone_key(32) +
         //             host(32) + issued(8) + expires(8) + scope(1) + client
         //             presence(1) + client(32 when present)
@@ -340,11 +351,15 @@ impl Ticket {
             0 => None,
             1 => {
                 let display = &raw[offset..offset + 32];
+                offset += 32;
                 Some(parse_device_id_display(display)?)
             }
             _ => return Err(TicketError::CannotParse),
         };
         let sig_start = raw.len() - SIGNATURE_LEN;
+        if offset != sig_start {
+            return Err(TicketError::CannotParse);
+        }
         let signature = Signature::from_bytes(raw[sig_start..].try_into().unwrap());
         let canonical = &raw[..sig_start];
         let verifying_key =
@@ -666,5 +681,35 @@ mod tests {
         assert_eq!(reopened.cutoff(phone.device_id()), 5_000);
         assert_eq!(reopened.cutoff(Identity::generate().device_id()), 0);
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_signed_message_of_another_kind_is_not_a_ticket() {
+        let phone = Identity::generate();
+        let host = *Identity::generate().device_id();
+        let good = Ticket::issue(
+            TicketId::from_bytes([5; 16]),
+            &phone,
+            host,
+            ScopeFlags::VIEW,
+            None,
+            1_000,
+        );
+        assert!(Ticket::parse(good.signed_bytes()).is_ok());
+        let body = &good.signed_bytes()[..good.signed_bytes().len() - SIGNATURE_LEN];
+        let signed = |bytes: &[u8]| {
+            let mut out = bytes.to_vec();
+            out.extend_from_slice(&phone.sign(bytes).to_bytes());
+            out
+        };
+        // The same layout, properly signed, behind another domain string.
+        let mut other = body.to_vec();
+        other[..TICKET_DOMAIN.len()]
+            .copy_from_slice(&b"rhYdesk other message!! v1"[..TICKET_DOMAIN.len()]);
+        assert!(Ticket::parse(&signed(&other)).is_err());
+        // Bytes nobody reads, signed along.
+        let mut longer = body.to_vec();
+        longer.push(0);
+        assert!(Ticket::parse(&signed(&longer)).is_err());
     }
 }

@@ -89,7 +89,7 @@ fn establish(
     let hello = Hello {
         v: HELLO_VERSION,
         public_key: hex_encode(controller.public_key().as_bytes()),
-        ticket: None,
+        ticket: false,
         name: None,
     };
     write_bounded(
