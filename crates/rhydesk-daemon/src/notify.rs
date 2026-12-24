@@ -458,8 +458,8 @@ impl NotifyBackend for ZbusNotifyBackend {
             return 0;
         };
         // The spec's argument order: app name, the id this replaces, the
-        // icon, the summary, the body, the hints, the action pairs, the
-        // timeout. Urgency normal is what task rd44 asks for; the spec has
+        // icon, the summary, the body, the action pairs, the hints, the
+        // timeout (susssasa{sv}i). Urgency normal is what task rd44 asks for; the spec has
         // no sound hint, so nothing asks for a sound.
         let mut hints: HashMap<&str, zbus::zvariant::OwnedValue> = HashMap::new();
         hints.insert("urgency", zbus::zvariant::OwnedValue::from(1u8));
@@ -470,7 +470,7 @@ impl NotifyBackend for ZbusNotifyBackend {
             Some(NOTIFICATIONS_INTERFACE),
             "Notify",
             &(
-                APP_NAME, replace_id, APP_NAME, summary, body, &hints, &actions, -1i32,
+                APP_NAME, replace_id, APP_NAME, summary, body, &actions, &hints, -1i32,
             ),
         ) {
             Ok(message) => message.body().deserialize::<u32>().unwrap_or(0),
@@ -580,8 +580,8 @@ pub(crate) mod dbus_testkit {
             _app_icon: &str,
             summary: &str,
             body: &str,
-            _hints: HashMap<&str, zbus::zvariant::OwnedValue>,
             actions: Vec<String>,
+            _hints: HashMap<&str, zbus::zvariant::OwnedValue>,
             _timeout: i32,
         ) -> u32 {
             let _ = self.reports.send(Call::Notify {
