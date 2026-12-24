@@ -40,6 +40,9 @@ pub mod hub;
 // The host's embedded mesh membership (task rk3m): joining the owner's
 // Headscale in-process and serving the sessions its members dial.
 pub mod mesh;
+// The mesh bookkeeping a revoke needs (issue #39 step 3): which mesh user each
+// client's key created, and the node removals still owed when the mesh was down.
+pub mod mesh_clients;
 // The daemon's state-lock helper (issue #9): one place recovers a poisoned
 // mutex with a diagnostic, shared by hub, control, desktop, zenity and source.
 mod lock;

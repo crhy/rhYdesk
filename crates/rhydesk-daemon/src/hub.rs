@@ -586,12 +586,18 @@ impl DaemonHub {
     /// with "not allowed" and no key is created, and a phone draws at most
     /// [`MESH_KEYS_PER_HOUR`] keys in an hour. The headscale command runs on a
     /// caller-chosen thread so it never stops the session's frames (qr3b).
+    ///
+    /// `phone` is the device whose grant is checked; `client` is the device the
+    /// key is drawn for and will join with it. The mesh user the key creates is
+    /// recorded against `client` (issue #39 step 3), so revoking that client
+    /// expires its node and nothing else.
     pub fn issue_client_mesh_key(
         &self,
+        phone: &DeviceId,
         client: &DeviceId,
         _name: &str,
     ) -> Result<Option<MeshTicket>, DaemonError> {
-        if !self.is_qr_paired_phone(client) {
+        if !self.is_qr_paired_phone(phone) {
             return Err(DaemonError::Protocol("not allowed".into()));
         }
         // At most ten keys in an hour per phone, counted on the hub's clock
@@ -602,7 +608,7 @@ impl DaemonHub {
                 .mesh_keys
                 .lock()
                 .unwrap_or_else(|error| error.into_inner());
-            let times = keys.entry(*client).or_default();
+            let times = keys.entry(*phone).or_default();
             times.retain(|issued| now < issued.saturating_add(MESH_KEY_WINDOW_SECS));
             if times.len() >= MESH_KEYS_PER_HOUR {
                 return Err(DaemonError::Protocol("not allowed".into()));
@@ -626,6 +632,9 @@ impl DaemonHub {
             .clone();
         let invite = rhydesk_mesh::invite_phone(&binary, &config, &pin)
             .map_err(|e| DaemonError::Protocol(e.to_string()))?;
+        // Record which mesh user this client's key created, so a revoke knows
+        // which node to expire and never another one (issue #39 step 3).
+        crate::mesh_clients::MeshClients::open(&self.data_dir).record(client, invite.username());
         // Parse the host's mesh address as IPv4.
         let host_addr: std::net::Ipv4Addr =
             member
@@ -642,6 +651,106 @@ impl DaemonHub {
         }))
     }
 
+    /// Expire the mesh nodes of the revoked devices (issue #39 step 3): each
+    /// device's own mesh user's node, never another one. When the mesh cannot be
+    /// reached, the removal is noted and caught up by the tick.
+    fn expire_mesh_nodes_for(&self, devices: &[DeviceId]) {
+        let owner = match rhydesk_mesh::mesh_owner_for_invite(&self.data_dir) {
+            Ok(Some(owner)) => owner,
+            _ => return,
+        };
+        let (binary, config) = owner;
+        let pin = self
+            .mesh_pin
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone();
+        let mut clients = crate::mesh_clients::MeshClients::open(&self.data_dir);
+        let usernames: Vec<String> = devices
+            .iter()
+            .filter_map(|device| clients.username(device).map(str::to_string))
+            .collect();
+        if usernames.is_empty() {
+            return;
+        }
+        let nodes = match rhydesk_mesh::phone_nodes(&binary, &config, &pin) {
+            Ok(nodes) => nodes,
+            Err(_) => {
+                // The mesh is unreachable: note the removals and let the tick
+                // catch them up instead of losing them.
+                for username in &usernames {
+                    clients.note_pending(username);
+                }
+                return;
+            }
+        };
+        for username in &usernames {
+            let owned: Vec<u64> = nodes
+                .iter()
+                .filter(|node| &node.username == username)
+                .map(|node| node.node_id)
+                .collect();
+            let mut removed = true;
+            for node_id in owned {
+                if rhydesk_mesh::revoke_phone_node(&binary, &config, node_id, &pin).is_err() {
+                    removed = false;
+                }
+            }
+            if removed {
+                // Forget the mapping so a later revoke of the same client does
+                // not expire a node that no longer exists.
+                if let Some(device) = devices
+                    .iter()
+                    .find(|device| clients.username(device) == Some(username.as_str()))
+                {
+                    clients.forget(device);
+                }
+            } else {
+                clients.note_pending(username);
+            }
+        }
+    }
+
+    /// Catch up the mesh node removals noted while the mesh was unreachable
+    /// (issue #39 step 3), called on every tick: expire each owed user's node and
+    /// clear it once it is gone. A mesh that is still down leaves them noted.
+    fn flush_pending_mesh_removals(&self) {
+        let mut clients = crate::mesh_clients::MeshClients::open(&self.data_dir);
+        if clients.pending().is_empty() {
+            return;
+        }
+        let owner = match rhydesk_mesh::mesh_owner_for_invite(&self.data_dir) {
+            Ok(Some(owner)) => owner,
+            _ => return,
+        };
+        let (binary, config) = owner;
+        let pin = self
+            .mesh_pin
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone();
+        let nodes = match rhydesk_mesh::phone_nodes(&binary, &config, &pin) {
+            Ok(nodes) => nodes,
+            Err(_) => return,
+        };
+        for username in clients.pending().to_vec() {
+            let owned: Vec<u64> = nodes
+                .iter()
+                .filter(|node| node.username == username)
+                .map(|node| node.node_id)
+                .collect();
+            let mut removed = true;
+            for node_id in owned {
+                if rhydesk_mesh::revoke_phone_node(&binary, &config, node_id, &pin).is_err() {
+                    removed = false;
+                }
+            }
+            if removed {
+                clients.resolve_pending(&username);
+            }
+        }
+    }
+
     /// Revoke one client now and close its session (issue #39 step 5). The
     /// tick also catches the change through `access.json`, so the session ends
     /// within a second either way.
@@ -650,9 +759,12 @@ impl DaemonHub {
             .map_err(|error| DaemonError::Protocol(error.to_string()))?
             .revoke(&device)
             .map_err(|error| DaemonError::Protocol(error.to_string()))?;
-        for device in closed {
-            self.revoke_now(device);
+        for device in &closed {
+            self.revoke_now(*device);
         }
+        // Issue #39 step 3: the revoked client loses its mesh node - only the
+        // node its own key created - and a mesh that is down is noted for later.
+        self.expire_mesh_nodes_for(&closed);
         Ok(())
     }
 
@@ -665,9 +777,13 @@ impl DaemonHub {
             .map_err(|error| DaemonError::Protocol(error.to_string()))?
             .revoke_phone(&phone)
             .map_err(|error| DaemonError::Protocol(error.to_string()))?;
-        for device in closed {
-            self.revoke_now(device);
+        for device in &closed {
+            self.revoke_now(*device);
         }
+        // Issue #39 step 3: revoking a phone removes the mesh nodes of everything
+        // it passed on - each one's own node, never another - and a mesh that is
+        // down is noted for later.
+        self.expire_mesh_nodes_for(&closed);
         TicketEpoch::open(&self.data_dir)
             .map_err(|error| DaemonError::Protocol(error.to_string()))?
             .set(&phone, self.now())
@@ -951,6 +1067,9 @@ impl DaemonHub {
     }
 
     fn watch_access(&self) {
+        // Issue #39 step 3: catch up the mesh node removals noted while the mesh
+        // was unreachable, so an unreachable mesh is done later, not lost.
+        self.flush_pending_mesh_removals();
         let mtime = file_mtime(&self.data_dir);
         {
             let mut watch = lock_state(&self.watch, "grant watch");
@@ -1258,11 +1377,20 @@ mod tests {
         .unwrap();
 
         let record = dir.join("headscale-args.txt");
+        let users = dir.join("mesh-users.txt");
+        let nodes = dir.join("mesh-nodes.txt");
         let binary = dir.join("fake-headscale");
+        // The fake CLI answers what a revoke needs too (issue #39 step 3): each
+        // `users create` records the user it was given, `users list` reports them
+        // in order, `nodes list -u <user>` reports that user's node (assigned 101,
+        // 102, ... in listing order), and `nodes expire` succeeds. So a revoke
+        // expires exactly the node its own key made, in a predictable order.
         let contents = format!(
-            "#!/bin/sh\nsleep {}\nprintf '%s\\n' \"$@\" >> {}\ncase \"$*\" in\n  *\"users create\"*) echo '{{\"id\": 7, \"name\": \"phone-abc\"}}' ;;\n  *preauthkeys*) echo '{{\"id\": 3, \"key\": \"nodekey-xyz\", \"reusable\": false}}' ;;\nesac\n",
+            "#!/bin/sh\nsleep {}\nprintf '%s\\n' \"$@\" >> {}\nUSERS={}\nNODES={}\ncase \"$*\" in\n  *\"users create\"*) u=$(printf '%s' \"$*\" | awk '{{print $NF}}'); echo \"$u\" >> \"$USERS\"; printf '{{\"id\": %s, \"name\": \"%s\"}}\\n' \"$(wc -l < \"$USERS\" | tr -d ' ')\" \"$u\" ;;\n  *preauthkeys*) printf '{{\"id\": 3, \"key\": \"nodekey-xyz\", \"reusable\": false}}\\n' ;;\n  *\"users list\"*) printf '['; first=1; if [ -f \"$USERS\" ]; then while read u; do [ \"$first\" -eq 0 ] && printf ','; printf '{{\"id\": 1, \"name\": \"%s\"}}' \"$u\"; first=0; done < \"$USERS\"; fi; printf ']\\n' ;;\n  *\"nodes list\"*) u=$(printf '%s' \"$*\" | sed -e 's/.*-u //' -e 's/ .*//'); id=$(awk -v u=\"$u\" '$1==u{{print $2}}' \"$NODES\" 2>/dev/null); if [ -z \"$id\" ]; then n=$(wc -l < \"$NODES\" 2>/dev/null | tr -d ' '); n=${{n:-0}}; n=$((n+1)); id=$((100+n)); echo \"$u $id\" >> \"$NODES\"; fi; printf '[{{\"id\": %s, \"name\": \"%s-node\", \"addresses\": [\"100.64.0.1\"]}}]\\n' \"$id\" \"$u\" ;;\n  *\"nodes expire\"*) printf '{{\"ok\": true}}\\n' ;;\nesac\n",
             delay_secs,
-            record.display()
+            record.display(),
+            users.display(),
+            nodes.display()
         );
         // Written through a short-lived subprocess, the pattern invite.rs
         // uses: the test process never holds a write fd on the binary, so a
@@ -1337,7 +1465,7 @@ mod tests {
         )
         .with_mesh_pin(rhydesk_mesh::sha256_of(&binary).unwrap());
         let ticket = hub
-            .issue_client_mesh_key(phone.device_id(), "Phone")
+            .issue_client_mesh_key(phone.device_id(), phone.device_id(), "Phone")
             .expect("a paired phone gets a key")
             .expect("the host has a mesh");
         assert_eq!(ticket.auth_key, "nodekey-xyz");
@@ -1375,13 +1503,281 @@ mod tests {
         )
         .with_mesh_pin(rhydesk_mesh::sha256_of(&binary).unwrap());
         let error = hub
-            .issue_client_mesh_key(client.device_id(), "Client")
+            .issue_client_mesh_key(client.device_id(), client.device_id(), "Client")
             .expect_err("a client with a via is not a phone");
         assert!(
             error.to_string().contains("not allowed"),
             "the refusal must say not allowed, got {error}"
         );
         assert!(!record.exists(), "the headscale CLI must never run");
+        testutil::cleanup(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_revoked_client_loses_only_the_node_its_own_key_made() {
+        // Issue #39 step 3: revoking a client expires the mesh node its own key
+        // created - never another client's - and the grant is revoked. Each client
+        // drew its own key, so each has its own mesh user and node.
+        let dir = testutil::temp_dir("mesh-revoke-client");
+        let host = Identity::generate();
+        let phone = Identity::generate();
+        let client_one = Identity::generate();
+        let client_two = Identity::generate();
+        let store = GrantStore::open(&dir).unwrap();
+        store
+            .issue_standing(
+                *host.device_id(),
+                *phone.device_id(),
+                "Phone",
+                view_and_control(),
+                None,
+                None,
+            )
+            .unwrap();
+        store
+            .issue_standing(
+                *host.device_id(),
+                *client_one.device_id(),
+                "One",
+                view_and_control(),
+                None,
+                Some(*phone.device_id()),
+            )
+            .unwrap();
+        store
+            .issue_standing(
+                *host.device_id(),
+                *client_two.device_id(),
+                "Two",
+                view_and_control(),
+                None,
+                Some(*phone.device_id()),
+            )
+            .unwrap();
+        let (binary, record) = mesh_invite_setup(&dir, 0);
+        let hub = DaemonHub::new_with_clock(
+            host,
+            StaticKeys::generate(),
+            dir.clone(),
+            Arc::new(SystemClock),
+        )
+        .with_mesh_pin(rhydesk_mesh::sha256_of(&binary).unwrap());
+        hub.issue_client_mesh_key(phone.device_id(), client_one.device_id(), "One")
+            .unwrap()
+            .expect("the host has a mesh");
+        hub.issue_client_mesh_key(phone.device_id(), client_two.device_id(), "Two")
+            .unwrap()
+            .expect("the host has a mesh");
+        // Each client's key made its own mesh user, recorded for the revoke.
+        assert!(crate::mesh_clients::MeshClients::open(&dir)
+            .username(client_one.device_id())
+            .is_some_and(|name| name.starts_with("phone-")));
+        assert!(crate::mesh_clients::MeshClients::open(&dir)
+            .username(client_two.device_id())
+            .is_some_and(|name| name.starts_with("phone-")));
+        // Revoke client one: only its node is expired. The first user listed is
+        // client one's (issued first), so its node is 101; client two's is 102.
+        hub.revoke_client(*client_one.device_id()).unwrap();
+        let args = std::fs::read_to_string(&record).unwrap();
+        assert!(
+            args.contains("expire\n-i\n101"),
+            "client one's node must be expired, got:\n{args}"
+        );
+        assert!(
+            !args.contains("expire\n-i\n102"),
+            "client two's node must not be expired, got:\n{args}"
+        );
+        testutil::cleanup(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn revoking_a_phone_removes_the_nodes_of_everything_it_passed_on() {
+        // Issue #39 step 3: revoking a phone removes the mesh nodes of everything
+        // it passed on - each one's own node, never another.
+        let dir = testutil::temp_dir("mesh-revoke-phone");
+        let host = Identity::generate();
+        let phone = Identity::generate();
+        let client_one = Identity::generate();
+        let client_two = Identity::generate();
+        let store = GrantStore::open(&dir).unwrap();
+        store
+            .issue_standing(
+                *host.device_id(),
+                *phone.device_id(),
+                "Phone",
+                view_and_control(),
+                None,
+                None,
+            )
+            .unwrap();
+        store
+            .issue_standing(
+                *host.device_id(),
+                *client_one.device_id(),
+                "One",
+                view_and_control(),
+                None,
+                Some(*phone.device_id()),
+            )
+            .unwrap();
+        store
+            .issue_standing(
+                *host.device_id(),
+                *client_two.device_id(),
+                "Two",
+                view_and_control(),
+                None,
+                Some(*phone.device_id()),
+            )
+            .unwrap();
+        let (binary, record) = mesh_invite_setup(&dir, 0);
+        let hub = DaemonHub::new_with_clock(
+            host,
+            StaticKeys::generate(),
+            dir.clone(),
+            Arc::new(SystemClock),
+        )
+        .with_mesh_pin(rhydesk_mesh::sha256_of(&binary).unwrap());
+        hub.issue_client_mesh_key(phone.device_id(), client_one.device_id(), "One")
+            .unwrap()
+            .expect("the host has a mesh");
+        hub.issue_client_mesh_key(phone.device_id(), client_two.device_id(), "Two")
+            .unwrap()
+            .expect("the host has a mesh");
+        hub.revoke_phone(*phone.device_id()).unwrap();
+        let args = std::fs::read_to_string(&record).unwrap();
+        assert!(
+            args.contains("expire\n-i\n101"),
+            "the first passed-on client's node must be expired, got:\n{args}"
+        );
+        assert!(
+            args.contains("expire\n-i\n102"),
+            "the second passed-on client's node must be expired, got:\n{args}"
+        );
+        testutil::cleanup(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_unreachable_mesh_notes_the_removal_and_the_tick_catches_it_up() {
+        use std::os::unix::fs::PermissionsExt;
+        // Issue #39 step 3: when the mesh cannot be reached at revoke time the
+        // removal is noted, and the tick catches it up once the mesh is back -
+        // it is never lost.
+        let dir = testutil::temp_dir("mesh-revoke-unreachable");
+        let host = Identity::generate();
+        let phone = Identity::generate();
+        let client = Identity::generate();
+        let store = GrantStore::open(&dir).unwrap();
+        store
+            .issue_standing(
+                *host.device_id(),
+                *phone.device_id(),
+                "Phone",
+                view_and_control(),
+                None,
+                None,
+            )
+            .unwrap();
+        store
+            .issue_standing(
+                *host.device_id(),
+                *client.device_id(),
+                "Client",
+                view_and_control(),
+                None,
+                Some(*phone.device_id()),
+            )
+            .unwrap();
+        let owner = dir.join("owner");
+        std::fs::create_dir_all(&owner).unwrap();
+        std::fs::write(
+            owner.join("config.yaml"),
+            "server_url: \"https://owner.example:443\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            owner.join("mesh.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "enabled": true,
+                "server_url": "https://owner.example:443",
+                "listen_addr": "0.0.0.0:8080",
+                "headscale_version": rhydesk_mesh::HEADSCALE_VERSION,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        crate::mesh::save(
+            &dir,
+            &crate::mesh::MeshMember {
+                version: crate::mesh::MESH_MEMBER_VERSION,
+                login_server: "https://owner.example".to_string(),
+                address: "100.64.0.5".to_string(),
+                hostname: "host".to_string(),
+            },
+        )
+        .unwrap();
+        let binary = dir.join("fake-headscale");
+        let record = dir.join("headscale-args.txt");
+        let users = dir.join("mesh-users.txt");
+        // The CLI fails the listing commands while a `fail` marker exists, so the
+        // revoke cannot reach the mesh and notes the removal; once the marker is
+        // gone the tick expires the noted node.
+        let contents = format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" >> {}\nif [ -f {} ]; then\n  case \"$*\" in\n    *\"users list\"*) exit 1 ;;\n    *\"nodes list\"*) exit 1 ;;\n  esac\nfi\ncase \"$*\" in\n  *\"users create\"*) u=$(printf '%s' \"$*\" | awk '{{print $NF}}'); echo \"$u\" >> {}; printf '{{\"id\": 1, \"name\": \"%s\"}}\\n' \"$u\" ;;\n  *preauthkeys*) printf '{{\"id\": 3, \"key\": \"nodekey-xyz\", \"reusable\": false}}\\n' ;;\n  *\"users list\"*) printf '[{{\"id\": 1, \"name\": \"%s\"}}]\\n' \"$(cat {})\" ;;\n  *\"nodes list\"*) printf '[{{\"id\": 101, \"name\": \"node\", \"addresses\": [\"100.64.0.1\"]}}]\\n' ;;\n  *\"nodes expire\"*) printf '{{\"ok\": true}}\\n' ;;\nesac\n",
+            record.display(),
+            dir.join("fail").display(),
+            users.display(),
+            users.display()
+        );
+        std::fs::write(&binary, contents.as_bytes()).unwrap();
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+        rhydesk_mesh::MeshOwnerPointer::save(
+            &dir,
+            &rhydesk_mesh::MeshOwnerPointer {
+                binary: binary.clone(),
+                data_dir: owner,
+            },
+        )
+        .unwrap();
+        let hub = DaemonHub::new_with_clock(
+            host,
+            StaticKeys::generate(),
+            dir.clone(),
+            Arc::new(SystemClock),
+        )
+        .with_mesh_pin(rhydesk_mesh::sha256_of(&binary).unwrap());
+        hub.issue_client_mesh_key(phone.device_id(), client.device_id(), "Client")
+            .unwrap()
+            .expect("the host has a mesh");
+        let username = crate::mesh_clients::MeshClients::open(&dir)
+            .username(client.device_id())
+            .expect("the client's mesh user is recorded")
+            .to_string();
+        // The mesh goes down: revoking notes the removal instead of losing it.
+        std::fs::write(dir.join("fail"), "").unwrap();
+        hub.revoke_client(*client.device_id()).unwrap();
+        assert_eq!(
+            crate::mesh_clients::MeshClients::open(&dir).pending(),
+            [username.as_str()],
+            "the removal must be noted while the mesh is down"
+        );
+        // The mesh comes back: the tick expires the noted node and clears the note.
+        std::fs::remove_file(dir.join("fail")).unwrap();
+        hub.watch_access();
+        assert!(
+            crate::mesh_clients::MeshClients::open(&dir)
+                .pending()
+                .is_empty(),
+            "the tick must clear the noted removal"
+        );
+        let args = std::fs::read_to_string(&record).unwrap();
+        assert!(
+            args.contains("expire\n-i\n101"),
+            "the tick must expire the noted node, got:\n{args}"
+        );
         testutil::cleanup(&dir);
     }
 
@@ -1412,7 +1808,7 @@ mod tests {
         )
         .with_mesh_pin(rhydesk_mesh::sha256_of(&binary).unwrap());
         let error = hub
-            .issue_client_mesh_key(client.device_id(), "Client")
+            .issue_client_mesh_key(client.device_id(), client.device_id(), "Client")
             .expect_err("a non-standing grant is not a phone pairing");
         assert!(
             error.to_string().contains("not allowed"),
@@ -1451,11 +1847,11 @@ mod tests {
         )
         .with_mesh_pin(rhydesk_mesh::sha256_of(&binary).unwrap());
         for _ in 0..10 {
-            hub.issue_client_mesh_key(phone.device_id(), "Phone")
+            hub.issue_client_mesh_key(phone.device_id(), phone.device_id(), "Phone")
                 .expect("keys one to ten");
         }
         let error = hub
-            .issue_client_mesh_key(phone.device_id(), "Phone")
+            .issue_client_mesh_key(phone.device_id(), phone.device_id(), "Phone")
             .expect_err("the eleventh in an hour is refused");
         assert!(
             error.to_string().contains("not allowed"),
@@ -7331,7 +7727,7 @@ mod tests {
         let hub = DaemonHub::new(host, host_keys, dir.clone());
 
         // The phone asks for a mesh key for the client.
-        let result = hub.issue_client_mesh_key(&phone_id, "Client");
+        let result = hub.issue_client_mesh_key(&phone_id, &phone_id, "Client");
         // It will fail because there's no mesh membership, but the grant check
         // passed (no "not allowed" error).
         assert!(result.is_err());
@@ -7377,7 +7773,7 @@ mod tests {
         let hub = DaemonHub::new(host, host_keys, dir.clone());
 
         // The client asks for a mesh key. Its grant has `via`, so it's denied.
-        let result = hub.issue_client_mesh_key(&client_id, "Client");
+        let result = hub.issue_client_mesh_key(&client_id, &client_id, "Client");
         assert!(result.is_err());
         let err = result.unwrap_err().to_string();
         assert!(
@@ -7409,7 +7805,7 @@ mod tests {
         let hub = DaemonHub::new(host, host_keys, dir.clone());
 
         // The device asks for a mesh key. Its grant is not standing, so denied.
-        let result = hub.issue_client_mesh_key(&device_id, "Client");
+        let result = hub.issue_client_mesh_key(&device_id, &device_id, "Client");
         assert!(result.is_err());
         let err = result.unwrap_err().to_string();
         assert!(
@@ -7442,11 +7838,11 @@ mod tests {
         // Issue 10 keys (all will fail on mesh setup, but the rate limit counter
         // increments).
         for _ in 0..10 {
-            let _ = hub.issue_client_mesh_key(&phone_id, "Client");
+            let _ = hub.issue_client_mesh_key(&phone_id, &phone_id, "Client");
         }
 
         // The 11th is denied by the rate limit.
-        let result = hub.issue_client_mesh_key(&phone_id, "Client");
+        let result = hub.issue_client_mesh_key(&phone_id, &phone_id, "Client");
         assert!(result.is_err());
         let err = result.unwrap_err().to_string();
         assert!(
