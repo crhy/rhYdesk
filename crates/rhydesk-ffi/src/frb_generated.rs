@@ -3538,12 +3538,14 @@ impl SseDecode for crate::wallet::SendInfo {
         let mut var_qrText = <Option<String>>::sse_decode(deserializer);
         let mut var_expiresInSecs = <u64>::sse_decode(deserializer);
         let mut var_deliveredTo = <String>::sse_decode(deserializer);
+        let mut var_sameNetworkOnly = <bool>::sse_decode(deserializer);
         return crate::wallet::SendInfo {
             bundle_id: var_bundleId,
             entry_count: var_entryCount,
             qr_text: var_qrText,
             expires_in_secs: var_expiresInSecs,
             delivered_to: var_deliveredTo,
+            same_network_only: var_sameNetworkOnly,
         };
     }
 }
@@ -4341,6 +4343,7 @@ impl flutter_rust_bridge::IntoDart for crate::wallet::SendInfo {
             self.qr_text.into_into_dart().into_dart(),
             self.expires_in_secs.into_into_dart().into_dart(),
             self.delivered_to.into_into_dart().into_dart(),
+            self.same_network_only.into_into_dart().into_dart(),
         ]
         .into_dart()
     }
@@ -5087,6 +5090,7 @@ impl SseEncode for crate::wallet::SendInfo {
         <Option<String>>::sse_encode(self.qr_text, serializer);
         <u64>::sse_encode(self.expires_in_secs, serializer);
         <String>::sse_encode(self.delivered_to, serializer);
+        <bool>::sse_encode(self.same_network_only, serializer);
     }
 }
 

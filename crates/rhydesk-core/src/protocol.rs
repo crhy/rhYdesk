@@ -234,6 +234,14 @@ pub struct Hello {
     /// could be copied and used by whoever read it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub ticket: bool,
+    /// Whether this connection only asks for a mesh key (issue #39): the phone
+    /// asks the host for a single-use mesh key for the computer it is passing
+    /// the host on to, while another computer holds the session. The host
+    /// serves that request without taking the session slot, so the hello's
+    /// busy check does not refuse it. Absent - every controller before this
+    /// field - means a session.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub mesh_only: bool,
     /// The name the controller claims for itself (issue #40), untrusted: the
     /// host cuts it to 40 characters, drops control and direction characters
     /// and shows it as "says it is ... (not verified)". `None` when the controller sends no
@@ -305,6 +313,14 @@ pub struct SessionRequest {
     /// with every viewer it has ever shipped.
     #[serde(default, skip_serializing_if = "is_false")]
     pub i444: bool,
+    /// The device ID this request asks a mesh key for (issue #39): the phone
+    /// passes the host on to that computer, so the host draws one single-use
+    /// mesh key for it and answers at once. Present means "mesh key only": the
+    /// host serves the key without taking the session slot, so a phone gets its
+    /// key while another computer is connected. Absent - every controller
+    /// before this field - means a session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mesh_key_for: Option<String>,
 }
 
 fn is_false(value: &bool) -> bool {
@@ -322,6 +338,7 @@ impl SessionRequest {
             width: None,
             height: None,
             i444: false,
+            mesh_key_for: None,
         }
     }
 
@@ -335,6 +352,7 @@ impl SessionRequest {
             width: None,
             height: None,
             i444: false,
+            mesh_key_for: None,
         }
     }
 
@@ -1068,6 +1086,7 @@ mod tests {
             width: None,
             height: None,
             i444: false,
+            mesh_key_for: None,
         };
         assert!(!flood.accepts(CODEC_H264), "an oversized list is ignored");
         assert!(flood.accepts(CODEC_VP9));
@@ -1090,6 +1109,7 @@ mod tests {
             width: Some(2560),
             height: Some(1440),
             i444: false,
+            mesh_key_for: None,
         };
         let json = serde_json::to_string(&request).unwrap();
         let round: SessionRequest = serde_json::from_str(&json).unwrap();

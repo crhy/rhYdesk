@@ -166,7 +166,7 @@ fn clipboard_text_pastes_on_the_other_computer_in_both_directions() {
         &mut computers,
         &controller,
         &StaticKeys::generate(),
-        &ClientOptions {
+        ClientOptions {
             name: "harness".to_string(),
             host: None,
             port: Some(addr.port()),
@@ -176,9 +176,10 @@ fn clipboard_text_pastes_on_the_other_computer_in_both_directions() {
             i444: true,
             ticket: None,
             self_name: String::new(),
+            mesh_join: None,
         },
         &mut |_| {},
-        &|addr| std::net::TcpStream::connect(addr),
+        std::sync::Arc::new(std::net::TcpStream::connect),
     )
     .expect("the session establishes");
     assert!(

@@ -914,6 +914,13 @@ class _WalletSendDialogState extends State<_WalletSendDialog> {
                   ),
                 ),
         },
+        // Issue #39 step 1: the ticket carries no mesh block (the host was
+        // unreachable when it was signed), so the client works on the same
+        // network only.
+        if (result.sameNetworkOnly) ...[
+          const SizedBox(height: 8),
+          const Text('Works on the same network only.'),
+        ],
       ],
     );
   }

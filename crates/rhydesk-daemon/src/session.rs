@@ -187,8 +187,10 @@ pub fn handle_connection(
     // One controller at a time (task rd12): a second connection is refused
     // before the handshake while any session is active. The same device
     // reconnecting after a broken line replaces its own dead session at
-    // register (issue #40 step 1), so this refusal is for a stranger.
-    if hub.active_device().is_some() {
+    // register (issue #40 step 1), so this refusal is for a stranger. A hello
+    // that says "mesh key only" (issue #39) is not a session: it is served
+    // without the slot, so the phone gets its key while somebody is connected.
+    if hub.active_device().is_some() && !hello.mesh_only {
         return refuse_attempt(
             ui.as_ref(),
             &hub,
@@ -373,6 +375,57 @@ pub fn handle_connection(
     }
     let request: SessionRequest = serde_json::from_slice(&buffer[1..])
         .map_err(|_| DaemonError::Protocol("malformed session request".into()))?;
+
+    // Issue #39: a request that says "mesh key only" is served here, without
+    // taking the session slot, so a phone paired by QR gets a key for the
+    // computer it passes the host on to while another computer is connected.
+    // The same rule decides who may ask and the same limit applies: only a
+    // device whose own grant is live, standing and carries no `via`, and at
+    // most [`crate::hub::MESH_KEYS_PER_HOUR`] keys an hour. The headscale
+    // command runs on this connection's own thread - there are no frames to
+    // stall, this connection exists only to fetch the key.
+    if let Some(client) = request.mesh_key_for.clone() {
+        let client_device = client
+            .parse::<DeviceId>()
+            .map_err(|_| DaemonError::Protocol("invalid client device id".into()))?;
+        let reply = if !hub.is_qr_paired_phone(&device) {
+            MeshReply {
+                login_server: None,
+                auth_key: None,
+                host_addr: None,
+                error: Some("not allowed".into()),
+            }
+        } else {
+            match hub.issue_client_mesh_key(&device, &client_device, &name) {
+                Ok(Some(mesh)) => MeshReply {
+                    login_server: Some(mesh.login_server),
+                    auth_key: Some(mesh.auth_key),
+                    host_addr: Some(mesh.host_addr.to_string()),
+                    error: None,
+                },
+                Ok(None) => MeshReply {
+                    login_server: None,
+                    auth_key: None,
+                    host_addr: None,
+                    error: Some("host has no mesh".into()),
+                },
+                Err(error) => MeshReply {
+                    login_server: None,
+                    auth_key: None,
+                    host_addr: None,
+                    error: Some(error.to_string()),
+                },
+            }
+        };
+        let payload = serde_json::to_vec(&reply)?;
+        let mut out = Vec::with_capacity(1 + payload.len());
+        out.push(KIND_MESH_REPLY);
+        out.extend_from_slice(&payload);
+        session.send(&out)?;
+        let _ = session.close();
+        println!("mesh key for {client_device} from {device} ({name})");
+        return Ok(());
+    }
 
     let negotiated = match consent_phase(
         &mut session,
@@ -887,9 +940,10 @@ fn pump(
                                 return Err(DaemonError::Protocol("mesh request too large".into()));
                             }
                             let request: MeshRequest = serde_json::from_slice(&message[1..])?;
-                            request.client.parse::<DeviceId>().map_err(|_| {
-                                DaemonError::Protocol("invalid client device id".into())
-                            })?;
+                            let client_device =
+                                request.client.parse::<DeviceId>().map_err(|_| {
+                                    DaemonError::Protocol("invalid client device id".into())
+                                })?;
                             if !hub.is_qr_paired_phone(device) {
                                 let reply = MeshReply {
                                     login_server: None,
@@ -909,11 +963,14 @@ fn pump(
                             // the reply goes out on the pump's next pass.
                             let hub_work = hub.clone();
                             let requester = *device;
+                            let passed_on = client_device;
                             let reply_tx = mesh_tx.clone();
                             std::thread::spawn(move || {
-                                let reply = match hub_work
-                                    .issue_client_mesh_key(&requester, &request.name)
-                                {
+                                let reply = match hub_work.issue_client_mesh_key(
+                                    &requester,
+                                    &passed_on,
+                                    &request.name,
+                                ) {
                                     Ok(Some(mesh)) => MeshReply {
                                         login_server: Some(mesh.login_server),
                                         auth_key: Some(mesh.auth_key),

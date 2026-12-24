@@ -41,6 +41,10 @@ pub const MESH_PHASE_JOINED: &str = "joined";
 /// Settings screen can show "connecting" without a mesh server in sight.
 static MESH_JOINING: AtomicBool = AtomicBool::new(false);
 
+/// Issue #39 step 3: a membership is never replaced by a different login
+/// server. The computer keeps the one it has and is told so.
+const OTHER_PRIVATE_NETWORK: &str = "This computer is already in another private network";
+
 /// The embedded node of this app run, once it is up: the same membership every
 /// later join and every mesh dial reuses, until the app exits. Its node key
 /// lives in the tsnet state directory and survives restarts (task rd58b: the
@@ -196,6 +200,11 @@ pub trait MeshClient: Send + Sync {
 /// Settings screen shows "connecting" while it runs), bring the node up
 /// through `mesh`, then persist the membership record beside the vault. The
 /// record is what survives a restart and what [`status`] reports.
+///
+/// Issue #39 step 3: a membership is never replaced by a different login
+/// server. The same server uses the membership - its node key resumes the node
+/// and the invite's key is not spent - and another one is reported and the
+/// join is skipped, so the computer goes on without.
 pub fn ensure_mesh_joined(
     dir: &Path,
     mesh: &Arc<dyn MeshClient>,
@@ -203,6 +212,11 @@ pub fn ensure_mesh_joined(
     auth_key: &str,
     hostname: &str,
 ) -> Result<Ipv4Addr, MeshJoinError> {
+    if let Some(record) = load_mesh_record(dir) {
+        if record.login_server != login_server {
+            return Err(MeshJoinError::Other(OTHER_PRIVATE_NETWORK.to_string()));
+        }
+    }
     MESH_JOINING.store(true, Ordering::SeqCst);
     let result = mesh.ensure_joined(login_server, auth_key, hostname);
     MESH_JOINING.store(false, Ordering::SeqCst);
@@ -490,7 +504,11 @@ impl MeshClient for DaemonMeshClient {
         _hostname: &str,
     ) -> Result<Ipv4Addr, MeshJoinError> {
         // The daemon already joined: its record is the computer's membership.
+        // Issue #39 step 3: a different login server never replaces it.
         if let Some(member) = load_daemon_member(&self.dir) {
+            if member.login_server != login_server {
+                return Err(MeshJoinError::Other(OTHER_PRIVATE_NETWORK.to_string()));
+            }
             return parse_mesh_address(&member.address);
         }
         // Not yet joined: ask the running daemon to join with this invite and
@@ -849,6 +867,64 @@ mod tests {
         assert!(!record.contains(MESH_AUTH_KEY));
 
         cleanup(&phone_dir);
+    }
+
+    /// Issue #39 step 3: a computer already in another mesh keeps that
+    /// membership. A join with a different login server never replaces it: the
+    /// computer is told so and goes on without.
+    #[test]
+    fn a_client_already_in_another_mesh_keeps_its_membership_and_says_so() {
+        let _lock = run_lock();
+        let dir = temp_dir("other-mesh");
+        let first: Arc<dyn MeshClient> = Arc::new(FakeMesh::joined(Ipv4Addr::new(100, 64, 0, 9)));
+        ensure_mesh_joined(&dir, &first, MESH_LOGIN_SERVER, MESH_AUTH_KEY, "Road").unwrap();
+
+        // A ticket from another owner arrives: the membership stays, and the
+        // computer is told it is already in another private network.
+        let second = Arc::new(FakeMesh::joined(Ipv4Addr::new(100, 64, 0, 10)));
+        let second_mesh: Arc<dyn MeshClient> = second.clone();
+        let error = ensure_mesh_joined(
+            &dir,
+            &second_mesh,
+            "https://other.example.test:443",
+            "tskey-auth-second-owner",
+            "Road",
+        )
+        .unwrap_err();
+        assert_eq!(
+            error.message(),
+            "the mesh join failed: This computer is already in another private network"
+        );
+
+        let record = load_mesh_record(&dir).unwrap();
+        assert_eq!(record.login_server, MESH_LOGIN_SERVER);
+        assert_eq!(record.address, "100.64.0.9");
+        assert!(second.calls.lock().unwrap().is_empty());
+        cleanup(&dir);
+    }
+
+    /// Issue #39 step 3: the same login server uses the membership - the record
+    /// stands, the node resumes from its state and the invite's key is not
+    /// spent on a second join.
+    #[test]
+    fn the_same_login_server_uses_the_membership_and_spends_no_key() {
+        let _lock = run_lock();
+        let dir = temp_dir("same-mesh");
+        let first: Arc<dyn MeshClient> = Arc::new(FakeMesh::joined(Ipv4Addr::new(100, 64, 0, 9)));
+        ensure_mesh_joined(&dir, &first, MESH_LOGIN_SERVER, MESH_AUTH_KEY, "Road").unwrap();
+
+        // The next join on the same server resumes the membership: the record
+        // is the one that stands, and no second enrolment happens.
+        let again = Arc::new(FakeMesh::joined(Ipv4Addr::new(100, 64, 0, 9)));
+        let again_mesh: Arc<dyn MeshClient> = again.clone();
+        let address =
+            ensure_mesh_joined(&dir, &again_mesh, MESH_LOGIN_SERVER, MESH_AUTH_KEY, "Road")
+                .unwrap();
+        assert_eq!(address, Ipv4Addr::new(100, 64, 0, 9));
+        let record = load_mesh_record(&dir).unwrap();
+        assert_eq!(record.login_server, MESH_LOGIN_SERVER);
+        assert_eq!(record.address, "100.64.0.9");
+        cleanup(&dir);
     }
 
     /// Task rd58b: a reinstall wipes the app's private directory - the

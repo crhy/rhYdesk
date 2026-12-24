@@ -46,9 +46,12 @@ use rhydesk_cli::preface::{
 #[cfg(test)]
 use rhydesk_cli::CONNECT_TIMEOUT_SECS;
 use rhydesk_cli::{connect_bounded, interface_addresses, RouteResolver};
+use rhydesk_core::protocol::{
+    MeshReply, SessionRequest, KIND_ENDPOINTS, KIND_MESH_REPLY, KIND_REQUEST,
+};
 use rhydesk_directory::{
-    validate_name, Clock, Computers, PeerRecord, Platform, ScopeFlag, ScopeFlags, SystemClock,
-    Ticket, TicketId, TICKET_ID_LEN,
+    validate_name, Clock, Computers, MeshTicket, PeerRecord, Platform, ScopeFlag, ScopeFlags,
+    SystemClock, Ticket, TicketId, TICKET_ID_LEN,
 };
 use rhydesk_identity::{DeviceId, Vault, VaultError, VerifyingKey};
 use rhydesk_invite::{
@@ -180,6 +183,11 @@ pub struct SendInfo {
     pub expires_in_secs: u64,
     /// Where it was delivered: "qr", "file" or "computer".
     pub delivered_to: String,
+    /// Whether the signed tickets carry no mesh block, so a client that
+    /// imports them works on the same network only (issue #39 step 1): the
+    /// host was unreachable when the ticket was signed, or the delivery
+    /// carries no known client to ask. The phone says so.
+    pub same_network_only: bool,
 }
 
 /// What an import did on the receiving computer.
@@ -1001,6 +1009,9 @@ pub(crate) fn wallet_send_in(
     };
     let entries = wallet.list();
     let mut tickets: Vec<Option<Vec<u8>>> = Vec::with_capacity(ids.len());
+    // Issue #39 step 1: a ticket signed without a mesh block means the client
+    // works on the same network only; the phone says so.
+    let mut same_network_only = false;
     for id in &ids {
         let paired = entries
             .iter()
@@ -1009,6 +1020,18 @@ pub(crate) fn wallet_send_in(
             tickets.push(None);
             continue;
         }
+        // Issue #39 step 1: before signing a ticket for a known client, ask the
+        // host for a single-use mesh key over the phone's own session. The host
+        // creates a tagged mesh user and returns the login server, auth key and
+        // its tailnet address. None when the host is unreachable or has no mesh;
+        // the ticket goes without the mesh block and the phone says "Works on the
+        // same network only".
+        let mesh = if let Some(client_id) = client {
+            request_mesh_key_from_host(dir, &identity, &keys, *id, client_id)
+        } else {
+            None
+        };
+        same_network_only |= mesh.is_none();
         let mut ticket_id = [0u8; TICKET_ID_LEN];
         OsRng.fill_bytes(&mut ticket_id);
         let ticket = Ticket::issue(
@@ -1018,7 +1041,7 @@ pub(crate) fn wallet_send_in(
             ScopeFlags::from_flags([ScopeFlag::View, ScopeFlag::Control, ScopeFlag::Clipboard]),
             client,
             SystemClock.now_unix_secs(),
-            None,
+            mesh,
         );
         tickets.push(Some(ticket.signed_bytes().to_vec()));
     }
@@ -1050,6 +1073,7 @@ pub(crate) fn wallet_send_in(
         qr_text: bundle.qr_text(),
         expires_in_secs: bundle.expires_secs().saturating_sub(bundle.issued_secs()),
         delivered_to: delivered_to.to_string(),
+        same_network_only,
     })
 }
 
@@ -1207,6 +1231,106 @@ fn send_link_payload(
         return Err(FfiError::new(detail));
     }
     Ok(())
+}
+
+/// Request a single-use mesh key from the host for a known client (issue #39
+/// step 1). The host is a wallet entry - a desktop the phone paired with by QR -
+/// so every one of its addresses is tried, the mesh one too, and the session is
+/// the one `rhydesk-core` runs: the bounded plaintext hello and its ack, the
+/// Noise handshake pinning the entry's static key, then a request that says
+/// "mesh key only". The host serves that without taking the session slot, so
+/// the key arrives although another computer is connected. None when the host
+/// is unreachable or has no mesh; the ticket goes without the mesh block and
+/// the phone says "Works on the same network only".
+fn request_mesh_key_from_host(
+    dir: &Path,
+    identity: &Identity,
+    keys: &StaticKeys,
+    host_device_id: DeviceId,
+    client: DeviceId,
+) -> Option<MeshTicket> {
+    let wallet = Wallet::open(dir).ok()?;
+    let entry = wallet
+        .list()
+        .into_iter()
+        .find(|entry| entry.device_id() == &host_device_id)?;
+    let host_key = VerifyingKey::from_bytes(entry.public_key()).ok()?;
+    let pinned_static = *entry.static_key();
+    let dial = |addr: SocketAddr| crate::meshjoin::dial_saved(addr);
+    let request = SessionRequest {
+        mesh_key_for: Some(client.to_string()),
+        ..SessionRequest::new(&[])
+    };
+    let mut message = vec![KIND_REQUEST];
+    message.extend_from_slice(&serde_json::to_vec(&request).ok()?);
+
+    for hint in entry.hints() {
+        let addr = SocketAddr::from((hint.addr(), hint.port()));
+        let (mut session, _viewer) = match rhydesk_core::client::handshake_candidate(
+            addr,
+            identity,
+            keys,
+            &host_key,
+            &pinned_static,
+            None,
+            "",
+            true,
+            &dial,
+        ) {
+            Ok(session) => session,
+            Err(_) => continue,
+        };
+        if session.send(&message).is_err() {
+            let _ = session.close();
+            continue;
+        }
+        let reply = match recv_mesh_reply(&mut session) {
+            Some(reply) => reply,
+            None => {
+                let _ = session.close();
+                continue;
+            }
+        };
+        let _ = session.close();
+        let host_addr: std::net::Ipv4Addr = reply.host_addr?.parse().ok()?;
+        return Some(MeshTicket {
+            login_server: reply.login_server?,
+            auth_key: reply.auth_key?,
+            host_addr,
+        });
+    }
+    None
+}
+
+/// How long the phone waits for the host's mesh key: the headscale command runs
+/// on the host's own thread, and a slow owner is still answered.
+const MESH_KEY_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Wait for the host's KIND_MESH_REPLY, skipping the endpoint hints it offers
+/// first. The session's read timeout is short, so a wait that blocks is checked
+/// against the deadline; any other message ends the attempt.
+fn recv_mesh_reply(session: &mut Session<TcpStream>) -> Option<MeshReply> {
+    let deadline = Instant::now() + MESH_KEY_TIMEOUT;
+    let mut buffer = Vec::new();
+    loop {
+        match session.recv(&mut buffer) {
+            Ok(()) => {
+                let kind = *buffer.first()?;
+                if kind == KIND_MESH_REPLY {
+                    return serde_json::from_slice(&buffer[1..]).ok();
+                }
+                if kind != KIND_ENDPOINTS {
+                    return None;
+                }
+            }
+            Err(TransportError::Io(error)) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                if Instant::now() >= deadline {
+                    return None;
+                }
+            }
+            Err(_) => return None,
+        }
+    }
 }
 
 /// Import a bundle QR on this machine (design section 08): every desktop is
@@ -2241,7 +2365,11 @@ fn import_delivery(dir: &Path, raw: &[u8]) -> DeliveryOutcome {
 mod tests {
     use super::*;
     use rhydesk_core::iface::route_addresses;
-    use rhydesk_directory::{Access, FixedClock};
+    use rhydesk_core::protocol::{
+        read_bounded, write_bounded, Hello, HelloAck, HELLO_MAX_BYTES, HELLO_VERSION, KIND_CONSENT,
+    };
+    use rhydesk_daemon::hub::DaemonHub;
+    use rhydesk_directory::{Access, FixedClock, GrantStore};
     use std::net::{IpAddr, Ipv4Addr};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -2665,6 +2793,377 @@ mod tests {
         cleanup(&phone_dir);
         cleanup(&computer_dir);
         cleanup(&bundle_dir);
+    }
+
+    /// Issue #39 step 1: the host is unreachable when the ticket is signed, so
+    /// the ticket carries no mesh block and the phone says the bundle works on
+    /// the same network only.
+    #[test]
+    fn an_unreachable_host_sends_the_bundle_without_a_mesh_block() {
+        let host_dir = temp_dir("nomesh-host");
+        let phone_dir = temp_dir("nomesh-phone");
+        let computer_dir = temp_dir("nomesh-computer");
+        let bundle_dir = temp_dir("nomesh-bundle");
+        crate::api::complete_first_run_in(phone_dir.to_path_buf(), "Pixel").unwrap();
+        let bundle_path = bundle_dir.join("bundle.bin");
+        let (host_identity, invitation) = issue_host_invitation(&host_dir, "Studio PC", vec![]);
+        let added =
+            wallet_add_qr_in(&phone_dir, &encode_qr(&invitation, &host_identity), None).unwrap();
+        let id = parse_device_id(&added.device_id).unwrap();
+        Wallet::open(&phone_dir).unwrap().mark_paired(&id).unwrap();
+
+        let sent = wallet_send_in(
+            &phone_dir,
+            &file_request(&bundle_path, Some(vec![added.device_id.clone()])),
+        )
+        .unwrap();
+        assert!(
+            sent.same_network_only,
+            "the host is unreachable, so the ticket carries no mesh block"
+        );
+
+        let raw = std::fs::read(&bundle_path).unwrap();
+        let mut computers = Computers::open(&computer_dir).unwrap();
+        import_bundle(&raw, &mut computers, &SystemClock).unwrap();
+        let ticket = computers.get(&id).unwrap().ticket().unwrap().to_vec();
+        assert!(
+            Ticket::parse(&ticket).unwrap().mesh().is_none(),
+            "the ticket carries a mesh block although the host never answered"
+        );
+
+        cleanup(&host_dir);
+        cleanup(&phone_dir);
+        cleanup(&computer_dir);
+        cleanup(&bundle_dir);
+    }
+
+    /// The host UI the test's daemon uses: it approves every consent and keeps
+    /// the strip, so a test reads the host's state instead of watching a screen.
+    struct ApproveUi;
+
+    impl rhydesk_daemon::ui::HostUi for ApproveUi {
+        fn ask_consent(
+            &self,
+            _request: &rhydesk_daemon::consent::ConsentRequest,
+        ) -> rhydesk_daemon::consent::ConsentDecision {
+            rhydesk_daemon::consent::ConsentDecision::approved(ScopeFlags::from_flags([
+                ScopeFlag::View,
+                ScopeFlag::Control,
+            ]))
+        }
+
+        fn show_strip(&self, _name: &str, _scope: &[String]) {}
+
+        fn hide_strip(&self) {}
+    }
+
+    /// The owner's mesh the host's headscale commands run against (issue #39):
+    /// a fake CLI that answers `users create` and `preauthkeys create` with a
+    /// single-use key, the owner config, the host's mesh membership and the
+    /// pointer the hub reads to find them.
+    fn fake_headscale_owner(dir: &Path) -> PathBuf {
+        use std::io::Write;
+        use std::os::unix::fs::PermissionsExt;
+
+        let owner = dir.join("owner");
+        std::fs::create_dir_all(&owner).unwrap();
+        std::fs::write(
+            owner.join("config.yaml"),
+            "server_url: \"https://owner.example:443\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            owner.join("mesh.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "enabled": true,
+                "server_url": "https://owner.example:443",
+                "listen_addr": "0.0.0.0:8080",
+                "headscale_version": rhydesk_mesh::HEADSCALE_VERSION,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let binary = dir.join("fake-headscale");
+        let mut file = std::fs::File::create(&binary).unwrap();
+        file.write_all(
+            b"#!/bin/sh\ncase \"$*\" in\n  *\"users create\"*) echo '{\"id\": 7, \"name\": \"phone\"}' ;;\n  *preauthkeys*) echo '{\"id\": 3, \"key\": \"nodekey-xyz\", \"reusable\": false}' ;;\nesac\n",
+        )
+        .unwrap();
+        file.flush().unwrap();
+        drop(file);
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        rhydesk_daemon::mesh::save(
+            dir,
+            &rhydesk_daemon::mesh::MeshMember {
+                version: rhydesk_daemon::mesh::MESH_MEMBER_VERSION,
+                login_server: "https://owner.example".to_string(),
+                address: "100.64.0.7".to_string(),
+                hostname: "Studio PC".to_string(),
+            },
+        )
+        .unwrap();
+        rhydesk_mesh::MeshOwnerPointer::save(
+            dir,
+            &rhydesk_mesh::MeshOwnerPointer {
+                binary: binary.clone(),
+                data_dir: owner,
+            },
+        )
+        .unwrap();
+        binary
+    }
+
+    /// Issue #39 step 1: the host is a real daemon on loopback, the phone is a
+    /// wallet entry from its QR, and another computer holds the session. The
+    /// phone still gets its mesh key - its request says "mesh key only", which
+    /// the host serves without taking the session slot - so the ticket carries
+    /// the mesh block and the phone does not say "works on the same network
+    /// only", and the running session is untouched.
+    #[test]
+    fn a_reachable_host_answers_the_mesh_request_and_the_ticket_carries_the_key() {
+        let host_dir = temp_dir("meshreq-host");
+        let phone_dir = temp_dir("meshreq-phone");
+        let computer_dir = temp_dir("meshreq-computer");
+        let receive_dir = temp_dir("meshreq-receive");
+        crate::api::complete_first_run_in(phone_dir.to_path_buf(), "Pixel").unwrap();
+        crate::api::complete_first_run_in(computer_dir.to_path_buf(), "Office PC").unwrap();
+        crate::api::complete_first_run_in(host_dir.to_path_buf(), "Studio PC").unwrap();
+        // Online mode: the host accepts connections, so a controller gets in.
+        crate::api::set_incoming_enabled_in(&host_dir, true).unwrap();
+
+        let (host_identity, mut host_secret) = Vault::new(&host_dir).load().unwrap();
+        let host_keys = StaticKeys::from_secret_bytes(host_secret);
+        host_secret.zeroize();
+        let host_key = VerifyingKey::from_bytes(host_identity.public_key().as_bytes()).unwrap();
+
+        // The real daemon, listening where the invitation says.
+        let listener = DaemonHub::bind(0).unwrap();
+        let host_addr = listener.local_addr().unwrap();
+        let binary = fake_headscale_owner(&host_dir);
+        let hub = DaemonHub::new_with_clock(
+            host_identity.clone(),
+            StaticKeys::from_secret_bytes(*host_keys.secret()),
+            host_dir.clone(),
+            Arc::new(SystemClock),
+        )
+        .with_mesh_pin(rhydesk_mesh::sha256_of(&binary).unwrap());
+        let hub_for_thread = hub.clone();
+        std::thread::spawn(move || {
+            let source: Arc<dyn rhydesk_daemon::source::FrameSource> =
+                Arc::new(rhydesk_daemon::source::NullFrameSource);
+            let _ = hub_for_thread.run(
+                listener,
+                Arc::new(ApproveUi),
+                source,
+                Arc::new(rhydesk_daemon::source::NoopInputSink),
+            );
+        });
+
+        // The invitation the phone scans carries the daemon's address, so the
+        // wallet entry's hint is a route the phone can really dial.
+        let invitation = InvitationBook::new()
+            .issue(
+                &host_identity,
+                host_keys.public(),
+                &MonotonicClock::new(),
+                &IssueSpec {
+                    mode: Mode::Quick,
+                    display_name: "Studio PC".to_string(),
+                    hints: vec![EndpointHint::new(
+                        IpAddr::from([127, 0, 0, 1]),
+                        host_addr.port(),
+                    )],
+                    expires_in_secs: MAX_EXPIRY_SECS,
+                    permissions: Permissions::VIEW | Permissions::CONTROL,
+                    mesh_invite: None,
+                },
+            )
+            .unwrap();
+
+        // The phone's own standing grant: a device paired directly by QR is
+        // who may ask for a mesh key.
+        let (phone_identity, mut phone_secret) = load_vault_identity(&phone_dir).unwrap();
+        phone_secret.zeroize();
+        let phone_key = VerifyingKey::from_bytes(phone_identity.public_key().as_bytes()).unwrap();
+        GrantStore::open(&host_dir)
+            .unwrap()
+            .issue_standing(
+                *host_identity.device_id(),
+                *phone_identity.device_id(),
+                "Pixel",
+                ScopeFlags::from_flags([ScopeFlag::View, ScopeFlag::Control]),
+                None,
+                None,
+            )
+            .unwrap();
+
+        // Another computer is connected and holds the one session slot.
+        let (other_identity, mut other_secret) = load_vault_identity(&computer_dir).unwrap();
+        let other_keys = StaticKeys::from_secret_bytes(other_secret);
+        other_secret.zeroize();
+        GrantStore::open(&host_dir)
+            .unwrap()
+            .issue_standing(
+                *host_identity.device_id(),
+                *other_identity.device_id(),
+                "Office PC",
+                ScopeFlags::from_flags([ScopeFlag::View, ScopeFlag::Control]),
+                None,
+                None,
+            )
+            .unwrap();
+        let mut other_stream = TcpStream::connect(host_addr).unwrap();
+        other_stream
+            .set_read_timeout(Some(Duration::from_secs(30)))
+            .unwrap();
+        let hello = Hello {
+            v: HELLO_VERSION,
+            public_key: hex_encode(other_identity.public_key().as_bytes()),
+            ticket: false,
+            name: None,
+            mesh_only: false,
+        };
+        write_bounded(
+            &mut other_stream,
+            &serde_json::to_vec(&hello).unwrap(),
+            HELLO_MAX_BYTES,
+        )
+        .unwrap();
+        let ack: HelloAck =
+            serde_json::from_slice(&read_bounded(&mut other_stream, HELLO_MAX_BYTES).unwrap())
+                .unwrap();
+        assert!(ack.is_ok(), "the running computer must get in");
+        let mut other_session = connect(
+            &other_identity,
+            &other_keys,
+            &SessionConfig::new(host_key).with_remote_static_key(host_keys.public()),
+            other_stream,
+        )
+        .unwrap();
+        let mut request_message = vec![KIND_REQUEST];
+        request_message.extend_from_slice(
+            &serde_json::to_vec(&SessionRequest::new(&[
+                "view".to_string(),
+                "control".to_string(),
+            ]))
+            .unwrap(),
+        );
+        other_session.send(&request_message).unwrap();
+        let mut buffer = Vec::new();
+        let mut consented = false;
+        while !consented {
+            other_session.recv(&mut buffer).unwrap();
+            match buffer[0] {
+                KIND_CONSENT => consented = true,
+                KIND_ENDPOINTS => {}
+                other => panic!("the running computer must be approved, got {other}"),
+            }
+        }
+        assert!(consented, "the running computer is approved");
+        assert_eq!(
+            hub.active_device(),
+            Some(*other_identity.device_id()),
+            "the computer holds the session"
+        );
+
+        // The phone scans the host's QR and claims it.
+        let added =
+            wallet_add_qr_in(&phone_dir, &encode_qr(&invitation, &host_identity), None).unwrap();
+        let host_id = parse_device_id(&added.device_id).unwrap();
+        Wallet::open(&phone_dir)
+            .unwrap()
+            .mark_paired(&host_id)
+            .unwrap();
+
+        // The computer that receives the bundle, and its keys.
+        let computer_id = DeviceId::from_public_key(other_identity.public_key().as_bytes());
+        let computer_public_hex = hex_encode(other_identity.public_key().as_bytes());
+        let computer_static_hex = hex_encode(other_keys.public());
+        let computer_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let computer_addr = computer_listener.local_addr().unwrap();
+        let received = Arc::new(Mutex::new(Vec::new()));
+        let received_clone = Arc::clone(&received);
+        let other_for_delivery = other_identity.clone();
+        let computer_thread = std::thread::spawn(move || {
+            let (stream, _) = computer_listener.accept().unwrap();
+            let mut session = accept(
+                &other_for_delivery,
+                &other_keys,
+                &SessionConfig::new(phone_key),
+                stream,
+            )
+            .unwrap();
+            let mut buffer = Vec::new();
+            session.recv(&mut buffer).unwrap();
+            received_clone.lock().unwrap().extend_from_slice(&buffer);
+            let outcome = DeliveryOutcome {
+                r#type: "imported".to_string(),
+                added: 1,
+                already_present: 0,
+                ready: 1,
+                identity_changed: Vec::new(),
+                detail: None,
+            };
+            session
+                .send(&serde_json::to_vec(&outcome).unwrap())
+                .unwrap();
+            let _ = session.close();
+        });
+
+        save_link_card(
+            &phone_dir,
+            LinkCard {
+                device_id: computer_id.to_string(),
+                public_key: computer_public_hex,
+                static_key: computer_static_hex,
+                name: "Office PC".to_string(),
+                addr: computer_addr.to_string(),
+            },
+        )
+        .unwrap();
+
+        let sent = wallet_send_in(
+            &phone_dir,
+            &WalletSendRequest {
+                device_ids: Some(vec![added.device_id.clone()]),
+                target_kind: TARGET_COMPUTER.to_string(),
+                target_device_id: Some(computer_id.to_string()),
+                target_path: None,
+            },
+        )
+        .unwrap();
+        assert!(
+            !sent.same_network_only,
+            "the host answered the mesh request, so the ticket carries the mesh block"
+        );
+        assert_eq!(sent.delivered_to, TARGET_COMPUTER);
+        assert_eq!(
+            hub.active_device(),
+            Some(*other_identity.device_id()),
+            "the phone's key request did not take the session slot"
+        );
+
+        computer_thread.join().unwrap();
+
+        // The delivered bundle's ticket carries the mesh block the host's own
+        // headscale issued.
+        let raw = received.lock().unwrap().clone();
+        let mut computers = Computers::open(&receive_dir).unwrap();
+        import_bundle(&raw, &mut computers, &SystemClock).unwrap();
+        let ticket = computers.get(&host_id).unwrap().ticket().unwrap().to_vec();
+        let parsed = Ticket::parse(&ticket).unwrap();
+        let mesh = parsed.mesh().expect("the ticket carries a mesh block");
+        assert_eq!(mesh.login_server, "https://owner.example");
+        assert_eq!(mesh.auth_key, "nodekey-xyz");
+        assert_eq!(mesh.host_addr.to_string(), "100.64.0.7");
+
+        drop(other_session);
+        cleanup(&host_dir);
+        cleanup(&phone_dir);
+        cleanup(&computer_dir);
+        cleanup(&receive_dir);
     }
 
     #[test]

@@ -67,9 +67,10 @@ impl Wallet {
         let public_key = *invitation.host_public_key().as_bytes();
         let device_id = DeviceId::from_public_key(&public_key);
         let hints: Vec<Hint> = invitation.hints().iter().map(Hint::from).collect();
-        let entry = WalletEntry::new(
+        let entry = WalletEntry::new_with_static_key(
             device_id,
             public_key,
+            *invitation.host_static_key(),
             invitation.display_name(),
             Platform::Unknown,
             hints,
@@ -113,12 +114,13 @@ impl Wallet {
     }
 
     /// Rename an entry. Only the display name changes: the device ID, the
-    /// public key, the platform and the hints stay untouched.
+    /// public key, the static key, the platform and the hints stay untouched.
     pub fn rename(&mut self, device_id: &DeviceId, candidate: &str) -> Result<(), WalletError> {
         let entry = self.find_mut(device_id)?;
-        let renamed = WalletEntry::new(
+        let renamed = WalletEntry::new_with_static_key(
             *entry.device_id(),
             *entry.public_key(),
+            *entry.static_key(),
             candidate,
             entry.platform(),
             entry.hints().to_vec(),
@@ -268,6 +270,9 @@ mod tests {
         assert_eq!(entry.display_name(), "Studio PC");
         assert_eq!(entry.platform(), Platform::Unknown);
         assert_eq!(entry.hints().len(), 1);
+        // Issue #39: the card carries the host's Noise static key too, so a
+        // session pinning it needs no invitation.
+        assert_eq!(entry.static_key(), invitation.host_static_key());
 
         // The pairing secret bytes never appear in the persisted file.
         let secret_hex: String = invitation

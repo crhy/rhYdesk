@@ -346,6 +346,22 @@ impl Ticket {
         &self.signed_payload
     }
 
+    /// The same ticket without its mesh block (issue #39 step 4): once the
+    /// client has joined the owner's mesh, the single-use key has no more use
+    /// and must not stay in the client's file. The ticket is re-signed by
+    /// `signer`, so it stays a ticket the host can verify.
+    pub fn without_mesh(&self, signer: &Identity) -> Ticket {
+        Ticket::issue(
+            self.ticket_id,
+            signer,
+            self.host_device_id,
+            self.scope,
+            self.client,
+            self.issued_secs,
+            None,
+        )
+    }
+
     /// Parse the exact delivered bytes with every limit re-checked: size first,
     /// then version, structure and the expiry window. The signature is checked
     /// separately by [`Ticket::verify`] (and by [`accept_ticket`]).
@@ -800,6 +816,38 @@ mod tests {
         let mut raw = ticket.signed_bytes().to_vec();
         raw.resize(MAX_TICKET_BYTES + 1, 0);
         assert!(Ticket::parse(&raw).is_err());
+    }
+
+    /// Issue #39 step 4: a ticket without its mesh block keeps every other
+    /// field and still verifies, and the single-use key is gone from its bytes.
+    #[test]
+    fn a_ticket_without_its_mesh_block_keeps_the_rest_and_verifies() {
+        let phone = Identity::generate();
+        let host = *Identity::generate().device_id();
+        let ticket = Ticket::issue(
+            ticket_id(11),
+            &phone,
+            host,
+            ScopeFlags::from_flags([ScopeFlag::View, ScopeFlag::Control]),
+            None,
+            1_000,
+            Some(MeshTicket {
+                login_server: "https://owner.example:443".to_string(),
+                auth_key: "nodekey-xyz".to_string(),
+                host_addr: "100.64.0.7".parse().unwrap(),
+            }),
+        );
+        let stripped = ticket.without_mesh(&phone);
+        assert!(stripped.mesh().is_none());
+        assert_eq!(stripped.host_device_id(), host);
+        assert_eq!(stripped.scope(), ticket.scope());
+        assert_eq!(stripped.ticket_id(), ticket.ticket_id());
+        assert!(!stripped
+            .signed_bytes()
+            .windows(b"nodekey-xyz".len())
+            .any(|window| window == b"nodekey-xyz"));
+        let parsed = Ticket::parse(stripped.signed_bytes()).expect("the stripped ticket parses");
+        assert!(parsed.verify());
     }
 
     #[test]

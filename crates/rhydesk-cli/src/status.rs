@@ -75,6 +75,7 @@ pub fn probe_route(
         public_key: hex_encode(identity.public_key().as_bytes()),
         ticket: false,
         name: None,
+        mesh_only: false,
     };
     let hello_bytes = match serde_json::to_vec(&hello) {
         Ok(bytes) => bytes,

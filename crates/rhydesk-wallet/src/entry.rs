@@ -16,6 +16,12 @@ pub const MAX_HINTS: usize = 8;
 /// clusters), the same rule the computer list uses (design section 01).
 pub const MAX_NAME_GRAPHEMES: usize = 64;
 
+/// The static key of a wallet entry stored before the field existed: zeroes,
+/// which pins no host and fails the handshake rather than trusting anybody.
+fn no_static_key() -> [u8; 32] {
+    [0u8; 32]
+}
+
 /// Why a wallet operation failed.
 #[derive(Debug, Error)]
 pub enum WalletError {
@@ -66,9 +72,12 @@ impl From<&EndpointHint> for Hint {
 }
 
 /// A desktop's public card in the wallet (design section 08): device ID,
-/// Ed25519 public key, display name, platform and endpoint hints. Nothing
-/// else - there is no field for passwords, invitation secrets or grants, so
-/// it is impossible to put a secret in a wallet entry.
+/// Ed25519 public key, Noise static public key, display name, platform and
+/// endpoint hints. Nothing else - there is no field for passwords, invitation
+/// secrets or grants, so it is impossible to put a secret in a wallet entry.
+/// The static key is a public key like the other two: it is what the Noise
+/// handshake pins, so a wallet entry authenticates its host without holding
+/// the invitation (issue #39).
 ///
 /// Invariants, enforced at construction: the display name passes the
 /// computer-list name rules (trimmed, non-empty, no control characters, at
@@ -78,6 +87,10 @@ pub struct WalletEntry {
     device_id: DeviceId,
     #[serde(with = "crate::hex")]
     public_key: [u8; 32],
+    /// The host's Noise static public key the handshake pins. An entry stored
+    /// before this field reads as [`no_static_key`], which pins nobody.
+    #[serde(with = "crate::hex", default = "no_static_key")]
+    static_key: [u8; 32],
     display_name: String,
     platform: Platform,
     hints: Vec<Hint>,
@@ -103,6 +116,31 @@ impl WalletEntry {
         Ok(Self {
             device_id,
             public_key,
+            static_key: no_static_key(),
+            display_name: validate_name(display_name)?,
+            platform,
+            hints,
+            paired: false,
+        })
+    }
+
+    /// Assemble a validated wallet entry that also carries the host's Noise
+    /// static public key, so a later session can pin it (issue #39).
+    pub fn new_with_static_key(
+        device_id: DeviceId,
+        public_key: [u8; 32],
+        static_key: [u8; 32],
+        display_name: &str,
+        platform: Platform,
+        hints: Vec<Hint>,
+    ) -> Result<Self, WalletError> {
+        if hints.len() > MAX_HINTS {
+            return Err(WalletError::TooManyHints(hints.len()));
+        }
+        Ok(Self {
+            device_id,
+            public_key,
+            static_key,
             display_name: validate_name(display_name)?,
             platform,
             hints,
@@ -118,6 +156,11 @@ impl WalletEntry {
     /// The 32-byte Ed25519 public key of the desktop.
     pub fn public_key(&self) -> &[u8; 32] {
         &self.public_key
+    }
+
+    /// The desktop's Noise static public key, what the handshake pins.
+    pub fn static_key(&self) -> &[u8; 32] {
+        &self.static_key
     }
 
     /// The display name shown in the wallet.
@@ -179,11 +222,13 @@ mod tests {
                 "hints",
                 "paired",
                 "platform",
-                "public_key"
+                "public_key",
+                "static_key"
             ]
         );
         assert_eq!(entry.device_id(), &DeviceId::from_public_key(&[1u8; 32]));
         assert_eq!(entry.public_key(), &[1u8; 32]);
+        assert_eq!(entry.static_key(), &[0u8; 32]);
         assert_eq!(entry.display_name(), "Studio PC");
         assert_eq!(entry.platform(), Platform::Linux);
         assert_eq!(entry.hints().len(), 1);
