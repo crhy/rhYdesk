@@ -1971,6 +1971,279 @@ mod tests {
         testutil::cleanup(&dir);
     }
 
+    /// Issue #39 broken line, part one: the same device presents the same
+    /// ticket again because its first connection died after the host spent it.
+    /// Two connections at the same instant; the second gets in on the grant
+    /// its own first use issued, not on the spent ticket.
+    #[test]
+    fn the_same_device_gets_in_on_the_grant_its_own_use_issued() {
+        let dir = testutil::temp_dir("ticket-broken-line");
+        let host = Identity::generate();
+        let host_key = host.public_key();
+        let host_keys = StaticKeys::generate();
+        let host_static = *host_keys.public();
+        let phone = Identity::generate();
+        let device = Identity::generate();
+
+        GrantStore::open(&dir)
+            .unwrap()
+            .issue_standing(
+                *host.device_id(),
+                *phone.device_id(),
+                "Phone",
+                ScopeFlags::VIEW,
+                None,
+                None,
+            )
+            .unwrap();
+
+        let mut ticket_id_bytes = [0u8; 16];
+        ticket_id_bytes[0] = 61;
+        let ticket = Ticket::issue(
+            TicketId::from_bytes(ticket_id_bytes),
+            &phone,
+            *host.device_id(),
+            ScopeFlags::VIEW,
+            None,
+            SystemClock.now_unix_secs(),
+        );
+        let ticket_hex = hex_encode(ticket.signed_bytes());
+
+        let (tx, _rx) = mpsc::channel();
+        let ui = Arc::new(FixedHostUi::new(ConsentDecision::denied("the host asked")));
+        let (hub, addr) = spawn_hub(
+            &dir,
+            host.clone(),
+            &host_keys,
+            ui,
+            Arc::new(NullFrameSource),
+            Arc::new(ChannelSink { tx }),
+        );
+
+        // Both connections hello at the same instant, before either holds a
+        // grant: neither is refused as Busy, both are acked.
+        let hello = Hello {
+            v: HELLO_VERSION,
+            public_key: hex_encode(device.public_key().as_bytes()),
+            ticket: true,
+            name: None,
+        };
+        let mut stream_a = TcpStream::connect(&addr).unwrap();
+        stream_a
+            .set_read_timeout(Some(Duration::from_secs(30)))
+            .unwrap();
+        writehello(&mut stream_a, &hello).unwrap();
+        let mut stream_b = TcpStream::connect(&addr).unwrap();
+        stream_b
+            .set_read_timeout(Some(Duration::from_secs(30)))
+            .unwrap();
+        writehello(&mut stream_b, &hello).unwrap();
+        assert!(readack(&mut stream_a).unwrap().is_ok());
+        assert!(readack(&mut stream_b).unwrap().is_ok());
+
+        // The first connection spends the ticket and gets its grant; then the
+        // line dies.
+        let mut session_a = connect(
+            &device,
+            &StaticKeys::generate(),
+            &SessionConfig::new(host_key).with_remote_static_key(&host_static),
+            stream_a,
+        )
+        .unwrap();
+        let mut message = vec![KIND_TICKET];
+        message.extend_from_slice(
+            &serde_json::to_vec(&TicketMessage {
+                ticket: ticket_hex.clone(),
+                name: "Road laptop".to_string(),
+            })
+            .unwrap(),
+        );
+        session_a.send(&message).unwrap();
+        let mut request = vec![KIND_REQUEST];
+        request.extend_from_slice(&serde_json::to_vec(&SessionRequest::new(&["view".to_string()])).unwrap());
+        session_a.send(&request).unwrap();
+        let consent_a = recv_consent(&mut session_a).unwrap();
+        assert!(consent_a.is_approved(), "{consent_a:?}");
+        drop(session_a);
+
+        // The second connection presents the same spent ticket: the host
+        // refuses it as a replay, and the device gets in on the grant its own
+        // first use issued.
+        let mut session_b = connect(
+            &device,
+            &StaticKeys::generate(),
+            &SessionConfig::new(host_key).with_remote_static_key(&host_static),
+            stream_b,
+        )
+        .unwrap();
+        let mut message = vec![KIND_TICKET];
+        message.extend_from_slice(
+            &serde_json::to_vec(&TicketMessage {
+                ticket: ticket_hex,
+                name: "Road laptop".to_string(),
+            })
+            .unwrap(),
+        );
+        session_b.send(&message).unwrap();
+        let mut request = vec![KIND_REQUEST];
+        request.extend_from_slice(&serde_json::to_vec(&SessionRequest::new(&["view".to_string()])).unwrap());
+        session_b.send(&request).unwrap();
+        let consent_b = recv_consent(&mut session_b).unwrap();
+        assert!(consent_b.is_approved(), "{consent_b:?}");
+        assert_eq!(consent_b.granted, vec!["view".to_string()]);
+
+        let _ = session_b.close();
+        hub.stop();
+        testutil::cleanup(&dir);
+    }
+
+    /// Issue #39 broken line, part two: another device with the same ticket
+    /// holds no grant of its own and stays out.
+    #[test]
+    fn another_device_with_the_same_ticket_is_still_refused() {
+        let dir = testutil::temp_dir("ticket-stranger");
+        let host = Identity::generate();
+        let host_key = host.public_key();
+        let host_keys = StaticKeys::generate();
+        let host_static = *host_keys.public();
+        let phone = Identity::generate();
+        let first = Identity::generate();
+        let stranger = Identity::generate();
+
+        GrantStore::open(&dir)
+            .unwrap()
+            .issue_standing(
+                *host.device_id(),
+                *phone.device_id(),
+                "Phone",
+                ScopeFlags::VIEW,
+                None,
+                None,
+            )
+            .unwrap();
+
+        let mut ticket_id_bytes = [0u8; 16];
+        ticket_id_bytes[0] = 62;
+        let ticket = Ticket::issue(
+            TicketId::from_bytes(ticket_id_bytes),
+            &phone,
+            *host.device_id(),
+            ScopeFlags::VIEW,
+            None,
+            SystemClock.now_unix_secs(),
+        );
+        let ticket_hex = hex_encode(ticket.signed_bytes());
+
+        let (tx, _rx) = mpsc::channel();
+        let ui = Arc::new(FixedHostUi::new(ConsentDecision::denied("the host asked")));
+        let (hub, addr) = spawn_hub(
+            &dir,
+            host.clone(),
+            &host_keys,
+            ui,
+            Arc::new(NullFrameSource),
+            Arc::new(ChannelSink { tx }),
+        );
+
+        // The first device spends the ticket and closes.
+        let (mut session, consent) =
+            establish_with_ticket(&addr, &first, host_key, &host_static, &["view"], &ticket_hex)
+                .unwrap();
+        assert!(consent.is_approved(), "{consent:?}");
+        let _ = session.close();
+
+        // The stranger presents the same spent ticket: refused as a replay,
+        // in plain words.
+        let (_, consent) =
+            establish_with_ticket(&addr, &stranger, host_key, &host_static, &["view"], &ticket_hex)
+                .unwrap();
+        assert!(!consent.is_approved());
+        assert!(
+            consent
+                .reason
+                .as_deref()
+                .is_some_and(|reason| reason.contains("already used")),
+            "{consent:?}"
+        );
+
+        hub.stop();
+        testutil::cleanup(&dir);
+    }
+
+    /// Issue #39 step 5: a revoked device stays out even with a valid phone
+    /// ticket - the phone's grant carries it, the revocation does not yield.
+    #[test]
+    fn a_revoked_device_stays_out_with_a_valid_phone_ticket() {
+        let dir = testutil::temp_dir("ticket-revoked-device");
+        let host = Identity::generate();
+        let host_key = host.public_key();
+        let host_keys = StaticKeys::generate();
+        let host_static = *host_keys.public();
+        let phone = Identity::generate();
+        let device = Identity::generate();
+
+        let store = GrantStore::open(&dir).unwrap();
+        store
+            .issue_standing(
+                *host.device_id(),
+                *phone.device_id(),
+                "Phone",
+                ScopeFlags::VIEW,
+                None,
+                None,
+            )
+            .unwrap();
+        store
+            .issue_standing(
+                *host.device_id(),
+                *device.device_id(),
+                "Road laptop",
+                ScopeFlags::VIEW,
+                None,
+                None,
+            )
+            .unwrap();
+        store.revoke(&*device.device_id()).unwrap();
+
+        let mut ticket_id_bytes = [0u8; 16];
+        ticket_id_bytes[0] = 63;
+        let ticket = Ticket::issue(
+            TicketId::from_bytes(ticket_id_bytes),
+            &phone,
+            *host.device_id(),
+            ScopeFlags::VIEW,
+            None,
+            SystemClock.now_unix_secs(),
+        );
+        let ticket_hex = hex_encode(ticket.signed_bytes());
+
+        let (tx, _rx) = mpsc::channel();
+        let ui = Arc::new(FixedHostUi::new(ConsentDecision::denied("the host asked")));
+        let (hub, addr) = spawn_hub(
+            &dir,
+            host.clone(),
+            &host_keys,
+            ui,
+            Arc::new(NullFrameSource),
+            Arc::new(ChannelSink { tx }),
+        );
+
+        let (_, consent) =
+            establish_with_ticket(&addr, &device, host_key, &host_static, &["view"], &ticket_hex)
+                .unwrap();
+        assert!(!consent.is_approved());
+        assert!(
+            consent
+                .reason
+                .as_deref()
+                .is_some_and(|reason| reason.contains("revoked")),
+            "{consent:?}"
+        );
+
+        hub.stop();
+        testutil::cleanup(&dir);
+    }
+
     /// The real controller flow against the real daemon: a ticket in
     /// [`ClientOptions`], the controller's own name, and a plain dial. The
     /// client's hello says it brings a ticket; the signed ticket is the first
