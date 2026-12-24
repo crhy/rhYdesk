@@ -21,8 +21,8 @@ use std::thread;
 use std::time::{Duration, SystemTime};
 
 use rhydesk_directory::{
-    Access, AccessError, Clock, Grant, GrantStore, ReplayLog, SystemClock, Ticket, TicketEpoch,
-    TicketError,
+    Access, AccessError, Clock, Grant, GrantStore, MeshTicket, ReplayLog, SystemClock, Ticket,
+    TicketEpoch, TicketError,
 };
 use rhydesk_identity::{DeviceId, Identity};
 use rhydesk_transport::StaticKeys;
@@ -38,6 +38,7 @@ use crate::session;
 use crate::source::{FrameSource, InputSink};
 use crate::ui::HostUi;
 use crate::DaemonError;
+use rhydesk_mesh;
 
 /// How long the accept loop sleeps between polls, in milliseconds.
 const ACCEPT_POLL_MS: u64 = 100;
@@ -526,6 +527,42 @@ impl DaemonHub {
         // once (issue #39 step 6).
         self.refresh_watch();
         Ok(grant)
+    }
+
+    /// Issue a single-use mesh key for a client so it can join the owner's mesh
+    /// and reach the host from any network (issue #39). Returns the mesh block
+    /// the ticket carries: the login server, the single-use auth key, and the
+    /// host's tailnet address. `None` when the host has no mesh or the owner
+    /// pointer is missing.
+    pub fn issue_client_mesh_key(
+        &self,
+        _client: &DeviceId,
+        _name: &str,
+    ) -> Result<Option<MeshTicket>, DaemonError> {
+        // The host must have mesh membership.
+        let member = mesh::load(&self.data_dir).ok_or(DaemonError::Protocol(
+            "host has no mesh membership".to_string(),
+        ))?;
+        // Get the owner pointer (binary + config).
+        let owner = rhydesk_mesh::mesh_owner_for_invite(&self.data_dir)
+            .map_err(|e| DaemonError::Protocol(e.to_string()))?
+            .ok_or(DaemonError::Protocol("no mesh owner pointer".to_string()))?;
+        let (binary, config) = owner;
+        // Create a tagged user + single-use key for the client.
+        let invite = rhydesk_mesh::invite_phone(&binary, &config, rhydesk_mesh::HEADSCALE_SHA256)
+            .map_err(|e| DaemonError::Protocol(e.to_string()))?;
+        // Parse the host's mesh address as IPv4.
+        let host_addr: std::net::Ipv4Addr = member
+            .address
+            .parse()
+            .map_err(|e: std::net::AddrParseError| {
+                DaemonError::Protocol(format!("host mesh address invalid: {e}"))
+            })?;
+        Ok(Some(MeshTicket {
+            login_server: invite.login_server().to_string(),
+            auth_key: invite.auth_key().to_string(),
+            host_addr,
+        }))
     }
 
     /// Revoke one client now and close its session (issue #39 step 5). The

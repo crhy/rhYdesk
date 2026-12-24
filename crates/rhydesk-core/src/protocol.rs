@@ -94,12 +94,60 @@ pub struct TicketMessage {
     pub name: String,
 }
 
+/// Largest accepted mesh request message, kind byte included.
+pub const MESH_REQUEST_MAX_BYTES: usize = 512;
+
+/// Largest accepted mesh reply message, kind byte included.
+pub const MESH_REPLY_MAX_BYTES: usize = 512;
+
+/// The body of a [`KIND_MESH_REQUEST`] message: the controller asks the host
+/// for a single-use mesh key so it can join the owner's mesh.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MeshRequest {
+    /// The controller's device ID, so the host can name the mesh node.
+    pub client: String,
+    /// What the controller calls itself. Untrusted: the host cleans it.
+    pub name: String,
+}
+
+/// The body of a [`KIND_MESH_REPLY`] message: the mesh block the controller
+/// needs. Either the mesh fields are present, or an error string explains why
+/// the host cannot issue one (no mesh, host unreachable, etc.).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MeshReply {
+    /// The Headscale login server URL, when present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub login_server: Option<String>,
+    /// The single-use auth key for the client's mesh node, when present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_key: Option<String>,
+    /// The host's mesh address (IPv4) the client should dial, when present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_addr: Option<String>,
+    /// The error when the host cannot issue a mesh key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
 /// Kind byte: the host's red warning that somebody else is trying to connect
 /// (issue #40). The host sends it to the running session's controller so the
 /// person already connected sees the attempt too; the payload is a bounded
 /// [`Warning`]. An older viewer that does not understand the kind ignores the
 /// record and the session carries on.
 pub const KIND_WARNING: u8 = 0x09;
+
+/// Kind byte: the controller asks the host for a single-use mesh key so it can
+/// join the owner's mesh and reach the host from any network (issue #39). The
+/// payload is a [`MeshRequest`]; the host answers with a [`MeshReply`] carrying
+/// the login server, auth key and the host's tailnet address.
+pub const KIND_MESH_REQUEST: u8 = 0x0A;
+
+/// Kind byte: the host's answer to a [`KIND_MESH_REQUEST`]: the mesh block the
+/// controller needs to join the owner's mesh. An older controller that does not
+/// understand the kind ignores the record.
+pub const KIND_MESH_REPLY: u8 = 0x0B;
 
 /// Largest warning message one [`KIND_WARNING`] carries, in bytes: the who,
 /// address, place, time and reason of one attempt, bounded before parsing.
