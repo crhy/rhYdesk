@@ -20,7 +20,9 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, SystemTime};
 
-use rhydesk_directory::{Access, AccessError, Clock, Grant, GrantStore, SystemClock};
+use rhydesk_directory::{
+    Access, AccessError, Clock, Grant, GrantStore, ReplayLog, SystemClock, Ticket, TicketError,
+};
 use rhydesk_identity::{DeviceId, Identity};
 use rhydesk_transport::StaticKeys;
 
@@ -365,6 +367,68 @@ impl DaemonHub {
             .filter(|grant| grant.is_standing())
     }
 
+    /// The hub's clock reading, so a ticket's expiry is checked on the same
+    /// clock as every grant check (tests inject it).
+    pub fn now(&self) -> u64 {
+        self.clock.now_unix_secs()
+    }
+
+    /// Accept a pairing ticket a phone handed the presenting device (issue
+    /// #39): verify the signature, check the phone still holds a live standing
+    /// grant that came from a QR (no chains), reject a wrong host, an expired
+    /// ticket, a replay and scope the phone does not have, then issue a
+    /// standing grant for the ticket's client (or the presenting device) and
+    /// record the ticket ID so it opens the door exactly once.
+    pub fn accept_ticket(
+        &self,
+        raw: &[u8],
+        presenting: &DeviceId,
+        name: &str,
+    ) -> Result<Grant, TicketError> {
+        let ticket = Ticket::parse(raw)?;
+        if ticket.host_device_id() != *self.identity.device_id() {
+            return Err(TicketError::WrongHost);
+        }
+        if self.now() >= ticket.expires_secs() {
+            return Err(TicketError::Expired);
+        }
+        let mut log = ReplayLog::open(&self.data_dir)?;
+        if log.contains(ticket.ticket_id()) {
+            return Err(TicketError::Replay);
+        }
+        let phone_device = DeviceId::from_public_key(ticket.phone_public_key());
+        let access = Access::open_with(&self.data_dir, self.clock.clone())?;
+        let phone_grant = access
+            .get(&phone_device)
+            .filter(|grant| {
+                !grant.is_revoked()
+                    && grant.is_standing()
+                    && grant.via().is_none()
+                    && grant.expiry().is_none_or(|expiry| self.now() < expiry)
+            })
+            .cloned();
+        let Some(phone_grant) = phone_grant else {
+            return Err(TicketError::NoStandingGrant);
+        };
+        if ticket.scope().intersect(phone_grant.scope()) != ticket.scope() {
+            return Err(TicketError::ScopeTooWide);
+        }
+        let subject = ticket.client().unwrap_or(*presenting);
+        let grant = GrantStore::open(&self.data_dir)
+            .map_err(|error| TicketError::GrantStore(error.to_string()))?
+            .issue_standing(
+                *self.identity.device_id(),
+                subject,
+                name,
+                ticket.scope(),
+                None,
+                Some(phone_device),
+            )
+            .map_err(|error| TicketError::GrantStore(error.to_string()))?;
+        log.record(*ticket.ticket_id())?;
+        Ok(grant)
+    }
+
     /// Every grant's unattended window, read fresh from disk.
     fn unattended_windows(&self) -> UnattendedWindows {
         Access::open_with(&self.data_dir, self.clock.clone())
@@ -528,6 +592,7 @@ mod tests {
 
     use rhydesk_directory::{
         Access, AccessError, Clock, FixedClock, GrantStore, ScopeFlag, ScopeFlags, SystemClock,
+        TicketId,
     };
     use rhydesk_identity::{DeviceId, Identity, VerifyingKey};
     use rhydesk_transport::{connect, Session, SessionConfig, StaticKeys, TransportError};
@@ -661,6 +726,7 @@ mod tests {
         let hello = Hello {
             v: HELLO_VERSION,
             public_key: hex_encode(controller.public_key().as_bytes()),
+            ticket: None,
         };
         writehello(&mut stream, &hello)?;
         let ack = readack(&mut stream)?;
@@ -1080,6 +1146,7 @@ mod tests {
         let hello = Hello {
             v: HELLO_VERSION,
             public_key: hex_encode(controller.public_key().as_bytes()),
+            ticket: None,
         };
         writehello(&mut stream, &hello).unwrap();
         let ack = readack(&mut stream).unwrap();
@@ -1131,6 +1198,7 @@ mod tests {
             &Hello {
                 v: HELLO_VERSION,
                 public_key: hex_encode(controller.public_key().as_bytes()),
+                ticket: None,
             },
         )
         .unwrap();
@@ -1440,6 +1508,208 @@ mod tests {
         assert_eq!(consent.granted, vec!["view".to_string()]);
 
         let _ = session.close();
+        hub.stop();
+        testutil::cleanup(&dir);
+    }
+
+    /// Connect a controller whose hello carries a pairing ticket (issue #39):
+    /// the same flow as [`establish`], with the ticket in the hello.
+    fn establish_with_ticket(
+        addr: &SocketAddr,
+        controller: &Identity,
+        host_key: VerifyingKey,
+        host_static: &[u8; 32],
+        scope: &[&str],
+        ticket_hex: &str,
+    ) -> Result<(Session<TcpStream>, ConsentResult), String> {
+        let mut stream = TcpStream::connect(addr).map_err(|error| error.to_string())?;
+        stream
+            .set_read_timeout(Some(Duration::from_secs(30)))
+            .map_err(|error| error.to_string())?;
+        let hello = Hello {
+            v: HELLO_VERSION,
+            public_key: hex_encode(controller.public_key().as_bytes()),
+            ticket: Some(ticket_hex.to_string()),
+        };
+        writehello(&mut stream, &hello)?;
+        let ack = readack(&mut stream)?;
+        if !ack.is_ok() {
+            return Err(ack.reason.unwrap_or_else(|| "refused".to_string()));
+        }
+        let mut session = connect(
+            controller,
+            &StaticKeys::generate(),
+            &SessionConfig::new(host_key).with_remote_static_key(host_static),
+            stream,
+        )
+        .map_err(|error| error.to_string())?;
+        let request = SessionRequest::new(
+            &scope
+                .iter()
+                .map(|name| name.to_string())
+                .collect::<Vec<_>>(),
+        );
+        let mut message = vec![KIND_REQUEST];
+        message.extend_from_slice(&serde_json::to_vec(&request).map_err(|e| e.to_string())?);
+        session.send(&message).map_err(|error| error.to_string())?;
+        let consent = recv_consent(&mut session)?;
+        Ok((session, consent))
+    }
+
+    #[test]
+    fn a_phone_ticket_issues_a_standing_grant_for_the_presenting_device() {
+        // Issue #39: the phone hands a ticket; the host verifies the phone's
+        // standing grant (from a QR, no chains), issues a standing grant for
+        // the presenting device, and records the ticket so it opens once.
+        let dir = testutil::temp_dir("ticket-accept");
+        let host = Identity::generate();
+        let phone = Identity::generate();
+        let presenter = Identity::generate();
+        let presenter_id = *presenter.device_id();
+
+        GrantStore::open(&dir)
+            .unwrap()
+            .issue_standing(
+                *host.device_id(),
+                *phone.device_id(),
+                "Phone",
+                ScopeFlags::from_flags([ScopeFlag::View, ScopeFlag::Control]),
+                None,
+                None,
+            )
+            .unwrap();
+
+        let hub = DaemonHub::new(host.clone(), StaticKeys::generate(), dir.to_path_buf());
+        let mut ticket_id_bytes = [0u8; 16];
+        ticket_id_bytes[0] = 9;
+        let ticket = Ticket::issue(
+            TicketId::from_bytes(ticket_id_bytes),
+            &phone,
+            *host.device_id(),
+            ScopeFlags::from_flags([ScopeFlag::View, ScopeFlag::Control]),
+            None,
+            SystemClock.now_unix_secs(),
+        );
+        let grant = hub
+            .accept_ticket(ticket.signed_bytes(), &presenter_id, "Road laptop")
+            .expect("ticket accepted");
+        assert!(grant.is_standing());
+        assert_eq!(grant.subject(), presenter_id);
+        assert_eq!(grant.via(), Some(*phone.device_id()));
+        assert_eq!(
+            grant.scope(),
+            ScopeFlags::from_flags([ScopeFlag::View, ScopeFlag::Control])
+        );
+
+        // The same ticket again is a replay.
+        let replay = hub.accept_ticket(ticket.signed_bytes(), &presenter_id, "Road laptop");
+        assert!(matches!(replay, Err(TicketError::Replay)));
+
+        hub.stop();
+        testutil::cleanup(&dir);
+    }
+
+    #[test]
+    fn a_ticket_in_the_hello_serves_the_device_without_the_prompt() {
+        // Issue #39 end to end: a device the phone passed a ticket to is
+        // served without the consent prompt, with the ticket's scope.
+        let dir = testutil::temp_dir("ticket-hello");
+        let host = Identity::generate();
+        let host_key = host.public_key();
+        let host_keys = StaticKeys::generate();
+        let phone = Identity::generate();
+        let visitor = Identity::generate();
+        let visitor_id = *visitor.device_id();
+
+        GrantStore::open(&dir)
+            .unwrap()
+            .issue_standing(
+                *host.device_id(),
+                *phone.device_id(),
+                "Phone",
+                ScopeFlags::from_flags([ScopeFlag::View, ScopeFlag::Control]),
+                None,
+                None,
+            )
+            .unwrap();
+
+        let mut ticket_id_bytes = [0u8; 16];
+        ticket_id_bytes[0] = 11;
+        let ticket = Ticket::issue(
+            TicketId::from_bytes(ticket_id_bytes),
+            &phone,
+            *host.device_id(),
+            ScopeFlags::VIEW,
+            Some(visitor_id),
+            SystemClock.now_unix_secs(),
+        );
+        let ticket_hex = hex_encode(ticket.signed_bytes());
+
+        let (tx, _rx) = mpsc::channel();
+        // A UI that would deny if asked: the ticket must skip it.
+        let ui = Arc::new(FixedHostUi::new(ConsentDecision::denied("the host asked")));
+        let (hub, addr) = spawn_hub(
+            &dir,
+            host,
+            &host_keys,
+            ui,
+            Arc::new(NullFrameSource),
+            Arc::new(ChannelSink { tx }),
+        );
+        let (mut session, consent) = establish_with_ticket(
+            &addr,
+            &visitor,
+            host_key,
+            host_keys.public(),
+            &["view"],
+            &ticket_hex,
+        )
+        .unwrap();
+        assert!(consent.is_approved(), "{consent:?}");
+        assert_eq!(consent.granted, vec!["view".to_string()]);
+
+        let _ = session.close();
+        hub.stop();
+        testutil::cleanup(&dir);
+    }
+
+    #[test]
+    fn a_ticket_for_another_host_is_refused() {
+        // Issue #39: a ticket naming a different host does not open this one.
+        let dir = testutil::temp_dir("ticket-wrong-host");
+        let host = Identity::generate();
+        let other_host = Identity::generate();
+        let phone = Identity::generate();
+        let presenter = Identity::generate();
+
+        GrantStore::open(&dir)
+            .unwrap()
+            .issue_standing(
+                *host.device_id(),
+                *phone.device_id(),
+                "Phone",
+                ScopeFlags::VIEW,
+                None,
+                None,
+            )
+            .unwrap();
+
+        let hub = DaemonHub::new(host.clone(), StaticKeys::generate(), dir.to_path_buf());
+        let mut ticket_id_bytes = [0u8; 16];
+        ticket_id_bytes[0] = 13;
+        let ticket = Ticket::issue(
+            TicketId::from_bytes(ticket_id_bytes),
+            &phone,
+            *other_host.device_id(),
+            ScopeFlags::VIEW,
+            None,
+            SystemClock.now_unix_secs(),
+        );
+        let error = hub
+            .accept_ticket(ticket.signed_bytes(), presenter.device_id(), "Road laptop")
+            .expect_err("a ticket for another host is refused");
+        assert!(matches!(error, TicketError::WrongHost));
+
         hub.stop();
         testutil::cleanup(&dir);
     }
@@ -1772,6 +2042,7 @@ mod tests {
         let hello = Hello {
             v: HELLO_VERSION,
             public_key: hex_encode(second.public_key().as_bytes()),
+            ticket: None,
         };
         writehello(&mut stream, &hello).unwrap();
         let ack = readack(&mut stream).unwrap();
@@ -3160,6 +3431,7 @@ mod tests {
         let hello = crate::protocol::Hello {
             v: crate::protocol::HELLO_VERSION,
             public_key: crate::protocol::hex_encode(stranger.public_key().as_bytes()),
+            ticket: None,
         };
         writehello(&mut probe, &hello).unwrap();
         let ack = readack(&mut probe).unwrap();

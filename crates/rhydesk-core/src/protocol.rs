@@ -38,8 +38,10 @@ use crate::CoreError;
 /// Version of the plaintext hello exchange this daemon writes and accepts.
 pub const HELLO_VERSION: u8 = 1;
 
-/// Largest accepted hello (or hello-ack) frame, in bytes.
-pub const HELLO_MAX_BYTES: usize = 512;
+/// Largest accepted hello (or hello-ack) frame, in bytes. Raised to hold a
+/// pairing ticket a phone handed on (issue #39): the ticket's signed bytes as
+/// hex plus the controller's public key fit under 1 KiB.
+pub const HELLO_MAX_BYTES: usize = 1024;
 
 /// Kind byte: the controller's session request.
 pub const KIND_REQUEST: u8 = 0x01;
@@ -150,6 +152,11 @@ pub const HELLO_STATUS_REFUSED: &str = "refused";
 pub struct Hello {
     pub v: u8,
     pub public_key: String,
+    /// A pairing ticket the phone handed on (issue #39), as the lowercase hex
+    /// of its signed bytes. `None` when the controller pairs by QR or already
+    /// holds a grant.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ticket: Option<String>,
 }
 
 /// The daemon's answer to a hello, sent before the handshake: `ok` starts it,
@@ -1255,7 +1262,7 @@ mod tests {
         );
 
         let mut lying = Vec::new();
-        lying.extend_from_slice(&600u32.to_be_bytes());
+        lying.extend_from_slice(&2000u32.to_be_bytes());
         lying.extend_from_slice(b"short");
         let mut cursor = Cursor::new(lying);
         assert!(read_bounded(&mut cursor, HELLO_MAX_BYTES).is_err());

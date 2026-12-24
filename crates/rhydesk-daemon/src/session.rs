@@ -140,6 +140,22 @@ pub fn handle_connection(
         return refuse(&mut stream, "another controller is connected");
     }
 
+    // A pairing ticket the phone handed on (issue #39): verify it and issue a
+    // standing grant before the grant check, so a device the phone passed its
+    // grant to is served without the host answering a prompt. The ticket's
+    // client (or the presenting device) gets the grant; the check below then
+    // reads it fresh from disk.
+    if let Some(ticket_hex) = &hello.ticket {
+        let raw = match hex_decode(ticket_hex) {
+            Some(bytes) => bytes,
+            None => return refuse(&mut stream, "malformed pairing ticket"),
+        };
+        match hub.accept_ticket(&raw, &device, "phone") {
+            Ok(_) => {}
+            Err(error) => return refuse(&mut stream, &error.to_string()),
+        }
+    }
+
     // The inbound grant is checked on every new session (design 06): no
     // grant, revoked or expired is refused before the handshake. The hub's
     // clock decides expiry, so injected-clock tests are consistent (rd21).

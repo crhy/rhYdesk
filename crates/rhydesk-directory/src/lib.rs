@@ -36,6 +36,7 @@ mod plan;
 mod rename;
 mod route;
 pub mod store;
+mod ticket;
 
 pub use access::{Access, AccessError};
 pub use clock::{Clock, FixedClock, SystemClock};
@@ -47,6 +48,10 @@ pub use peer::{PeerRecord, Platform};
 pub use plan::{PlannedClient, RevokePlan};
 pub use rename::{validate_name, RenameError};
 pub use route::{parse_route, ManualRoute, RouteError, MAX_ROUTE_LEN};
+pub use ticket::{
+    ReplayLog, Ticket, TicketError, TicketId, MAX_EXPIRY_SECS, MAX_TICKET_BYTES, SIGNATURE_LEN,
+    TICKET_ID_LEN, TICKET_LOG_FILE, TICKET_VERSION,
+};
 
 /// The directory format version written into every persisted file.
 pub const FORMAT_VERSION: u32 = store::FORMAT_VERSION;

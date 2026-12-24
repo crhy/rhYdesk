@@ -67,6 +67,11 @@ impl ScopeFlags {
     pub fn is_empty(&self) -> bool {
         self.0 == 0
     }
+
+    /// The raw scope bits (View 1, Control 2, Clipboard 4).
+    pub fn bits(self) -> u8 {
+        self.0
+    }
 }
 
 impl Serialize for ScopeFlags {

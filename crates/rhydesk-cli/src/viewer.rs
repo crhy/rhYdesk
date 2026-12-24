@@ -1538,6 +1538,7 @@ mod tests {
         let hello = Hello {
             v: HELLO_VERSION,
             public_key: hex_encode(fixture.controller.public_key().as_bytes()),
+            ticket: None,
         };
         write_bounded(
             &mut stream,
