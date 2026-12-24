@@ -27,6 +27,7 @@ use rhydesk_directory::{
 use rhydesk_identity::{DeviceId, Identity};
 use rhydesk_transport::StaticKeys;
 
+use crate::attempts::{Attempt, AttemptLog, Gate};
 use crate::lock::lock_state;
 use crate::notify::HostNotifier;
 use crate::session;
@@ -58,6 +59,11 @@ pub struct ActiveSession {
     /// well under 300 ms even while the pump is blocked on a send over a slow
     /// link.
     pub stream: TcpStream,
+    /// Set by the session thread when its pump ends (issue #40 step 1): the
+    /// slot still holds the session until `unregister` runs, so a reconnect
+    /// from the same device in that window replaces its own dead session
+    /// instead of being refused as busy.
+    pub done: Arc<AtomicBool>,
 }
 
 /// The last loaded view of `access.json`: the grant list plus the file time
@@ -92,6 +98,8 @@ pub struct DaemonHub {
     /// listener hands them over one by one, and the accept loop below picks
     /// them up between LAN polls. `None` when the machine is not on a mesh.
     mesh: Arc<Mutex<Option<mpsc::Receiver<TcpStream>>>>,
+    /// The seven-day record of refused connection attempts (issue #40 step 2).
+    attempts: Arc<AttemptLog>,
     /// The X11 display the host's clipboard worker owns (issue #20): `None`
     /// means the daemon's own `$DISPLAY`. The binary leaves it alone; the
     /// end-to-end tests point it at a private Xvfb.
@@ -114,6 +122,7 @@ impl DaemonHub {
         data_dir: PathBuf,
         clock: Arc<dyn Clock>,
     ) -> Self {
+        let attempts = Arc::new(AttemptLog::open(&data_dir));
         Self {
             identity: Arc::new(identity),
             keys: Arc::new(keys),
@@ -126,6 +135,7 @@ impl DaemonHub {
             unattended_snapshot: Arc::new(Mutex::new(None)),
             notifier: Arc::new(Mutex::new(None)),
             mesh: Arc::new(Mutex::new(None)),
+            attempts,
             display: None,
         }
     }
@@ -536,37 +546,50 @@ impl DaemonHub {
 
     /// Become the one active controller; fails when a session is active.
     /// `stream` is a duplicate of the session's TCP stream, kept so the hub
-    /// can cut it directly (task rd22).
+    /// can cut it directly (task rd22). `done` is the flag the session thread
+    /// sets when its pump ends: a reconnect from the same device while the
+    /// old session is dead replaces it - one connection at a time with no gap
+    /// (issue #40 step 1) - and any other device is refused.
     pub fn register(
         &self,
         device: DeviceId,
         name: String,
         stop: mpsc::Sender<()>,
         stream: TcpStream,
+        done: Arc<AtomicBool>,
     ) -> Result<(), DaemonError> {
         let mut active = lock_state(&self.active, "active session");
-        if active.is_some() {
-            return Err(DaemonError::Argument(
-                "another controller is connected".into(),
-            ));
+        if let Some(current) = active.as_ref() {
+            if current.device != device || !current.done.load(Ordering::Acquire) {
+                return Err(DaemonError::Argument(
+                    "Somebody is already connected".into(),
+                ));
+            }
+            // The same device's line broke: cut its dead session and take the
+            // new one in the same critical section, so no gap and no warning.
+            signal_close(current);
         }
         *active = Some(ActiveSession {
             device,
             name,
             stop,
             stream,
+            done,
         });
         *lock_state(&self.unattended_snapshot, "unattended snapshot") =
             Some(self.unattended_windows());
         Ok(())
     }
 
-    /// Drop the active slot once `device`'s session ends.
+    /// Drop the active slot once `device`'s session ends. Only its own dead
+    /// session is dropped: a reconnect that already replaced it (its `done` is
+    /// false) stays, so the old thread never clears the new session
+    /// (issue #40 step 1).
     pub fn unregister(&self, device: &DeviceId) {
         let mut active = lock_state(&self.active, "active session");
         if active
             .as_ref()
-            .is_some_and(|active| active.device == *device)
+            .is_some_and(|active| active.device == *device && active.done.load(Ordering::Acquire))
         {
             *active = None;
             drop(active);
@@ -574,6 +597,18 @@ impl DaemonHub {
             self.withdraw_unattended_added_during_session();
             *lock_state(&self.unattended_snapshot, "unattended snapshot") = None;
         }
+    }
+
+    /// Record one refused connection attempt and decide whether to raise a
+    /// warning now (issue #40 step 2): at most one per address per minute,
+    /// the rest folded into "and N more".
+    pub fn record_attempt(&self, attempt: &Attempt) -> Gate {
+        self.attempts.record(attempt, self.now())
+    }
+
+    /// The kept attempt list, oldest first (issue #40 step 2).
+    pub fn attempts(&self) -> Vec<Attempt> {
+        self.attempts.entries()
     }
 
     /// Close the active session when it belongs to `device`.
@@ -660,6 +695,7 @@ mod tests {
     use rhydesk_identity::{DeviceId, Identity, VerifyingKey};
     use rhydesk_transport::{connect, Session, SessionConfig, StaticKeys, TransportError};
 
+    use crate::attempts::AttemptReason;
     use crate::consent::{ConsentDecision, ConsentRequest};
     // Only the Xvfb end-to-end tests read the age budget, and there is no X
     // server on Windows to drive (the same gate the desktop tests use).
@@ -1264,7 +1300,7 @@ mod tests {
                 v: HELLO_VERSION,
                 public_key: hex_encode(controller.public_key().as_bytes()),
                 ticket: None,
-            name: None,
+                name: None,
             },
         )
         .unwrap();
@@ -2314,9 +2350,190 @@ mod tests {
         writehello(&mut stream, &hello).unwrap();
         let ack = readack(&mut stream).unwrap();
         assert!(!ack.is_ok());
-        assert_eq!(
-            ack.reason.as_deref(),
-            Some("another controller is connected")
+        assert_eq!(ack.reason.as_deref(), Some("Somebody is already connected"));
+
+        let _ = session.close();
+        hub.stop();
+        testutil::cleanup(&dir);
+    }
+
+    /// Issue #40 step 1: twenty controllers connect at once while one session
+    /// is live - exactly one is in, the other nineteen read "Somebody is
+    /// already connected", and the running session loses no frame and no key
+    /// press. The nineteen refusals land in the attempt log, counted.
+    #[test]
+    fn twenty_simultaneous_connections_admit_exactly_one_and_refuse_the_rest() {
+        let dir = testutil::temp_dir("storm");
+        let host = Identity::generate();
+        let host_key = host.public_key();
+        let host_keys = StaticKeys::generate();
+
+        // One controller gets in; nineteen more hold grants, so the refusal is
+        // the busy one, never a grant reason.
+        let controller = Identity::generate();
+        let controllers: Vec<Identity> = (0..19).map(|_| Identity::generate()).collect();
+        for identity in std::iter::once(&controller).chain(controllers.iter()) {
+            GrantStore::open(&dir)
+                .unwrap()
+                .issue(
+                    *host.device_id(),
+                    *identity.device_id(),
+                    "Road laptop",
+                    view_and_control(),
+                    None,
+                )
+                .unwrap();
+        }
+
+        let (input_tx, input_rx) = mpsc::channel();
+        let sink = Arc::new(ChannelSink { tx: input_tx });
+        let ui = Arc::new(FixedHostUi::new(ConsentDecision::approved(
+            view_and_control(),
+        )));
+        let queue = Arc::new(FrameQueue::new());
+        let host_static = *host_keys.public();
+        let (hub, addr) = spawn_hub(
+            &dir,
+            host,
+            &host_keys,
+            ui,
+            Arc::clone(&queue) as Arc<dyn FrameSource>,
+            sink,
+        );
+
+        let (mut session, consent) = establish(
+            &addr,
+            &controller,
+            host_key,
+            &host_static,
+            &["view", "control"],
+        )
+        .unwrap();
+        assert!(consent.is_approved());
+
+        // Nineteen connections at once, each reading its own refusal.
+        let handles: Vec<_> = controllers
+            .into_iter()
+            .map(|identity| {
+                std::thread::spawn(move || {
+                    establish(&addr, &identity, host_key, &host_static, &["view"])
+                })
+            })
+            .collect();
+        for handle in handles {
+            match handle.join().unwrap() {
+                Err(reason) => assert_eq!(
+                    reason, "Somebody is already connected",
+                    "every stranger reads the busy refusal"
+                ),
+                Ok(_) => panic!("exactly one controller is admitted"),
+            }
+        }
+
+        // The running session loses no frame and no key press: a frame pushed
+        // during the storm streams, and input is applied.
+        let pushed = Frame::with_codec(CODEC_VP9, 1, 100, 64, 64, vec![0xAB; 16]);
+        queue.push(pushed.clone());
+        let mut assembler = FrameAssembler::new();
+        let mut buffer = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut received = None;
+        while received.is_none() {
+            assert!(
+                Instant::now() < deadline,
+                "the frame did not arrive within the deadline"
+            );
+            if session.recv(&mut buffer).is_ok() {
+                received = assembler.feed(&buffer).unwrap();
+            }
+        }
+        assert_eq!(received, Some(pushed));
+
+        send_input(&mut session, &InputEvent::PointerMove { x: 5, y: 6 });
+        assert!(
+            input_rx.recv_timeout(Duration::from_secs(5)).is_ok(),
+            "the running session keeps applying input"
+        );
+
+        // The nineteen refusals are counted in the attempt log (issue #40
+        // step 2), all busy.
+        let attempts = hub.attempts();
+        assert_eq!(attempts.len(), 19);
+        assert!(
+            attempts
+                .iter()
+                .all(|entry| entry.reason == AttemptReason::Busy),
+            "every refusal is a busy attempt"
+        );
+
+        let _ = session.close();
+        hub.stop();
+        testutil::cleanup(&dir);
+    }
+
+    /// Issue #40 step 1: the same device reconnecting after a broken line
+    /// replaces its own dead session within five seconds, with no warning and
+    /// no busy refusal - the replacement is silent.
+    #[test]
+    fn the_same_device_replaces_its_own_dead_session_within_five_seconds_no_warning() {
+        let dir = testutil::temp_dir("replace");
+        let host = Identity::generate();
+        let host_key = host.public_key();
+        let host_keys = StaticKeys::generate();
+        let controller = Identity::generate();
+
+        GrantStore::open(&dir)
+            .unwrap()
+            .issue(
+                *host.device_id(),
+                *controller.device_id(),
+                "Road laptop",
+                ScopeFlags::VIEW,
+                None,
+            )
+            .unwrap();
+
+        let ui = Arc::new(FixedHostUi::new(ConsentDecision::approved(
+            ScopeFlags::VIEW,
+        )));
+        let (hub, addr) = spawn_hub(
+            &dir,
+            host,
+            &host_keys,
+            ui,
+            Arc::new(NullFrameSource),
+            Arc::new(RecordingSink::new()),
+        );
+
+        let (session, consent) =
+            establish(&addr, &controller, host_key, host_keys.public(), &["view"]).unwrap();
+        assert!(consent.is_approved());
+        // The line breaks: the peer's stream closes.
+        drop(session);
+
+        // The device reconnects at once - well within five seconds on the
+        // hub's clock - and takes its own dead session's place. The loop ends
+        // as soon as the replacement lands; the deadline only bounds a bug.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let (mut session, consent) = loop {
+            match establish(&addr, &controller, host_key, host_keys.public(), &["view"]) {
+                Ok(pair) => break pair,
+                Err(_) => {
+                    assert!(
+                        Instant::now() < deadline,
+                        "the same device did not replace its dead session within five seconds"
+                    );
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
+        };
+        assert!(consent.is_approved());
+
+        // No warning, no busy refusal: a same-device replacement records no
+        // attempt at all.
+        assert!(
+            hub.attempts().is_empty(),
+            "a same-device replacement is silent, not an attempt"
         );
 
         let _ = session.close();

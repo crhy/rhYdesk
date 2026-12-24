@@ -90,7 +90,7 @@ fn establish(
         v: HELLO_VERSION,
         public_key: hex_encode(controller.public_key().as_bytes()),
         ticket: None,
-            name: None,
+        name: None,
     };
     write_bounded(
         &mut stream,

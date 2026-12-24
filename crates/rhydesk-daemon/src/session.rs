@@ -19,6 +19,7 @@
 //! unregisters.
 
 use std::net::{Shutdown, SocketAddr, TcpStream};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -30,6 +31,7 @@ use rhydesk_session::ClipboardSync;
 use rhydesk_session::PUMP_INTERVAL;
 use rhydesk_transport::{accept, read_record, Session, SessionConfig, TransportError};
 
+use crate::attempts::{Attempt, AttemptReason};
 use crate::consent::{parse_scope_names, scope_names, ConsentDecision, ConsentRequest};
 use crate::hub::DaemonHub;
 use crate::notify::SessionMode;
@@ -112,32 +114,75 @@ pub fn handle_connection(
     // gets in, standing or not. The record is read fresh on every connection,
     // so it works again the moment the switch is on, without pairing again.
     if !crate::notify::incoming_setting(hub.data_dir()) {
-        return refuse(
+        return refuse_attempt(
+            &hub,
             &mut stream,
+            peer_addr,
+            None,
+            None,
+            AttemptReason::NotAccepting,
             "This computer is not accepting connections right now",
         );
     }
     let hello: Hello = serde_json::from_slice(&hello_bytes)
         .map_err(|_| DaemonError::Protocol("malformed hello".into()))?;
     if hello.v != HELLO_VERSION {
-        return refuse(&mut stream, "unsupported hello version");
+        return refuse_attempt(
+            &hub,
+            &mut stream,
+            peer_addr,
+            None,
+            hello.name.clone(),
+            AttemptReason::WrongCredentials,
+            "unsupported hello version",
+        );
     }
     let key_array: [u8; 32] = match hex_decode(&hello.public_key) {
         Some(bytes) if bytes.len() == 32 => bytes
             .try_into()
             .map_err(|_| DaemonError::Protocol("malformed public key".into()))?,
-        _ => return refuse(&mut stream, "malformed public key"),
+        _ => {
+            return refuse_attempt(
+                &hub,
+                &mut stream,
+                peer_addr,
+                None,
+                hello.name.clone(),
+                AttemptReason::WrongCredentials,
+                "malformed public key",
+            )
+        }
     };
     let verifying_key = match VerifyingKey::from_bytes(&key_array) {
         Ok(key) => key,
-        Err(_) => return refuse(&mut stream, "malformed public key"),
+        Err(_) => {
+            return refuse_attempt(
+                &hub,
+                &mut stream,
+                peer_addr,
+                None,
+                hello.name.clone(),
+                AttemptReason::WrongCredentials,
+                "malformed public key",
+            )
+        }
     };
     let device = DeviceId::from_public_key(&key_array);
 
     // One controller at a time (task rd12): a second connection is refused
-    // before the handshake while any session is active.
+    // before the handshake while any session is active. The same device
+    // reconnecting after a broken line replaces its own dead session at
+    // register (issue #40 step 1), so this refusal is for a stranger.
     if hub.active_device().is_some() {
-        return refuse(&mut stream, "another controller is connected");
+        return refuse_attempt(
+            &hub,
+            &mut stream,
+            peer_addr,
+            Some(device),
+            hello.name.clone(),
+            AttemptReason::Busy,
+            "Somebody is already connected",
+        );
     }
 
     // A pairing ticket the phone handed on (issue #39): verify it and issue a
@@ -148,11 +193,35 @@ pub fn handle_connection(
     if let Some(ticket_hex) = &hello.ticket {
         let raw = match hex_decode(ticket_hex) {
             Some(bytes) => bytes,
-            None => return refuse(&mut stream, "malformed pairing ticket"),
+            None => {
+                return refuse_attempt(
+                    &hub,
+                    &mut stream,
+                    peer_addr,
+                    Some(device),
+                    hello.name.clone(),
+                    AttemptReason::WrongCredentials,
+                    "malformed pairing ticket",
+                )
+            }
         };
         match hub.accept_ticket(&raw, &device, "phone") {
             Ok(_) => {}
-            Err(error) => return refuse(&mut stream, &error.to_string()),
+            Err(error) => {
+                let reason = match error {
+                    rhydesk_directory::TicketError::Expired => AttemptReason::Expired,
+                    _ => AttemptReason::WrongCredentials,
+                };
+                return refuse_attempt(
+                    &hub,
+                    &mut stream,
+                    peer_addr,
+                    Some(device),
+                    hello.name.clone(),
+                    reason,
+                    &error.to_string(),
+                );
+            }
         }
     }
 
@@ -162,9 +231,32 @@ pub fn handle_connection(
     let grant = match hub.authorize_fresh(&device) {
         Ok(grant) => grant,
         Err(AccessError::Directory(error)) => {
-            return refuse(&mut stream, &format!("access list unavailable: {error}"))
+            return refuse_attempt(
+                &hub,
+                &mut stream,
+                peer_addr,
+                Some(device),
+                hello.name.clone(),
+                AttemptReason::WrongCredentials,
+                &format!("access list unavailable: {error}"),
+            )
         }
-        Err(error) => return refuse(&mut stream, &grant_reason(&error)),
+        Err(error) => {
+            let reason = match error {
+                AccessError::Revoked(_) => AttemptReason::Revoked,
+                AccessError::Expired(_) => AttemptReason::Expired,
+                _ => AttemptReason::WrongCredentials,
+            };
+            return refuse_attempt(
+                &hub,
+                &mut stream,
+                peer_addr,
+                Some(device),
+                hello.name.clone(),
+                reason,
+                &grant_reason(&error),
+            );
+        }
     };
     let name = grant.subject_name().to_string();
 
@@ -210,7 +302,7 @@ pub fn handle_connection(
     let request: SessionRequest = serde_json::from_slice(&buffer[1..])
         .map_err(|_| DaemonError::Protocol("malformed session request".into()))?;
 
-    let (granted, rights, stop_rx) = match consent_phase(
+    let negotiated = match consent_phase(
         &mut session,
         &request,
         &name,
@@ -218,6 +310,7 @@ pub fn handle_connection(
         &hub,
         ui.as_ref(),
         control,
+        peer_addr,
     )? {
         Some(negotiated) => negotiated,
         // Denied: the result was sent and the session closed inside.
@@ -225,14 +318,15 @@ pub fn handle_connection(
     };
 
     // Show the strip, then pump until the stop signal, the peer, or a fault.
-    let granted_names = scope_names(granted);
+    let granted_names = scope_names(negotiated.scope);
     ui.show_strip(&name, &granted_names);
     // Issue #20: while clipboard holds, a worker thread owns the host's
     // clipboard for this session - it polls the desktop clipboard, serves paste
     // requests and takes the text the peer copied. Dropping it at the end stops
     // the worker and frees the selection, so the session's text does not outlive
     // the session.
-    let mut clipboard = granted
+    let mut clipboard = negotiated
+        .scope
         .has(ScopeFlag::Clipboard)
         .then(|| start_clipboard_worker(hub.clipboard_display()));
     // Task rd44: announce the connected session. The announcement is best
@@ -242,7 +336,7 @@ pub fn handle_connection(
     if let Some(notifier) = hub.notifier() {
         notifier.session_started(
             &name,
-            if granted.has(ScopeFlag::Control) {
+            if negotiated.scope.has(ScopeFlag::Control) {
                 SessionMode::Controlling
             } else {
                 SessionMode::Viewing
@@ -277,16 +371,20 @@ pub fn handle_connection(
     let mut tally = SessionTally::default();
     let outcome = pump(
         &mut session,
-        &rights,
+        &negotiated.rights,
         &device,
         &hub,
         source.as_ref(),
         sink.as_ref(),
         &mut clipboard,
-        &stop_rx,
+        &negotiated.stop_rx,
         &wake_rx,
         &mut tally,
     );
+    // Issue #40 step 1: the session is dead before the slot is dropped, so a
+    // reconnect from the same device in this window replaces it instead of
+    // being refused as busy.
+    negotiated.done.store(true, Ordering::Release);
     hub.unregister(&device);
 
     // Teardown always releases input and hides the strip, whatever ended it.
@@ -366,12 +464,23 @@ impl SessionRights {
     }
 }
 
+/// What consent approved and the session runs with: the effective scope, the
+/// rights re-evaluated on every pump pass, the hub's stop receiver, and the
+/// flag the session thread sets when its pump ends (issue #40 step 1).
+struct Negotiated {
+    scope: ScopeFlags,
+    rights: SessionRights,
+    stop_rx: mpsc::Receiver<()>,
+    done: Arc<AtomicBool>,
+}
+
 /// Ask for consent and, on approval, register the session as the one active
 /// controller. Consent never writes a grant: it records only this session's
 /// decision, and the grant is re-checked after the prompt returns, so a
 /// revoke or expiry that landed during the prompt refuses the session
 /// (task rd21). `None` means denied: the result was sent and the session
 /// closed inside.
+#[allow(clippy::too_many_arguments)]
 fn consent_phase(
     session: &mut Session<TcpStream>,
     request: &SessionRequest,
@@ -380,7 +489,8 @@ fn consent_phase(
     hub: &DaemonHub,
     ui: &dyn HostUi,
     stream: TcpStream,
-) -> Result<Option<(ScopeFlags, SessionRights, mpsc::Receiver<()>)>, DaemonError> {
+    peer_addr: SocketAddr,
+) -> Result<Option<Negotiated>, DaemonError> {
     let requested = match parse_scope_names(&request.scope) {
         Ok(flags) => flags,
         Err(error) => {
@@ -392,9 +502,10 @@ fn consent_phase(
 
     // One controller at a time, re-checked after the handshake.
     if hub.active_device().is_some() {
+        record_busy(hub, peer_addr, device, None);
         send_consent(
             session,
-            &ConsentResult::denied("another controller is connected"),
+            &ConsentResult::denied("Somebody is already connected"),
         )?;
         let _ = session.close();
         return Ok(None);
@@ -464,20 +575,43 @@ fn consent_phase(
     // prompt can never be approved into a session nobody is watching. The
     // duplicate stream lets the hub cut the session directly (task rd22).
     let (stop_tx, stop_rx) = mpsc::channel();
+    let done = Arc::new(AtomicBool::new(false));
     if hub
-        .register(device, name.to_string(), stop_tx, stream)
+        .register(device, name.to_string(), stop_tx, stream, Arc::clone(&done))
         .is_err()
     {
+        record_busy(hub, peer_addr, device, None);
         send_consent(
             session,
-            &ConsentResult::denied("another controller is connected"),
+            &ConsentResult::denied("Somebody is already connected"),
         )?;
         let _ = session.close();
         return Ok(None);
     }
 
     send_consent(session, &ConsentResult::approved(&scope_names(effective)))?;
-    Ok(Some((effective, rights, stop_rx)))
+    Ok(Some(Negotiated {
+        scope: effective,
+        rights,
+        stop_rx,
+        done,
+    }))
+}
+
+/// Record a busy refusal (issue #40 step 2): the slot filled between the
+/// hello check and consent, or the register lost the race. The name is the
+/// grant's subject name when the session got that far, the hello's claim
+/// otherwise.
+fn record_busy(hub: &DaemonHub, peer_addr: SocketAddr, device: DeviceId, name: Option<String>) {
+    let attempt = Attempt {
+        time: hub.now(),
+        peer: peer_addr.to_string(),
+        device: Some(device),
+        name,
+        claimed: None,
+        reason: AttemptReason::Busy,
+    };
+    hub.record_attempt(&attempt);
 }
 
 /// Stream frames while View holds, apply granted input while Control holds,
@@ -751,6 +885,31 @@ fn refuse(stream: &mut TcpStream, reason: &str) -> Result<(), DaemonError> {
     write_bounded(stream, &ack, HELLO_MAX_BYTES)?;
     println!("hello refused: {reason}");
     Ok(())
+}
+
+/// Refuse a hello and record the attempt in the seven-day list (issue #40
+/// step 2): when, from where, which device, the name it claimed, and why. The
+/// gate decides whether a warning is raised now; the refusal text is what the
+/// controller reads.
+fn refuse_attempt(
+    hub: &DaemonHub,
+    stream: &mut TcpStream,
+    peer_addr: SocketAddr,
+    device: Option<DeviceId>,
+    claimed: Option<String>,
+    reason: AttemptReason,
+    text: &str,
+) -> Result<(), DaemonError> {
+    let attempt = Attempt {
+        time: hub.now(),
+        peer: peer_addr.to_string(),
+        device,
+        name: None,
+        claimed,
+        reason,
+    };
+    hub.record_attempt(&attempt);
+    refuse(stream, text)
 }
 
 /// A human reason for a failed grant check.

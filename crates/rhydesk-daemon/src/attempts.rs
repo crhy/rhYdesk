@@ -156,8 +156,18 @@ impl AttemptLog {
             _ => {
                 // Show now: carry the folded count from the last window, then
                 // start a fresh window.
-                let more = log.warned.get(&key).map(|state| state.suppressed).unwrap_or(0);
-                log.warned.insert(key, WarnState { last: now, suppressed: 0 });
+                let more = log
+                    .warned
+                    .get(&key)
+                    .map(|state| state.suppressed)
+                    .unwrap_or(0);
+                log.warned.insert(
+                    key,
+                    WarnState {
+                        last: now,
+                        suppressed: 0,
+                    },
+                );
                 Gate { warn: true, more }
             }
         };
@@ -239,7 +249,7 @@ pub fn sanitize_name(raw: &str) -> String {
 /// U+200F).
 fn is_direction_character(ch: char) -> bool {
     matches!(ch,
-        '\u{202A}'..='\u{202E}'  
+        '\u{202A}'..='\u{202E}'
         | '\u{2066}'..='\u{2069}'
         | '\u{200E}'
         | '\u{200F}'
@@ -269,12 +279,18 @@ mod tests {
         let dir = testutil::temp_dir("attempts-bound");
         let log = AttemptLog::open(&dir);
         for index in 0..(ATTEMPTS_MAX + 50) {
-            log.record(&attempt(&format!("203.0.113.{index}:4000"), AttemptReason::Busy), 1_000);
+            log.record(
+                &attempt(&format!("203.0.113.{index}:4000"), AttemptReason::Busy),
+                1_000,
+            );
         }
         let entries = log.entries();
         assert_eq!(entries.len(), ATTEMPTS_MAX, "the list is bounded");
         // An entry older than seven days is pruned.
-        log.record(&attempt("198.51.100.7:4000", AttemptReason::Busy), 1_000 + ATTEMPT_KEEP_SECS + 1);
+        log.record(
+            &attempt("198.51.100.7:4000", AttemptReason::Busy),
+            1_000 + ATTEMPT_KEEP_SECS + 1,
+        );
         let entries = log.entries();
         assert!(
             entries.iter().all(|entry| entry.time >= 1_001),
@@ -313,8 +329,14 @@ mod tests {
         let raw = format!("{}\u{202E}{}", "A".repeat(60), "B".repeat(60));
         let cleaned = sanitize_name(&raw);
         assert_eq!(cleaned.chars().count(), 40, "cut to 40 characters");
-        assert!(!cleaned.contains('\u{202E}'), "direction characters are dropped");
-        assert!(cleaned.chars().all(|ch| !ch.is_control()), "control characters are dropped");
+        assert!(
+            !cleaned.contains('\u{202E}'),
+            "direction characters are dropped"
+        );
+        assert!(
+            cleaned.chars().all(|ch| !ch.is_control()),
+            "control characters are dropped"
+        );
 
         let mut claimer = attempt("203.0.113.9:4000", AttemptReason::Busy);
         claimer.claimed = Some(raw);

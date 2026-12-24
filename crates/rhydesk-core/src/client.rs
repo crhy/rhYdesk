@@ -375,7 +375,7 @@ fn handshake_candidate(
         v: HELLO_VERSION,
         public_key: hex_encode(identity.public_key().as_bytes()),
         ticket: None,
-            name: None,
+        name: None,
     };
     write_bounded(&mut stream, &serde_json::to_vec(&hello)?, HELLO_MAX_BYTES)?;
     let ack_bytes = read_bounded(&mut stream, HELLO_MAX_BYTES)?;

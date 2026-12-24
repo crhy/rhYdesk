@@ -679,7 +679,7 @@ mod tests {
     use rhydesk_transport::StaticKeys;
     use std::io::BufRead;
     use std::io::BufReader;
-    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
     use std::time::Instant;
 
     /// A fallback UI that records every call and answers with a fixed decision.
@@ -961,6 +961,7 @@ mod tests {
             "Road laptop".to_string(),
             stop_tx,
             stream.try_clone().unwrap(),
+            Arc::new(AtomicBool::new(false)),
         )
         .unwrap();
 
