@@ -1,0 +1,138 @@
+// Golden screenshots are rendered on Linux (release.yml checks them);
+// other platforms draw text a few pixels differently, so the Windows
+// workflow excludes this tag.
+@Tags(['golden'])
+library;
+
+import 'package:material_ui/material_ui.dart' show Size;
+import 'package:flutter_test/flutter_test.dart';
+import 'package:rhydesk/src/app.dart';
+import 'package:rhydesk/src/controller.dart';
+import 'package:rhydesk/src/fake_backend.dart';
+import 'package:rhydesk/src/lock.dart';
+import 'package:rhydesk/src/native/api.dart';
+import 'package:rhydesk/src/native/wallet.dart';
+
+import 'golden_fonts.dart';
+
+/// Screenshots of the wallet passing on (issue #39 step 6): the wallet tab
+/// with its paired rows and the ready count of the last bundle, the phone's
+/// screen-lock gate and the card a phone without a lock sees, in both themes.
+/// The golden images live in docs/screens/qr2 and are regenerated with
+/// --update-goldens.
+const int nowSecs = 1700000000;
+final DateTime now = DateTime.fromMillisecondsSinceEpoch(nowSecs * 1000, isUtc: true);
+
+MachineInfo machine(String theme) => MachineInfo(
+      deviceId: 'fake-machine-device-id',
+      fingerprint: 'FAKE01',
+      displayName: 'Road laptop',
+      incomingEnabled: false,
+      theme: theme,
+      notifyConnected: true,
+    );
+
+void main() {
+  // The real fonts the goldens must show (task rd45b); without this every
+  // glyph is an Ahem box.
+  setUpAll(loadGoldenFonts);
+
+  for (final theme in ['light', 'dark']) {
+    testWidgets('qr2 wallet tab with paired rows and the ready count ($theme)',
+        (tester) async {
+      tester.view.physicalSize = const Size(1080, 720);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      final backend = FakeBackend(
+        machine: machine(theme),
+        wallet: [
+          testWalletRow(deviceId: 'desktop-a', displayName: 'Studio PC', paired: true),
+          testWalletRow(deviceId: 'desktop-b', displayName: 'Laptop'),
+        ],
+        link: LinkState(
+          phase: 'linked',
+          peerName: 'Pixel',
+          triedAddresses: [],
+          lastDelivery: ImportInfo(
+            added: BigInt.one,
+            alreadyPresent: BigInt.zero,
+            ready: BigInt.one,
+            identityChanged: [],
+          ),
+        ),
+      );
+      final controller = Controller(backend: backend, clock: () => now)..refresh();
+      addTearDown(controller.dispose);
+      await tester.pumpWidget(RhYdeskApp(controller: controller));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Wallet'));
+      await tester.pumpAndSettle();
+
+      expect(find.textContaining('· paired'), findsOneWidget);
+      expect(find.textContaining('· host asks'), findsOneWidget);
+      expect(find.textContaining('last bundle: 1 added, 1 ready'), findsOneWidget);
+
+      await expectLater(
+        find.byType(RhYdeskApp),
+        matchesGoldenFile('../../docs/screens/qr2/qr2-wallet-$theme.png'),
+      );
+    });
+
+    testWidgets('qr2 phone screen-lock gate ($theme)', (tester) async {
+      tester.view.physicalSize = const Size(480, 860);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      final controller = Controller(
+        backend: FakeBackend(machine: machine(theme)),
+        clock: () => now,
+        screenLock: FakeScreenLock(),
+      )..refresh();
+      addTearDown(controller.dispose);
+      await tester.pumpWidget(RhYdeskApp(controller: controller, mobile: true));
+      await tester.pumpAndSettle();
+
+      // The wallet stays closed until the phone's lock accepts.
+      expect(find.text("Scan a computer's QR code"), findsNothing);
+      expect(
+        find.text('The wallet opens with the phone\'s screen lock.'),
+        findsOneWidget,
+      );
+
+      await expectLater(
+        find.byType(RhYdeskApp),
+        matchesGoldenFile('../../docs/screens/qr2/qr2-lock-$theme.png'),
+      );
+    });
+
+    testWidgets('qr2 phone without a screen lock ($theme)', (tester) async {
+      tester.view.physicalSize = const Size(480, 860);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      final controller = Controller(
+        backend: FakeBackend(machine: machine(theme)),
+        clock: () => now,
+        screenLock: FakeScreenLock(locked: false),
+      )..refresh();
+      addTearDown(controller.dispose);
+      await tester.pumpWidget(RhYdeskApp(controller: controller, mobile: true));
+      await tester.pumpAndSettle();
+
+      expect(
+        find.textContaining('Passing on needs a screen lock'),
+        findsOneWidget,
+      );
+      expect(find.text("Scan a computer's QR code"), findsNothing);
+
+      await expectLater(
+        find.byType(RhYdeskApp),
+        matchesGoldenFile('../../docs/screens/qr2/qr2-no-lock-$theme.png'),
+      );
+    });
+  }
+}

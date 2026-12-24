@@ -520,6 +520,11 @@ impl DaemonHub {
             )
             .map_err(|error| TicketError::GrantStore(error.to_string()))?;
         log.record(*ticket.ticket_id())?;
+        // The session's first pump pass re-reads the grant through the watch
+        // cache, which the accept loop only refreshes around connections;
+        // reload it here so the grant this call just issued is visible at
+        // once (issue #39 step 6).
+        self.refresh_watch();
         Ok(grant)
     }
 
@@ -818,6 +823,19 @@ impl DaemonHub {
     /// current state and the clock even when the file did not change - a grant
     /// expires by time alone, which a file watch alone would never notice
     /// (task rd21). A failing check closes the session at once.
+    /// Reload the grant list into the watch cache, after a write this hub
+    /// made: the accept loop refreshes it only around connections, so a grant
+    /// written between two connections would stay invisible to a session's
+    /// first pump pass until the next one (issue #39 step 6).
+    fn refresh_watch(&self) {
+        let mut watch = lock_state(&self.watch, "grant watch");
+        watch.mtime = file_mtime(&self.data_dir);
+        match Access::open_with(&self.data_dir, self.clock.clone()) {
+            Ok(access) => watch.access = Some(access),
+            Err(error) => println!("watch: cannot read the access list: {error}"),
+        }
+    }
+
     fn watch_access(&self) {
         let mtime = file_mtime(&self.data_dir);
         {
@@ -866,7 +884,7 @@ fn file_mtime(data_dir: &Path) -> Option<SystemTime> {
 
 #[cfg(test)]
 mod tests {
-    use std::net::{SocketAddr, TcpListener, TcpStream};
+    use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::mpsc;
@@ -881,7 +899,11 @@ mod tests {
     // The real controller flow (issue #39 step 2): the same code the CLI and
     // the app's bridge run, against the real daemon on loopback.
     use rhydesk_core::client::{establish_with_dial, ClientOptions, Established};
+    // The whole-chain test (issue #39 step 6): the phone's wallet builds and
+    // imports real bundles; its entry comes from a real invitation.
+    use rhydesk_invite::{EndpointHint, FakeClock, InvitationBook, IssueSpec, Mode, Permissions};
     use rhydesk_transport::{connect, Session, SessionConfig, StaticKeys, TransportError};
+    use rhydesk_wallet::{import, import_qr_text, Selection, Wallet};
 
     use crate::attempts::AttemptReason;
     use crate::consent::{ConsentDecision, ConsentRequest};
@@ -1092,6 +1114,7 @@ mod tests {
     }
 
     /// What a session announced to the host (task rd44).
+    #[derive(Debug, PartialEq)]
     enum Announcement {
         Started(String, SessionMode),
         Ended(String),
@@ -2264,6 +2287,320 @@ mod tests {
 
         hub.stop();
         testutil::cleanup(&dir);
+    }
+
+    /// Issue #39 step 6: the whole chain on loopback with real code. The
+    /// phone pairs with the host by its QR and sends bundles carrying
+    /// tickets - to client A, a known device the ticket binds, and to client
+    /// B over a transfer QR, bound to nobody. Both import, connect on the
+    /// ticket and view and type with no prompt on the host. Revoking the
+    /// phone ends the live session; both sessions are over and neither comes
+    /// back on a fresh ticket. The incoming switch then decides: off refuses
+    /// everyone, on serves.
+    #[test]
+    fn the_whole_chain_runs_on_loopback_from_the_qr_to_the_revoke() {
+        let dir = testutil::temp_dir("wallet-chain");
+        let host = Identity::generate();
+        let host_key = host.public_key();
+        let host_keys = StaticKeys::generate();
+        let host_static = *host_keys.public();
+        let phone = Identity::generate();
+        let client_a = Identity::generate();
+        let client_b = Identity::generate();
+
+        // The phone paired with the host by scanning its QR: a standing grant.
+        GrantStore::open(&dir)
+            .unwrap()
+            .issue_standing(
+                *host.device_id(),
+                *phone.device_id(),
+                "Phone",
+                view_and_control(),
+                None,
+                None,
+            )
+            .unwrap();
+
+        // The phone's wallet holds the host, paired: the scan claimed it.
+        let wallet_dir = testutil::temp_dir("wallet-chain-phone");
+        let mut wallet = Wallet::open(&wallet_dir).unwrap();
+        let book = InvitationBook::new();
+        let invite_clock = FakeClock::new(0);
+        let spec = IssueSpec {
+            mode: Mode::Quick,
+            display_name: "Studio PC".to_string(),
+            hints: vec![EndpointHint::new(IpAddr::from([192, 168, 1, 20]), 21000)],
+            expires_in_secs: 300,
+            permissions: Permissions::VIEW | Permissions::CONTROL,
+            mesh_invite: None,
+        };
+        let invitation = book
+            .issue(&host, &host_static, &invite_clock, &spec)
+            .unwrap();
+        wallet.add_from_invitation(&invitation).unwrap();
+        wallet.mark_paired(host.device_id()).unwrap();
+
+        // One bundle each: client A's ticket binds its device ID, client B's
+        // transfer-QR ticket binds nobody.
+        let mut ticket_id_a = [0u8; 16];
+        ticket_id_a[0] = 71;
+        let ticket_a = Ticket::issue(
+            TicketId::from_bytes(ticket_id_a),
+            &phone,
+            *host.device_id(),
+            view_and_control(),
+            Some(*client_a.device_id()),
+            SystemClock.now_unix_secs(),
+        );
+        let bundle_a = wallet
+            .bundle(
+                Selection::One(*host.device_id()),
+                vec![Some(ticket_a.signed_bytes().to_vec())],
+                &phone,
+                &SystemClock,
+            )
+            .unwrap();
+
+        let mut ticket_id_b = [0u8; 16];
+        ticket_id_b[0] = 72;
+        let ticket_b = Ticket::issue(
+            TicketId::from_bytes(ticket_id_b),
+            &phone,
+            *host.device_id(),
+            view_and_control(),
+            None,
+            SystemClock.now_unix_secs(),
+        );
+        let bundle_b = wallet
+            .bundle(
+                Selection::One(*host.device_id()),
+                vec![Some(ticket_b.signed_bytes().to_vec())],
+                &phone,
+                &SystemClock,
+            )
+            .unwrap();
+
+        // Both clients import the bundle: the host is listed as ready.
+        let dir_a = testutil::temp_dir("wallet-chain-client-a");
+        let mut computers_a = Computers::open(&dir_a).unwrap();
+        let summary_a = import(bundle_a.signed_bytes(), &mut computers_a, &SystemClock).unwrap();
+        assert_eq!(summary_a.ready(), 1);
+
+        let dir_b = testutil::temp_dir("wallet-chain-client-b");
+        let mut computers_b = Computers::open(&dir_b).unwrap();
+        let qr = bundle_b.qr_text().expect("the bundle fits a QR");
+        let summary_b = import_qr_text(&qr, &mut computers_b, &SystemClock).unwrap();
+        assert_eq!(summary_b.ready(), 1);
+
+        // The hub serves both on their tickets with no prompt: a UI that
+        // would deny if asked. The notifier records every session that starts
+        // and ends, so the test waits on a signal, never sleeps.
+        let (tx, rx) = mpsc::channel();
+        let (ann_tx, ann_rx) = mpsc::channel();
+        let ui = Arc::new(FixedHostUi::new(ConsentDecision::denied("the host asked")));
+        let (hub, addr) = spawn_hub(
+            &dir,
+            host.clone(),
+            &host_keys,
+            ui,
+            Arc::new(NullFrameSource),
+            Arc::new(ChannelSink { tx }),
+        );
+        hub.set_notifier(Arc::new(RecordingNotifier { tx: ann_tx }));
+
+        // Client A, the known device: connects on its ticket, views and types
+        // with no prompt, then ends its own session.
+        let (mut session_a, consent_a) = establish_with_ticket(
+            &addr,
+            &client_a,
+            host_key,
+            &host_static,
+            &["view", "control"],
+            &hex_encode(ticket_a.signed_bytes()),
+        )
+        .unwrap();
+        assert!(consent_a.is_approved(), "{consent_a:?}");
+        assert_eq!(
+            consent_a.granted,
+            vec!["view".to_string(), "control".to_string()]
+        );
+        send_input(&mut session_a, &InputEvent::PointerMove { x: 5, y: 6 });
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            InputEvent::PointerMove { x: 5, y: 6 }
+        );
+        assert!(matches!(
+            ann_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            Announcement::Started(_, SessionMode::Controlling)
+        ));
+        let _ = session_a.close();
+        assert_eq!(
+            ann_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            Announcement::Ended("Road laptop".to_string())
+        );
+
+        // Client B, the transfer QR: its session is the live one; it views
+        // and types too.
+        let (mut session_b, consent_b) = establish_with_ticket(
+            &addr,
+            &client_b,
+            host_key,
+            &host_static,
+            &["view", "control"],
+            &hex_encode(ticket_b.signed_bytes()),
+        )
+        .unwrap();
+        assert!(consent_b.is_approved(), "{consent_b:?}");
+        assert_eq!(
+            consent_b.granted,
+            vec!["view".to_string(), "control".to_string()]
+        );
+        send_input(&mut session_b, &InputEvent::PointerMove { x: 9, y: 9 });
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            InputEvent::PointerMove { x: 9, y: 9 }
+        );
+        assert!(matches!(
+            ann_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            Announcement::Started(_, SessionMode::Controlling)
+        ));
+
+        // Revoking the phone ends the live session: both sessions are over.
+        hub.revoke_phone(*phone.device_id()).unwrap();
+        let mut buffer = Vec::new();
+        assert!(matches!(
+            session_b.recv(&mut buffer),
+            Err(TransportError::Closed)
+        ));
+        assert_eq!(
+            ann_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            Announcement::Ended("Road laptop".to_string())
+        );
+
+        // Neither comes back on a fresh ticket: the revoked phone holds no
+        // standing grant to carry it.
+        let mut ticket_id_c = [0u8; 16];
+        ticket_id_c[0] = 73;
+        let ticket_c = Ticket::issue(
+            TicketId::from_bytes(ticket_id_c),
+            &phone,
+            *host.device_id(),
+            view_and_control(),
+            Some(*client_a.device_id()),
+            SystemClock.now_unix_secs(),
+        );
+        let (_, consent_c) = establish_with_ticket(
+            &addr,
+            &client_a,
+            host_key,
+            &host_static,
+            &["view", "control"],
+            &hex_encode(ticket_c.signed_bytes()),
+        )
+        .unwrap();
+        assert!(!consent_c.is_approved());
+        assert!(
+            consent_c
+                .reason
+                .as_deref()
+                .is_some_and(|reason| reason.contains("standing grant")),
+            "{consent_c:?}"
+        );
+
+        let mut ticket_id_d = [0u8; 16];
+        ticket_id_d[0] = 74;
+        let ticket_d = Ticket::issue(
+            TicketId::from_bytes(ticket_id_d),
+            &phone,
+            *host.device_id(),
+            view_and_control(),
+            None,
+            SystemClock.now_unix_secs(),
+        );
+        let (_, consent_d) = establish_with_ticket(
+            &addr,
+            &client_b,
+            host_key,
+            &host_static,
+            &["view", "control"],
+            &hex_encode(ticket_d.signed_bytes()),
+        )
+        .unwrap();
+        assert!(!consent_d.is_approved());
+        assert!(
+            consent_d
+                .reason
+                .as_deref()
+                .is_some_and(|reason| reason.contains("standing grant")),
+            "{consent_d:?}"
+        );
+
+        // The phone pairs again, and the revoked clients come back by the
+        // host's own QR; the incoming switch then decides who gets in.
+        GrantStore::open(&dir)
+            .unwrap()
+            .issue_standing(
+                *host.device_id(),
+                *phone.device_id(),
+                "Phone",
+                view_and_control(),
+                None,
+                None,
+            )
+            .unwrap();
+        GrantStore::open(&dir)
+            .unwrap()
+            .issue_standing(
+                *host.device_id(),
+                *client_a.device_id(),
+                "Road laptop",
+                view_and_control(),
+                None,
+                None,
+            )
+            .unwrap();
+        std::fs::write(
+            dir.join("machine.json"),
+            br#"{"version":1,"display_name":"x","incoming_enabled":false,"theme":"system"}"#,
+        )
+        .unwrap();
+        let error = match establish(
+            &addr,
+            &client_a,
+            host_key,
+            host_keys.public(),
+            &["view", "control"],
+        ) {
+            Ok(_) => panic!("the connection must be refused while incoming is off"),
+            Err(error) => error,
+        };
+        assert_eq!(
+            error,
+            "This computer is not accepting connections right now"
+        );
+
+        // On: the standing grant serves at once, no re-pairing needed.
+        std::fs::write(
+            dir.join("machine.json"),
+            br#"{"version":1,"display_name":"x","incoming_enabled":true,"theme":"system"}"#,
+        )
+        .unwrap();
+        let (mut session_e, consent_e) = establish(
+            &addr,
+            &client_a,
+            host_key,
+            host_keys.public(),
+            &["view", "control"],
+        )
+        .unwrap();
+        assert!(consent_e.is_approved(), "{consent_e:?}");
+
+        let _ = session_e.close();
+        hub.stop();
+        testutil::cleanup(&dir);
+        testutil::cleanup(&wallet_dir);
+        testutil::cleanup(&dir_a);
+        testutil::cleanup(&dir_b);
     }
 
     /// The real controller flow against the real daemon: a ticket in
