@@ -20,7 +20,7 @@ if (hasReleaseKeystore) {
 
 android {
     namespace = "dev.rhydesk.rhydesk"
-    compileSdk = flutter.compileSdkVersion
+    compileSdk = 37
     ndkVersion = flutter.ndkVersion
 
     compileOptions {
@@ -88,5 +88,5 @@ flutter {
 dependencies {
     // The wallet's screen-lock gate (issue #39 step 4): BiometricPrompt with
     // the device credential, over the rhydesk/lock channel.
-    implementation("androidx.biometric:biometric:1.2.0")
+    implementation("androidx.biometric:biometric:1.4.0")
 }

@@ -179,12 +179,14 @@ sample() {
 
 # Put text on the host display's clipboard; the session's clipboard worker
 # (200 ms poll) must carry it to the viewer display within a few seconds.
+# xclip prints its waiting progress on stdout, so the getter's output is
+# matched as a substring, not compared whole.
 clipboard_proof() {
     local nonce="rk5-clip-$$-$RANDOM" got
-    echo -n "$nonce" | DISPLAY=$HOST_DISPLAY "$XCLIP" -selection clipboard -q &
+    echo -n "$nonce" | DISPLAY=$HOST_DISPLAY "$XCLIP" -selection clipboard -q >/dev/null 2>&1 &
     sleep 3
-    got=$(DISPLAY=$VIEWER_DISPLAY timeout 5 "$XCLIP" -selection clipboard -o 2>/dev/null)
-    [ "$got" = "$nonce" ] && CLIPBOARD_PROOF=1
+    got=$(DISPLAY=$VIEWER_DISPLAY timeout 8 "$XCLIP" -selection clipboard -o 2>/dev/null)
+    case "$got" in *"$nonce"*) CLIPBOARD_PROOF=1 ;; esac
 }
 
 input_burst() {
@@ -273,9 +275,9 @@ done
 stop_viewer
 sample "final"
 stop_host
-kill "$XVFB_HOST" "$XVFB_VIEWER" 2>/dev/null
 
 # Typing proof: a burst on the viewer display must arrive on the host display.
+# The Xvfb displays stay up until here: the proof needs them.
 start_host
 sleep 2
 start_viewer
@@ -288,6 +290,7 @@ wait "$LISTENER" 2>/dev/null
 grep -q "keypress=[1-9]" "$SOAK/xkey.txt" && TYPING_PROOF=1
 stop_viewer
 stop_host
+kill "$XVFB_HOST" "$XVFB_VIEWER" 2>/dev/null
 
 PANICS=$(cat "$HOST_LOG" "$VIEWER_LOG" 2>/dev/null | grep -ci "panic" || true)
 FRAME_SIZE=$(stat -c %s "$SOAK/frame.ppm" 2>/dev/null || echo 0)
