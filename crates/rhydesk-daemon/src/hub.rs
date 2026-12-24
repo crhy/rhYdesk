@@ -21,7 +21,8 @@ use std::thread;
 use std::time::{Duration, SystemTime};
 
 use rhydesk_directory::{
-    Access, AccessError, Clock, Grant, GrantStore, ReplayLog, SystemClock, Ticket, TicketError,
+    Access, AccessError, Clock, Grant, GrantStore, ReplayLog, SystemClock, Ticket, TicketEpoch,
+    TicketError,
 };
 use rhydesk_identity::{DeviceId, Identity};
 use rhydesk_transport::StaticKeys;
@@ -410,6 +411,13 @@ impl DaemonHub {
         let Some(phone_grant) = phone_grant else {
             return Err(TicketError::NoStandingGrant);
         };
+        // A revoked phone or a new QR raises the epoch: tickets the phone
+        // issued before that moment are stale, even though the grant list no
+        // longer remembers them individually.
+        let epoch = TicketEpoch::open(&self.data_dir)?;
+        if ticket.issued_secs() < epoch.cutoff(&phone_device) {
+            return Err(TicketError::Stale);
+        }
         if ticket.scope().intersect(phone_grant.scope()) != ticket.scope() {
             return Err(TicketError::ScopeTooWide);
         }
@@ -427,6 +435,61 @@ impl DaemonHub {
             .map_err(|error| TicketError::GrantStore(error.to_string()))?;
         log.record(*ticket.ticket_id())?;
         Ok(grant)
+    }
+
+    /// Revoke one client now and close its session (issue #39 step 5). The
+    /// tick also catches the change through `access.json`, so the session ends
+    /// within a second either way.
+    pub fn revoke_client(&self, device: DeviceId) -> Result<(), DaemonError> {
+        let (closed, _) = GrantStore::open(&self.data_dir)
+            .map_err(|error| DaemonError::Protocol(error.to_string()))?
+            .revoke(&device)
+            .map_err(|error| DaemonError::Protocol(error.to_string()))?;
+        for device in closed {
+            self.revoke_now(device);
+        }
+        Ok(())
+    }
+
+    /// Revoke a phone and everything it passed on, and raise its ticket epoch
+    /// so its unused tickets are stale (issue #39 step 5). Existing grants of
+    /// other phones stay.
+    pub fn revoke_phone(&self, phone: DeviceId) -> Result<(), DaemonError> {
+        let (closed, _) = GrantStore::open(&self.data_dir)
+            .map_err(|error| DaemonError::Protocol(error.to_string()))?
+            .revoke_phone(&phone)
+            .map_err(|error| DaemonError::Protocol(error.to_string()))?;
+        for device in closed {
+            self.revoke_now(device);
+        }
+        TicketEpoch::open(&self.data_dir)
+            .map_err(|error| DaemonError::Protocol(error.to_string()))?
+            .set(&phone, self.now())
+            .map_err(|error| DaemonError::Protocol(error.to_string()))?;
+        Ok(())
+    }
+
+    /// Revoke every grant now and close the active session (issue #39 step 5).
+    pub fn revoke_all(&self) -> Result<(), DaemonError> {
+        let (closed, _) = GrantStore::open(&self.data_dir)
+            .map_err(|error| DaemonError::Protocol(error.to_string()))?
+            .revoke_all()
+            .map_err(|error| DaemonError::Protocol(error.to_string()))?;
+        for device in closed {
+            self.revoke_now(device);
+        }
+        Ok(())
+    }
+
+    /// Issue a new QR for `phone`: raise its ticket epoch so tickets it issued
+    /// before now are stale. Existing grants stay (issue #39 step 5: "new QR
+    /// code ends open invitations and unused tickets, not existing grants").
+    pub fn new_qr(&self, phone: DeviceId) -> Result<(), DaemonError> {
+        TicketEpoch::open(&self.data_dir)
+            .map_err(|error| DaemonError::Protocol(error.to_string()))?
+            .set(&phone, self.now())
+            .map_err(|error| DaemonError::Protocol(error.to_string()))?;
+        Ok(())
     }
 
     /// Every grant's unattended window, read fresh from disk.
@@ -1709,6 +1772,205 @@ mod tests {
             .accept_ticket(ticket.signed_bytes(), presenter.device_id(), "Road laptop")
             .expect_err("a ticket for another host is refused");
         assert!(matches!(error, TicketError::WrongHost));
+
+        hub.stop();
+        testutil::cleanup(&dir);
+    }
+
+    #[test]
+    fn revoke_phone_revokes_the_phone_and_every_grant_it_passed_on() {
+        // Issue #39 step 5: revoking a phone revokes the phone, every grant
+        // with via = it, and raises its ticket epoch so its unused tickets are
+        // stale. Grants of other phones stay.
+        let dir = testutil::temp_dir("revoke-phone");
+        let host = Identity::generate();
+        let phone = Identity::generate();
+        let passed = Identity::generate();
+        let other_phone = Identity::generate();
+
+        let store = GrantStore::open(&dir).unwrap();
+        store
+            .issue_standing(
+                *host.device_id(),
+                *phone.device_id(),
+                "Phone",
+                ScopeFlags::VIEW,
+                None,
+                None,
+            )
+            .unwrap();
+        store
+            .issue_standing(
+                *host.device_id(),
+                *passed.device_id(),
+                "Passed laptop",
+                ScopeFlags::VIEW,
+                None,
+                Some(*phone.device_id()),
+            )
+            .unwrap();
+        store
+            .issue_standing(
+                *host.device_id(),
+                *other_phone.device_id(),
+                "Other phone",
+                ScopeFlags::VIEW,
+                None,
+                None,
+            )
+            .unwrap();
+
+        let hub = DaemonHub::new(host.clone(), StaticKeys::generate(), dir.to_path_buf());
+        hub.revoke_phone(*phone.device_id()).unwrap();
+
+        let access = Access::open(&dir).unwrap();
+        assert!(access.get(phone.device_id()).unwrap().is_revoked());
+        assert!(access.get(passed.device_id()).unwrap().is_revoked());
+        assert!(!access.get(other_phone.device_id()).unwrap().is_revoked());
+
+        // The phone's own grant is revoked, so its ticket is refused; the
+        // epoch also moved past it, so even a fresh ticket is stale.
+        let mut ticket_id_bytes = [0u8; 16];
+        ticket_id_bytes[0] = 21;
+        let ticket = Ticket::issue(
+            TicketId::from_bytes(ticket_id_bytes),
+            &phone,
+            *host.device_id(),
+            ScopeFlags::VIEW,
+            None,
+            SystemClock.now_unix_secs() - 10,
+        );
+        let error = hub
+            .accept_ticket(ticket.signed_bytes(), passed.device_id(), "Passed laptop")
+            .expect_err("a revoked phone's ticket is refused");
+        assert!(matches!(error, TicketError::NoStandingGrant));
+        let epoch = TicketEpoch::open(&dir).unwrap();
+        assert!(epoch.cutoff(phone.device_id()) > 0, "the epoch was raised");
+
+        hub.stop();
+        testutil::cleanup(&dir);
+    }
+
+    #[test]
+    fn a_revoked_client_cannot_come_back_with_an_old_ticket() {
+        // Issue #39 step 5: a revoked client's old ticket is a replay; a new
+        // ticket issued before the epoch is stale.
+        let dir = testutil::temp_dir("revoke-client-ticket");
+        let host = Identity::generate();
+        let phone = Identity::generate();
+        let client = Identity::generate();
+
+        GrantStore::open(&dir)
+            .unwrap()
+            .issue_standing(
+                *host.device_id(),
+                *phone.device_id(),
+                "Phone",
+                ScopeFlags::VIEW,
+                None,
+                None,
+            )
+            .unwrap();
+
+        let hub = DaemonHub::new(host.clone(), StaticKeys::generate(), dir.to_path_buf());
+        let mut ticket_id_bytes = [0u8; 16];
+        ticket_id_bytes[0] = 23;
+        let issued = SystemClock.now_unix_secs();
+        let ticket = Ticket::issue(
+            TicketId::from_bytes(ticket_id_bytes),
+            &phone,
+            *host.device_id(),
+            ScopeFlags::VIEW,
+            Some(*client.device_id()),
+            issued,
+        );
+        hub.accept_ticket(ticket.signed_bytes(), client.device_id(), "Client")
+            .expect("first ticket accepted");
+
+        // Revoke the client; the same ticket is a replay.
+        hub.revoke_client(*client.device_id()).unwrap();
+        let replay = hub
+            .accept_ticket(ticket.signed_bytes(), client.device_id(), "Client")
+            .expect_err("the old ticket is a replay");
+        assert!(matches!(replay, TicketError::Replay));
+
+        // A new ticket issued before the epoch (raised by a new QR) is stale
+        // even with a fresh ID; the phone's grant stays live.
+        hub.new_qr(*phone.device_id()).unwrap();
+        let mut new_id = [0u8; 16];
+        new_id[0] = 24;
+        let newer = Ticket::issue(
+            TicketId::from_bytes(new_id),
+            &phone,
+            *host.device_id(),
+            ScopeFlags::VIEW,
+            Some(*client.device_id()),
+            issued - 5,
+        );
+        let stale = hub
+            .accept_ticket(newer.signed_bytes(), client.device_id(), "Client")
+            .expect_err("a ticket before the epoch is stale");
+        assert!(matches!(stale, TicketError::Stale));
+
+        hub.stop();
+        testutil::cleanup(&dir);
+    }
+
+    #[test]
+    fn new_qr_raises_the_epoch_and_keeps_existing_grants() {
+        // Issue #39 step 5: "new QR code ends open invitations and unused
+        // tickets, not existing grants."
+        let dir = testutil::temp_dir("new-qr");
+        let host = Identity::generate();
+        let phone = Identity::generate();
+        let client = Identity::generate();
+
+        GrantStore::open(&dir)
+            .unwrap()
+            .issue_standing(
+                *host.device_id(),
+                *phone.device_id(),
+                "Phone",
+                ScopeFlags::VIEW,
+                None,
+                None,
+            )
+            .unwrap();
+        GrantStore::open(&dir)
+            .unwrap()
+            .issue_standing(
+                *host.device_id(),
+                *client.device_id(),
+                "Client",
+                ScopeFlags::VIEW,
+                None,
+                Some(*phone.device_id()),
+            )
+            .unwrap();
+
+        let hub = DaemonHub::new(host.clone(), StaticKeys::generate(), dir.to_path_buf());
+        hub.new_qr(*phone.device_id()).unwrap();
+
+        // The existing grants are still live.
+        let access = Access::open(&dir).unwrap();
+        assert!(!access.get(phone.device_id()).unwrap().is_revoked());
+        assert!(!access.get(client.device_id()).unwrap().is_revoked());
+
+        // A ticket the phone issued before the new QR is stale.
+        let mut ticket_id_bytes = [0u8; 16];
+        ticket_id_bytes[0] = 25;
+        let ticket = Ticket::issue(
+            TicketId::from_bytes(ticket_id_bytes),
+            &phone,
+            *host.device_id(),
+            ScopeFlags::VIEW,
+            None,
+            SystemClock.now_unix_secs() - 10,
+        );
+        let error = hub
+            .accept_ticket(ticket.signed_bytes(), client.device_id(), "Client")
+            .expect_err("a ticket before the new QR is stale");
+        assert!(matches!(error, TicketError::Stale));
 
         hub.stop();
         testutil::cleanup(&dir);

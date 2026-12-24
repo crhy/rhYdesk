@@ -61,6 +61,9 @@ pub enum TicketError {
     /// The ticket ID was already accepted.
     #[error("pairing ticket was already used")]
     Replay,
+    /// The ticket predates the phone's revocation or a new QR.
+    #[error("pairing ticket predates the phone's revocation")]
+    Stale,
     /// The phone does not hold a live standing grant from a QR.
     #[error("phone does not hold a standing grant from a QR")]
     NoStandingGrant,
@@ -473,6 +476,65 @@ impl ReplayLog {
     }
 }
 
+/// The file holding the per-phone ticket epoch: the instant from which a
+/// phone's tickets are accepted. Revoking a phone or issuing a new QR raises
+/// the epoch, so tickets the phone issued before that moment are stale.
+pub const TICKET_EPOCH_FILE: &str = "ticket-epoch.json";
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct TicketEpochFile {
+    version: u32,
+    /// Each phone's public key as 64 hex characters, mapped to the cutoff.
+    cutoffs: Vec<(String, u64)>,
+}
+
+/// The host's per-phone ticket epoch, so a revoked phone's old tickets (and a
+/// new QR's) are refused while existing grants stay.
+pub struct TicketEpoch {
+    path: std::path::PathBuf,
+    cutoffs: Vec<(String, u64)>,
+}
+
+impl TicketEpoch {
+    /// Open the epoch file in `directory`; a missing file is an empty epoch.
+    pub fn open(directory: impl AsRef<Path>) -> Result<Self, TicketError> {
+        let directory = directory.as_ref().to_path_buf();
+        let path = directory.join(TICKET_EPOCH_FILE);
+        let file = read_json::<TicketEpochFile>(&path)?;
+        let cutoffs = match file {
+            Some(file) if file.version == 1 => file.cutoffs,
+            _ => Vec::new(),
+        };
+        Ok(Self { path, cutoffs })
+    }
+
+    /// The cutoff for `phone`: tickets issued before this are stale. 0 when
+    /// the phone has no epoch (every ticket is fine).
+    pub fn cutoff(&self, phone: &DeviceId) -> u64 {
+        let key = phone.to_string();
+        self.cutoffs
+            .iter()
+            .find(|(k, _)| *k == key)
+            .map(|(_, v)| *v)
+            .unwrap_or(0)
+    }
+
+    /// Raise `phone`'s epoch to `now` and persist.
+    pub fn set(&mut self, phone: &DeviceId, now: u64) -> Result<(), TicketError> {
+        let key = phone.to_string();
+        match self.cutoffs.iter_mut().find(|(k, _)| *k == key) {
+            Some((_, value)) => *value = now,
+            None => self.cutoffs.push((key, now)),
+        }
+        let file = TicketEpochFile {
+            version: 1,
+            cutoffs: self.cutoffs.clone(),
+        };
+        write_json(&self.path, &file)?;
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -588,6 +650,21 @@ mod tests {
         assert!(log.contains(&id));
         let reopened = ReplayLog::open(&dir).expect("log reopens");
         assert!(reopened.contains(&id));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn the_ticket_epoch_raises_and_refuses_old_tickets() {
+        // Issue #39 step 5: a new QR or a revoked phone raises the epoch, so a
+        // ticket issued before it is stale; one issued after is fine.
+        let dir = temp_dir("epoch");
+        let phone = Identity::generate();
+        let mut epoch = TicketEpoch::open(&dir).expect("epoch opens");
+        assert_eq!(epoch.cutoff(phone.device_id()), 0);
+        epoch.set(phone.device_id(), 5_000).expect("epoch set");
+        let reopened = TicketEpoch::open(&dir).expect("epoch reopens");
+        assert_eq!(reopened.cutoff(phone.device_id()), 5_000);
+        assert_eq!(reopened.cutoff(Identity::generate().device_id()), 0);
         std::fs::remove_dir_all(&dir).ok();
     }
 }

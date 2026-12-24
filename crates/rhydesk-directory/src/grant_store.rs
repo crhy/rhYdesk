@@ -349,6 +349,30 @@ impl GrantStore {
         })?;
         Ok((closed, generation))
     }
+
+    /// Revoke a phone and everything it passed on (issue #39 step 5): the
+    /// phone's own grant, and every grant whose `via` is this phone. Returns
+    /// the device IDs whose sessions must be closed now, plus the generation
+    /// after the write. Unused tickets are invalidated separately by the
+    /// ticket epoch (the host does not store issued tickets, only used ones).
+    pub fn revoke_phone(&self, phone: &DeviceId) -> Result<(Vec<DeviceId>, u64), GrantStoreError> {
+        let expected = self.generation();
+        let mut closed = Vec::new();
+        let generation = self.compare_and_swap(expected, |grants| {
+            let mut changed = false;
+            for grant in grants.iter_mut() {
+                let is_phone = grant.subject == *phone;
+                let is_passed_on = grant.via() == Some(*phone);
+                if (is_phone || is_passed_on) && !grant.revoked {
+                    grant.revoked = true;
+                    changed = true;
+                    closed.push(grant.subject);
+                }
+            }
+            changed
+        })?;
+        Ok((closed, generation))
+    }
 }
 
 fn load(path: &Path) -> Result<State, GrantStoreError> {
@@ -446,6 +470,33 @@ mod tests {
         let attended = access.get(&studio).unwrap();
         assert!(!attended.is_standing());
         assert_eq!(attended.via(), None);
+        testutil::cleanup(&dir);
+    }
+
+    #[test]
+    fn revoke_phone_revokes_the_phone_and_every_grant_it_passed_on() {
+        // Issue #39 step 5: revoking a phone revokes its own grant and every
+        // grant with via = it; other phones' grants stay.
+        let dir = testutil::temp_dir("revoke-phone-store");
+        let store = GrantStore::open(&dir).unwrap();
+        let (host, phone, passed, other) = (device_id(9), device_id(1), device_id(2), device_id(3));
+        store
+            .issue_standing(host, phone, "Phone", ScopeFlags::VIEW, None, None)
+            .unwrap();
+        store
+            .issue_standing(host, passed, "Passed", ScopeFlags::VIEW, None, Some(phone))
+            .unwrap();
+        store
+            .issue_standing(host, other, "Other", ScopeFlags::VIEW, None, None)
+            .unwrap();
+
+        let (closed, _) = store.revoke_phone(&phone).unwrap();
+        assert!(closed.contains(&passed));
+
+        let access = read_access(&dir);
+        assert!(access.get(&phone).unwrap().is_revoked());
+        assert!(access.get(&passed).unwrap().is_revoked());
+        assert!(!access.get(&other).unwrap().is_revoked());
         testutil::cleanup(&dir);
     }
 
