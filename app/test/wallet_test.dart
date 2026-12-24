@@ -129,6 +129,31 @@ void main() {
     expect(find.text('2 desktops sent, valid for 300s.'), findsOneWidget);
   });
 
+  testWidgets('the send dialog says works on the same network only when the '
+      'ticket carries no mesh block', (tester) async {
+    final backend = FakeBackend(machine: machine(), wallet: twoDesktops());
+    await openWallet(tester, backend);
+
+    // A QR send: the ticket carries no known client, so no mesh block.
+    await tester.tap(find.widgetWithText(FilledButton, 'Send'));
+    await tester.pumpAndSettle();
+    await tester.tap(dialogButton('Send'));
+    await tester.pumpAndSettle();
+    expect(find.text('Works on the same network only.'), findsOneWidget);
+
+    // The linked computer delivery: the host answered the mesh request, so
+    // the ticket carries the mesh block and the phone stays quiet.
+    await tester.tap(dialogButton('Done'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.widgetWithText(FilledButton, 'Send'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Linked computer'));
+    await tester.pumpAndSettle();
+    await tester.tap(dialogButton('Send'));
+    await tester.pumpAndSettle();
+    expect(find.text('Works on the same network only.'), findsNothing);
+  });
+
   testWidgets('wallet rows say where the background claim stands',
       (tester) async {
     final backend = FakeBackend(machine: machine(), wallet: [

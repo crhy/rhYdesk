@@ -671,6 +671,7 @@ class FakeBackend implements Backend {
       qrText: request.targetKind == 'qr' ? 'rhYdesk-bundle:fake' : null,
       expiresInSecs: BigInt.from(300),
       deliveredTo: request.targetKind,
+      sameNetworkOnly: request.targetKind != 'computer',
     );
   }
 

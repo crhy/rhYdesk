@@ -520,6 +520,8 @@ void main() {
     await tester.tap(find.byIcon(Icons.content_paste_go));
     await tester.pumpAndSettle();
 
+    // qr3b step 8: the chip shows a message instead of changing the inbound
+    // grant on the viewer's own computer.
     expect(
       backend.listAccess().single.scopes,
       ['view', 'control'],

@@ -887,9 +887,10 @@ fn pump(
                                 return Err(DaemonError::Protocol("mesh request too large".into()));
                             }
                             let request: MeshRequest = serde_json::from_slice(&message[1..])?;
-                            request.client.parse::<DeviceId>().map_err(|_| {
-                                DaemonError::Protocol("invalid client device id".into())
-                            })?;
+                            let client_device =
+                                request.client.parse::<DeviceId>().map_err(|_| {
+                                    DaemonError::Protocol("invalid client device id".into())
+                                })?;
                             if !hub.is_qr_paired_phone(device) {
                                 let reply = MeshReply {
                                     login_server: None,
@@ -909,11 +910,14 @@ fn pump(
                             // the reply goes out on the pump's next pass.
                             let hub_work = hub.clone();
                             let requester = *device;
+                            let passed_on = client_device;
                             let reply_tx = mesh_tx.clone();
                             std::thread::spawn(move || {
-                                let reply = match hub_work
-                                    .issue_client_mesh_key(&requester, &request.name)
-                                {
+                                let reply = match hub_work.issue_client_mesh_key(
+                                    &requester,
+                                    &passed_on,
+                                    &request.name,
+                                ) {
                                     Ok(Some(mesh)) => MeshReply {
                                         login_server: Some(mesh.login_server),
                                         auth_key: Some(mesh.auth_key),
