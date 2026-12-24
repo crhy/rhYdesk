@@ -20,6 +20,7 @@ import socket, sys, threading, time
 
 port = int(sys.argv[1])
 count_file = sys.argv[2]
+peer_file = sys.argv[3]
 sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
 sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
 sock.bind(("127.0.0.1", port))
@@ -32,7 +33,7 @@ def accept_loop():
     global count
     while True:
         try:
-            conn, _ = sock.accept()
+            conn, peer = sock.accept()
         except OSError:
             return
         with lock:
@@ -41,6 +42,8 @@ def accept_loop():
         conn.close()
         with open(count_file, "w") as f:
             f.write(str(n))
+        with open(peer_file, "a") as f:
+            f.write(f"{peer[0]}:{peer[1]}\n")
 
 
 threading.Thread(target=accept_loop, daemon=True).start()
@@ -51,8 +54,8 @@ EOF
 unshare -Urn bash -c "
 ip link set lo up
 ip addr add 10.0.0.5/24 dev lo
-python3 '$COUNT_DIR/listen.py' 21001 '$COUNT_DIR/count-21001' &
-python3 '$COUNT_DIR/listen.py' 21002 '$COUNT_DIR/count-21002' &
+python3 '$COUNT_DIR/listen.py' 21001 '$COUNT_DIR/count-21001' '$COUNT_DIR/peers-21001' &
+python3 '$COUNT_DIR/listen.py' 21002 '$COUNT_DIR/count-21002' '$COUNT_DIR/peers-21002' &
 sleep 1
 cd '$REPO_ROOT'
 RHYDESK_REQUIRE_XVFB=1 RUSTC=/usr/bin/rustc RUSTDOC=/usr/bin/rustdoc /usr/bin/cargo test --workspace

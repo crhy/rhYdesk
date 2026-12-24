@@ -441,10 +441,15 @@ fn save_host(
             )?;
         }
     }
-    computers.add_route(
-        &pairing.device_id,
-        &SocketAddr::new(pairing.addr.ip(), rhydesk_core::DEFAULT_PORT).to_string(),
-    )?;
+    // A LAN pairing answered on the one-use share listener; the daemon is at
+    // DEFAULT_PORT on that IP. A loopback pairing answered on the daemon
+    // itself, so the exact listener below is already the service route.
+    if !pairing.addr.ip().is_loopback() {
+        computers.add_route(
+            &pairing.device_id,
+            &SocketAddr::new(pairing.addr.ip(), rhydesk_core::DEFAULT_PORT).to_string(),
+        )?;
+    }
     // Receipt recovery still needs the exact listener that approved the claim.
     computers.add_route(&pairing.device_id, &pairing.addr.to_string())?;
     computers.note_authenticated(&pairing.device_id)?;

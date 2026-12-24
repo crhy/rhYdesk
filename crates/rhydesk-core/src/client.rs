@@ -506,10 +506,14 @@ fn connect_candidates(
     record: &PeerRecord,
     options: &ClientOptions,
 ) -> Result<Vec<SocketAddr>, CoreError> {
+    // A loopback pairing answered on the daemon itself, so the remembered
+    // route's port is the service port; dialling DEFAULT_PORT on a loopback IP
+    // would reach a port nothing there listens on. LAN pairings keep the
+    // daemon-port candidate (the share listener that answered is one-use).
     let port = options
         .port
         .or_else(|| options.host.map(|host| host.port()))
-        .unwrap_or(crate::DEFAULT_PORT);
+        .unwrap_or_else(|| loopback_service_port(record.routes()).unwrap_or(crate::DEFAULT_PORT));
     let mut resolver = RouteResolver::new();
     resolver.remember(record.routes());
     if let Some(host) = options.host {
@@ -526,6 +530,16 @@ fn connect_candidates(
         )));
     }
     Ok(candidates)
+}
+
+/// The port of the first loopback remembered route, if any: a loopback pairing
+/// answered on the daemon itself, so that port is the service port.
+fn loopback_service_port(routes: &[String]) -> Option<u16> {
+    routes
+        .iter()
+        .filter_map(|route| route.parse::<SocketAddr>().ok())
+        .find(|addr| addr.ip().is_loopback())
+        .map(|addr| addr.port())
 }
 
 /// Collect the host's endpoint hints from one KIND_ENDPOINTS message (design

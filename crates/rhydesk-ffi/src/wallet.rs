@@ -664,10 +664,12 @@ fn save_linked_computer(
 }
 
 /// The address a session dials: the linked computer's IP at the session
-/// service port. The link answered on a temporary listener port that is gone
-/// once the link ends; the host daemon answers on [`DEFAULT_PORT`].
+/// service port. A LAN link answered on a temporary listener port that is gone
+/// once the link ends; the host daemon answers on [`DEFAULT_PORT`]. A loopback
+/// link is the daemon itself, so the answering port is the service port.
 fn service_route(addr: &str) -> String {
     match addr.parse::<SocketAddr>() {
+        Ok(parsed) if parsed.ip().is_loopback() => parsed.to_string(),
         Ok(parsed) => SocketAddr::from((parsed.ip(), rhydesk_core::DEFAULT_PORT)).to_string(),
         Err(_) => addr.to_string(),
     }
@@ -3382,10 +3384,9 @@ mod tests {
         let computers = Computers::open(&phone_dir).unwrap();
         let record = computers.get(device_id).unwrap();
         assert_eq!(record.alias(), "Studio PC");
-        // The route is the computer's address at the session service port,
-        // not the link's temporary listener.
-        let service = SocketAddr::from((addr.ip(), rhydesk_core::DEFAULT_PORT));
-        assert_eq!(record.routes(), [service.to_string()].as_slice());
+        // A loopback link answered on the daemon itself, so the route is the
+        // computer's address at the port that answered, not DEFAULT_PORT.
+        assert_eq!(record.routes(), [addr.to_string()].as_slice());
         assert!(record.last_authenticated().is_some());
         assert!(computers.connectable(device_id).is_ok());
 
@@ -3637,19 +3638,17 @@ mod tests {
             link_status().phase == LINK_PHASE_LINKED && join_status().phase == LINK_PHASE_LINKED
         });
 
-        // The phone's directory holds both addresses at the session service
-        // port, the one that answered first.
+        // The phone's directory holds both addresses, the one that answered
+        // first: the loopback one at the port that answered, the LAN one at the
+        // session service port.
         let (desktop_identity, _) = load_vault_identity(&desktop_dir).unwrap();
         let computers = Computers::open(&phone_dir).unwrap();
         let record = computers.get(desktop_identity.device_id()).unwrap();
-        let service = |ip: IpAddr| SocketAddr::from((ip, rhydesk_core::DEFAULT_PORT));
-        assert_eq!(
-            record.routes()[0],
-            service(IpAddr::from(Ipv4Addr::LOCALHOST)).to_string()
-        );
-        assert!(record
-            .routes()
-            .contains(&service(IpAddr::from(Ipv4Addr::new(192, 0, 2, 1))).to_string()));
+        let loopback_service = SocketAddr::from((Ipv4Addr::LOCALHOST, addr.port()));
+        let lan_service =
+            SocketAddr::from((Ipv4Addr::new(192, 0, 2, 1), rhydesk_core::DEFAULT_PORT));
+        assert_eq!(record.routes()[0], loopback_service.to_string());
+        assert!(record.routes().contains(&lan_service.to_string()));
         wallet_link_cancel().unwrap();
         cleanup(&desktop_dir);
         cleanup(&phone_dir);
