@@ -1025,11 +1025,10 @@ mod tests {
     use crate::desktop::VIDEO_AGE_BUDGET;
     use crate::notify::SessionMode;
     use crate::protocol::{
-        clipboard_message, clipboard_payload, hex_encode, message_kind, ConsentResult,
-        EndpointList, Frame, FrameAssembler, Hello, HelloAck, InputEvent, MouseButton,
-        SessionRequest, TicketMessage, Warning, CODEC_VP9, HELLO_MAX_BYTES, HELLO_VERSION,
-        KIND_CLIPBOARD, KIND_CONSENT, KIND_ENDPOINTS, KIND_FRAME, KIND_INPUT, KIND_KEYFRAME,
-        KIND_REQUEST, KIND_TICKET, KIND_WARNING, MAX_CHUNK_BODY, MAX_ENDPOINTS,
+        hex_encode, ConsentResult, EndpointList, Frame, FrameAssembler, Hello, HelloAck,
+        InputEvent, MouseButton, SessionRequest, TicketMessage, Warning, CODEC_VP9,
+        HELLO_MAX_BYTES, HELLO_VERSION, KIND_CONSENT, KIND_ENDPOINTS, KIND_FRAME, KIND_INPUT,
+        KIND_KEYFRAME, KIND_REQUEST, KIND_TICKET, KIND_WARNING, MAX_CHUNK_BODY, MAX_ENDPOINTS,
     };
     use crate::source::{
         FrameQueue, FrameSource, InputSink, NoopInputSink, NullFrameSource, RecordingSink,
@@ -1517,7 +1516,9 @@ mod tests {
         let mut message = vec![KIND_MESH_REQUEST];
         message.extend_from_slice(
             &serde_json::to_vec(&MeshRequest {
-                client: phone.device_id().to_string(),
+                // The key is for the computer the phone passes the host on
+                // to, which the host has never seen; the phone is who asks.
+                client: Identity::generate().device_id().to_string(),
                 name: "Phone".to_string(),
             })
             .unwrap(),
@@ -3374,6 +3375,9 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_qr_claim_session_pastes_the_hosts_copy() {
+        use rhydesk_core::protocol::{
+            clipboard_message, clipboard_payload, message_kind, KIND_CLIPBOARD,
+        };
         use rhydesk_session::{
             xvfb::{x_access, Xvfb},
             ClipboardGrant, SessionClipboard,
@@ -3464,9 +3468,16 @@ mod tests {
         let reader = std::thread::spawn(move || {
             let mut session = session;
             let mut buffer = Vec::new();
+            let give_up = Instant::now() + Duration::from_secs(20);
             loop {
                 if session.recv(&mut buffer).is_err() {
-                    return session;
+                    // A quiet moment ends a read, not the session: the app
+                    // goes on listening too.
+                    if Instant::now() >= give_up {
+                        return session;
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
                 }
                 if matches!(message_kind(&buffer), Ok(KIND_CLIPBOARD)) {
                     if let Ok(payload) = clipboard_payload(&buffer) {
@@ -3492,8 +3503,18 @@ mod tests {
             // Keep the host's clipboard serving its selection request while the
             // session's worker reads it (issue #20's end-to-end test does the
             // same on both sides).
-            let _ = host_clip.get_text();
-            match rx.recv_timeout(Duration::from_millis(300)) {
+            // A program that holds a selection answers whenever it is asked:
+            // answering only once per round missed the worker's request for as
+            // long as both kept the same rhythm.
+            let round = Instant::now() + Duration::from_millis(300);
+            let answer = loop {
+                let _ = host_clip.get_text();
+                match rx.recv_timeout(Duration::from_millis(5)) {
+                    Err(_) if Instant::now() < round => {}
+                    answer => break answer,
+                }
+            };
+            match answer {
                 Ok(received) => break received,
                 Err(_) => assert!(
                     Instant::now() < deadline,
