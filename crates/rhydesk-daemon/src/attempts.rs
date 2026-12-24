@@ -1,0 +1,358 @@
+//! The seven-day record of refused connection attempts and the red warning
+//! they raise (issue #40).
+//!
+//! Every refused connection - busy, revoked, expired, wrong credentials, not
+//! accepting - is one [`Attempt`]: when it happened, from where, which device
+//! (when the hello proved one), the name the inbound list knows and the name
+//! the stranger claimed, and why it was refused. The list is bounded to
+//! [`ATTEMPTS_MAX`] entries and kept for [`ATTEMPT_KEEP_SECS`], persisted in
+//! the data directory so a restart does not lose the week.
+//!
+//! A warning is raised at most once per address in [`WARN_WINDOW_SECS`]: the
+//! attempts folded into a suppressed warning are counted and shown as "and N
+//! more", so a port scan that sends no valid preface is counted, not shown one
+//! connection at a time. The place is an offline estimate built by
+//! [`crate::place`]; this module only shapes the words.
+
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+use rhydesk_core::protocol::Warning;
+use rhydesk_identity::DeviceId;
+use serde::{Deserialize, Serialize};
+
+use crate::lock::lock_state;
+
+/// The file the attempt list is persisted in, inside the data directory.
+const ATTEMPTS_FILE: &str = "attempts.json";
+
+/// How many attempts the list keeps: the bounded tail (issue #40 step 2).
+pub const ATTEMPTS_MAX: usize = 500;
+
+/// How long an attempt is kept: seven days (issue #40 step 2).
+pub const ATTEMPT_KEEP_SECS: u64 = 7 * 24 * 60 * 60;
+
+/// How long one address waits between two warnings: sixty seconds (issue
+/// #40 step 2). Attempts inside the window are folded into the next warning.
+pub const WARN_WINDOW_SECS: u64 = 60;
+
+/// Why one connection attempt was refused (issue #40 step 2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AttemptReason {
+    /// Somebody is already connected (one controller at a time).
+    Busy,
+    /// The device's access was revoked.
+    Revoked,
+    /// The device's grant expired.
+    Expired,
+    /// The credentials were wrong, malformed or unknown.
+    WrongCredentials,
+    /// The machine is not accepting connections right now.
+    NotAccepting,
+}
+
+impl AttemptReason {
+    /// The plain words the warning shows for this reason.
+    pub fn words(self) -> &'static str {
+        match self {
+            Self::Busy => "somebody is already connected",
+            Self::Revoked => "access revoked",
+            Self::Expired => "access grant expired",
+            Self::WrongCredentials => "wrong credentials",
+            Self::NotAccepting => "this computer is not accepting connections right now",
+        }
+    }
+}
+
+/// One refused connection attempt (issue #40 step 2).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Attempt {
+    /// When it happened, unix seconds (the hub's clock).
+    pub time: u64,
+    /// The peer address the daemon saw, "ip:port".
+    pub peer: String,
+    /// The device ID, when the hello proved one.
+    pub device: Option<DeviceId>,
+    /// The name the inbound list knows for the device, when there is one.
+    pub name: Option<String>,
+    /// The name the stranger claimed in its hello, untrusted.
+    pub claimed: Option<String>,
+    /// Why it was refused.
+    pub reason: AttemptReason,
+}
+
+/// Whether to raise a warning now, and how many further attempts from this
+/// address it folds in ("and N more").
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Gate {
+    /// Show a warning now.
+    pub warn: bool,
+    /// How many further attempts from this address were folded into it.
+    pub more: u32,
+}
+
+/// The last warning shown for one address, and how many were folded since.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+struct WarnState {
+    last: u64,
+    suppressed: u32,
+}
+
+/// The persisted shape of the attempt list.
+#[derive(Default, Serialize, Deserialize)]
+struct LogFile {
+    entries: Vec<Attempt>,
+    warned: HashMap<String, WarnState>,
+}
+
+/// The bounded, seven-day record of refused attempts and the warning gate.
+pub struct AttemptLog {
+    inner: Mutex<LogFile>,
+    path: PathBuf,
+}
+
+impl AttemptLog {
+    /// Open the log in `data_dir`, reading the persisted list when it is there
+    /// and well-formed. A missing or corrupt file starts an empty week.
+    pub fn open(data_dir: &Path) -> Self {
+        let path = data_dir.join(ATTEMPTS_FILE);
+        let inner = std::fs::read(&path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<LogFile>(&bytes).ok())
+            .unwrap_or_default();
+        Self {
+            inner: Mutex::new(inner),
+            path,
+        }
+    }
+
+    /// Record one attempt, prune the list to seven days and [`ATTEMPTS_MAX`],
+    /// and decide whether to raise a warning now. The gate folds attempts from
+    /// one address inside [`WARN_WINDOW_SECS`] into the next warning, so a scan
+    /// is counted, not shown one connection at a time.
+    pub fn record(&self, attempt: &Attempt, now: u64) -> Gate {
+        let mut log = lock_state(&self.inner, "attempt log");
+        log.entries.push(attempt.clone());
+        let cutoff = now.saturating_sub(ATTEMPT_KEEP_SECS);
+        log.entries.retain(|entry| entry.time >= cutoff);
+        if log.entries.len() > ATTEMPTS_MAX {
+            let drop = log.entries.len() - ATTEMPTS_MAX;
+            log.entries.drain(0..drop);
+        }
+
+        let key = ip_key(&attempt.peer);
+        let gate = match log.warned.get(&key) {
+            Some(state) if now.saturating_sub(state.last) < WARN_WINDOW_SECS => {
+                let state = log.warned.get_mut(&key).expect("the key was just read");
+                state.suppressed = state.suppressed.saturating_add(1);
+                Gate {
+                    warn: false,
+                    more: state.suppressed,
+                }
+            }
+            _ => {
+                // Show now: carry the folded count from the last window, then
+                // start a fresh window.
+                let more = log.warned.get(&key).map(|state| state.suppressed).unwrap_or(0);
+                log.warned.insert(key, WarnState { last: now, suppressed: 0 });
+                Gate { warn: true, more }
+            }
+        };
+        drop(log);
+        self.save();
+        gate
+    }
+
+    /// The attempts kept, oldest first.
+    pub fn entries(&self) -> Vec<Attempt> {
+        lock_state(&self.inner, "attempt log").entries.clone()
+    }
+
+    /// Persist the list, best effort: a failed write never breaks a session.
+    fn save(&self) {
+        let log = lock_state(&self.inner, "attempt log");
+        if let Ok(bytes) = serde_json::to_vec(&*log) {
+            let _ = std::fs::write(&self.path, bytes);
+        }
+    }
+}
+
+/// The address's IP as the warning gate's key: the port never throttles a
+/// warning, only the host does.
+fn ip_key(peer: &str) -> String {
+    peer.parse::<SocketAddr>()
+        .map(|addr| addr.ip().to_string())
+        .unwrap_or_else(|_| peer.to_string())
+}
+
+/// Build the warning for one attempt: who, address, place, time, reason and
+/// the folded count (issue #40 step 4). The stranger's claimed name is cut and
+/// cleaned; a known device's name is shown as the inbound list knows it.
+pub fn warning_for(attempt: &Attempt, more: u32, place: &str) -> Warning {
+    Warning {
+        time: attempt.time,
+        who: who_text(attempt),
+        address: attempt.peer.clone(),
+        place: place.to_string(),
+        reason: attempt.reason.words().to_string(),
+        known: attempt.name.is_some(),
+        device: attempt.device.map(|id| id.to_string()),
+        more,
+    }
+}
+
+/// Who tried, for the warning: the known name, "calls itself ..." for a
+/// stranger's claim, or "Unknown device" (issue #40 step 4).
+pub fn who_text(attempt: &Attempt) -> String {
+    if let Some(name) = &attempt.name {
+        return name.clone();
+    }
+    if let Some(claimed) = &attempt.claimed {
+        return format!("calls itself {}", sanitize_name(claimed));
+    }
+    "Unknown device".to_string()
+}
+
+/// A stranger's claimed name, made safe to show (issue #40 step 4): at most
+/// 40 characters, no control or direction characters. A name a stranger sends
+/// is untrusted, so it is cut and cleaned before it reaches the warning.
+pub fn sanitize_name(raw: &str) -> String {
+    let mut out = String::new();
+    for ch in raw.chars() {
+        if ch.is_control() || is_direction_character(ch) {
+            continue;
+        }
+        out.push(ch);
+        if out.chars().count() >= 40 {
+            break;
+        }
+    }
+    out.trim().to_string()
+}
+
+/// Whether `ch` is a Unicode bidirectional control or override character that
+/// can hide text on screen: the embedding, override, isolate and mark
+/// characters of the BiDi algorithm (U+202A..U+202E, U+2066..U+2069, U+200E,
+/// U+200F).
+fn is_direction_character(ch: char) -> bool {
+    matches!(ch,
+        '\u{202A}'..='\u{202E}'  
+        | '\u{2066}'..='\u{2069}'
+        | '\u{200E}'
+        | '\u{200F}'
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testutil;
+
+    fn attempt(peer: &str, reason: AttemptReason) -> Attempt {
+        Attempt {
+            time: 1_000,
+            peer: peer.to_string(),
+            device: None,
+            name: None,
+            claimed: None,
+            reason,
+        }
+    }
+
+    /// Issue #40 step 2: the list is bounded to [`ATTEMPTS_MAX`] and keeps
+    /// seven days; an older entry is pruned and the tail is cut.
+    #[test]
+    fn the_list_is_bounded_and_kept_seven_days() {
+        let dir = testutil::temp_dir("attempts-bound");
+        let log = AttemptLog::open(&dir);
+        for index in 0..(ATTEMPTS_MAX + 50) {
+            log.record(&attempt(&format!("203.0.113.{index}:4000"), AttemptReason::Busy), 1_000);
+        }
+        let entries = log.entries();
+        assert_eq!(entries.len(), ATTEMPTS_MAX, "the list is bounded");
+        // An entry older than seven days is pruned.
+        log.record(&attempt("198.51.100.7:4000", AttemptReason::Busy), 1_000 + ATTEMPT_KEEP_SECS + 1);
+        let entries = log.entries();
+        assert!(
+            entries.iter().all(|entry| entry.time >= 1_001),
+            "entries older than seven days are pruned"
+        );
+        testutil::cleanup(&dir);
+    }
+
+    /// Issue #40 step 2: at most one warning per address in sixty seconds; the
+    /// attempts inside the window are folded and counted ("and N more").
+    #[test]
+    fn one_warning_per_address_in_sixty_seconds_folds_the_rest() {
+        let dir = testutil::temp_dir("attempts-gate");
+        let log = AttemptLog::open(&dir);
+        let first = log.record(&attempt("203.0.113.9:4000", AttemptReason::Busy), 1_000);
+        assert!(first.warn, "the first attempt warns");
+        assert_eq!(first.more, 0);
+        for _ in 0..14 {
+            let gate = log.record(&attempt("203.0.113.9:4001", AttemptReason::Busy), 1_030);
+            assert!(!gate.warn, "an attempt inside the window is folded");
+        }
+        // After the window, the next attempt warns and carries the folded count.
+        let after = log.record(&attempt("203.0.113.9:4002", AttemptReason::Busy), 1_061);
+        assert!(after.warn, "after the window the next attempt warns");
+        assert_eq!(after.more, 14, "the folded attempts are counted");
+        // A different address warns on its own.
+        let other = log.record(&attempt("198.51.100.4:4000", AttemptReason::Busy), 1_000);
+        assert!(other.warn && other.more == 0);
+        testutil::cleanup(&dir);
+    }
+
+    /// Issue #40 step 4: a stranger's claimed name is cut to 40 characters and
+    /// loses control and direction characters; it is shown as "calls itself".
+    #[test]
+    fn a_strangers_name_is_cut_cleaned_and_shows_as_calls_itself() {
+        let raw = format!("{}\u{202E}{}", "A".repeat(60), "B".repeat(60));
+        let cleaned = sanitize_name(&raw);
+        assert_eq!(cleaned.chars().count(), 40, "cut to 40 characters");
+        assert!(!cleaned.contains('\u{202E}'), "direction characters are dropped");
+        assert!(cleaned.chars().all(|ch| !ch.is_control()), "control characters are dropped");
+
+        let mut claimer = attempt("203.0.113.9:4000", AttemptReason::Busy);
+        claimer.claimed = Some(raw);
+        assert_eq!(who_text(&claimer), format!("calls itself {cleaned}"));
+
+        let mut known = attempt("203.0.113.9:4000", AttemptReason::Busy);
+        known.name = Some("Road laptop".to_string());
+        assert_eq!(who_text(&known), "Road laptop");
+
+        let stranger = attempt("203.0.113.9:4000", AttemptReason::Busy);
+        assert_eq!(who_text(&stranger), "Unknown device");
+    }
+
+    /// Issue #40 step 2: a known device offers "Revoke this device" (known),
+    /// an unknown one "Block this address" (unknown); the device ID rides the
+    /// warning for the revoke action.
+    #[test]
+    fn the_warning_marks_known_devices_and_carries_their_id() {
+        let dir = testutil::temp_dir("attempts-warning");
+        let log = AttemptLog::open(&dir);
+        let mut known = attempt("203.0.113.9:4000", AttemptReason::Revoked);
+        known.name = Some("Road laptop".to_string());
+        known.device = Some(DeviceId::from_public_key(&[7u8; 32]));
+        let gate = log.record(&known, 1_000);
+        assert!(gate.warn && gate.more == 0);
+        let warning = warning_for(&known, gate.more, "approximately Dublin, Ireland");
+        assert!(warning.known, "a known device offers revoke");
+        assert_eq!(warning.who, "Road laptop");
+        assert_eq!(warning.place, "approximately Dublin, Ireland");
+        assert_eq!(warning.reason, "access revoked");
+        assert!(warning.device.is_some(), "the device ID rides the warning");
+
+        let mut stranger = attempt("198.51.100.4:4000", AttemptReason::WrongCredentials);
+        stranger.claimed = Some("mystery".to_string());
+        let warning = warning_for(&stranger, 3, "");
+        assert!(!warning.known, "an unknown device offers block");
+        assert_eq!(warning.who, "calls itself mystery");
+        assert_eq!(warning.more, 3);
+        testutil::cleanup(&dir);
+    }
+}

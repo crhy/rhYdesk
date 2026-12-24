@@ -1539,6 +1539,7 @@ mod tests {
             v: HELLO_VERSION,
             public_key: hex_encode(fixture.controller.public_key().as_bytes()),
             ticket: None,
+            name: None,
         };
         write_bounded(
             &mut stream,

@@ -78,6 +78,17 @@ pub const KIND_KEYFRAME: u8 = 0x06;
 /// understand the kind ignores the record.
 pub const KIND_CLIPBOARD: u8 = 0x07;
 
+/// Kind byte: the host's red warning that somebody else is trying to connect
+/// (issue #40). The host sends it to the running session's controller so the
+/// person already connected sees the attempt too; the payload is a bounded
+/// [`Warning`]. An older viewer that does not understand the kind ignores the
+/// record and the session carries on.
+pub const KIND_WARNING: u8 = 0x08;
+
+/// Largest warning message one [`KIND_WARNING`] carries, in bytes: the who,
+/// address, place, time and reason of one attempt, bounded before parsing.
+pub const WARNING_MAX_BYTES: usize = 2048;
+
 /// Largest clipboard text one [`KIND_CLIPBOARD`] message carries (issue #20):
 /// it fits one transport message with room for the kind byte, and larger texts
 /// stay local. The session's clipboard worker uses the same bound, so a text
@@ -157,6 +168,12 @@ pub struct Hello {
     /// holds a grant.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ticket: Option<String>,
+    /// The name the controller claims for itself (issue #40), untrusted: the
+    /// host cuts it to 40 characters, drops control and direction characters
+    /// and shows it as "calls itself ...". `None` when the controller sends no
+    /// name, as every viewer before this field does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
 }
 
 /// The daemon's answer to a hello, sent before the handshake: `ok` starts it,
@@ -308,6 +325,42 @@ impl ConsentResult {
     pub fn is_approved(&self) -> bool {
         !self.granted.is_empty()
     }
+}
+
+/// The host's red warning that somebody else is trying to connect (issue
+/// #40), sent to the running session's controller as a [`KIND_WARNING`]
+/// message so the person already connected sees the attempt. Bounded before
+/// parsing: every field is display text the host built, never remote input.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Warning {
+    /// When the attempt happened, unix seconds.
+    pub time: u64,
+    /// Who tried: the known name, "calls itself ..." for a stranger's claim,
+    /// or "Unknown device".
+    pub who: String,
+    /// The peer's address as the host sees it.
+    pub address: String,
+    /// The offline place estimate ("approximately Dublin, Ireland"), "on your
+    /// own network", "over your mesh, <name>", or empty when no database is
+    /// present.
+    pub place: String,
+    /// Why the attempt was refused, in plain words.
+    pub reason: String,
+    /// Whether rhYdesk knows this device (a grant exists): a known device
+    /// offers "Revoke this device", an unknown one "Block this address".
+    pub known: bool,
+    /// The device ID as hex, for the revoke action; `None` for a stranger.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device: Option<String>,
+    /// How many further attempts from this address were folded into this one
+    /// warning ("and 14 more"); zero shows nothing extra.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub more: u32,
+}
+
+fn is_zero(value: &u32) -> bool {
+    *value == 0
 }
 
 /// One side's copied text as a [`KIND_CLIPBOARD`] message (issue #20): the kind

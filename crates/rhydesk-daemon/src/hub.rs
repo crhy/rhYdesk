@@ -790,6 +790,7 @@ mod tests {
             v: HELLO_VERSION,
             public_key: hex_encode(controller.public_key().as_bytes()),
             ticket: None,
+            name: None,
         };
         writehello(&mut stream, &hello)?;
         let ack = readack(&mut stream)?;
@@ -1210,6 +1211,7 @@ mod tests {
             v: HELLO_VERSION,
             public_key: hex_encode(controller.public_key().as_bytes()),
             ticket: None,
+            name: None,
         };
         writehello(&mut stream, &hello).unwrap();
         let ack = readack(&mut stream).unwrap();
@@ -1262,6 +1264,7 @@ mod tests {
                 v: HELLO_VERSION,
                 public_key: hex_encode(controller.public_key().as_bytes()),
                 ticket: None,
+            name: None,
             },
         )
         .unwrap();
@@ -1593,6 +1596,7 @@ mod tests {
             v: HELLO_VERSION,
             public_key: hex_encode(controller.public_key().as_bytes()),
             ticket: Some(ticket_hex.to_string()),
+            name: None,
         };
         writehello(&mut stream, &hello)?;
         let ack = readack(&mut stream)?;
@@ -2305,6 +2309,7 @@ mod tests {
             v: HELLO_VERSION,
             public_key: hex_encode(second.public_key().as_bytes()),
             ticket: None,
+            name: None,
         };
         writehello(&mut stream, &hello).unwrap();
         let ack = readack(&mut stream).unwrap();
@@ -3694,6 +3699,7 @@ mod tests {
             v: crate::protocol::HELLO_VERSION,
             public_key: crate::protocol::hex_encode(stranger.public_key().as_bytes()),
             ticket: None,
+            name: None,
         };
         writehello(&mut probe, &hello).unwrap();
         let ack = readack(&mut probe).unwrap();

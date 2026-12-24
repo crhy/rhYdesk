@@ -22,6 +22,10 @@
 //! the display cannot be opened, [`source::NullFrameSource`] and
 //! [`source::NoopInputSink`] keep the loop honest.
 
+// The seven-day record of refused connection attempts and the red warning they
+// raise (issue #40): one warning per address per minute, attempts counted, a
+// bounded persisted list, and the offline place estimate it shows.
+pub mod attempts;
 pub mod consent;
 pub mod control;
 // The X11 desktop backends exist on the computer; Android is a controller
