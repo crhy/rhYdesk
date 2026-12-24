@@ -55,7 +55,7 @@ fails with the command that resolves it instead of a raw headscale error
 (issue #30). The data directory is not one of them: the owner setup creates the
 directory it writes its configuration into, so a fresh install names nothing
 there. The Linux package ships `rhydesk-meshd` and the
-`/etc/init.d/headscale` service script; the owner stays off until you run it.
+boot script `/usr/share/rhydesk/init.d/headscale` (copy it to `/etc/init.d` to use it); the owner stays off until you run it.
 
 **Creating a new mesh** is the owner setup above on your own PC. **Joining an
 existing mesh** needs no setup on the joining machine: take the owner's server

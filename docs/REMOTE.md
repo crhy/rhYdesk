@@ -123,7 +123,7 @@ only DERP region is the owner's embedded one — no third party, no relay fallba
 ([MESH.md](MESH.md), "No public DERP").
 
 1. **Run the owner in public mode.** The Linux package ships `rhydesk-meshd` and
-   `/etc/init.d/headscale` (issue #30); the pinned Headscale binary
+   `/usr/share/rhydesk/init.d/headscale`, to copy to `/etc/init.d` (issue #30); the pinned Headscale binary
    (`scripts/fetch-headscale.sh`) is still a separate download, while the
    Tailscale client is built into the package. On the owner PC, first run the
    prerequisite check - it names each missing piece and its fix:

@@ -108,9 +108,11 @@ install -m 0755 target/release/rhydeskd "$stage/usr/bin/rhydeskd"
 install -m 0755 target/release/rhydesk-meshd "$stage/usr/bin/rhydesk-meshd"
 # The mesh owner service scripts (issue #30): the owner PC runs the pinned
 # Headscale through rhydesk-meshd, and its own client stays enrolled across
-# reboots. Both are opt-in; nothing starts them automatically.
-install -m 0755 packaging/sysvinit/headscale "$stage/etc/init.d/headscale"
-install -m 0755 packaging/sysvinit/tailscaled "$stage/etc/init.d/tailscaled"
+# reboots. Both are opt-in and ship as examples, never in /etc/init.d: a
+# computer with its own Headscale or Tailscale has scripts under those very
+# names, and the package would replace them and cut it off at the next boot.
+install -D -m 0755 packaging/sysvinit/headscale "$stage/usr/share/rhydesk/init.d/headscale"
+install -D -m 0755 packaging/sysvinit/tailscaled "$stage/usr/share/rhydesk/init.d/tailscaled"
 install -m 0755 "$bundle/rhydesk" "$stage/usr/lib/rhydesk/rhydesk"
 # The payload carries the libvpx the binaries actually link, beside them in
 # lib/ (issue #30): the builder's SONAME is no longer a hard dependency.
@@ -177,8 +179,31 @@ Description: Remote desktop between your own computers, with no servers
  autostart entry inside a desktop session, or from /etc/init.d/rhydeskd for
  a headless boot. Spaced Linux is sysvinit-only; nothing here needs systemd.
 EOF
+# Files under /etc belong to the administrator: dpkg keeps their changes.
+printf '%s\n' /etc/init.d/rhydeskd /etc/xdg/autostart/rhydeskd.desktop \
+    > "$stage/DEBIAN/conffiles"
+# Test builds up to 0.1.0-10 owned the two mesh scripts in /etc/init.d. dpkg
+# deletes them on the upgrade that drops them, so they are put aside and back:
+# a computer that starts its mesh with them must still start it.
+cat > "$stage/DEBIAN/preinst" <<'EOF'
+#!/bin/sh
+if [ "$1" = upgrade ]; then
+    for name in headscale tailscaled; do
+        script="${DPKG_ROOT:-}/etc/init.d/$name"
+        [ ! -f "$script" ] || cp -p "$script" "$script.rhydesk-keep"
+    done
+fi
+exit 0
+EOF
+chmod 0755 "$stage/DEBIAN/preinst"
 cat > "$stage/DEBIAN/postinst" <<'EOF'
 #!/bin/sh
+for name in headscale tailscaled; do
+    script="${DPKG_ROOT:-}/etc/init.d/$name"
+    [ -f "$script.rhydesk-keep" ] || continue
+    [ -e "$script" ] || cp -p "$script.rhydesk-keep" "$script"
+    rm -f "$script.rhydesk-keep"
+done
 # Attended desktop use runs the daemon from the XDG autostart entry (installed
 # with the package), as the logged-in user. The sysvinit script is for a
 # headless boot and is deliberately NOT enabled automatically: two daemons on
@@ -189,7 +214,7 @@ echo "  Desktop session: the host daemon starts from the XDG autostart entry."
 echo "  Headless boot (not enabled automatically):"
 echo "    update-rc.d rhydeskd defaults && /etc/init.d/rhydeskd start"
 echo "  Mesh owner (optional, off by default): rhydesk-meshd check lists the"
-echo "    prerequisites; /etc/init.d/headscale runs the owner at boot."
+echo "    prerequisites; /usr/share/rhydesk/init.d/ has the boot scripts."
 exit 0
 EOF
 chmod 0755 "$stage/DEBIAN/postinst"
@@ -234,7 +259,7 @@ Or install this tree by hand:
     cp -a usr /
     install -m 0644 etc/xdg/autostart/rhydeskd.desktop /etc/xdg/autostart/
     install -m 0755 etc/init.d/rhydeskd /etc/init.d/rhydeskd   # headless only
-    install -m 0755 etc/init.d/headscale /etc/init.d/headscale   # mesh owner only
+    install -m 0755 usr/share/rhydesk/init.d/headscale /etc/init.d/headscale   # mesh owner only
 
 Then:
   - the app: /usr/lib/rhydesk/rhydesk (menu entry "rhYdesk"),
