@@ -271,6 +271,10 @@ class FfiBackend implements Backend {
   void daemonUiDismissWarning() => flows.daemonUiDismissWarning();
 
   @override
+  void daemonUiAnswerReplace({required BigInt id, required String answer}) =>
+      flows.daemonUiAnswerReplace(id: id, answer: answer);
+
+  @override
   List<WalletRow> walletList() => wallet.walletList();
 
   @override

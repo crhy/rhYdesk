@@ -627,6 +627,14 @@ class Controller extends ChangeNotifier {
     backend.daemonUiDismissWarning();
   });
 
+  /// Answer the calm "wants to connect too" line (task qr4c step 2): "let_in"
+  /// ends the running session and lets the owner's other device in, anything
+  /// else keeps the running session.
+  void answerDaemonReplace({required BigInt id, required String answer}) =>
+      _apply(() {
+        backend.daemonUiAnswerReplace(id: id, answer: answer);
+      });
+
   /// Double-click or Connect (task rd26): open the in-app session screen for
   /// `name` instead of spawning the CLI's X11 viewer. The session runs in
   /// process; the app polls its state for the flow.

@@ -312,6 +312,72 @@ void main() {
     expect(find.text('Block this device'), findsNothing);
   });
 
+  /// Task qr4c step 2: one of the owner's own devices, with a live grant, is
+  /// trying to connect while another session runs. The host shows a calm blue
+  /// line, not the red warning: "Let it in" ends the running session and
+  /// serves the newcomer.
+  testWidgets("the owner's other device gets a calm line, not the red warning",
+      (tester) async {
+    final now = DateTime.fromMillisecondsSinceEpoch(nowSecs * 1000, isUtc: true);
+    final backend = FakeBackend(
+      machine: machine(),
+      daemonUi: UiState(
+        connected: true,
+        strip: StripInfo(name: 'Road laptop', scope: ['view']),
+        replace: ReplacePrompt(
+          id: BigInt.from(9),
+          name: 'Office PC',
+          fingerprint: 'EF567890',
+          timeoutSecs: BigInt.from(30),
+        ),
+      ),
+      clock: () => now,
+    );
+    await openWithConsent(tester, backend, clock: () => now);
+
+    expect(find.text('Office PC wants to connect too'), findsOneWidget);
+    expect(find.text('Someone else is trying to connect'), findsNothing);
+    expect(find.text('Let it in'), findsOneWidget);
+    expect(find.text('Dismiss'), findsOneWidget);
+
+    await tester.tap(find.text('Let it in'));
+    await tester.pumpAndSettle();
+
+    expect(backend.spawned, [
+      ['daemon-answer-replace', '9', 'let_in'],
+    ]);
+    expect(find.text('Office PC wants to connect too'), findsNothing);
+  });
+
+  /// Task qr4c step 2: "Dismiss" keeps the running session and turns the
+  /// newcomer away; the calm line goes with the answer.
+  testWidgets('dismissing the calm line keeps the running session',
+      (tester) async {
+    final now = DateTime.fromMillisecondsSinceEpoch(nowSecs * 1000, isUtc: true);
+    final backend = FakeBackend(
+      machine: machine(),
+      daemonUi: UiState(
+        connected: true,
+        replace: ReplacePrompt(
+          id: BigInt.from(9),
+          name: 'Office PC',
+          fingerprint: 'EF567890',
+          timeoutSecs: BigInt.from(30),
+        ),
+      ),
+      clock: () => now,
+    );
+    await openWithConsent(tester, backend, clock: () => now);
+
+    await tester.tap(find.text('Dismiss'));
+    await tester.pumpAndSettle();
+
+    expect(backend.spawned, [
+      ['daemon-answer-replace', '9', 'dismiss'],
+    ]);
+    expect(find.text('Office PC wants to connect too'), findsNothing);
+  });
+
   /// A phone 320 px wide with an IPv6 address: nothing overflows, in the host
   /// form with its button and in the fixed-height session form.
   testWidgets('the warning fits a narrow phone', (tester) async {

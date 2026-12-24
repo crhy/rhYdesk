@@ -94,6 +94,7 @@ class FakeBackend implements Backend {
   final List<SessionFrame> frames = [];
   final DateTime Function() _clock;
   DateTime? _consentShownAt;
+  DateTime? _replaceShownAt;
 
   @override
   bool firstRunNeeded() => machine == null;
@@ -533,7 +534,25 @@ class FakeBackend implements Backend {
         daemonUi = UiState(connected: daemonUi.connected);
       }
     }
+    // The calm line dismisses the same way (task qr4c step 2).
+    final replace = daemonUi.replace;
+    if (replace != null) {
+      _replaceShownAt ??= _clock();
+      final elapsed = _clock().difference(_replaceShownAt!).inSeconds;
+      if (elapsed >= replace.timeoutSecs.toInt()) {
+        spawned.add(['replace-timeout']);
+        daemonUi = UiState(connected: daemonUi.connected);
+      }
+    }
     return daemonUi;
+  }
+
+  @override
+  void daemonUiAnswerReplace({required BigInt id, required String answer}) {
+    spawned.add(['daemon-answer-replace', id.toString(), answer]);
+    final replace = daemonUi.replace;
+    if (replace == null || replace.id != id) return;
+    daemonUi = UiState(connected: daemonUi.connected);
   }
 
   @override

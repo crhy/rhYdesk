@@ -79,6 +79,8 @@ class _RootPageState extends State<RootPage> {
               children: [
                 if (controller.daemonUi?.warning != null)
                   _HostWarning(controller: controller),
+                if (controller.daemonUi?.replace != null)
+                  _HostReplace(controller: controller),
                 Expanded(
                   child: LayoutBuilder(
           builder: (context, constraints) {
@@ -308,6 +310,31 @@ class _HostWarning extends StatelessWidget {
         warning: warning,
         onDismiss: controller.dismissDaemonWarning,
         action: action,
+      ),
+    );
+  }
+}
+
+/// The calm blue line (task qr4c step 2): one of the owner's own devices is
+/// trying to connect while another session runs. "Let it in" ends the running
+/// session and serves the newcomer; "Dismiss" keeps it.
+class _HostReplace extends StatelessWidget {
+  const _HostReplace({required this.controller});
+
+  final Controller controller;
+
+  @override
+  Widget build(BuildContext context) {
+    final replace = controller.daemonUi?.replace;
+    if (replace == null) return const SizedBox.shrink();
+    return SafeArea(
+      bottom: false,
+      child: ReplaceBanner(
+        replace: replace,
+        onLetItIn: () =>
+            controller.answerDaemonReplace(id: replace.id, answer: 'let_in'),
+        onDismiss: () =>
+            controller.answerDaemonReplace(id: replace.id, answer: 'dismiss'),
       ),
     );
   }

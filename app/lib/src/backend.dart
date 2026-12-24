@@ -232,6 +232,10 @@ abstract class Backend {
   /// Dismiss the red warning without acting on it.
   void daemonUiDismissWarning();
 
+  /// Answer the calm "wants to connect too" line (task qr4c step 2): "let_in"
+  /// ends the running session and serves the newcomer, anything else keeps it.
+  void daemonUiAnswerReplace({required BigInt id, required String answer});
+
   /// The desktops in the wallet: their public cards only (design 08).
   List<WalletRow> walletList();
 

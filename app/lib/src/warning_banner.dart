@@ -95,6 +95,58 @@ class WarningBanner extends StatelessWidget {
   }
 }
 
+/// The calm "wants to connect too" line (task qr4c step 2): one of the
+/// owner's own devices, with a live grant, is trying to connect while another
+/// session runs. A calm blue line, not the red warning: "Let it in" ends the
+/// running session and serves the newcomer, "Dismiss" keeps it.
+class ReplaceBanner extends StatelessWidget {
+  const ReplaceBanner({
+    super.key,
+    required this.replace,
+    required this.onLetItIn,
+    required this.onDismiss,
+  });
+
+  final ReplacePrompt replace;
+  final VoidCallback onLetItIn;
+  final VoidCallback onDismiss;
+
+  @override
+  Widget build(BuildContext context) {
+    return MediaQuery.withNoTextScaling(
+      child: Container(
+        width: double.infinity,
+        color: const Color(0xFF1565C0),
+        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+        child: Row(
+          children: [
+            const Icon(Icons.device_hub, size: 20, color: Colors.white),
+            const SizedBox(width: 8),
+            Expanded(
+              child: Text(
+                '${replace.name} wants to connect too',
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(color: Colors.white, fontSize: 16),
+              ),
+            ),
+            TextButton(
+              onPressed: onLetItIn,
+              style: warningButtonStyle,
+              child: const Text('Let it in'),
+            ),
+            TextButton(
+              onPressed: onDismiss,
+              style: warningButtonStyle,
+              child: const Text('Dismiss'),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
 /// The banner's buttons: white on red.
 final ButtonStyle warningButtonStyle = TextButton.styleFrom(
   foregroundColor: Colors.white,

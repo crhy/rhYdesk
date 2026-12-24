@@ -5737,10 +5737,15 @@ mod tests {
 
     /// The machine's outbound IPv4, as the kernel would route it: a UDP
     /// connect sets the destination without sending a packet, so local_addr
-    /// names the interface a real peer would arrive on.
+    /// names the interface a real peer would arrive on. A network namespace
+    /// (the port proof, task qr4d step 3) has no default route, so the
+    /// 10.255.255.255 trick fails there; the namespace's own LAN address
+    /// stands in.
     fn lan_ipv4() -> std::net::Ipv4Addr {
         let socket = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
-        socket.connect("10.255.255.255:1").unwrap();
+        if socket.connect("10.255.255.255:1").is_err() {
+            let _ = socket.connect("10.0.0.1:1");
+        }
         match socket.local_addr().unwrap().ip() {
             std::net::IpAddr::V4(v4) => v4,
             std::net::IpAddr::V6(_) => unreachable!("the outbound route is IPv4"),
