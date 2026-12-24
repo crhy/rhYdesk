@@ -186,13 +186,43 @@ printf '%s\n' /etc/init.d/rhydeskd /etc/xdg/autostart/rhydeskd.desktop \
 # Test builds up to 0.1.0-10 owned the two mesh scripts in /etc/init.d. dpkg
 # deletes them on the upgrade that drops them, so they are put aside and back:
 # a computer that starts its mesh with them must still start it.
+#
+# The plain 0.1.0 and the test builds shipped /etc/init.d/rhydeskd and
+# /etc/xdg/autostart/rhydeskd.desktop without declaring them as conffiles
+# (or not at all), so upgrading to a package that does declare them makes
+# dpkg ask about files nobody changed (rhY's laptop, 23 December). When the
+# file on disk has the checksum of one an earlier package shipped, it is
+# removed silently and the new package installs its own copy; a file the
+# administrator changed matches none of them and dpkg asks as usual.
+# The two checksum pairs are the pre- and post-supervise (b84e387) versions
+# of the two files, which is every version any earlier package shipped.
 cat > "$stage/DEBIAN/preinst" <<'EOF'
 #!/bin/sh
+silent_replace() {
+    file="$1"
+    shift
+    [ -f "$file" ] || return 0
+    disk=$(md5sum "$file" | cut -d' ' -f1)
+    for known in "$@"; do
+        if [ "$disk" = "$known" ]; then
+            rm -f "$file"
+            return 0
+        fi
+    done
+    return 0
+}
 if [ "$1" = upgrade ]; then
     for name in headscale tailscaled; do
         script="${DPKG_ROOT:-}/etc/init.d/$name"
         [ ! -f "$script" ] || cp -p "$script" "$script.rhydesk-keep"
     done
+    root="${DPKG_ROOT:-}"
+    silent_replace "$root/etc/init.d/rhydeskd" \
+        37bcf545c99e8ecea08634df09570d78 \
+        61c18f2044ca19729915cfd023c60b5d
+    silent_replace "$root/etc/xdg/autostart/rhydeskd.desktop" \
+        5b4da2e8f4b297b6952e67796e72ef59 \
+        0606f32be8fa845ee9016118ed06206e
 fi
 exit 0
 EOF
