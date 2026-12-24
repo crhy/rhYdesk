@@ -297,21 +297,21 @@ pub fn set_android_data_dir(path: String) -> Result<(), FfiError> {
 /// incoming connections disabled (design 01).
 #[frb(sync)]
 pub fn complete_first_run(display_name: &str) -> Result<MachineInfo, FfiError> {
-    complete_first_run_in(&machine::data_dir()?, display_name)
+    complete_first_run_in(machine::data_dir()?, display_name)
 }
 
 /// First run against an explicit directory (tests).
-pub fn complete_first_run_in(dir: &Path, display_name: &str) -> Result<MachineInfo, FfiError> {
+pub fn complete_first_run_in(dir: PathBuf, display_name: &str) -> Result<MachineInfo, FfiError> {
     let name = rhydesk_directory::validate_name(display_name).map_err(FfiError::new)?;
-    let vault = Vault::new(dir);
+    let vault = Vault::new(&dir);
     match vault.load() {
         Ok(_) => {
             // Already initialized: keep the identity, update the display name.
             let mut config =
-                machine::load_config(dir)?.unwrap_or_else(|| MachineConfig::first_run(&name));
+                machine::load_config(&dir)?.unwrap_or_else(|| MachineConfig::first_run(&name));
             config.display_name = name;
-            machine::save_config(dir, &config)?;
-            machine_info_in(dir, &config)
+            machine::save_config(&dir, &config)?;
+            machine_info_in(&dir, &config)
         }
         Err(VaultError::Missing) => {
             let identity = Identity::generate();
@@ -320,8 +320,8 @@ pub fn complete_first_run_in(dir: &Path, display_name: &str) -> Result<MachineIn
                 .save(&identity, keys.secret())
                 .map_err(FfiError::new)?;
             let config = MachineConfig::first_run(&name);
-            machine::save_config(dir, &config)?;
-            machine_info_in(dir, &config)
+            machine::save_config(&dir, &config)?;
+            machine_info_in(&dir, &config)
         }
         Err(error) => Err(FfiError::new(error)),
     }
@@ -899,13 +899,13 @@ mod tests {
     #[test]
     fn first_run_creates_the_identity_and_starts_incoming_disabled() {
         let dir = temp_dir("first-run");
-        let info = complete_first_run_in(&dir, "Road laptop").unwrap();
+        let info = complete_first_run_in(dir.to_path_buf(), "Road laptop").unwrap();
         assert_eq!(info.display_name, "Road laptop");
         assert!(!info.incoming_enabled);
         assert_eq!(info.theme, "system");
         assert!(!info.device_id.is_empty());
         // The identity survives: a second first run keeps it.
-        let again = complete_first_run_in(&dir, "Road laptop 2").unwrap();
+        let again = complete_first_run_in(dir.to_path_buf(), "Road laptop 2").unwrap();
         assert_eq!(again.device_id, info.device_id);
         assert_eq!(again.display_name, "Road laptop 2");
         assert!(Vault::new(&dir).load().is_ok());
@@ -915,7 +915,7 @@ mod tests {
     #[test]
     fn a_blank_display_name_is_refused() {
         let dir = temp_dir("blank-name");
-        assert!(complete_first_run_in(&dir, "   ").is_err());
+        assert!(complete_first_run_in(dir.to_path_buf(), "   ").is_err());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -943,7 +943,7 @@ mod tests {
         // off and on in settings; the setting persists in machine.json and
         // starts On.
         let dir = temp_dir("notify-setting");
-        let info = complete_first_run_in(&dir, "Road").unwrap();
+        let info = complete_first_run_in(dir.to_path_buf(), "Road").unwrap();
         assert!(info.notify_connected, "the setting starts On");
         set_notify_connected_in(&dir, false).unwrap();
         assert!(!machine_info_for(&dir).unwrap().unwrap().notify_connected);
@@ -955,7 +955,7 @@ mod tests {
     #[test]
     fn status_words_follow_the_record_and_the_clock() {
         let dir = temp_dir("status");
-        complete_first_run_in(&dir, "Road").unwrap();
+        complete_first_run_in(dir.to_path_buf(), "Road").unwrap();
         let clock = std::sync::Arc::new(rhydesk_directory::FixedClock::new(1_000_000));
         let (id, record) = peer("Studio");
         let mut computers = Computers::open_with(&dir, clock.clone()).unwrap();
@@ -1006,7 +1006,7 @@ mod tests {
     #[test]
     fn rename_pin_and_forget_go_through_the_directory() {
         let dir = temp_dir("rename");
-        complete_first_run_in(&dir, "Road").unwrap();
+        complete_first_run_in(dir.to_path_buf(), "Road").unwrap();
         let (id, record) = peer("Studio PC");
         Computers::open(&dir).unwrap().add(record).unwrap();
         let word = id.to_string();
@@ -1029,7 +1029,7 @@ mod tests {
         // route — the shape is validated when stored, the stored form comes
         // back, and a malformed route is refused.
         let dir = temp_dir("manual-route");
-        complete_first_run_in(&dir, "Road").unwrap();
+        complete_first_run_in(dir.to_path_buf(), "Road").unwrap();
         let (id, record) = peer("Studio PC");
         Computers::open(&dir).unwrap().add(record).unwrap();
         let word = id.to_string();
@@ -1050,7 +1050,7 @@ mod tests {
     #[test]
     fn access_lists_scopes_and_revoke_reports_closed_devices() {
         let dir = temp_dir("access");
-        complete_first_run_in(&dir, "Road").unwrap();
+        complete_first_run_in(dir.to_path_buf(), "Road").unwrap();
         let issuer = Identity::generate();
         let subject = Identity::generate();
         GrantStore::open(&dir)
@@ -1085,7 +1085,7 @@ mod tests {
     #[test]
     fn unattended_access_is_set_and_withdrawn_per_device() {
         let dir = temp_dir("unattended");
-        complete_first_run_in(&dir, "Road").unwrap();
+        complete_first_run_in(dir.to_path_buf(), "Road").unwrap();
         let issuer = Identity::generate();
         let subject = Identity::generate();
         GrantStore::open(&dir)
@@ -1125,7 +1125,7 @@ mod tests {
         // Issue #20: the owner switches clipboard for an already-approved
         // device; the Access list reflects it and a missing grant is refused.
         let dir = temp_dir("clipboard");
-        complete_first_run_in(&dir, "Road").unwrap();
+        complete_first_run_in(dir.to_path_buf(), "Road").unwrap();
         let issuer = Identity::generate();
         let subject = Identity::generate();
         GrantStore::open(&dir)
@@ -1157,7 +1157,7 @@ mod tests {
     #[test]
     fn sharing_issues_a_qr_and_protected_shares_the_words_separately() {
         let dir = temp_dir("share");
-        complete_first_run_in(&dir, "Studio").unwrap();
+        complete_first_run_in(dir.to_path_buf(), "Studio").unwrap();
         let quick = issue_invitation_in(&dir, false, false).unwrap();
         assert!(quick.qr_text.starts_with(rhydesk_invite::QR_PREFIX));
         assert!(quick.words.is_none());

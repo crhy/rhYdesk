@@ -1615,7 +1615,7 @@ mod tests {
         // and one clear Disconnect.
         let _lock = run_lock();
         let dir = temp_dir("lifecycle");
-        crate::api::complete_first_run_in(&dir, "Phone").unwrap();
+        crate::api::complete_first_run_in(dir.to_path_buf(), "Phone").unwrap();
 
         let host_identity = Identity::generate();
         let host_keys = StaticKeys::generate();
@@ -1673,7 +1673,7 @@ mod tests {
         // still arrive.
         let _lock = run_lock();
         let dir = temp_dir("view-only");
-        crate::api::complete_first_run_in(&dir, "Phone").unwrap();
+        crate::api::complete_first_run_in(dir.to_path_buf(), "Phone").unwrap();
 
         let host_identity = Identity::generate();
         let host_keys = StaticKeys::generate();
@@ -1755,7 +1755,7 @@ mod tests {
         // fresh frame, and input flows again.
         let _lock = run_lock();
         let dir = temp_dir("reconnect");
-        crate::api::complete_first_run_in(&dir, "Phone").unwrap();
+        crate::api::complete_first_run_in(dir.to_path_buf(), "Phone").unwrap();
 
         let host_identity = Identity::generate();
         let host_keys = StaticKeys::generate();
@@ -1829,7 +1829,7 @@ mod tests {
         // input on the ended session is refused.
         let _lock = run_lock();
         let dir = temp_dir("revoked");
-        crate::api::complete_first_run_in(&dir, "Phone").unwrap();
+        crate::api::complete_first_run_in(dir.to_path_buf(), "Phone").unwrap();
 
         let host_identity = Identity::generate();
         let host_keys = StaticKeys::generate();
@@ -1991,7 +1991,7 @@ mod tests {
         // The app's clipboard worker polls `$DISPLAY`; point it at the app Xvfb.
         std::env::set_var("DISPLAY", &app_xvfb.display);
         let dir = temp_dir("clipboard-e2e");
-        crate::api::complete_first_run_in(&dir, "Phone").unwrap();
+        crate::api::complete_first_run_in(dir.to_path_buf(), "Phone").unwrap();
 
         let host_identity = Identity::generate();
         let host_keys = StaticKeys::generate();

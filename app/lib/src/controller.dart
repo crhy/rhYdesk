@@ -563,6 +563,23 @@ class Controller extends ChangeNotifier {
     backend.daemonUiStopSharing();
   });
 
+  /// The red warning's "Revoke this device" (issue #40): the named device
+  /// loses its grant now, and the warning goes with the answer.
+  void revokeDaemonDevice(String device) => _apply(() {
+    backend.daemonUiRevokeDevice(device: device);
+  });
+
+  /// The red warning's "Block this address" (issue #40): the address is
+  /// blocked for twenty-four hours.
+  void blockDaemonAddress(String address) => _apply(() {
+    backend.daemonUiBlockAddress(address: address);
+  });
+
+  /// Dismiss the red warning without acting on it.
+  void dismissDaemonWarning() => _apply(() {
+    backend.daemonUiDismissWarning();
+  });
+
   /// Double-click or Connect (task rd26): open the in-app session screen for
   /// `name` instead of spawning the CLI's X11 viewer. The session runs in
   /// process; the app polls its state for the flow.

@@ -172,9 +172,13 @@ fn the_desktop_session_without_gtk4_prompts_through_a_visible_zenity_dialog() {
         &format!("printf '%s\\n' \"$@\" >> '{}'\nexit 0", args_file.display()),
     );
     let stop: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
+    let revoke: Arc<dyn Fn(String) + Send + Sync> = Arc::new(|_: String| {});
+    let block: Arc<dyn Fn(String) + Send + Sync> = Arc::new(|_: String| {});
     let ui = Arc::new(ZenityHostUi::with_binary(
         &fake,
         stop,
+        revoke,
+        block,
         Duration::from_secs(5),
     ));
 

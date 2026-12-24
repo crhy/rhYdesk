@@ -12,7 +12,7 @@
 //! [`DaemonHub::stop`] (the sysvinit stop path).
 
 use std::io;
-use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
+use std::net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
@@ -28,6 +28,7 @@ use rhydesk_identity::{DeviceId, Identity};
 use rhydesk_transport::StaticKeys;
 
 use crate::attempts::{warning_for, Attempt, AttemptLog, Gate};
+use crate::block::BlockList;
 use crate::lock::lock_state;
 use crate::mesh;
 use crate::notify::HostNotifier;
@@ -133,6 +134,9 @@ pub struct DaemonHub {
     /// The offline place lookup (issue #40 step 3): the user's city database
     /// when present, else the shipped country one, else nothing.
     place: Arc<Place>,
+    /// The addresses the owner blocked from the red warning (issue #40 step 4):
+    /// twenty-four hours each, checked before the hello is read.
+    blocks: Arc<BlockList>,
     /// The X11 display the host's clipboard worker owns (issue #20): `None`
     /// means the daemon's own `$DISPLAY`. The binary leaves it alone; the
     /// end-to-end tests point it at a private Xvfb.
@@ -160,6 +164,7 @@ impl DaemonHub {
             &data_dir,
             crate::place::shipped_path().as_deref(),
         ));
+        let blocks = Arc::new(BlockList::open(&data_dir));
         Self {
             identity: Arc::new(identity),
             keys: Arc::new(keys),
@@ -174,6 +179,7 @@ impl DaemonHub {
             mesh: Arc::new(Mutex::new(None)),
             attempts,
             place,
+            blocks,
             display: None,
         }
     }
@@ -672,6 +678,37 @@ impl DaemonHub {
     /// the rest folded into "and N more".
     pub fn record_attempt(&self, attempt: &Attempt) -> Gate {
         self.attempts.record(attempt, self.now())
+    }
+
+    /// Whether `peer` is blocked by the owner for twenty-four hours (issue
+    /// #40 step 4): the IP is the key, the port never is.
+    pub fn is_blocked(&self, peer: SocketAddr) -> bool {
+        self.blocks.is_blocked(&peer.ip().to_string(), self.now())
+    }
+
+    /// Block `address` for twenty-four hours (the warning's "Block this
+    /// address", issue #40 step 4). "ip" or "ip:port": the IP is what is
+    /// blocked, the port never is. A malformed address changes nothing.
+    pub fn block_ip(&self, address: &str) {
+        let ip = address
+            .parse::<IpAddr>()
+            .ok()
+            .or_else(|| address.parse::<SocketAddr>().ok().map(|addr| addr.ip()));
+        if let Some(ip) = ip {
+            self.blocks.block(&ip.to_string(), self.now());
+        }
+    }
+
+    /// Revoke the device the warning named, from the hex ID it carries (issue
+    /// #40 step 4, the warning's "Revoke this device"). A malformed ID changes
+    /// nothing, like every other malformed input.
+    pub fn revoke_device_hex(&self, device: &str) -> Result<(), DaemonError> {
+        let bytes = crate::protocol::hex_decode(device)
+            .filter(|bytes| bytes.len() == 32)
+            .ok_or_else(|| DaemonError::Argument("malformed device ID".into()))?;
+        let mut array = [0u8; 32];
+        array.copy_from_slice(&bytes);
+        self.revoke_client(DeviceId::from_public_key(&array))
     }
 
     /// The kept attempt list, oldest first (issue #40 step 2).
@@ -2821,6 +2858,69 @@ mod tests {
         assert_eq!(hub.active_device(), Some(*controller.device_id()));
 
         let _ = session.close();
+        hub.stop();
+        testutil::cleanup(&dir);
+    }
+
+    /// Issue #40 step 4: an address the owner blocked from the red warning is
+    /// refused at hello, before the handshake, for its twenty-four hours. The
+    /// IP is the key, so the port the warning printed never matters.
+    #[test]
+    fn a_blocked_address_is_refused_at_hello_before_the_handshake() {
+        let dir = testutil::temp_dir("blocked-hello");
+        let host = Identity::generate();
+        let host_key = host.public_key();
+        let host_keys = StaticKeys::generate();
+        let controller = Identity::generate();
+
+        GrantStore::open(&dir)
+            .unwrap()
+            .issue(
+                *host.device_id(),
+                *controller.device_id(),
+                "Road laptop",
+                view_and_control(),
+                None,
+            )
+            .unwrap();
+
+        let ui = Arc::new(FixedHostUi::new(ConsentDecision::approved(
+            view_and_control(),
+        )));
+        let (hub, addr) = spawn_hub(
+            &dir,
+            host,
+            &host_keys,
+            Arc::clone(&ui) as Arc<dyn HostUi>,
+            Arc::new(NullFrameSource),
+            Arc::new(RecordingSink::new()),
+        );
+
+        // The warning's "Block this address": the port it printed is dropped.
+        hub.block_ip(&addr.to_string());
+
+        assert_eq!(
+            establish(&addr, &controller, host_key, host_keys.public(), &["view"])
+                .err()
+                .unwrap(),
+            "This address is blocked"
+        );
+
+        let attempts = hub.attempts();
+        assert_eq!(attempts.len(), 1, "the block is one attempt");
+        assert_eq!(attempts[0].reason, AttemptReason::Blocked);
+        assert!(
+            attempts[0].peer.starts_with("127.0.0.1:"),
+            "the attempt names the peer the host sees, port and all"
+        );
+
+        let warnings = ui.warnings.lock().unwrap().clone();
+        assert_eq!(warnings.len(), 1, "the refusal raises the same red warning");
+        assert_eq!(
+            warnings[0].reason, "this address is blocked by the host",
+            "the warning names the reason in plain words"
+        );
+
         hub.stop();
         testutil::cleanup(&dir);
     }

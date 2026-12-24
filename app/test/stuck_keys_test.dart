@@ -62,6 +62,7 @@ SessionState viewing({bool control = true}) => SessionState(
   route: '192.168.1.20:21001',
   granted: control ? ['view', 'control'] : ['view'],
   control: control,
+  clipboard: false,
 );
 
 /// Open the app, connect and land on the Viewing screen with a frame, so the
@@ -169,6 +170,7 @@ void main() {
       phase: 'reconnecting',
       granted: ['view'],
       control: false,
+      clipboard: false,
     );
     await tester.pump(const Duration(seconds: 1));
 
@@ -363,6 +365,7 @@ void main() {
         phase: 'connecting',
         granted: ['view', 'control'],
         control: true,
+        clipboard: false,
       ),
     );
     expect(find.textContaining('Connecting to'), findsOneWidget);
@@ -376,6 +379,7 @@ void main() {
         alias: 'Studio PC',
         granted: ['view', 'control'],
         control: true,
+        clipboard: false,
       ),
     );
     expect(find.textContaining('Waiting for host approval'), findsOneWidget);
@@ -401,6 +405,7 @@ void main() {
         alias: 'Studio PC',
         granted: ['view', 'control'],
         control: true,
+        clipboard: false,
       ),
     );
     expect(find.textContaining('Reconnecting to'), findsOneWidget);
@@ -414,6 +419,7 @@ void main() {
         alias: 'Studio PC',
         granted: ['view', 'control'],
         control: true,
+        clipboard: false,
         error: 'The host closed the session.',
       ),
     );

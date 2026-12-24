@@ -69,6 +69,7 @@ Backend demoBackend() {
     route: '192.168.1.20:21001',
     granted: ['view', 'control'],
     control: true,
+    clipboard: false,
   );
   backend.startFrameFeed();
   return backend;
@@ -131,6 +132,7 @@ class DemoBackend extends FakeBackend {
       route: route,
       granted: const [],
       control: false,
+      clipboard: false,
     );
     Timer(approvalDelay, () {
       if (session.phase != SessionPhase.waitingForApproval) return;
@@ -141,6 +143,7 @@ class DemoBackend extends FakeBackend {
         route: route,
         granted: const ['view', 'control'],
         control: true,
+        clipboard: false,
       );
     });
     return session;

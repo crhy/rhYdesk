@@ -706,7 +706,7 @@ mod tests {
         dir: &Path,
         hints: Vec<EndpointHint>,
     ) -> (Arc<Identity>, Arc<StaticKeys>, InvitationBook, Invitation) {
-        crate::api::complete_first_run_in(dir, "Office PC").unwrap();
+        crate::api::complete_first_run_in(dir.to_path_buf(), "Office PC").unwrap();
         let (identity, mut static_secret) = Vault::new(dir).load().unwrap();
         let keys = StaticKeys::from_secret_bytes(static_secret);
         static_secret.zeroize();
@@ -748,7 +748,7 @@ mod tests {
         let _lock = run_lock();
         let computer_dir = temp_dir("mesh-join-computer");
         let phone_dir = temp_dir("mesh-join-phone");
-        crate::api::complete_first_run_in(&phone_dir, "Pixel").unwrap();
+        crate::api::complete_first_run_in(phone_dir.to_path_buf(), "Pixel").unwrap();
 
         // The owner's mesh invite rides in a version-3 invitation (rd58c);
         // the host listens on loopback and the QR points at it.
@@ -764,7 +764,7 @@ mod tests {
         );
         *mesh.dial_to.lock().unwrap() = Some(addr);
         let host = start_link_with_invitation_in(
-            &computer_dir,
+            computer_dir.to_path_buf(),
             listener,
             Arc::clone(&identity),
             Arc::clone(&keys),
@@ -829,7 +829,7 @@ mod tests {
     fn the_mesh_membership_survives_a_restart() {
         let _lock = run_lock();
         let phone_dir = temp_dir("mesh-restart-phone");
-        crate::api::complete_first_run_in(&phone_dir, "Pixel").unwrap();
+        crate::api::complete_first_run_in(phone_dir.to_path_buf(), "Pixel").unwrap();
         assert_eq!(
             crate::meshjoin::status(&phone_dir).phase,
             MESH_PHASE_NOT_JOINED
@@ -858,7 +858,7 @@ mod tests {
     fn a_reinstall_rejoins_with_a_fresh_invite() {
         let _lock = run_lock();
         let phone_dir = temp_dir("mesh-reinstall-phone");
-        crate::api::complete_first_run_in(&phone_dir, "Pixel").unwrap();
+        crate::api::complete_first_run_in(phone_dir.to_path_buf(), "Pixel").unwrap();
 
         // The first install joins...
         let mesh: Arc<dyn MeshClient> = Arc::new(FakeMesh::joined(Ipv4Addr::new(100, 64, 0, 9)));
@@ -869,7 +869,7 @@ mod tests {
         // ...the reinstall wipes the private directory...
         std::fs::remove_dir_all(&phone_dir).unwrap();
         std::fs::create_dir_all(&phone_dir).unwrap();
-        crate::api::complete_first_run_in(&phone_dir, "Pixel").unwrap();
+        crate::api::complete_first_run_in(phone_dir.to_path_buf(), "Pixel").unwrap();
         assert_eq!(
             crate::meshjoin::status(&phone_dir).phase,
             MESH_PHASE_NOT_JOINED
@@ -902,7 +902,7 @@ mod tests {
         let _lock = run_lock();
         let computer_dir = temp_dir("mesh-dial-computer");
         let phone_dir = temp_dir("mesh-dial-phone");
-        crate::api::complete_first_run_in(&phone_dir, "Pixel").unwrap();
+        crate::api::complete_first_run_in(phone_dir.to_path_buf(), "Pixel").unwrap();
 
         // The host listens on loopback; the QR carries only a mesh hint, so
         // the race's one candidate is a 100.64 address the embedded node must
@@ -920,7 +920,7 @@ mod tests {
         let mesh = Arc::new(FakeMesh::joined(Ipv4Addr::new(100, 64, 0, 9)));
         *mesh.dial_to.lock().unwrap() = Some(addr);
         let host = start_link_with_invitation_in(
-            &computer_dir,
+            computer_dir.to_path_buf(),
             listener,
             Arc::clone(&identity),
             Arc::clone(&keys),
@@ -972,8 +972,8 @@ mod tests {
         let _lock = run_lock();
         let computer_dir = temp_dir("mesh-plain-computer");
         let phone_dir = temp_dir("mesh-plain-phone");
-        crate::api::complete_first_run_in(&computer_dir, "Office PC").unwrap();
-        crate::api::complete_first_run_in(&phone_dir, "Pixel").unwrap();
+        crate::api::complete_first_run_in(computer_dir.to_path_buf(), "Office PC").unwrap();
+        crate::api::complete_first_run_in(phone_dir.to_path_buf(), "Pixel").unwrap();
 
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
@@ -1030,7 +1030,7 @@ mod tests {
         let _lock = run_lock();
         let computer_dir = temp_dir("mesh-fail-computer");
         let phone_dir = temp_dir("mesh-fail-phone");
-        crate::api::complete_first_run_in(&phone_dir, "Pixel").unwrap();
+        crate::api::complete_first_run_in(phone_dir.to_path_buf(), "Pixel").unwrap();
         let qr = mesh_invite_qr(&computer_dir);
         let mesh = Arc::new(FakeMesh::failing(error));
         let mesh_client: Arc<dyn MeshClient> = mesh.clone();
@@ -1137,7 +1137,7 @@ mod tests {
     fn the_mesh_status_shows_connecting_then_joined() {
         let _lock = run_lock();
         let phone_dir = temp_dir("mesh-status-phone");
-        crate::api::complete_first_run_in(&phone_dir, "Pixel").unwrap();
+        crate::api::complete_first_run_in(phone_dir.to_path_buf(), "Pixel").unwrap();
         assert_eq!(
             crate::meshjoin::status(&phone_dir).phase,
             MESH_PHASE_NOT_JOINED
@@ -1181,7 +1181,7 @@ mod tests {
     fn a_stale_mesh_record_version_never_loads() {
         let _lock = run_lock();
         let phone_dir = temp_dir("mesh-stale-phone");
-        crate::api::complete_first_run_in(&phone_dir, "Pixel").unwrap();
+        crate::api::complete_first_run_in(phone_dir.to_path_buf(), "Pixel").unwrap();
         std::fs::write(
             phone_dir.join("mesh-join.json"),
             br#"{"version":99,"login_server":"https://mesh.example.test:443","address":"100.64.0.9"}"#,

@@ -141,6 +141,7 @@ Future<Controller> desktopSession(
     route: '192.168.1.20:21001',
     granted: ['view', 'control'],
     control: true,
+    clipboard: false,
   );
   backend.frames.add(solidFrame(1280, 800, 24, 42, 66));
   controller.refresh();
@@ -264,6 +265,7 @@ void main() {
         route: '192.168.1.20:21001',
         granted: ['view', 'control'],
         control: true,
+        clipboard: false,
       );
       backend.frames.add(solidFrame(1280, 800, 24, 42, 66));
       controller.refresh();

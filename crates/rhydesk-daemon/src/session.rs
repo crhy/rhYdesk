@@ -111,6 +111,20 @@ pub fn handle_connection(
 
     // The bounded plaintext hello: the controller claims its identity key.
     let hello_bytes = read_bounded(&mut stream, HELLO_MAX_BYTES)?;
+    // Issue #40 step 4: an address the owner blocked from the red warning is
+    // refused before the handshake, for its twenty-four hours.
+    if hub.is_blocked(peer_addr) {
+        return refuse_attempt(
+            ui.as_ref(),
+            &hub,
+            &mut stream,
+            peer_addr,
+            None,
+            None,
+            AttemptReason::Blocked,
+            "This address is blocked",
+        );
+    }
     // Online mode (issue #39 step 3): with incoming connections off, nobody
     // gets in, standing or not. The record is read fresh on every connection,
     // so it works again the moment the switch is on, without pairing again.

@@ -215,7 +215,20 @@ fn run(args: &[String]) -> Result<(), DaemonError> {
                 let hub = hub.clone();
                 Arc::new(move || hub.stop_active())
             };
-            Some(Arc::new(rhydesk_daemon::gtk_ui::GtkHostUi::new(stop)) as Arc<dyn HostUi>)
+            let revoke = {
+                let hub = hub.clone();
+                Arc::new(move |device: String| {
+                    let _ = hub.revoke_device_hex(&device);
+                })
+            };
+            let block = {
+                let hub = hub.clone();
+                Arc::new(move |address: String| hub.block_ip(&address))
+            };
+            Some(
+                Arc::new(rhydesk_daemon::gtk_ui::GtkHostUi::new(stop, revoke, block))
+                    as Arc<dyn HostUi>,
+            )
         }
         Err(error) => {
             eprintln!("the GTK4 consent prompt did not start ({error})");
@@ -250,9 +263,31 @@ fn run(args: &[String]) -> Result<(), DaemonError> {
                 let hub = hub.clone();
                 Arc::new(move || hub.stop_active())
             };
-            Arc::new(ZenityHostUi::new(stop))
+            let revoke = {
+                let hub = hub.clone();
+                Arc::new(move |device: String| {
+                    let _ = hub.revoke_device_hex(&device);
+                })
+            };
+            let block = {
+                let hub = hub.clone();
+                Arc::new(move |address: String| hub.block_ip(&address))
+            };
+            Arc::new(ZenityHostUi::new(stop, revoke, block))
         }
-        FallbackUi::WindowsDialog => Arc::new(WindowsHostUi::new()),
+        FallbackUi::WindowsDialog => {
+            let revoke = {
+                let hub = hub.clone();
+                Arc::new(move |device: String| {
+                    let _ = hub.revoke_device_hex(&device);
+                })
+            };
+            let block = {
+                let hub = hub.clone();
+                Arc::new(move |address: String| hub.block_ip(&address))
+            };
+            Arc::new(WindowsHostUi::new(revoke, block))
+        }
         FallbackUi::Stdio => Arc::new(StdioHostUi::new()),
     };
     // The connected app drives the prompts and the strip (task rd15); the

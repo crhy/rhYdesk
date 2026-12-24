@@ -4,12 +4,13 @@
 // ignore_for_file: invalid_use_of_internal_member, unused_import, unnecessary_import
 
 import 'frb_generated.dart';
+import 'lib.dart';
 
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
 import 'session.dart';
 
-// These functions are ignored because they are not marked as `pub`: `access_row_from`, `cancel_mesh_invite_in`, `complete_first_run_in`, `computer_row_from`, `forget_computer_in`, `is_local_address`, `issue_invitation_in`, `list_access_in`, `list_computers_in`, `list_mesh_phones_in`, `machine_info_for`, `machine_info_in`, `mesh_owner_for_phone`, `now_unix_secs`, `parse_device_id`, `rename_computer_in`, `require_config`, `revoke_access_in`, `revoke_all_access_in`, `revoke_mesh_phone_in`, `route_path`, `scope_word`, `search_computers_in`, `set_incoming_enabled_in`, `set_notify_connected_in`, `set_pinned_in`, `set_theme_in`, `set_unattended_in`, `status_for`, `update_computer_route_in`
+// These functions are ignored because they are not marked as `pub`: `access_row_from`, `cancel_mesh_invite_in`, `computer_row_from`, `forget_computer_in`, `is_local_address`, `issue_invitation_in`, `list_access_in`, `list_computers_in`, `list_mesh_phones_in`, `machine_info_for`, `machine_info_in`, `mesh_owner_for_phone`, `now_unix_secs`, `parse_device_id`, `rename_computer_in`, `require_config`, `revoke_access_in`, `revoke_all_access_in`, `revoke_mesh_phone_in`, `route_path`, `scope_word`, `search_computers_in`, `set_clipboard_in`, `set_incoming_enabled_in`, `set_notify_connected_in`, `set_pinned_in`, `set_theme_in`, `set_unattended_in`, `status_for`, `update_computer_route_in`
 // These functions are ignored because they have generic arguments: `new`
 // These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`
 
@@ -59,6 +60,15 @@ void setAndroidDataDir({required String path}) =>
 /// incoming connections disabled (design 01).
 MachineInfo completeFirstRun({required String displayName}) =>
     RustLib.instance.api.crateApiCompleteFirstRun(displayName: displayName);
+
+/// First run against an explicit directory (tests).
+Future<MachineInfo> completeFirstRunIn({
+  required PathBuf dir,
+  required String displayName,
+}) => RustLib.instance.api.crateApiCompleteFirstRunIn(
+  dir: dir,
+  displayName: displayName,
+);
 
 /// This machine's record, `None` before first run.
 MachineInfo? machineInfo() => RustLib.instance.api.crateApiMachineInfo();
@@ -113,11 +123,14 @@ List<String> revokeAllAccess() =>
 void setUnattended({required String deviceId, int? days}) =>
     RustLib.instance.api.crateApiSetUnattended(deviceId: deviceId, days: days);
 
-/// Switch clipboard text sharing on or off for one already-approved controller
-/// (issue #20). The owner can grant clipboard to a device approved for
-/// view/control without re-prompting.
-void setClipboard({required String deviceId, required bool enabled}) =>
-    RustLib.instance.api.crateApiSetClipboard(deviceId: deviceId, enabled: enabled);
+/// Switch clipboard text on or off for one already-approved controller
+/// (issue #20): the owner can allow clipboard for a device approved for
+/// view/control without re-prompting. The app's Access tab offers this as a
+/// switch; a denied or missing grant is refused by the store.
+void setClipboard({required String deviceId, required bool enabled}) => RustLib
+    .instance
+    .api
+    .crateApiSetClipboard(deviceId: deviceId, enabled: enabled);
 
 /// "Share this computer": issue a fresh invitation (design 03). `protected`
 /// seals it into an envelope and returns the twelve words separately.

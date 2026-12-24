@@ -24,10 +24,12 @@ use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use crate::attempts::time_text;
 use crate::consent::{
     resolve_consent, ConsentAnswer, ConsentDecision, ConsentRequest, CONSENT_TIMEOUT_SECS,
 };
 use crate::lock::lock_state;
+use crate::protocol::Warning;
 use crate::ui::HostUi;
 
 /// The grace past the consent window before a wedged zenity is killed: the
@@ -42,6 +44,8 @@ const KILL_GRACE: Duration = Duration::from_secs(2);
 pub struct ZenityHostUi {
     binary: PathBuf,
     stop: Arc<dyn Fn() + Send + Sync>,
+    revoke: Arc<dyn Fn(String) + Send + Sync>,
+    block: Arc<dyn Fn(String) + Send + Sync>,
     timeout: Duration,
     pub strip: Mutex<Option<Child>>,
 }
@@ -49,20 +53,36 @@ pub struct ZenityHostUi {
 impl ZenityHostUi {
     /// The production UI: `zenity` from PATH, the [`CONSENT_TIMEOUT_SECS`]
     /// window. The strip's "Stop sharing" button calls `stop` (the hub's
-    /// [`crate::hub::DaemonHub::stop_active`]).
-    pub fn new(stop: Arc<dyn Fn() + Send + Sync>) -> Self {
-        Self::with_binary("zenity", stop, Duration::from_secs(CONSENT_TIMEOUT_SECS))
+    /// [`crate::hub::DaemonHub::stop_active`]); the red warning's buttons call
+    /// `revoke` with the device ID and `block` with the address (issue #40
+    /// step 4).
+    pub fn new(
+        stop: Arc<dyn Fn() + Send + Sync>,
+        revoke: Arc<dyn Fn(String) + Send + Sync>,
+        block: Arc<dyn Fn(String) + Send + Sync>,
+    ) -> Self {
+        Self::with_binary(
+            "zenity",
+            stop,
+            revoke,
+            block,
+            Duration::from_secs(CONSENT_TIMEOUT_SECS),
+        )
     }
 
     /// A UI that runs `binary` and waits at most `timeout` (tests).
     pub fn with_binary(
         binary: impl Into<PathBuf>,
         stop: Arc<dyn Fn() + Send + Sync>,
+        revoke: Arc<dyn Fn(String) + Send + Sync>,
+        block: Arc<dyn Fn(String) + Send + Sync>,
         timeout: Duration,
     ) -> Self {
         Self {
             binary: binary.into(),
             stop,
+            revoke,
+            block,
             timeout,
             strip: Mutex::new(None),
         }
@@ -111,6 +131,44 @@ impl ZenityHostUi {
             ),
             "--switch".to_string(),
             "--extra-button=Stop sharing".to_string(),
+        ]
+    }
+
+    /// The red warning (issue #40 step 4): a zenity `--error` dialog - the red
+    /// one - titled "Someone else is trying to connect", naming who tried, from
+    /// where, from what place, when and why, with the folded count. A known
+    /// device gets "Revoke this device" as the OK button; an unknown one gets
+    /// "Block this address". Dismiss closes it and does nothing; no timeout, so
+    /// it stays until dismissed. Zenity draws no colour of its own, so the red
+    /// is the dialog's own error treatment and the text carries the words.
+    fn warning_args(&self, warning: &Warning) -> Vec<String> {
+        let mut text = format!(
+            "{} tried from {}{}\nat {}\n{}\n",
+            warning.who,
+            warning.address,
+            if warning.place.is_empty() {
+                String::new()
+            } else {
+                format!(", {}", warning.place)
+            },
+            time_text(warning.time),
+            warning.reason,
+        );
+        if warning.more > 0 {
+            text.push_str(&format!("\nand {} more from this address\n", warning.more));
+        }
+        let action = if warning.known {
+            "Revoke this device"
+        } else {
+            "Block this address"
+        };
+        vec![
+            "--error".to_string(),
+            "--title=Someone else is trying to connect".to_string(),
+            format!("--text={text}"),
+            format!("--ok-label={action}"),
+            "--extra-button=Dismiss".to_string(),
+            "--cancel-label=Dismiss".to_string(),
         ]
     }
 
@@ -210,6 +268,44 @@ impl HostUi for ZenityHostUi {
     fn hide_strip(&self) {
         close_strip(&self.strip);
     }
+
+    /// Show the red warning (issue #40 step 4): a dialog of its own, on top of
+    /// the strip and never taking the session's keyboard. Its buttons revoke the
+    /// device or block the address; Dismiss and closing do nothing. It stays
+    /// until dismissed, so there is no timeout, and the worker thread owns the
+    /// dialog: a wedged one never blocks the hub.
+    fn show_warning(&self, warning: &Warning) {
+        let mut child = match self.spawn(&self.warning_args(warning)) {
+            Ok(child) => child,
+            Err(error) => {
+                eprintln!("zenity could not be started ({error}); the warning stays hidden");
+                return;
+            }
+        };
+        let stdout = child.stdout.take();
+        let revoke = Arc::clone(&self.revoke);
+        let block = Arc::clone(&self.block);
+        let known = warning.known;
+        let device = warning.device.clone().unwrap_or_default();
+        let address = warning.address.clone();
+        std::thread::spawn(move || {
+            // The OK button (exit 0) takes the action the warning offers; the
+            // extra button and closing the dialog dismiss it. Reading stdout to
+            // the end is what makes the wait bounded by the dialog itself.
+            let mut buffer = Vec::new();
+            if let Some(mut stdout) = stdout {
+                let _ = stdout.read_to_end(&mut buffer);
+            }
+            if !child.wait().map(|status| status.success()).unwrap_or(false) {
+                return;
+            }
+            if known {
+                revoke(device);
+            } else {
+                block(address);
+            }
+        });
+    }
 }
 
 /// Close the strip dialog when one is showing: kill it and reap it, so
@@ -284,7 +380,37 @@ mod tests {
     }
 
     fn ui_with(fake: &std::path::Path, timeout: Duration) -> ZenityHostUi {
-        ZenityHostUi::with_binary(fake, noop_stop(), timeout)
+        ZenityHostUi::with_binary(fake, noop_stop(), noop_action(), noop_action(), timeout)
+    }
+
+    /// An action that records what the warning's button asked for, so a test
+    /// reads the click instead of watching the screen.
+    fn recorder() -> Arc<Mutex<Vec<String>>> {
+        Arc::new(Mutex::new(Vec::new()))
+    }
+
+    fn noop_action() -> Arc<dyn Fn(String) + Send + Sync> {
+        Arc::new(|_: String| {})
+    }
+
+    /// The fake zenity runs in a thread of its own: spin until it has written
+    /// the argument file and its contents, bounded and never a sleep
+    /// (AGENTS.md). The shell creates the file before `printf` fills it, so an
+    /// empty read is not yet the answer.
+    fn wait_for_args(path: &std::path::Path) -> String {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let args = std::fs::read_to_string(path).unwrap_or_default();
+            if !args.is_empty() {
+                return args;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the fake zenity never wrote {}",
+                path.display()
+            );
+            std::thread::yield_now();
+        }
     }
 
     #[test]
@@ -444,6 +570,8 @@ mod tests {
                     stopped.fetch_add(1, Ordering::Relaxed);
                 })
             },
+            noop_action(),
+            noop_action(),
             Duration::from_secs(5),
         );
         ui.show_strip("Road laptop", &["view".to_string(), "control".to_string()]);
@@ -461,6 +589,123 @@ mod tests {
         testutil::cleanup(&dir);
     }
 
+    /// Issue #40 step 4: the red warning is a dialog of its own, titled
+    /// "Someone else is trying to connect", naming who, where from, when and
+    /// why, with the folded count. A known device's OK button revokes it; an
+    /// unknown one blocks the address; Dismiss and closing do nothing.
+    #[test]
+    fn the_red_warning_names_who_where_when_and_why_and_its_button_acts() {
+        let dir = testutil::temp_dir("zenity-warning");
+        let args_file = dir.join("args.txt");
+        let fake = fake_zenity(
+            &dir,
+            &format!("printf '%s\\n' \"$@\" > '{}'\nexit 0", args_file.display()),
+        );
+        let revoked = recorder();
+        let ui = ZenityHostUi::with_binary(
+            &fake,
+            noop_stop(),
+            {
+                let revoked = Arc::clone(&revoked);
+                Arc::new(move |device: String| revoked.lock().unwrap().push(device))
+            },
+            noop_action(),
+            Duration::from_secs(5),
+        );
+
+        let warning = Warning {
+            time: 1_800_000_000,
+            who: "Road laptop".to_string(),
+            address: "203.0.113.9:51234".to_string(),
+            place: "approximately Dublin, Ireland".to_string(),
+            reason: "somebody is already connected".to_string(),
+            known: true,
+            device: Some("ab12".to_string()),
+            more: 14,
+        };
+        ui.show_warning(&warning);
+
+        let args = wait_for_args(&args_file);
+        assert!(args.contains("--error"), "the red dialog: {args:?}");
+        assert!(
+            args.contains("--title=Someone else is trying to connect"),
+            "the title the issue asks for"
+        );
+        assert!(args.contains("Road laptop"), "who tried");
+        assert!(args.contains("203.0.113.9:51234"), "the address");
+        assert!(args.contains("approximately Dublin, Ireland"), "the place");
+        assert!(args.contains("somebody is already connected"), "the reason");
+        assert!(args.contains("and 14 more"), "the folded count");
+        assert!(
+            args.contains("--ok-label=Revoke this device"),
+            "a known device is revoked"
+        );
+        assert!(args.contains("--extra-button=Dismiss"), "Dismiss is there");
+        assert!(!args.contains("--timeout"), "it stays until dismissed");
+
+        // The OK button (exit 0) reaches the revoke callback with the device.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while revoked.lock().unwrap().is_empty() {
+            assert!(
+                Instant::now() < deadline,
+                "the revoke never reached the callback"
+            );
+            std::thread::yield_now();
+        }
+        assert_eq!(revoked.lock().unwrap().as_slice(), ["ab12"]);
+        testutil::cleanup(&dir);
+    }
+
+    /// Issue #40 step 4: an unknown visitor's warning offers "Block this
+    /// address", and its click blocks the address the warning names.
+    #[test]
+    fn an_unknown_visitors_warning_blocks_its_address() {
+        let dir = testutil::temp_dir("zenity-warning-block");
+        let args_file = dir.join("args.txt");
+        let fake = fake_zenity(
+            &dir,
+            &format!("printf '%s\\n' \"$@\" > '{}'\nexit 0", args_file.display()),
+        );
+        let blocked = recorder();
+        let ui = ZenityHostUi::with_binary(
+            &fake,
+            noop_stop(),
+            noop_action(),
+            {
+                let blocked = Arc::clone(&blocked);
+                Arc::new(move |address: String| blocked.lock().unwrap().push(address))
+            },
+            Duration::from_secs(5),
+        );
+
+        let warning = Warning {
+            time: 1_800_000_000,
+            who: "calls itself mystery".to_string(),
+            address: "198.51.100.4:4000".to_string(),
+            place: String::new(),
+            reason: "wrong credentials".to_string(),
+            known: false,
+            device: None,
+            more: 0,
+        };
+        ui.show_warning(&warning);
+
+        let args = wait_for_args(&args_file);
+        assert!(args.contains("--ok-label=Block this address"));
+        assert!(args.contains("calls itself mystery"));
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while blocked.lock().unwrap().is_empty() {
+            assert!(
+                Instant::now() < deadline,
+                "the block never reached the callback"
+            );
+            std::thread::yield_now();
+        }
+        assert_eq!(blocked.lock().unwrap().as_slice(), ["198.51.100.4:4000"]);
+        testutil::cleanup(&dir);
+    }
+
     #[test]
     fn hiding_the_strip_without_one_is_quiet() {
         let ui = ui_with(
@@ -474,7 +719,13 @@ mod tests {
     /// it and kills the strip child it was holding.
     #[test]
     fn the_host_ui_recovers_a_poisoned_strip_lock_and_kills_the_child() {
-        let ui = ZenityHostUi::with_binary("/bin/sh", noop_stop(), Duration::from_secs(5));
+        let ui = ZenityHostUi::with_binary(
+            "/bin/sh",
+            noop_stop(),
+            noop_action(),
+            noop_action(),
+            Duration::from_secs(5),
+        );
         let child = Command::new("/bin/sh")
             .arg("-c")
             .arg("sleep 30")

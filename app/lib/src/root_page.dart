@@ -69,6 +69,8 @@ class _RootPageState extends State<RootPage> {
             bottomNavigationBar: Column(
               mainAxisSize: MainAxisSize.min,
               children: [
+                if (controller.daemonUi?.warning != null)
+                  _WarningBanner(controller: controller),
                 if (controller.daemonUi?.strip != null)
                   _HostStrip(controller: controller),
                 _BottomStrip(controller: controller),
@@ -246,6 +248,84 @@ class _ConsentOverlay extends StatelessWidget {
       ),
     );
   }
+}
+
+/// The host's red warning (issue #40): somebody else tried to connect while a
+/// session runs, so their attempt was refused. It names who tried, from where
+/// and from what place, when and why, and offers the owner's two answers -
+/// "Revoke this device" for a device rhYdesk knows, "Block this address" for a
+/// stranger - beside "Dismiss".
+class _WarningBanner extends StatelessWidget {
+  const _WarningBanner({required this.controller});
+
+  final Controller controller;
+
+  @override
+  Widget build(BuildContext context) {
+    final warning = controller.daemonUi?.warning;
+    if (warning == null) return const SizedBox.shrink();
+    final place =
+        warning.place.isEmpty ? '' : ', ${warning.place}';
+    final folded = warning.more > 0 ? ' and ${warning.more} more' : '';
+    // The warning sits above the host strip, so it stays one tight row: the
+    // body below keeps its own height (design 06).
+    return Container(
+      color: const Color(0xFFC62828),
+      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 4),
+      child: Row(
+        children: [
+          const Icon(Icons.report, size: 16, color: Colors.white),
+          const SizedBox(width: 8),
+          Expanded(
+            child: Text(
+              '${warning.who} tried from ${warning.address}$place'
+              ' at ${_utcText(warning.time)} - ${warning.reason}$folded.',
+              style: const TextStyle(color: Colors.white),
+            ),
+          ),
+          const SizedBox(width: 8),
+          if (warning.known && warning.device != null)
+            TextButton(
+              onPressed: () =>
+                  controller.revokeDaemonDevice(warning.device!),
+              style: _bannerButton,
+              child: const Text('Revoke this device'),
+            )
+          else
+            TextButton(
+              onPressed: () => controller.blockDaemonAddress(warning.address),
+              style: _bannerButton,
+              child: const Text('Block this address'),
+            ),
+          TextButton(
+            onPressed: controller.dismissDaemonWarning,
+            style: _bannerButton,
+            child: const Text('Dismiss'),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+/// The warning's own buttons: white on red, tight enough that the banner stays
+/// one row above the host strip.
+final ButtonStyle _bannerButton = TextButton.styleFrom(
+  foregroundColor: Colors.white,
+  minimumSize: const Size(0, 32),
+  padding: const EdgeInsets.symmetric(horizontal: 12),
+  visualDensity: VisualDensity.compact,
+);
+
+/// The attempt's time as UTC text, the way the daemon writes it.
+String _utcText(BigInt unixSeconds) {
+  final moment = DateTime.fromMillisecondsSinceEpoch(
+    unixSeconds.toInt() * 1000,
+    isUtc: true,
+  );
+  String two(int value) => value.toString().padLeft(2, '0');
+  return '${moment.year}-${two(moment.month)}-${two(moment.day)} '
+      '${two(moment.hour)}:${two(moment.minute)}:${two(moment.second)} UTC';
 }
 
 /// The persistent host strip (design 06): who is viewing this computer now,
@@ -496,6 +576,14 @@ class _DetailsColumn extends StatelessWidget {
           ),
           Text(
             'Announces every session on the desktop; the indicator never turns off.',
+            style: Theme.of(context).textTheme.bodySmall,
+          ),
+          const SizedBox(height: 8),
+          // The warning's place comes from this database, on this computer
+          // only (issue #40 step 3); the credit belongs where the owner looks.
+          Text(
+            'Place data: DB-IP Country Lite, © DB-IP.com, CC BY 4.0. It ships '
+            'with the package and is never fetched at run time.',
             style: Theme.of(context).textTheme.bodySmall,
           ),
         ],

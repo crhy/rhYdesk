@@ -160,4 +160,111 @@ void main() {
     ]);
     expect(find.textContaining('Being viewed by'), findsNothing);
   });
+
+  /// Issue #40: the refused visitor's attempt arrives as the host's red
+  /// warning, naming who, where from, from what place, when and why.
+  testWidgets('the red warning names who tried, from where, when and why',
+      (tester) async {
+    final now = DateTime.fromMillisecondsSinceEpoch(nowSecs * 1000, isUtc: true);
+    final backend = FakeBackend(
+      machine: machine(),
+      daemonUi: UiState(
+        connected: true,
+        warning: WarningInfo(
+          time: BigInt.from(nowSecs),
+          who: 'Studio PC',
+          address: '203.0.113.9:51234',
+          place: 'approximately Dublin, Ireland',
+          reason: 'somebody is already connected',
+          known: true,
+          device: 'ab12cd34',
+          more: 3,
+        ),
+      ),
+      clock: () => now,
+    );
+    await openWithConsent(tester, backend, clock: () => now);
+
+    expect(
+      find.text('Studio PC tried from 203.0.113.9:51234, approximately Dublin, '
+          'Ireland at 2023-11-14 22:13:20 UTC - somebody is already connected '
+          'and 3 more.'),
+      findsOneWidget,
+    );
+    expect(find.text('Revoke this device'), findsOneWidget);
+    expect(find.text('Block this address'), findsNothing);
+  });
+
+  /// Issue #40: a device rhYdesk knows is revoked; the warning goes with the
+  /// answer.
+  testWidgets('"Revoke this device" revokes the named device and clears the warning',
+      (tester) async {
+    final now = DateTime.fromMillisecondsSinceEpoch(nowSecs * 1000, isUtc: true);
+    final backend = FakeBackend(
+      machine: machine(),
+      daemonUi: UiState(
+        connected: true,
+        warning: WarningInfo(
+          time: BigInt.from(nowSecs),
+          who: 'Studio PC',
+          address: '203.0.113.9:51234',
+          place: '',
+          reason: 'somebody is already connected',
+          known: true,
+          device: 'ab12cd34',
+          more: 0,
+        ),
+      ),
+      clock: () => now,
+    );
+    await openWithConsent(tester, backend, clock: () => now);
+
+    await tester.tap(find.text('Revoke this device'));
+    await tester.pumpAndSettle();
+
+    expect(backend.spawned, [
+      ['daemon-revoke', 'ab12cd34'],
+    ]);
+    expect(find.text('Revoke this device'), findsNothing);
+    expect(controllerWarning(backend), isNull);
+  });
+
+  /// Issue #40: a stranger gets "Block this address", and Dismiss hides the
+  /// warning without acting.
+  testWidgets('a stranger is blocked by address, and Dismiss hides the warning',
+      (tester) async {
+    final now = DateTime.fromMillisecondsSinceEpoch(nowSecs * 1000, isUtc: true);
+    final backend = FakeBackend(
+      machine: machine(),
+      daemonUi: UiState(
+        connected: true,
+        warning: WarningInfo(
+          time: BigInt.from(nowSecs),
+          who: 'Unknown device',
+          address: '198.51.100.7:40000',
+          place: 'on your own network',
+          reason: 'no grant exists for this device',
+          known: false,
+          more: 0,
+        ),
+      ),
+      clock: () => now,
+    );
+    await openWithConsent(tester, backend, clock: () => now);
+
+    expect(find.text('Block this address'), findsOneWidget);
+    expect(find.text('Revoke this device'), findsNothing);
+
+    await tester.tap(find.text('Dismiss'));
+    await tester.pumpAndSettle();
+
+    expect(backend.spawned, [
+      ['daemon-dismiss-warning'],
+    ]);
+    expect(find.text('Block this address'), findsNothing);
+  });
 }
+
+/// The warning the fake backend still holds, for the tests that clear it.
+WarningInfo? controllerWarning(FakeBackend backend) =>
+    backend.daemonUiState().warning;

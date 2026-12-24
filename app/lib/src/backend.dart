@@ -207,6 +207,17 @@ abstract class Backend {
   /// Press the host strip's "Stop sharing": close the active session now.
   void daemonUiStopSharing();
 
+  /// Press the red warning's "Revoke this device" (issue #40): the named
+  /// device loses its grant now.
+  void daemonUiRevokeDevice({required String device});
+
+  /// Press the red warning's "Block this address" (issue #40): the address is
+  /// blocked for twenty-four hours.
+  void daemonUiBlockAddress({required String address});
+
+  /// Dismiss the red warning without acting on it.
+  void daemonUiDismissWarning();
+
   /// The desktops in the wallet: their public cards only (design 08).
   List<WalletRow> walletList();
 

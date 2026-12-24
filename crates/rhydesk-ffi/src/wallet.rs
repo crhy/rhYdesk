@@ -21,11 +21,18 @@
 //! verification phrase.
 
 use std::io::Read;
-use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::path::{Path, PathBuf};
+use std::net::{SocketAddr, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
+
+// The bridge's generated code reaches these through `crate::wallet::*`, so the
+// types an exported function carries must be public here (task rd58b).
+pub use rhydesk_identity::Identity;
+pub use rhydesk_invite::{Invitation, InvitationBook};
+pub use rhydesk_transport::StaticKeys;
+pub use std::net::TcpListener;
+pub use std::path::{Path, PathBuf};
 
 use flutter_rust_bridge::frb;
 use rhydesk_cli::messages::{SessionMessage, SessionOutcome};
@@ -37,14 +44,14 @@ use rhydesk_cli::preface::{
 use rhydesk_cli::{connect_bounded, CONNECT_TIMEOUT_SECS};
 use rhydesk_cli::{interface_addresses, RouteResolver};
 use rhydesk_directory::{validate_name, Computers, PeerRecord, Platform, SystemClock};
-use rhydesk_identity::{DeviceId, Identity, Vault, VaultError, VerifyingKey};
+use rhydesk_identity::{DeviceId, Vault, VaultError, VerifyingKey};
 use rhydesk_invite::{
     decode_qr, encode_qr, open_envelope_qr, open_proof, parse_signed, parse_words, seal_proof,
-    EndpointHint, Invitation, InvitationBook, IssueSpec, Mode, MonotonicClock, Permissions,
-    RedeemError, ENVELOPE_QR_PREFIX, MAX_ENVELOPE_QR_TEXT, MAX_EXPIRY_SECS,
+    EndpointHint, IssueSpec, Mode, MonotonicClock, Permissions, RedeemError, ENVELOPE_QR_PREFIX,
+    MAX_ENVELOPE_QR_TEXT, MAX_EXPIRY_SECS,
 };
 use rhydesk_transport::{
-    accept, connect, Session, SessionConfig, StaticKeys, TransportError, MAX_PAYLOAD_BYTES,
+    accept, connect, Session, SessionConfig, TransportError, MAX_PAYLOAD_BYTES,
 };
 use rhydesk_wallet::{
     import as import_bundle, import_qr_text, ImportSummary, Selection, Wallet, WalletBundle,
@@ -950,7 +957,7 @@ pub(crate) fn start_link_in(
         )
         .map_err(FfiError::new)?;
     start_link_with_invitation_in(
-        dir,
+        dir.to_path_buf(),
         listener,
         Arc::new(identity),
         Arc::new(keys),
@@ -965,7 +972,7 @@ pub(crate) fn start_link_in(
 /// and consumes the claim - rides along. The enrollment integration test
 /// (issue #27) drives it against a real owner.
 pub fn start_link_with_invitation_in(
-    dir: &Path,
+    dir: PathBuf,
     listener: TcpListener,
     identity: Arc<Identity>,
     keys: Arc<StaticKeys>,
@@ -978,7 +985,7 @@ pub fn start_link_with_invitation_in(
         code: Some(link_code(&invitation)),
         qr_text: Some(encode_qr(&invitation, &identity)),
         host_device_id: Some(identity.device_id().to_string()),
-        host_name: Some(machine_name(dir)),
+        host_name: Some(machine_name(&dir)),
         ..Default::default()
     }));
     let approval = Arc::new(ApprovalSlot {
@@ -1943,7 +1950,7 @@ mod tests {
         name: &str,
         hints: Vec<EndpointHint>,
     ) -> (Identity, Invitation) {
-        crate::api::complete_first_run_in(dir, name).unwrap();
+        crate::api::complete_first_run_in(dir.to_path_buf(), name).unwrap();
         let (identity, mut static_secret) = Vault::new(dir).load().unwrap();
         let keys = StaticKeys::from_secret_bytes(static_secret);
         static_secret.zeroize();
@@ -2040,7 +2047,7 @@ mod tests {
         let host_b = temp_dir("send-host-b");
         let phone_dir = temp_dir("send-phone");
         let bundle_dir = temp_dir("send-bundle");
-        crate::api::complete_first_run_in(&phone_dir, "Pixel").unwrap();
+        crate::api::complete_first_run_in(phone_dir.to_path_buf(), "Pixel").unwrap();
         let bundle_path = bundle_dir.join("bundle.bin");
         let (identity_a, invitation_a) = issue_host_invitation(&host_a, "Studio PC", vec![]);
         let (identity_b, invitation_b) = issue_host_invitation(&host_b, "Laptop", vec![]);
@@ -2086,7 +2093,7 @@ mod tests {
     fn importing_a_delivered_bundle_adds_pending_desktops_with_no_grant() {
         let host_dir = temp_dir("import-host");
         let phone_dir = temp_dir("import-phone");
-        crate::api::complete_first_run_in(&phone_dir, "Pixel").unwrap();
+        crate::api::complete_first_run_in(phone_dir.to_path_buf(), "Pixel").unwrap();
         let computer_dir = temp_dir("import-computer");
         let bundle_dir = temp_dir("import-bundle");
         let bundle_path = bundle_dir.join("bundle.bin");
@@ -2131,7 +2138,7 @@ mod tests {
     fn the_link_invitation_carries_no_permissions_and_a_derived_code() {
         let _lock = run_lock();
         let dir = temp_dir("link-invite");
-        crate::api::complete_first_run_in(&dir, "Studio PC").unwrap();
+        crate::api::complete_first_run_in(dir.to_path_buf(), "Studio PC").unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let hints = vec![EndpointHint::new(
@@ -2164,8 +2171,8 @@ mod tests {
         let desktop_dir = temp_dir("link-desktop");
         let computer_dir = temp_dir("link-computer");
         let phone_dir = temp_dir("link-phone");
-        crate::api::complete_first_run_in(&computer_dir, "Office PC").unwrap();
-        crate::api::complete_first_run_in(&phone_dir, "Pixel").unwrap();
+        crate::api::complete_first_run_in(computer_dir.to_path_buf(), "Office PC").unwrap();
+        crate::api::complete_first_run_in(phone_dir.to_path_buf(), "Pixel").unwrap();
 
         // The phone's wallet holds the desktop's public card.
         let (desktop_identity, invitation) = issue_host_invitation(
@@ -2261,8 +2268,8 @@ mod tests {
         let _lock = run_lock();
         let desktop_dir = temp_dir("link-directory-desktop");
         let phone_dir = temp_dir("link-directory-phone");
-        crate::api::complete_first_run_in(&desktop_dir, "Studio PC").unwrap();
-        crate::api::complete_first_run_in(&phone_dir, "Pixel").unwrap();
+        crate::api::complete_first_run_in(desktop_dir.to_path_buf(), "Studio PC").unwrap();
+        crate::api::complete_first_run_in(phone_dir.to_path_buf(), "Pixel").unwrap();
 
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
@@ -2338,8 +2345,8 @@ mod tests {
         let _lock = run_lock();
         let desktop_dir = temp_dir("race-desktop");
         let phone_dir = temp_dir("race-phone");
-        crate::api::complete_first_run_in(&desktop_dir, "Studio PC").unwrap();
-        crate::api::complete_first_run_in(&phone_dir, "Pixel").unwrap();
+        crate::api::complete_first_run_in(desktop_dir.to_path_buf(), "Studio PC").unwrap();
+        crate::api::complete_first_run_in(phone_dir.to_path_buf(), "Pixel").unwrap();
 
         // The host listens on every interface, so the phone can reach it on
         // the mesh address as well as on loopback.
@@ -2399,8 +2406,8 @@ mod tests {
         let _lock = run_lock();
         let desktop_dir = temp_dir("mesh-dial-desktop");
         let phone_dir = temp_dir("mesh-dial-phone");
-        crate::api::complete_first_run_in(&desktop_dir, "Studio PC").unwrap();
-        crate::api::complete_first_run_in(&phone_dir, "Pixel").unwrap();
+        crate::api::complete_first_run_in(desktop_dir.to_path_buf(), "Studio PC").unwrap();
+        crate::api::complete_first_run_in(phone_dir.to_path_buf(), "Pixel").unwrap();
 
         let listener = TcpListener::bind("0.0.0.0:0").unwrap();
         let addr = listener.local_addr().unwrap();
@@ -2462,8 +2469,8 @@ mod tests {
         let _lock = run_lock();
         let desktop_dir = temp_dir("fallback-desktop");
         let phone_dir = temp_dir("fallback-phone");
-        crate::api::complete_first_run_in(&desktop_dir, "Studio PC").unwrap();
-        crate::api::complete_first_run_in(&phone_dir, "Pixel").unwrap();
+        crate::api::complete_first_run_in(desktop_dir.to_path_buf(), "Studio PC").unwrap();
+        crate::api::complete_first_run_in(phone_dir.to_path_buf(), "Pixel").unwrap();
 
         // The real host the phone must end up linked to.
         let host = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -2520,8 +2527,8 @@ mod tests {
         let _lock = run_lock();
         let desktop_dir = temp_dir("routes-desktop");
         let phone_dir = temp_dir("routes-phone");
-        crate::api::complete_first_run_in(&desktop_dir, "Studio PC").unwrap();
-        crate::api::complete_first_run_in(&phone_dir, "Pixel").unwrap();
+        crate::api::complete_first_run_in(desktop_dir.to_path_buf(), "Studio PC").unwrap();
+        crate::api::complete_first_run_in(phone_dir.to_path_buf(), "Pixel").unwrap();
 
         let listener = TcpListener::bind("0.0.0.0:0").unwrap();
         let addr = listener.local_addr().unwrap();

@@ -70,6 +70,7 @@ SessionState viewing({bool control = true}) => SessionState(
   route: '192.168.1.20:21001',
   granted: control ? ['view', 'control'] : ['view'],
   control: control,
+  clipboard: false,
 );
 
 /// A solid frame packed top-down BGRA, opaque, the way the session delivers

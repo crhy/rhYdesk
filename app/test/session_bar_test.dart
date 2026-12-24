@@ -58,6 +58,7 @@ SessionState viewing({bool control = true}) => SessionState(
   route: '192.168.1.20:21001',
   granted: control ? ['view', 'control'] : ['view'],
   control: control,
+  clipboard: false,
 );
 
 /// The one continuous bar and the controls inside it.

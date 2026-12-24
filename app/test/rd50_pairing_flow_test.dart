@@ -391,6 +391,7 @@ void main() {
       error: 'invalid input: no route for Studio PC: pair it first',
       granted: [],
       control: false,
+      clipboard: false,
     );
     await tester.pump(const Duration(seconds: 1));
     expect(find.text('Exchange fresh QR'), findsOneWidget);

@@ -57,6 +57,7 @@ SessionState viewing({bool control = true}) => SessionState(
   route: '192.168.1.20:21001',
   granted: control ? ['view', 'control'] : ['view'],
   control: control,
+  clipboard: false,
 );
 
 /// Open the app, press Connect and land on the Connecting card.
@@ -265,6 +266,7 @@ void main() {
       phase: 'reconnecting',
       granted: [],
       control: false,
+      clipboard: false,
     );
     await tester.pump(const Duration(seconds: 1));
     expect(find.text('Reconnecting to Studio PC'), findsOneWidget);
@@ -543,6 +545,7 @@ void main() {
         error: 'invalid input: no route for Studio PC: pair it first',
         granted: [],
         control: false,
+        clipboard: false,
       );
       await tester.pump(const Duration(seconds: 1));
       expect(find.text('Ended: No direct route from here.'), findsOneWidget);
@@ -612,6 +615,7 @@ void main() {
         error: 'I/O error: Connection refused (os error 111)',
         granted: [],
         control: false,
+        clipboard: false,
       );
       await tester.pump(const Duration(seconds: 1));
       expect(
@@ -635,6 +639,7 @@ void main() {
       error: 'protocol error: host denied: access revoked',
       granted: [],
       control: false,
+      clipboard: false,
     );
     await tester.pump(const Duration(seconds: 1));
     expect(

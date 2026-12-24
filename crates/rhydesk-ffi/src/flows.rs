@@ -129,6 +129,30 @@ pub struct StripInfo {
     pub scope: Vec<String>,
 }
 
+/// The host's red warning (issue #40): somebody else tried to connect while a
+/// session runs, so their attempt was refused.
+#[derive(Clone, Debug)]
+pub struct WarningInfo {
+    /// When the attempt happened, unix seconds.
+    pub time: u64,
+    /// Who tried: the known name, "calls itself ..." for a stranger's claim, or
+    /// "Unknown device".
+    pub who: String,
+    /// The peer's address as the host sees it.
+    pub address: String,
+    /// The offline place estimate, empty when no database is present.
+    pub place: String,
+    /// Why the attempt was refused, in plain words.
+    pub reason: String,
+    /// Whether rhYdesk knows this device: a known one offers "Revoke this
+    /// device", an unknown one "Block this address".
+    pub known: bool,
+    /// The device ID as hex, for the revoke action; `None` for a stranger.
+    pub device: Option<String>,
+    /// How many further attempts from this address were folded into this one.
+    pub more: u32,
+}
+
 /// What the app has from the daemon right now.
 #[derive(Clone, Debug, Default)]
 pub struct UiState {
@@ -138,6 +162,8 @@ pub struct UiState {
     pub consent: Option<ConsentPrompt>,
     /// The host strip, when a session is running.
     pub strip: Option<StripInfo>,
+    /// The host's red warning, until the owner dismisses it or acts (issue #40).
+    pub warning: Option<WarningInfo>,
 }
 
 /// Read one newline-terminated line, bounded by [`MAX_LINE_BYTES`]; `None` at
@@ -607,6 +633,19 @@ fn apply_ui_line(
         rhydesk_daemon::control::UiEvent::StripHide => {
             state.lock().unwrap().strip = None;
         }
+        rhydesk_daemon::control::UiEvent::Warning { warning } => {
+            let mut guard = state.lock().unwrap();
+            guard.warning = Some(WarningInfo {
+                time: warning.time,
+                who: warning.who,
+                address: warning.address,
+                place: warning.place,
+                reason: warning.reason,
+                known: warning.known,
+                device: warning.device,
+                more: warning.more,
+            });
+        }
     }
 }
 
@@ -677,6 +716,44 @@ pub fn daemon_ui_answer(id: u64, answer: &str) -> Result<(), FfiError> {
 #[frb(sync)]
 pub fn daemon_ui_stop_sharing() -> Result<(), FfiError> {
     send_ui_command(&rhydesk_daemon::control::UiCommand::StopSharing)
+}
+
+/// Press the red warning's "Revoke this device" (issue #40 step 4): the named
+/// device loses its grant now, and the warning goes with the answer.
+#[frb(sync)]
+pub fn daemon_ui_revoke_device(device: &str) -> Result<(), FfiError> {
+    send_ui_command(&rhydesk_daemon::control::UiCommand::RevokeDevice {
+        device: device.to_string(),
+    })?;
+    dismiss_warning();
+    Ok(())
+}
+
+/// Press the red warning's "Block this address" (issue #40 step 4): the address
+/// is blocked for twenty-four hours, and the warning goes with the answer.
+#[frb(sync)]
+pub fn daemon_ui_block_address(address: &str) -> Result<(), FfiError> {
+    send_ui_command(&rhydesk_daemon::control::UiCommand::BlockAddress {
+        address: address.to_string(),
+    })?;
+    dismiss_warning();
+    Ok(())
+}
+
+/// Dismiss the red warning without acting on it. The warning is the app's own
+/// state - the daemon raises it once and keeps no copy - so dismissing is local.
+#[frb(sync)]
+pub fn daemon_ui_dismiss_warning() -> Result<(), FfiError> {
+    dismiss_warning();
+    Ok(())
+}
+
+/// Forget the raised warning in the app's state.
+fn dismiss_warning() {
+    let guard = UI_CONNECTION.lock().unwrap();
+    if let Some(connection) = guard.as_ref() {
+        connection.state.lock().unwrap().warning = None;
+    }
 }
 
 /// Write one command to the connected app's control channel.

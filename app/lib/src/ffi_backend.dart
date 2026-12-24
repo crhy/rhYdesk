@@ -249,6 +249,17 @@ class FfiBackend implements Backend {
   void daemonUiStopSharing() => flows.daemonUiStopSharing();
 
   @override
+  void daemonUiRevokeDevice({required String device}) =>
+      flows.daemonUiRevokeDevice(device: device);
+
+  @override
+  void daemonUiBlockAddress({required String address}) =>
+      flows.daemonUiBlockAddress(address: address);
+
+  @override
+  void daemonUiDismissWarning() => flows.daemonUiDismissWarning();
+
+  @override
   List<WalletRow> walletList() => wallet.walletList();
 
   @override

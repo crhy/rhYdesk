@@ -5,12 +5,14 @@
 
 import 'api.dart';
 import 'frb_generated.dart';
+import 'lib.dart';
 
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
-// These functions are ignored because they are not marked as `pub`: `attempt_join`, `cancel_join_run`, `cancel_link_run`, `default_join_dial`, `deliver_to_computer`, `deliver_to_file`, `fail_join`, `fail`, `forward_in`, `handle_claim`, `handoff_host`, `hex_decode`, `hex_encode`, `hex_to_array`, `import_delivery`, `import_info`, `join_link_in_with_mesh`, `join_over_stream`, `link_code`, `link_payload_fits`, `load_links`, `load_vault_identity`, `machine_name`, `parse_device_id`, `race_join_connects`, `read_bounded_file`, `receive_handoff`, `redeem_reason`, `refuse`, `remove_wallet_in`, `rename_wallet_in`, `resolve_invitation`, `run_join`, `run_link`, `save_link_card`, `save_linked_computer`, `save_links`, `selection_from`, `send_link_payload`, `send_outcome`, `service_route`, `set_owner_only`, `start_link_in`, `start_link_with_invitation_in`, `wait_for_answer`, `wallet_add_file_in`, `wallet_add_qr_in`, `wallet_added_from`, `wallet_import_file_in`, `wallet_import_qr_in`, `wallet_list_in`, `wallet_row`, `wallet_send_in`, `wipe_wallet_in`
+// These functions are ignored because they are not marked as `pub`: `attempt_join`, `cancel_join_run`, `cancel_link_run`, `default_join_dial`, `deliver_to_computer`, `deliver_to_file`, `fail_join`, `fail`, `forward_in`, `handle_claim`, `handoff_host`, `hex_decode`, `hex_encode`, `hex_to_array`, `import_delivery`, `import_info`, `join_over_stream`, `keep_open`, `link_code`, `link_payload_fits`, `load_links`, `load_vault_identity`, `machine_name`, `mesh_window`, `parse_device_id`, `race_join_connects`, `read_bounded_file`, `receive_handoff`, `redeem_reason`, `refuse`, `remove_wallet_in`, `rename_wallet_in`, `resolve_invitation`, `run_join`, `run_link`, `save_link_card`, `save_linked_computer`, `save_links`, `selection_from`, `send_link_payload`, `send_outcome`, `service_route`, `set_owner_only`, `start_link_in`, `wait_for_answer`, `wallet_add_file_in`, `wallet_add_qr_in`, `wallet_added_from`, `wallet_import_file_in`, `wallet_import_qr_in`, `wallet_list_in`, `wallet_row`, `wallet_send_in`, `wipe_wallet_in`
+// These functions are ignored because they have generic arguments: `join_link_in_with_mesh`
 // These types are ignored because they are neither used by any `pub` functions nor (for structs and enums) marked `#[frb(unignore)]`: `ApprovalSlot`, `ClaimResult`, `DeliveryOutcome`, `JoinResult`, `JoinRun`, `LinkAnswer`, `LinkCard`, `LinkRun`, `LinksFile`, `WaitResult`
-// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `eq`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`
+// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `eq`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`
 
 /// The desktops in the wallet (design section 08).
 List<WalletRow> walletList() => RustLib.instance.api.crateWalletWalletList();
@@ -62,6 +64,27 @@ ImportInfo walletImportFile({required String path}) =>
 LinkState walletLinkStart() =>
     RustLib.instance.api.crateWalletWalletLinkStart();
 
+/// Start a link from an invitation the test issued itself (task rd58b): the
+/// mesh-join tests drive the host side of the join race against a version-3
+/// invitation carrying the owner's mesh invite, so the book that issued it -
+/// and consumes the claim - rides along. The enrollment integration test
+/// (issue #27) drives it against a real owner.
+Future<LinkState> startLinkWithInvitationIn({
+  required PathBuf dir,
+  required TcpListener listener,
+  required ArcIdentity identity,
+  required ArcStaticKeys keys,
+  required InvitationBook book,
+  required Invitation invitation,
+}) => RustLib.instance.api.crateWalletStartLinkWithInvitationIn(
+  dir: dir,
+  listener: listener,
+  identity: identity,
+  keys: keys,
+  book: book,
+  invitation: invitation,
+);
+
 /// Join a link: the phone scans the computer's QR, proves the invitation
 /// secret inside the session and waits for the computer's approval.
 LinkState walletLinkJoin({required String qrText, String? words}) => RustLib
@@ -81,6 +104,21 @@ void walletLinkApprove({required String answer}) =>
 /// flag and exit on their own; joining here could block on a session
 /// mid-handshake, so the handles are detached.
 void walletLinkCancel() => RustLib.instance.api.crateWalletWalletLinkCancel();
+
+// Rust type: RustOpaqueMoi<flutter_rust_bridge::for_generated::RustAutoOpaqueInner<Arc < Identity >>>
+abstract class ArcIdentity implements RustOpaqueInterface {}
+
+// Rust type: RustOpaqueMoi<flutter_rust_bridge::for_generated::RustAutoOpaqueInner<Arc < StaticKeys >>>
+abstract class ArcStaticKeys implements RustOpaqueInterface {}
+
+// Rust type: RustOpaqueMoi<flutter_rust_bridge::for_generated::RustAutoOpaqueInner<Invitation>>
+abstract class Invitation implements RustOpaqueInterface {}
+
+// Rust type: RustOpaqueMoi<flutter_rust_bridge::for_generated::RustAutoOpaqueInner<InvitationBook>>
+abstract class InvitationBook implements RustOpaqueInterface {}
+
+// Rust type: RustOpaqueMoi<flutter_rust_bridge::for_generated::RustAutoOpaqueInner<TcpListener>>
+abstract class TcpListener implements RustOpaqueInterface {}
 
 /// What an import did on the receiving computer.
 class ImportInfo {

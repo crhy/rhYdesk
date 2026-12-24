@@ -138,6 +138,13 @@ pub enum UiEvent {
     },
     /// Hide the host strip: the session ended.
     StripHide,
+    /// Show the host's red warning: somebody else is trying to connect
+    /// (issue #40 step 4). Who, where from, and why it was refused; a known
+    /// device offers "Revoke this device", an unknown one "Block this address".
+    Warning {
+        /// The warning itself, bounded and cleaned by the daemon.
+        warning: crate::protocol::Warning,
+    },
 }
 
 /// One app-to-daemon command, tagged by `kind`.
@@ -153,6 +160,19 @@ pub enum UiCommand {
     },
     /// Close the active session now (the strip's "Stop sharing").
     StopSharing,
+    /// Revoke one device's access now: the warning's "Revoke this device"
+    /// (issue #40 step 4). The device ID is hex, as the warning carries it.
+    RevokeDevice {
+        /// The device ID to revoke.
+        device: String,
+    },
+    /// Block one address for twenty-four hours: the warning's "Block this
+    /// address" for an unknown visitor (issue #40 step 4). The address is
+    /// "ip" or "ip:port"; the IP is what is blocked.
+    BlockAddress {
+        /// The address to block.
+        address: String,
+    },
     /// Join the owner's mesh with this invite, without restarting the daemon
     /// (task rk3n step 4): the running supervisor spends the key and listens.
     MeshJoin {
@@ -405,6 +425,19 @@ impl HostUi for AppHostUi {
             self.fallback.hide_strip();
         }
     }
+
+    fn show_warning(&self, warning: &crate::protocol::Warning) {
+        // The app shows its own red banner; with no app connected the fallback
+        // UI raises the warning on the desktop instead (issue #40 step 4).
+        if !send_to_app(
+            &self.channel,
+            &UiEvent::Warning {
+                warning: warning.clone(),
+            },
+        ) {
+            self.fallback.show_warning(warning);
+        }
+    }
 }
 
 /// Write one event to the connected app; false when none is connected or the
@@ -481,6 +514,15 @@ fn serve_connection(
                 }
             }
             Ok(UiCommand::StopSharing) => hub.stop_active(),
+            Ok(UiCommand::RevokeDevice { device }) => {
+                // The warning carries the device ID as hex; a malformed one
+                // changes nothing, like every other malformed line.
+                let _ = hub.revoke_device_hex(&device);
+            }
+            Ok(UiCommand::BlockAddress { address }) => {
+                // "ip" or "ip:port": the IP is what is blocked for a day.
+                hub.block_ip(&address);
+            }
             Ok(UiCommand::MeshJoin { server, key }) => {
                 let (reply_tx, reply_rx) = mpsc::channel();
                 mesh.join(&server, &key, Some(reply_tx));

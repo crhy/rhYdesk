@@ -25,7 +25,9 @@ class FakeBackend implements Backend {
     this.pair = const PairState(phase: '', scope: []),
     this.daemonUi = const UiState(connected: false),
     this.link = const LinkState(phase: 'idle', triedAddresses: []),
-    this.session = const SessionState(phase: 'idle', granted: [], control: false),
+    this.session = const SessionState(
+        phase: 'idle', granted: [], control: false, clipboard: false,
+    ),
     DateTime Function()? clock,
   })  : _computers = List.of(computers),
         _access = List.of(access),
@@ -317,7 +319,8 @@ class FakeBackend implements Backend {
   SessionState connectComputer(String name) {
     spawned.add(['connect', name]);
     session = const SessionState(
-        phase: 'connecting', granted: [], control: false);
+        phase: 'connecting', granted: [], control: false, clipboard: false,
+    );
     return session;
   }
 
@@ -373,7 +376,9 @@ class FakeBackend implements Backend {
   void disconnectSession() {
     spawned.add(['disconnect']);
     frames.clear();
-    session = const SessionState(phase: 'idle', granted: [], control: false);
+    session = const SessionState(
+        phase: 'idle', granted: [], control: false, clipboard: false,
+    );
   }
 
   @override
@@ -522,6 +527,24 @@ class FakeBackend implements Backend {
   @override
   void daemonUiStopSharing() {
     spawned.add(['daemon-stop-sharing']);
+    daemonUi = UiState(connected: daemonUi.connected);
+  }
+
+  @override
+  void daemonUiRevokeDevice({required String device}) {
+    spawned.add(['daemon-revoke', device]);
+    daemonUi = UiState(connected: daemonUi.connected);
+  }
+
+  @override
+  void daemonUiBlockAddress({required String address}) {
+    spawned.add(['daemon-block', address]);
+    daemonUi = UiState(connected: daemonUi.connected);
+  }
+
+  @override
+  void daemonUiDismissWarning() {
+    spawned.add(['daemon-dismiss-warning']);
     daemonUi = UiState(connected: daemonUi.connected);
   }
 

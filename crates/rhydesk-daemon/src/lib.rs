@@ -26,6 +26,10 @@
 // raise (issue #40): one warning per address per minute, attempts counted, a
 // bounded persisted list, and the offline place estimate it shows.
 pub mod attempts;
+// The addresses the host blocked from the red warning's "Block this address"
+// button (issue #40 step 4): twenty-four hours, persisted in the data
+// directory, checked before the hello is read.
+pub mod block;
 pub mod consent;
 pub mod control;
 // The X11 desktop backends exist on the computer; Android is a controller
