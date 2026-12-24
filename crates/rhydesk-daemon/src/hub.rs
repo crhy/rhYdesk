@@ -3364,10 +3364,10 @@ mod tests {
         );
 
         let warnings = ui.warnings.lock().unwrap().clone();
-        assert_eq!(warnings.len(), 1, "the refusal raises the same red warning");
-        assert_eq!(
-            warnings[0].reason, "this address is blocked by the host",
-            "the warning names the reason in plain words"
+        assert!(
+            warnings.is_empty(),
+            "qr4b step 3: a blocked address is recorded but raises no warning - \
+             the owner already answered it"
         );
 
         hub.stop();

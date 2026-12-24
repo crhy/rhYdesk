@@ -277,8 +277,9 @@ pub fn handle_connection(
             claimed: hello.name.clone(),
             reason: AttemptReason::Blocked,
         };
-        let gate = hub.record_attempt(&attempt);
-        hub.raise_warning(&attempt, gate, ui.as_ref());
+        // qr4b step 3: the owner already answered this device - the attempt is
+        // recorded, no red warning is raised.
+        hub.record_attempt(&attempt);
         send_consent(
             &mut session,
             &ConsentResult::denied("This device is blocked"),
@@ -1015,7 +1016,11 @@ fn refuse_attempt(
         reason,
     };
     let gate = hub.record_attempt(&attempt);
-    hub.raise_warning(&attempt, gate, ui);
+    // qr4b step 3: a blocked address is the owner's own answer already given -
+    // the attempt is recorded, but no red warning is raised for it.
+    if reason != AttemptReason::Blocked {
+        hub.raise_warning(&attempt, gate, ui);
+    }
     refuse(stream, text)
 }
 
