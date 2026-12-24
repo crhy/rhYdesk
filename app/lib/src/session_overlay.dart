@@ -358,6 +358,9 @@ class _ViewingScreenState extends State<_ViewingScreen> {
   bool _barShown = false;
   bool _pinned = false;
   bool _toast = false;
+  // qr3c: the short note the clipboard chip shows when this session's grant
+  // has no clipboard - turning it on happens on the host computer itself.
+  String? _clipboardNote;
   bool _pointerOverBar = false;
   Timer? _introTimer;
   Timer? _dwellTimer;
@@ -545,11 +548,12 @@ class _ViewingScreenState extends State<_ViewingScreen> {
       onToggleClipboard: () => _barAction(() {
         if (session.clipboard) {
           controller.setSessionClipboard(!controller.sessionClipboardOn);
-        } else if (session.deviceId != null) {
-          // Issue #39 step 4: this session's grant has no clipboard, so the
-          // chip offers to turn it on for this computer instead of doing
-          // nothing; copy and paste starts without re-pairing.
-          controller.setClipboard(session.deviceId!, true);
+        } else {
+          // qr3c: the session's grant has no clipboard, and the chip must not
+          // change the grant on the viewer's own computer: turning it on is a
+          // setting on the host computer, so the chip says so.
+          setState(() => _clipboardNote =
+              'Copy and paste is off for this computer. Turn it on on $name: rhYdesk, Access, Clipboard.');
         }
       }),
       live: frame != null,
@@ -616,17 +620,30 @@ class _ViewingScreenState extends State<_ViewingScreen> {
                         duration: barSlide,
                         curve: Curves.easeOutCubic,
                         offset: _barShown ? Offset.zero : const Offset(0, -1),
-                        child: Column(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            bar,
-                            if (_toast)
-                              const Padding(
-                                padding: EdgeInsets.only(top: 8),
-                                child: Center(child: FullscreenToast()),
-                              ),
-                          ],
-                        ),
+                          child: Column(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              bar,
+                              if (_toast)
+                                const Padding(
+                                  padding: EdgeInsets.only(top: 8),
+                                  child: Center(child: FullscreenToast()),
+                                ),
+                              if (_clipboardNote != null)
+                                Padding(
+                                  padding: const EdgeInsets.only(top: 8),
+                                  child: Center(
+                                    child: Text(
+                                      _clipboardNote!,
+                                      style: const TextStyle(
+                                        color: Colors.white70,
+                                        fontSize: 13,
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                            ],
+                          ),
                       ),
                     ),
                   ),
@@ -646,6 +663,17 @@ class _ViewingScreenState extends State<_ViewingScreen> {
                       WarningBanner(
                         warning: warning,
                         onDismiss: controller.dismissSessionWarning,
+                      ),
+                    if (_clipboardNote != null)
+                      Padding(
+                        padding: const EdgeInsets.only(top: 8),
+                        child: Text(
+                          _clipboardNote!,
+                          style: const TextStyle(
+                            color: Colors.white70,
+                            fontSize: 13,
+                          ),
+                        ),
                       ),
                     bar,
                     Expanded(child: _frameOrWaiting(frame, session)),

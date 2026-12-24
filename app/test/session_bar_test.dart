@@ -458,10 +458,11 @@ void main() {
     });
   });
 
-  // Issue #39 step 4: a session whose grant has no clipboard cannot paste. The
-  // bar's clipboard chip is then the way to turn it on for that computer, so
-  // copy and paste starts without re-pairing.
-  testWidgets('the clipboard chip turns clipboard on for a grant without it',
+  // qr3c: a session whose grant has no clipboard cannot paste, and the chip
+  // must not change the inbound grant on the viewer's own computer - the
+  // wrong machine. A tap shows the short message: turning clipboard on is a
+  // setting on the host computer itself.
+  testWidgets('the clipboard chip on a grant without it changes no permission and says where to turn it on',
       (tester) async {
     tester.view.physicalSize = const Size(1200, 800);
     tester.view.devicePixelRatio = 1.0;
@@ -521,8 +522,15 @@ void main() {
 
     expect(
       backend.listAccess().single.scopes,
-      contains('clipboard'),
-      reason: 'the chip turns clipboard on for this computer',
+      ['view', 'control'],
+      reason: 'the tap changes no permission on any computer',
+    );
+    expect(
+      find.text(
+        'Copy and paste is off for this computer. Turn it on on Studio PC: rhYdesk, Access, Clipboard.',
+      ),
+      findsOneWidget,
+      reason: 'the tap shows the short message',
     );
 
     await endSession(tester, controller);
