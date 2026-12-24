@@ -448,9 +448,11 @@ impl DaemonHub {
     /// Accept a pairing ticket a phone handed the presenting device (issue
     /// #39): verify the signature, check the phone still holds a live standing
     /// grant that came from a QR (no chains), reject a wrong host, an expired
-    /// ticket, a replay and scope the phone does not have, then issue a
-    /// standing grant for the ticket's client (or the presenting device) and
-    /// record the ticket ID so it opens the door exactly once.
+    /// ticket, a replay and a scope with nothing in common with the phone's,
+    /// then issue a standing grant for the ticket's client (or the presenting
+    /// device) carrying the intersection of the ticket's scope and the phone's
+    /// current scope - never more than the phone holds - and record the ticket
+    /// ID so it opens the door exactly once.
     pub fn accept_ticket(
         &self,
         raw: &[u8],
@@ -506,7 +508,11 @@ impl DaemonHub {
         if ticket.issued_secs() < epoch.cutoff(&phone_device) {
             return Err(TicketError::Stale);
         }
-        if ticket.scope().intersect(phone_grant.scope()) != ticket.scope() {
+        // The client gets the intersection of the ticket's scope and the
+        // phone's current scope, never more than the phone holds; an empty
+        // intersection is still ScopeTooWide (issue #39).
+        let scope = ticket.scope().intersect(phone_grant.scope());
+        if scope.is_empty() {
             return Err(TicketError::ScopeTooWide);
         }
         let grant = GrantStore::open(&self.data_dir)
@@ -515,7 +521,7 @@ impl DaemonHub {
                 *self.identity.device_id(),
                 *presenting,
                 &clean_name(name, presenting),
-                ticket.scope(),
+                scope,
                 None,
                 Some(phone_device),
             )
@@ -2705,7 +2711,8 @@ mod tests {
     fn the_real_client_presents_a_ticket_for_this_device() {
         // Issue #39 step 2: the real client with a ticket (no client field:
         // the grant is for the presenting device) is served without the
-        // prompt, with the ticket's scope.
+        // prompt. The ticket asks for every scope a QR can give; a view-only
+        // phone narrows it to what it holds, so the client gets exactly view.
         let dir = testutil::temp_dir("core-client-ticket");
         let host = Identity::generate();
         let host_device = *host.device_id();
@@ -2733,7 +2740,7 @@ mod tests {
             TicketId::from_bytes(ticket_id_bytes),
             &phone,
             host_device,
-            ScopeFlags::VIEW,
+            ScopeFlags::from_flags([ScopeFlag::View, ScopeFlag::Control, ScopeFlag::Clipboard]),
             None,
             SystemClock.now_unix_secs(),
             None,
@@ -2761,8 +2768,172 @@ mod tests {
             "Road laptop",
         )
         .unwrap();
-        assert!(established.granted.contains(&"view".to_string()));
+        assert_eq!(established.granted, vec!["view".to_string()]);
         assert!(!established.control);
+        assert!(!established.clipboard);
+
+        let _ = established.session.close();
+        hub.stop();
+        testutil::cleanup(&dir);
+    }
+
+    /// Issue #39: a view-only phone passes its grant on. The ticket asks for
+    /// every scope a QR can give; the client gets the intersection - view -
+    /// and an input event is refused, never applied.
+    #[test]
+    fn a_view_only_phone_passes_on_what_it_has() {
+        let dir = testutil::temp_dir("view-only-pass");
+        let host = Identity::generate();
+        let host_device = *host.device_id();
+        let host_public = *host.public_key().as_bytes();
+        let host_keys = StaticKeys::generate();
+        let host_static = *host_keys.public();
+        let phone = Identity::generate();
+        let controller = Identity::generate();
+
+        GrantStore::open(&dir)
+            .unwrap()
+            .issue_standing(
+                host_device,
+                *phone.device_id(),
+                "Phone",
+                ScopeFlags::VIEW,
+                None,
+                None,
+            )
+            .unwrap();
+
+        let mut ticket_id_bytes = [0u8; 16];
+        ticket_id_bytes[0] = 53;
+        let ticket = Ticket::issue(
+            TicketId::from_bytes(ticket_id_bytes),
+            &phone,
+            host_device,
+            ScopeFlags::from_flags([ScopeFlag::View, ScopeFlag::Control, ScopeFlag::Clipboard]),
+            None,
+            SystemClock.now_unix_secs(),
+            None,
+        );
+
+        let (tx, rx) = mpsc::channel();
+        let sink = Arc::new(ChannelSink { tx });
+        // A UI that would deny if asked: the standing grant must skip it.
+        let ui = Arc::new(FixedHostUi::new(ConsentDecision::denied("the host asked")));
+        let (hub, addr) = spawn_hub(
+            &dir,
+            host.clone(),
+            &host_keys,
+            ui,
+            Arc::new(NullFrameSource),
+            sink,
+        );
+
+        let mut established = establish_with_core_client(
+            &addr,
+            &controller,
+            host_device,
+            host_public,
+            host_static,
+            Some(ticket.signed_bytes().to_vec()),
+            "Road laptop",
+        )
+        .unwrap();
+        assert_eq!(established.granted, vec!["view".to_string()]);
+        assert!(!established.control);
+        assert!(!established.clipboard);
+
+        // Input under view only is refused: the host drops it, never applies.
+        send_input(
+            &mut established.session,
+            &InputEvent::Button {
+                button: MouseButton::Left,
+                down: true,
+            },
+        );
+        assert!(
+            rx.recv_timeout(Duration::from_secs(1)).is_err(),
+            "a view-only session must drop input"
+        );
+
+        let _ = established.session.close();
+        hub.stop();
+        testutil::cleanup(&dir);
+    }
+
+    /// Issue #39: a phone holding view, control and clipboard passes all three
+    /// on; the client gets exactly these three and input is applied.
+    #[test]
+    fn a_phone_with_every_scope_passes_them_all_on() {
+        let dir = testutil::temp_dir("all-scope-pass");
+        let host = Identity::generate();
+        let host_device = *host.device_id();
+        let host_public = *host.public_key().as_bytes();
+        let host_keys = StaticKeys::generate();
+        let host_static = *host_keys.public();
+        let phone = Identity::generate();
+        let controller = Identity::generate();
+
+        GrantStore::open(&dir)
+            .unwrap()
+            .issue_standing(
+                host_device,
+                *phone.device_id(),
+                "Phone",
+                ScopeFlags::from_flags([ScopeFlag::View, ScopeFlag::Control, ScopeFlag::Clipboard]),
+                None,
+                None,
+            )
+            .unwrap();
+
+        let mut ticket_id_bytes = [0u8; 16];
+        ticket_id_bytes[0] = 54;
+        let ticket = Ticket::issue(
+            TicketId::from_bytes(ticket_id_bytes),
+            &phone,
+            host_device,
+            ScopeFlags::from_flags([ScopeFlag::View, ScopeFlag::Control, ScopeFlag::Clipboard]),
+            None,
+            SystemClock.now_unix_secs(),
+            None,
+        );
+
+        let (tx, rx) = mpsc::channel();
+        let sink = Arc::new(ChannelSink { tx });
+        let ui = Arc::new(FixedHostUi::new(ConsentDecision::denied("the host asked")));
+        let (hub, addr) = spawn_hub(
+            &dir,
+            host.clone(),
+            &host_keys,
+            ui,
+            Arc::new(NullFrameSource),
+            sink,
+        );
+
+        let mut established = establish_with_core_client(
+            &addr,
+            &controller,
+            host_device,
+            host_public,
+            host_static,
+            Some(ticket.signed_bytes().to_vec()),
+            "Road laptop",
+        )
+        .unwrap();
+        assert_eq!(
+            established.granted,
+            vec![
+                "view".to_string(),
+                "control".to_string(),
+                "clipboard".to_string()
+            ]
+        );
+        assert!(established.control);
+        assert!(established.clipboard);
+
+        // Input under control is applied.
+        let event = InputEvent::PointerMove { x: 5, y: 6 };
+        send_input(&mut established.session, &event);
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), event);
 
         let _ = established.session.close();
         hub.stop();

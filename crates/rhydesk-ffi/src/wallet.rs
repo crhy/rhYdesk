@@ -781,8 +781,9 @@ pub(crate) fn wallet_send_in(
     let selection = selection_from(request)?;
     // Issue #39 step 2: one ticket per paired entry, parallel to the resolved
     // entries; the rest carry none. A ticket binds the phone's identity, the
-    // host, the scope the phone holds and - for a linked-computer delivery -
-    // the linked computer as the client.
+    // host, every scope a QR can give and - for a linked-computer delivery -
+    // the linked computer as the client. The host narrows it to the phone's
+    // current grant, so clipboard passes on when the phone holds it.
     let ids = wallet.resolve_ids(&selection).map_err(FfiError::new)?;
     let client = match request.target_kind.as_str() {
         TARGET_COMPUTER => request
@@ -808,7 +809,7 @@ pub(crate) fn wallet_send_in(
             TicketId::from_bytes(ticket_id),
             &identity,
             *id,
-            ScopeFlags::from_flags([ScopeFlag::View, ScopeFlag::Control]),
+            ScopeFlags::from_flags([ScopeFlag::View, ScopeFlag::Control, ScopeFlag::Clipboard]),
             client,
             SystemClock.now_unix_secs(),
             None,
