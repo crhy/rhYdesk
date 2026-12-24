@@ -2365,11 +2365,15 @@ fn import_delivery(dir: &Path, raw: &[u8]) -> DeliveryOutcome {
 mod tests {
     use super::*;
     use rhydesk_core::iface::route_addresses;
+    #[cfg(unix)]
     use rhydesk_core::protocol::{
         read_bounded, write_bounded, Hello, HelloAck, HELLO_MAX_BYTES, HELLO_VERSION, KIND_CONSENT,
     };
+    #[cfg(unix)]
     use rhydesk_daemon::hub::DaemonHub;
-    use rhydesk_directory::{Access, FixedClock, GrantStore};
+    #[cfg(unix)]
+    use rhydesk_directory::GrantStore;
+    use rhydesk_directory::{Access, FixedClock};
     use std::net::{IpAddr, Ipv4Addr};
     use std::sync::atomic::{AtomicUsize, Ordering};
 

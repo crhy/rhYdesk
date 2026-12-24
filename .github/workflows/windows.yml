@@ -128,6 +128,8 @@ jobs:
         run: flutter test --exclude-tags golden
 
   package:
+    # It downloads what that job uploads: started together, it sometimes came too early.
+    needs: tsnet-windows
     name: Windows bundle (zip + installer)
     runs-on: windows-latest
     steps:
