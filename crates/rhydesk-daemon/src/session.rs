@@ -194,12 +194,17 @@ pub fn handle_connection(
     // the flag is treated as a real attempt. `show_replace` is one of the
     // owner's own devices (a live grant) really trying to connect while a
     // different device is connected: after the handshake proves its key the
-    // host shows a calm line instead of the red warning (step 2).
+    // host shows a calm line instead of the red warning (step 2). A hello that
+    // only asks for a mesh key (issue #39) is not a session attempt: it takes
+    // no slot, so the calm line does not catch it either.
     let live_grant = hub.authorize_fresh(&device).ok();
     let probe_silent = hello.probe && live_grant.is_some();
     let active = hub.active_device();
-    let show_replace =
-        active.is_some() && active != Some(device) && !probe_silent && live_grant.is_some();
+    let show_replace = active.is_some()
+        && active != Some(device)
+        && !probe_silent
+        && !hello.mesh_only
+        && live_grant.is_some();
 
     // One controller at a time (task rd12): a second connection is refused
     // before the handshake while any session is active. The same device
