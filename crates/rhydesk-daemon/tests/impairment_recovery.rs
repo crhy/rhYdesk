@@ -535,6 +535,7 @@ fn establish(
         public_key: hex_encode(controller.public_key().as_bytes()),
         ticket: false,
         name: None,
+        mesh_only: false,
     };
     rhydesk_daemon::protocol::write_bounded(
         &mut stream,

@@ -1270,6 +1270,7 @@ mod tests {
             public_key: hex_encode(controller.public_key().as_bytes()),
             ticket: false,
             name: None,
+            mesh_only: false,
         };
         writehello(&mut stream, &hello)?;
         let ack = readack(&mut stream)?;
@@ -2330,6 +2331,7 @@ mod tests {
             public_key: hex_encode(controller.public_key().as_bytes()),
             ticket: false,
             name: None,
+            mesh_only: false,
         };
         writehello(&mut stream, &hello).unwrap();
         let ack = readack(&mut stream).unwrap();
@@ -2383,6 +2385,7 @@ mod tests {
                 public_key: hex_encode(controller.public_key().as_bytes()),
                 ticket: false,
                 name: None,
+                mesh_only: false,
             },
         )
         .unwrap();
@@ -2715,6 +2718,7 @@ mod tests {
             public_key: hex_encode(controller.public_key().as_bytes()),
             ticket: true,
             name: None,
+            mesh_only: false,
         };
         writehello(&mut stream, &hello)?;
         let ack = readack(&mut stream)?;
@@ -2924,6 +2928,7 @@ mod tests {
             public_key: hex_encode(device.public_key().as_bytes()),
             ticket: true,
             name: None,
+            mesh_only: false,
         };
         let mut stream_a = TcpStream::connect(addr).unwrap();
         stream_a
@@ -4790,6 +4795,7 @@ mod tests {
             public_key: hex_encode(second.public_key().as_bytes()),
             ticket: false,
             name: None,
+            mesh_only: false,
         };
         writehello(&mut stream, &hello).unwrap();
         let ack = readack(&mut stream).unwrap();
@@ -5144,6 +5150,7 @@ mod tests {
             public_key: hex_encode(claimant.public_key().as_bytes()),
             ticket: false,
             name: Some("Dad's phone".to_string()),
+            mesh_only: false,
         };
         writehello(&mut stream, &hello).unwrap();
         let ack = readack(&mut stream).unwrap();
@@ -6808,6 +6815,7 @@ mod tests {
             public_key: crate::protocol::hex_encode(stranger.public_key().as_bytes()),
             ticket: false,
             name: None,
+            mesh_only: false,
         };
         writehello(&mut probe, &hello).unwrap();
         let ack = readack(&mut probe).unwrap();

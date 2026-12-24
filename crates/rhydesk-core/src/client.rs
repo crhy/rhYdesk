@@ -229,6 +229,7 @@ pub fn establish_with_dial(
                 &static_key_c,
                 ticket_c.as_deref(),
                 &self_name_c,
+                false,
                 &*dial_c,
             );
             let _ = tx.send((addr, result));
@@ -272,6 +273,7 @@ pub fn establish_with_dial(
                     public_key: hex_encode(identity.public_key().as_bytes()),
                     ticket: options.ticket.is_some(),
                     name: None,
+                    mesh_only: false,
                 };
                 write_bounded(&mut stream, &serde_json::to_vec(&hello)?, HELLO_MAX_BYTES)?;
                 let ack_bytes = read_bounded(&mut stream, HELLO_MAX_BYTES)?;
@@ -481,8 +483,12 @@ fn remember_hints(
 /// has proved the controller's key. Returns the session plus a duplicate of the
 /// stream for the viewer's poll loop. Any failure here means this candidate
 /// lost the race; the caller moves to the next candidate.
+///
+/// `mesh_only` says in the clear that this connection only asks for a mesh key
+/// (issue #39): the host serves it without taking the session slot, so a phone
+/// paired by QR gets a key although another computer is connected.
 #[allow(clippy::too_many_arguments)]
-fn handshake_candidate(
+pub fn handshake_candidate(
     addr: SocketAddr,
     identity: &Identity,
     keys: &StaticKeys,
@@ -490,6 +496,7 @@ fn handshake_candidate(
     pinned_static: &[u8; 32],
     ticket: Option<&[u8]>,
     self_name: &str,
+    mesh_only: bool,
     dial: &dyn Fn(SocketAddr) -> std::io::Result<TcpStream>,
 ) -> Result<(Session<TcpStream>, TcpStream), CoreError> {
     let mut stream = dial(addr)?;
@@ -505,6 +512,7 @@ fn handshake_candidate(
         public_key: hex_encode(identity.public_key().as_bytes()),
         ticket: ticket.is_some(),
         name: None,
+        mesh_only,
     };
     write_bounded(&mut stream, &serde_json::to_vec(&hello)?, HELLO_MAX_BYTES)?;
     let ack_bytes = read_bounded(&mut stream, HELLO_MAX_BYTES)?;

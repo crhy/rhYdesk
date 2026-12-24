@@ -91,6 +91,7 @@ fn establish(
         public_key: hex_encode(controller.public_key().as_bytes()),
         ticket: false,
         name: None,
+        mesh_only: false,
     };
     write_bounded(
         &mut stream,
