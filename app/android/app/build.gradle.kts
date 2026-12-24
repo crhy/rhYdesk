@@ -84,3 +84,9 @@ kotlin {
 flutter {
     source = "../.."
 }
+
+dependencies {
+    // The wallet's screen-lock gate (issue #39 step 4): BiometricPrompt with
+    // the device credential, over the rhydesk/lock channel.
+    implementation("androidx.biometric:biometric:1.1.0")
+}

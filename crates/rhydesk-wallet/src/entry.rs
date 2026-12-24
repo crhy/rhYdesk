@@ -81,6 +81,11 @@ pub struct WalletEntry {
     display_name: String,
     platform: Platform,
     hints: Vec<Hint>,
+    /// Whether the phone has claimed this host's invitation (issue #39 step
+    /// 1): a claimed entry is paired, so a send carries a ticket for it.
+    /// Older wallet files read as unpaired.
+    #[serde(default)]
+    paired: bool,
 }
 
 impl WalletEntry {
@@ -101,6 +106,7 @@ impl WalletEntry {
             display_name: validate_name(display_name)?,
             platform,
             hints,
+            paired: false,
         })
     }
 
@@ -127,6 +133,16 @@ impl WalletEntry {
     /// The endpoint hints, at most eight.
     pub fn hints(&self) -> &[Hint] {
         &self.hints
+    }
+
+    /// Whether the phone has claimed this host's invitation.
+    pub fn is_paired(&self) -> bool {
+        self.paired
+    }
+
+    /// Record the claim: a paired entry is one the phone proved against.
+    pub fn set_paired(&mut self, paired: bool) {
+        self.paired = paired;
     }
 }
 
@@ -161,6 +177,7 @@ mod tests {
                 "device_id",
                 "display_name",
                 "hints",
+                "paired",
                 "platform",
                 "public_key"
             ]

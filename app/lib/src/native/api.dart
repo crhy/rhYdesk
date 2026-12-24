@@ -211,6 +211,10 @@ class AccessRow {
   /// is asked for every session (design 06, issue #16).
   final int? unattendedUntilSecs;
 
+  /// The phone that passed this grant on (issue #39): its device ID when
+  /// the grant came from the phone's wallet, `None` for a direct pairing.
+  final String? via;
+
   const AccessRow({
     required this.subject,
     required this.subjectName,
@@ -219,6 +223,7 @@ class AccessRow {
     this.expiresAtSecs,
     required this.revoked,
     this.unattendedUntilSecs,
+    this.via,
   });
 
   @override
@@ -229,7 +234,8 @@ class AccessRow {
       scopes.hashCode ^
       expiresAtSecs.hashCode ^
       revoked.hashCode ^
-      unattendedUntilSecs.hashCode;
+      unattendedUntilSecs.hashCode ^
+      via.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -242,7 +248,8 @@ class AccessRow {
           scopes == other.scopes &&
           expiresAtSecs == other.expiresAtSecs &&
           revoked == other.revoked &&
-          unattendedUntilSecs == other.unattendedUntilSecs;
+          unattendedUntilSecs == other.unattendedUntilSecs &&
+          via == other.via;
 }
 
 /// One row of the Computers list (design 01).

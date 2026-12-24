@@ -147,6 +147,107 @@ void main() {
     expect(find.text('Revoke all'), findsNothing);
   });
 
+  testWidgets('a phone-passed grant names the phone\'s wallet and revoking the phone cuts everything it passed on',
+      (tester) async {
+    final backend = FakeBackend(
+      machine: machine(),
+      computers: [
+        ComputerRow(
+          deviceId: 'phone',
+          fingerprint: 'PHONEFP',
+          alias: 'rhY phone',
+          advertisedName: 'phone.local',
+          platform: 'Android',
+          pinned: false,
+          routes: [],
+          identityChanged: false,
+          status: 'Online',
+        ),
+      ],
+      access: [
+        testGrant(
+          subject: 'phone',
+          subjectName: 'rhY phone',
+          scopes: ['View'],
+        ),
+        testGrant(
+          subject: 'laptop',
+          subjectName: 'Studio PC',
+          via: 'phone',
+        ),
+      ],
+    );
+    final controller = await openAccess(backend, tester);
+
+    expect(
+      find.textContaining("from rhY phone's wallet"),
+      findsOneWidget,
+    );
+
+    // Issue #39 step 5: one tap on the passed row opens the choice.
+    await tester.tap(find.byKey(const ValueKey('revoke-laptop')));
+    await tester.pumpAndSettle();
+    expect(
+      find.text("Revoke rhY phone's wallet access?"),
+      findsOneWidget,
+    );
+    expect(
+      find.text(
+        'rhY phone, Studio PC will be disconnected and can no longer connect.',
+      ),
+      findsOneWidget,
+    );
+    await confirm(tester, "Revoke rhY phone's wallet access");
+    expect(
+      controller.access.every((row) => row.revoked),
+      isTrue,
+    );
+  });
+
+  testWidgets('the passed grant\'s dialog can cut only that client',
+      (tester) async {
+    final backend = FakeBackend(
+      machine: machine(),
+      computers: [
+        ComputerRow(
+          deviceId: 'phone',
+          fingerprint: 'PHONEFP',
+          alias: 'rhY phone',
+          advertisedName: 'phone.local',
+          platform: 'Android',
+          pinned: false,
+          routes: [],
+          identityChanged: false,
+          status: 'Online',
+        ),
+      ],
+      access: [
+        testGrant(
+          subject: 'phone',
+          subjectName: 'rhY phone',
+          scopes: ['View'],
+        ),
+        testGrant(
+          subject: 'laptop',
+          subjectName: 'Studio PC',
+          via: 'phone',
+        ),
+      ],
+    );
+    final controller = await openAccess(backend, tester);
+
+    await tester.tap(find.byKey(const ValueKey('revoke-laptop')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.descendant(
+      of: find.byType(AlertDialog),
+      matching: find.text('Only Studio PC'),
+    ));
+    await tester.pumpAndSettle();
+
+    expect(controller.access[1].revoked, isTrue);
+    expect(controller.access[0].revoked, isFalse);
+  });
+
   testWidgets('the host daemon starts and stops from the Access tab',
       (tester) async {
     final backend = FakeBackend(machine: machine(), daemonRunning: false);

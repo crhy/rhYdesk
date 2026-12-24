@@ -114,6 +114,9 @@ pub struct AccessRow {
     /// End of the unattended window in Unix seconds, `None` when the device
     /// is asked for every session (design 06, issue #16).
     pub unattended_until_secs: Option<u32>,
+    /// The phone that passed this grant on (issue #39): its device ID when
+    /// the grant came from the phone's wallet, `None` for a direct pairing.
+    pub via: Option<String>,
 }
 
 /// One phone that joined the owner's mesh (task rd58c): a row of the host UI's
@@ -480,13 +483,11 @@ pub(crate) fn revoke_access_in(dir: &Path, device_id: &str) -> Result<Vec<String
 /// close. The app's revoke offers this for a phone that passed grants on; the
 /// Flutter binding regeneration wires it (as meshjoin's pending exports do).
 #[frb(sync)]
-#[allow(dead_code)]
 pub fn revoke_phone_access(device_id: &str) -> Result<Vec<String>, FfiError> {
     revoke_phone_access_in(&machine::data_dir()?, device_id)
 }
 
 /// Revoke-phone against an explicit directory (tests).
-#[allow(dead_code)]
 pub(crate) fn revoke_phone_access_in(dir: &Path, device_id: &str) -> Result<Vec<String>, FfiError> {
     let id = parse_device_id(device_id)?;
     let (closed, _) = GrantStore::open(dir)
@@ -823,6 +824,7 @@ fn access_row_from(grant: &rhydesk_directory::Grant) -> AccessRow {
         unattended_until_secs: grant
             .unattended_until()
             .and_then(|secs| u32::try_from(secs).ok()),
+        via: grant.via().map(|device| device.to_string()),
     }
 }
 
@@ -838,14 +840,16 @@ fn scope_word(flag: ScopeFlag) -> String {
 /// The status word for one record against `now` (Unix seconds).
 ///
 /// Without the probe scheduler (rd15) the chip reflects the directory:
-/// Identity changed blocks; never authenticated is Checking; a contact
-/// inside the online window counts as Online on the remembered route; older
-/// evidence is Unreachable with its last contact, per design 04.
+/// Identity changed blocks; never authenticated is Checking, or Ready when the
+/// record carries a pairing ticket (issue #39 step 2); a contact inside the
+/// online window counts as Online on the remembered route; older evidence is
+/// Unreachable with its last contact, per design 04.
 pub(crate) fn status_for(record: &PeerRecord, now_secs: u64) -> Status {
     if record.is_identity_changed() {
         return Status::IdentityChanged;
     }
     match record.last_authenticated() {
+        None if record.ticket().is_some() => Status::Ready,
         None => Status::Checking,
         Some(last) => {
             let elapsed = now_secs.saturating_sub(last);
@@ -1018,6 +1022,16 @@ mod tests {
         computers.add(record2).unwrap();
         let fresh = computers.get(&id2).unwrap().clone();
         assert_eq!(status_for(&fresh, 1_000_010).to_string(), "Checking");
+
+        // A record carrying a pairing ticket and never authenticated is
+        // Ready (issue #39 step 2): the client can connect without the host
+        // asking.
+        let (id3, record3) = peer("Ready annex");
+        let mut computers = Computers::open_with(&dir, clock.clone()).unwrap();
+        computers.add(record3).unwrap();
+        computers.set_ticket(&id3, vec![7; 64]).unwrap();
+        let ready = computers.get(&id3).unwrap().clone();
+        assert_eq!(status_for(&ready, 1_000_010).to_string(), "Ready");
 
         // A changed public key blocks the record until re-pairing.
         let other = Identity::generate();

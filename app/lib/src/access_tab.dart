@@ -113,6 +113,7 @@ class AccessTab extends StatelessWidget {
 
   Widget _grantRow(BuildContext context, AccessRow row) {
     final unattended = controller.describeUnattended(row);
+    final via = row.via;
     return Padding(
       padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
       child: Row(
@@ -132,7 +133,8 @@ class AccessTab extends StatelessWidget {
                 Text(
                   'Fingerprint ${row.fingerprint} · ${row.scopes.join(', ')} · '
                   '${controller.describeExpiry(row)}'
-                  '${unattended == null ? '' : ' · $unattended'}',
+                  '${unattended == null ? '' : ' · $unattended'}'
+                  '${via == null ? '' : " · from ${_phoneName(via)}'s wallet"}',
                   style: Theme.of(context).textTheme.bodySmall,
                 ),
               ],
@@ -160,20 +162,85 @@ class AccessTab extends StatelessWidget {
             const SizedBox(width: 16),
           ],
           FilledButton(
+            key: ValueKey('revoke-${row.subject}'),
             onPressed: row.revoked
                 ? null
-                : () => _confirm(
-                      context,
-                      message: '${row.subjectName} will be disconnected and '
-                          'can no longer connect.',
-                      action: 'Revoke',
-                      onConfirm: () => controller.revokeAccess(row.subject),
-                    ),
+                : via == null
+                    ? () => _confirm(
+                          context,
+                          message: '${row.subjectName} will be disconnected and '
+                              'can no longer connect.',
+                          action: 'Revoke',
+                          onConfirm: () => controller.revokeAccess(row.subject),
+                        )
+                    : () => _revokeViaDialog(context, row),
             child: const Text('Revoke'),
           ),
         ],
       ),
     );
+  }
+
+  // Issue #39 step 5: a grant the phone passed on can be cut at the phone
+  // itself. One tap names everyone who would be disconnected and offers the
+  // cuts: this client, the phone and everything it passed on, or all.
+  void _revokeViaDialog(BuildContext context, AccessRow row) {
+    final phone = row.via!;
+    final phoneName = _phoneName(phone);
+    final passed = controller.access
+        .where((r) => r.via == phone && !r.revoked)
+        .map((r) => r.subjectName)
+        .toList();
+    final who = [phoneName, ...passed].join(', ');
+    showDialog<void>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: Text("Revoke $phoneName's wallet access?"),
+        content: Text(
+          '$who will be disconnected and can no longer connect.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(context).pop(),
+            child: const Text('Cancel'),
+          ),
+          TextButton(
+            onPressed: () {
+              Navigator.of(context).pop();
+              controller.revokeAccess(row.subject);
+            },
+            child: Text('Only ${row.subjectName}'),
+          ),
+          TextButton(
+            onPressed: () {
+              Navigator.of(context).pop();
+              controller.revokeAllAccess();
+            },
+            child: const Text('Revoke all'),
+          ),
+          FilledButton(
+            onPressed: () {
+              Navigator.of(context).pop();
+              controller.revokePhoneAccess(phone);
+            },
+            child: Text("Revoke $phoneName's wallet access"),
+          ),
+        ],
+      ),
+    );
+  }
+
+  // The phone behind a passed-on grant: its name from the Computers list,
+  // falling back to the fingerprint, then the device ID.
+  String _phoneName(String deviceId) {
+    for (final computer in controller.computers) {
+      if (computer.deviceId == deviceId) {
+        if (computer.alias.isNotEmpty) return computer.alias;
+        if (computer.advertisedName.isNotEmpty) return computer.advertisedName;
+        return computer.fingerprint;
+      }
+    }
+    return deviceId.length > 8 ? deviceId.substring(0, 8) : deviceId;
   }
 
   // Issue #16: the unattended toggle of one grant. With a window open it

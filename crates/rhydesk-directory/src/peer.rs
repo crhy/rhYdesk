@@ -59,6 +59,12 @@ pub struct PeerRecord {
     pub(crate) last_authenticated: Option<u64>,
     pub(crate) grant_ref: Option<DeviceId>,
     pub(crate) identity_changed: bool,
+    /// The pairing ticket the phone passed on with this computer (issue #39
+    /// step 3): the client presents it on connect, so the host lets it in on
+    /// the grant the ticket's own use issued. Older computer files read as
+    /// ticketless.
+    #[serde(default)]
+    pub(crate) ticket: Option<Vec<u8>>,
 }
 
 impl PeerRecord {
@@ -88,6 +94,7 @@ impl PeerRecord {
             last_authenticated: None,
             grant_ref: None,
             identity_changed: false,
+            ticket: None,
         }
     }
 
@@ -156,5 +163,11 @@ impl PeerRecord {
     /// a flagged record is blocked until explicitly replaced.
     pub fn is_identity_changed(&self) -> bool {
         self.identity_changed
+    }
+
+    /// The pairing ticket passed on with this computer (issue #39 step 3),
+    /// when the wallet bundle carried one for it.
+    pub fn ticket(&self) -> Option<&[u8]> {
+        self.ticket.as_deref()
     }
 }

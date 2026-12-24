@@ -48,6 +48,8 @@ pub enum ImportError {
     TooManyHints(usize),
     #[error("unknown platform byte {0}")]
     InvalidPlatform(u8),
+    #[error("bundle entry has an invalid ticket flag {0}")]
+    InvalidTicketFlag(u8),
     #[error("invalid endpoint hint")]
     InvalidEndpoint,
     #[error("bundle expires before it is issued")]
@@ -81,6 +83,7 @@ pub enum ImportError {
 pub struct ImportSummary {
     added: usize,
     already_present: usize,
+    ready: usize,
     identity_changed: Vec<DeviceId>,
 }
 
@@ -93,6 +96,12 @@ impl ImportSummary {
     /// How many desktops were already in the list and left untouched.
     pub fn already_present(&self) -> usize {
         self.already_present
+    }
+
+    /// How many desktops arrived with a pairing ticket (issue #39 step 3):
+    /// they are listed ready and Connect works at once, with no host prompt.
+    pub fn ready(&self) -> usize {
+        self.ready
     }
 
     /// The device IDs whose public key changed; reported, never overwritten.
@@ -125,7 +134,11 @@ pub fn import(
     }
 
     let mut summary = ImportSummary::default();
-    for entry in bundle.entries() {
+    for (index, entry) in bundle.entries().iter().enumerate() {
+        // Issue #39 step 3: an entry that carries the phone's ticket for its
+        // host is stored with the ticket, so the client connects with it and
+        // the host lets it in on the grant the ticket's own use issued.
+        let ticket = bundle.tickets().get(index).cloned().flatten();
         let existing = computers.get(entry.device_id()).cloned();
         match existing {
             None => {
@@ -142,9 +155,15 @@ pub fn import(
                     entry.platform(),
                 ))?;
                 summary.added += 1;
+                if ticket.is_some() {
+                    summary.ready += 1;
+                }
             }
             Some(record) if record.public_key() == entry.public_key() => {
                 summary.already_present += 1;
+                if ticket.is_some() {
+                    summary.ready += 1;
+                }
             }
             Some(_) => match computers.update_public_key(entry.device_id(), *entry.public_key()) {
                 Err(ComputersError::IdentityChanged(device_id)) => {
@@ -153,6 +172,9 @@ pub fn import(
                 Err(error) => return Err(ImportError::Directory(error)),
                 Ok(()) => {}
             },
+        }
+        if let Some(ticket) = ticket {
+            computers.set_ticket(entry.device_id(), ticket)?;
         }
     }
     log.record(bundle.bundle_id())?;
@@ -264,6 +286,11 @@ mod tests {
 
     const HOST_STATIC_KEY: [u8; STATIC_KEY_LEN] = [7u8; STATIC_KEY_LEN];
 
+    /// `count` ticketless slots, for bundles built without tickets.
+    fn no_tickets(count: usize) -> Vec<Option<Vec<u8>>> {
+        (0..count).map(|_| None).collect()
+    }
+
     fn temp_dir(name: &str) -> PathBuf {
         use std::sync::atomic::{AtomicUsize, Ordering};
         static COUNTER: AtomicUsize = AtomicUsize::new(0);
@@ -313,6 +340,53 @@ mod tests {
     }
 
     #[test]
+    fn an_imported_entry_with_a_ticket_is_ready_and_carries_the_ticket() {
+        // Issue #39 step 3: the phone passed its ticket on with the card; the
+        // client stores it and counts the desktop as ready, so Connect works
+        // at once with no host prompt.
+        use rhydesk_directory::{ScopeFlag, ScopeFlags, Ticket, TicketId};
+
+        let dir = temp_dir("ready-import");
+        let wallet_dir = dir.join("wallet");
+        std::fs::create_dir_all(&wallet_dir).unwrap();
+        let (wallet, host) = wallet_with_one_desktop(&wallet_dir);
+        let computers_dir = dir.join("computers");
+        std::fs::create_dir_all(&computers_dir).unwrap();
+        let mut computers =
+            Computers::open_with(&computers_dir, Arc::new(FixedClock::new(0))).unwrap();
+        let clock = Arc::new(FixedClock::new(0));
+        let phone = Identity::generate();
+        let mut id_bytes = [0u8; 16];
+        id_bytes[0] = 7;
+        let ticket = Ticket::issue(
+            TicketId::from_bytes(id_bytes),
+            &phone,
+            *host.device_id(),
+            ScopeFlags::from_flags([ScopeFlag::View, ScopeFlag::Control]),
+            None,
+            0,
+        );
+        let bundle = wallet
+            .bundle(
+                Selection::All,
+                vec![Some(ticket.signed_bytes().to_vec())],
+                &phone,
+                &*clock,
+            )
+            .unwrap();
+
+        let summary = import(bundle.signed_bytes(), &mut computers, &*clock).unwrap();
+        assert_eq!(summary.added(), 1);
+        assert_eq!(summary.ready(), 1);
+
+        let record = computers
+            .get(host.device_id())
+            .expect("the desktop is in the list");
+        assert_eq!(record.ticket(), Some(ticket.signed_bytes()));
+        cleanup(&dir);
+    }
+
+    #[test]
     fn tampered_bundle_is_rejected() {
         let dir = temp_dir("tampered");
         let wallet_dir = dir.join("wallet");
@@ -324,7 +398,9 @@ mod tests {
             Computers::open_with(&computers_dir, Arc::new(FixedClock::new(0))).unwrap();
         let clock = Arc::new(FixedClock::new(0));
         let phone = Identity::generate();
-        let bundle = wallet.bundle(Selection::All, &phone, &*clock).unwrap();
+        let bundle = wallet
+            .bundle(Selection::All, no_tickets(1), &phone, &*clock)
+            .unwrap();
 
         // A flipped byte inside the signed contents fails the signature.
         // Canonical layout: 1 version + 16 bundle ID + 32 sender key + 8
@@ -340,10 +416,10 @@ mod tests {
 
         // A wrong version is rejected before anything else.
         let mut wrong_version = bundle.signed_bytes().to_vec();
-        wrong_version[0] = 2;
+        wrong_version[0] = 9;
         assert!(matches!(
             import(&wrong_version, &mut computers, &*clock),
-            Err(ImportError::UnsupportedVersion(2))
+            Err(ImportError::UnsupportedVersion(9))
         ));
 
         // Trailing bytes are rejected.
@@ -371,7 +447,9 @@ mod tests {
         let phone = Identity::generate();
 
         // Issued at 1000, expires at 1300: import at 1300 is valid.
-        let bundle = wallet.bundle(Selection::All, &phone, &*clock).unwrap();
+        let bundle = wallet
+            .bundle(Selection::All, no_tickets(1), &phone, &*clock)
+            .unwrap();
         let raw = bundle.signed_bytes().to_vec();
         clock.set(1300);
         let summary = import(&raw, &mut computers, &*clock).unwrap();
@@ -380,7 +458,9 @@ mod tests {
         // One second later the same bundle would be expired (fresh bundle,
         // fresh random ID, issued at 1000 again).
         clock.set(1000);
-        let bundle2 = wallet.bundle(Selection::All, &phone, &*clock).unwrap();
+        let bundle2 = wallet
+            .bundle(Selection::All, no_tickets(1), &phone, &*clock)
+            .unwrap();
         clock.set(1301);
         assert!(matches!(
             import(bundle2.signed_bytes(), &mut computers, &*clock),
@@ -405,7 +485,9 @@ mod tests {
             Computers::open_with(&computers_dir, Arc::new(FixedClock::new(0))).unwrap();
         let clock = Arc::new(FixedClock::new(0));
         let phone = Identity::generate();
-        let bundle = wallet.bundle(Selection::All, &phone, &*clock).unwrap();
+        let bundle = wallet
+            .bundle(Selection::All, no_tickets(1), &phone, &*clock)
+            .unwrap();
         let raw = bundle.signed_bytes().to_vec();
 
         let summary = import(&raw, &mut computers, &*clock).unwrap();
@@ -440,7 +522,9 @@ mod tests {
             Computers::open_with(&computers_dir, Arc::new(FixedClock::new(0))).unwrap();
         let clock = Arc::new(FixedClock::new(0));
         let phone = Identity::generate();
-        let bundle = wallet.bundle(Selection::All, &phone, &*clock).unwrap();
+        let bundle = wallet
+            .bundle(Selection::All, no_tickets(1), &phone, &*clock)
+            .unwrap();
 
         import(bundle.signed_bytes(), &mut computers, &*clock).unwrap();
 
@@ -484,7 +568,9 @@ mod tests {
 
         let clock = Arc::new(FixedClock::new(0));
         let phone = Identity::generate();
-        let bundle = wallet.bundle(Selection::All, &phone, &*clock).unwrap();
+        let bundle = wallet
+            .bundle(Selection::All, no_tickets(1), &phone, &*clock)
+            .unwrap();
         let summary = import(bundle.signed_bytes(), &mut computers, &*clock).unwrap();
 
         assert_eq!(summary.added(), 0);
@@ -547,7 +633,9 @@ mod tests {
 
         let clock = Arc::new(FixedClock::new(0));
         let phone = Identity::generate();
-        let bundle = wallet.bundle(Selection::All, &phone, &*clock).unwrap();
+        let bundle = wallet
+            .bundle(Selection::All, no_tickets(1), &phone, &*clock)
+            .unwrap();
         let summary = import(bundle.signed_bytes(), &mut computers, &*clock).unwrap();
 
         assert_eq!(summary.added(), 0);
@@ -605,7 +693,7 @@ mod tests {
         let phone = Identity::generate();
         let clock = FixedClock::new(0);
         assert!(matches!(
-            wallet.bundle(Selection::All, &phone, &clock),
+            wallet.bundle(Selection::All, no_tickets(257), &phone, &clock),
             Err(BundleError::TooManyEntries(257))
         ));
         cleanup(&dir);
@@ -623,7 +711,12 @@ mod tests {
             Computers::open_with(&computers_dir, Arc::new(FixedClock::new(0))).unwrap();
         let clock = Arc::new(FixedClock::new(0));
         let bundle = wallet
-            .bundle(Selection::All, &Identity::generate(), &*clock)
+            .bundle(
+                Selection::All,
+                no_tickets(1),
+                &Identity::generate(),
+                &*clock,
+            )
             .unwrap();
 
         // The entry count is the big-endian u16 after 1 version + 16 bundle ID + 32 sender key
@@ -649,7 +742,9 @@ mod tests {
             Computers::open_with(&computers_dir, Arc::new(FixedClock::new(0))).unwrap();
         let clock = Arc::new(FixedClock::new(0));
         let phone = Identity::generate();
-        let bundle = wallet.bundle(Selection::All, &phone, &*clock).unwrap();
+        let bundle = wallet
+            .bundle(Selection::All, no_tickets(1), &phone, &*clock)
+            .unwrap();
 
         let text = bundle.qr_text().expect("a one-entry bundle fits in one QR");
         let summary = import_qr_text(&text, &mut computers, &*clock).unwrap();

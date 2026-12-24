@@ -205,7 +205,7 @@ pub fn handle_connection(
     // A controller that brings a phone's ticket (issue #39) has no grant yet:
     // it goes on to the handshake, which proves its key, and hands the ticket
     // over inside the encrypted session.
-    let known = match hub.authorize_fresh(&device) {
+    let mut known = match hub.authorize_fresh(&device) {
         Ok(grant) => Some(grant),
         Err(AccessError::Directory(error)) => {
             return refuse_attempt(
@@ -305,23 +305,39 @@ pub fn handle_connection(
             refused = match hub.accept_ticket(&raw, &device, &message.name) {
                 Ok(_) => None,
                 Err(error) => {
-                    // Issue #40 step 2: a refused ticket is a refused attempt,
-                    // recorded with the name the controller claimed.
-                    let reason = match error {
-                        rhydesk_directory::TicketError::Expired => AttemptReason::Expired,
-                        _ => AttemptReason::WrongCredentials,
-                    };
-                    let attempt = Attempt {
-                        time: hub.now(),
-                        peer: peer_addr.to_string(),
-                        device: Some(device),
-                        name: hub.known_name(&device),
-                        claimed: Some(message.name.clone()),
-                        reason,
-                    };
-                    let gate = hub.record_attempt(&attempt);
-                    hub.raise_warning(&attempt, gate, ui.as_ref());
-                    Some(error.to_string())
+                    // The broken line (issue #39): the same device presents
+                    // the same ticket again because its first connection died
+                    // after the host spent the ticket, or several of the
+                    // host's addresses were tried at once and each got the
+                    // ticket. The device gets in on the grant its own use
+                    // already issued; another device with the ticket holds
+                    // none and stays out.
+                    match hub.authorize_fresh(&device) {
+                        Ok(grant) => {
+                            known = Some(grant);
+                            None
+                        }
+                        Err(_) => {
+                            // Issue #40 step 2: a refused ticket is a refused
+                            // attempt, recorded with the name the controller
+                            // claimed.
+                            let reason = match error {
+                                rhydesk_directory::TicketError::Expired => AttemptReason::Expired,
+                                _ => AttemptReason::WrongCredentials,
+                            };
+                            let attempt = Attempt {
+                                time: hub.now(),
+                                peer: peer_addr.to_string(),
+                                device: Some(device),
+                                name: hub.known_name(&device),
+                                claimed: Some(message.name.clone()),
+                                reason,
+                            };
+                            let gate = hub.record_attempt(&attempt);
+                            hub.raise_warning(&attempt, gate, ui.as_ref());
+                            Some(error.to_string())
+                        }
+                    }
                 }
             };
         }

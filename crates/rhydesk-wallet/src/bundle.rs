@@ -10,8 +10,10 @@ use unicode_segmentation::UnicodeSegmentation;
 use crate::entry::{Hint, WalletEntry, MAX_HINTS, MAX_NAME_GRAPHEMES};
 use crate::import::ImportError;
 
-/// Wallet bundle format version this crate writes and accepts.
-pub const BUNDLE_VERSION: u8 = 1;
+/// Wallet bundle format version this crate writes. Version 2 carries, per
+/// entry, the optional pairing ticket the phone issued for it (issue #39
+/// step 2); version 1 bundles (no tickets) are still accepted on import.
+pub const BUNDLE_VERSION: u8 = 2;
 
 /// Length of the random bundle ID.
 pub const BUNDLE_ID_LEN: usize = 16;
@@ -46,6 +48,8 @@ pub enum BundleError {
     TooManyEntries(usize),
     #[error("signed bundle is {0} bytes, over the {MAX_BUNDLE_BYTES}-byte limit")]
     TooLarge(usize),
+    #[error("bundle carries {tickets} tickets for {entries} entries")]
+    TicketCountMismatch { tickets: usize, entries: usize },
 }
 
 /// Which desktops the phone sends (design section 08: one, a few or all).
@@ -165,22 +169,33 @@ pub struct WalletBundle {
     issued_secs: u64,
     expires_secs: u64,
     entries: Vec<WalletEntry>,
+    /// The pairing ticket per entry, parallel to `entries`; `None` when the
+    /// phone is not paired with that host (version 2 only).
+    tickets: Vec<Option<Vec<u8>>>,
     /// The exact bytes to deliver: canonical encoding plus the 64-byte
     /// signature over exactly those canonical bytes.
     signed_payload: Vec<u8>,
 }
 
 impl WalletBundle {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         bundle_id: BundleId,
         sender_public_key: [u8; 32],
         issued_secs: u64,
         expires_secs: u64,
         entries: Vec<WalletEntry>,
+        tickets: Vec<Option<Vec<u8>>>,
         phone_identity: &Identity,
     ) -> Result<Self, BundleError> {
         if entries.len() > MAX_ENTRIES {
             return Err(BundleError::TooManyEntries(entries.len()));
+        }
+        if tickets.len() != entries.len() {
+            return Err(BundleError::TicketCountMismatch {
+                tickets: tickets.len(),
+                entries: entries.len(),
+            });
         }
         let canonical = canonical_bytes(
             BUNDLE_VERSION,
@@ -189,6 +204,7 @@ impl WalletBundle {
             issued_secs,
             expires_secs,
             &entries,
+            &tickets,
         );
         let signature = phone_identity.sign(&canonical);
         let mut signed_payload = canonical;
@@ -203,11 +219,12 @@ impl WalletBundle {
             issued_secs,
             expires_secs,
             entries,
+            tickets,
             signed_payload,
         })
     }
 
-    /// The format version (always 1 here).
+    /// The format version (2 here).
     pub fn version(&self) -> u8 {
         self.version
     }
@@ -237,6 +254,12 @@ impl WalletBundle {
         &self.entries
     }
 
+    /// The pairing ticket per entry, parallel to [`Self::entries`]; version 1
+    /// bundles read as none.
+    pub fn tickets(&self) -> &[Option<Vec<u8>>] {
+        &self.tickets
+    }
+
     /// The exact bytes to deliver (QR payload or file contents).
     pub fn signed_bytes(&self) -> &[u8] {
         &self.signed_payload
@@ -255,7 +278,7 @@ impl WalletBundle {
 /// The canonical byte encoding: big-endian, fixed field order.
 ///
 /// ```text
-/// u8          version (1)
+/// u8          version (1 or 2)
 /// [u8; 16]    bundle ID
 /// [u8; 32]    sender (phone) public key
 /// u64         issued, Unix seconds
@@ -268,9 +291,13 @@ impl WalletBundle {
 ///   u8        platform (0 Linux, 1 Windows, 2 Android, 3 Unknown)
 ///   u8        hint count (<= 8)
 ///   per hint: u8 family (4 or 6), address bytes (4 or 16), u16 port
+///   version 2 only:
+///     u8      has ticket (0 or 1)
+///     when 1: u16 ticket byte length + the signed ticket bytes
 /// ```
 ///
 /// The phone signs exactly these bytes.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn canonical_bytes(
     version: u8,
     bundle_id: &BundleId,
@@ -278,6 +305,7 @@ pub(crate) fn canonical_bytes(
     issued_secs: u64,
     expires_secs: u64,
     entries: &[WalletEntry],
+    tickets: &[Option<Vec<u8>>],
 ) -> Vec<u8> {
     let mut out = Vec::new();
     out.push(version);
@@ -286,7 +314,7 @@ pub(crate) fn canonical_bytes(
     out.extend_from_slice(&issued_secs.to_be_bytes());
     out.extend_from_slice(&expires_secs.to_be_bytes());
     out.extend_from_slice(&(entries.len() as u16).to_be_bytes());
-    for entry in entries {
+    for (index, entry) in entries.iter().enumerate() {
         out.extend_from_slice(compact_device_id(entry.device_id()).as_bytes());
         out.extend_from_slice(entry.public_key());
         let name = entry.display_name().as_bytes();
@@ -306,6 +334,16 @@ pub(crate) fn canonical_bytes(
                 }
             }
             out.extend_from_slice(&hint.port().to_be_bytes());
+        }
+        if version >= 2 {
+            match &tickets[index] {
+                None => out.push(0),
+                Some(ticket) => {
+                    out.push(1);
+                    out.extend_from_slice(&(ticket.len() as u16).to_be_bytes());
+                    out.extend_from_slice(ticket);
+                }
+            }
         }
     }
     out
@@ -349,7 +387,7 @@ pub(crate) fn parse_bundle(raw: &[u8]) -> Result<WalletBundle, ImportError> {
 
     let mut reader = Reader::new(canonical);
     let version = reader.u8()?;
-    if version != BUNDLE_VERSION {
+    if version != 1 && version != BUNDLE_VERSION {
         return Err(ImportError::UnsupportedVersion(version));
     }
     let bundle_id = BundleId::from_bytes(reader.array::<BUNDLE_ID_LEN>()?);
@@ -369,8 +407,12 @@ pub(crate) fn parse_bundle(raw: &[u8]) -> Result<WalletBundle, ImportError> {
         return Err(ImportError::TooManyEntries(count));
     }
     let mut entries = Vec::with_capacity(count);
+    let mut tickets = Vec::with_capacity(count);
     for _ in 0..count {
         entries.push(parse_entry(&mut reader)?);
+        if version >= 2 {
+            tickets.push(parse_ticket(&mut reader)?);
+        }
     }
     if reader.remaining() > 0 {
         return Err(ImportError::TrailingBytes(reader.remaining()));
@@ -382,8 +424,23 @@ pub(crate) fn parse_bundle(raw: &[u8]) -> Result<WalletBundle, ImportError> {
         issued_secs,
         expires_secs,
         entries,
+        tickets,
         signed_payload: raw.to_vec(),
     })
+}
+
+/// One entry's ticket in a version-2 bundle: a has-ticket byte and, when
+/// present, the length-bounded signed ticket bytes (the ticket format itself
+/// is checked by [`rhydesk_directory::Ticket::parse`] on the client).
+fn parse_ticket(reader: &mut Reader<'_>) -> Result<Option<Vec<u8>>, ImportError> {
+    match reader.u8()? {
+        0 => Ok(None),
+        1 => {
+            let len = usize::from(reader.u16()?);
+            Ok(Some(reader.take(len)?.to_vec()))
+        }
+        other => Err(ImportError::InvalidTicketFlag(other)),
+    }
 }
 
 fn parse_entry(reader: &mut Reader<'_>) -> Result<WalletEntry, ImportError> {

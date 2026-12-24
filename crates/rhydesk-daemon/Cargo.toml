@@ -64,3 +64,8 @@ serde_json = "1"
 # The loopback-Headscale mesh gate (task rk3m): the pinned binary's spawn and
 # the owner configuration the test stands up.
 rhydesk-mesh = { path = "../rhydesk-mesh" }
+# The whole-chain test (issue #39 step 6): the phone's wallet builds and
+# imports real bundles against the real daemon; its entry comes from a real
+# invitation.
+rhydesk-wallet = { path = "../rhydesk-wallet" }
+rhydesk-invite = { path = "../rhydesk-invite" }
