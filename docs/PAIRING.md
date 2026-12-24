@@ -13,12 +13,12 @@ host. "Missing" names the file and line that closes the gap.
 | mobile data | same LAN | yes | camera QR | works | phone joins mesh, reaches host over tailnet |
 | mobile data | same LAN | no | camera QR | missing | no mesh; phone cannot reach host. Closes with ticket v2 mesh block (`crates/rhydesk-directory/src/ticket.rs:200`) when host has mesh. |
 | same LAN | mobile data | yes | camera QR | missing | client has no mesh key. Closes with ticket v2 mesh block + host mesh address. |
-| mobile data | mobile data | yes | file | works | ticket carries mesh block; client joins mesh, reaches host |
-| same LAN | same LAN | yes | file | works | ticket carries mesh block; client joins mesh if needed |
+| mobile data | mobile data | yes | file | does not work yet | the ticket has room for the mesh key, but the phone does not fetch one and the client does not use it (issue #39) |
+| same LAN | same LAN | yes | file | works on the same network | the client uses the host's own addresses; the way in over the mesh is not wired up yet |
 | phone gone | same LAN | no | camera QR | works | ticket is signed by phone; host accepts if phone's standing grant is live (`crates/rhydesk-daemon/src/hub.rs:453`) |
-| phone gone | mobile data | yes | file | works | ticket carries mesh block; client joins mesh, reaches host |
+| phone gone | mobile data | yes | file | does not work yet | the ticket has room for the mesh key, but the phone does not fetch one and the client does not use it (issue #39) |
 | host off | same LAN | no | camera QR | works | ticket valid up to 1 day; client races routes, waits for host |
-| host off | mobile data | yes | file | works | ticket carries mesh block; client joins mesh, waits for host |
+| host off | mobile data | yes | file | does not work yet | the ticket has room for the mesh key, but the phone does not fetch one and the client does not use it (issue #39) |
 
 ## Ticket v2 mesh block
 
