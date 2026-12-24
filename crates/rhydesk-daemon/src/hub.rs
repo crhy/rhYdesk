@@ -6909,6 +6909,281 @@ mod tests {
         testutil::cleanup(&dir_b);
     }
 
+    /// Issue #39 step 4: a phone paired by QR passes its access on, the client
+    /// joins the owner's mesh with the ticket's key and reaches the host over
+    /// the mesh, and revoking the client closes its session and expires the mesh
+    /// node its own key created. Runs inside a fresh network namespace (issue
+    /// #39 step 4) so the owner, the host and the client are on this machine's
+    /// loopback alone and the test decides its own routes.
+    #[cfg(feature = "integration")]
+    #[test]
+    fn a_passed_on_client_reaches_the_host_over_the_mesh_and_a_revoke_cuts_it_off() {
+        if let Some(work) = std::env::var_os(MESH_WORK_ENV) {
+            run_passed_on_client_gate(PathBuf::from(work));
+            return;
+        }
+        let work = mesh_work_dir();
+        mesh_generate_tls(&work);
+        mesh_reexec_in_netns(&work);
+    }
+
+    /// The re-exec'd run: the whole pass-on gate in the work directory the
+    /// first run prepared (TLS material included).
+    #[cfg(feature = "integration")]
+    fn run_passed_on_client_gate(work: PathBuf) {
+        // Serialize against the other mesh gates so their nodes do not overlap
+        // in the process-global open-handle counter (task rk3o step 2).
+        let _serial = crate::mesh::TSNET_SERIAL
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut guard = MeshGuard {
+            child: None,
+            work: work.clone(),
+        };
+
+        // The owner setup: rhydesk-mesh's loopback configuration on the test
+        // ports, with a test-only ACL for the host and the phones it passes on.
+        let owner_dir = work.join("owner");
+        std::fs::create_dir_all(&owner_dir).unwrap();
+        let mut config = rhydesk_mesh::config::OwnerConfig::new(
+            format!("https://127.0.0.1:{MESH_CONTROL_PORT}"),
+            owner_dir.clone(),
+        );
+        config.listen_addr = format!("127.0.0.1:{MESH_CONTROL_PORT}");
+        config.grpc_listen_addr = format!("127.0.0.1:{MESH_GRPC_PORT}");
+        std::fs::write(
+            owner_dir.join("config.yaml"),
+            rhydesk_mesh::config::render_headscale_config(&config),
+        )
+        .unwrap();
+        std::fs::write(owner_dir.join("policy.hujson"), mesh_policy_phone()).unwrap();
+        // The mesh is on: the owner pointer the hub reads to draw a client key.
+        std::fs::write(
+            rhydesk_mesh::config::settings_path(&owner_dir),
+            serde_json::to_vec(&rhydesk_mesh::config::MeshSettings {
+                enabled: true,
+                server_url: format!("https://127.0.0.1:{MESH_CONTROL_PORT}"),
+                listen_addr: format!("127.0.0.1:{MESH_CONTROL_PORT}"),
+                headscale_version: rhydesk_mesh::HEADSCALE_VERSION.to_string(),
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        let tls = work.join("tls");
+        std::fs::copy(tls.join("cert.pem"), owner_dir.join("cert.pem")).unwrap();
+        std::fs::copy(tls.join("key.pem"), owner_dir.join("key.pem")).unwrap();
+
+        let headscale = mesh_headscale_binary();
+        let config_path = owner_dir.join("config.yaml");
+        guard.child = Some(
+            rhydesk_mesh::spawn_pinned(&headscale, &config_path)
+                .expect("the pinned headscale must start"),
+        );
+        mesh_wait_ready(&headscale, &config_path);
+
+        let key_a = mesh_preauth_key(&headscale, &config_path, "mesh-a");
+        let control_url = format!("https://127.0.0.1:{MESH_CONTROL_PORT}");
+
+        // Host A: joined on the mesh, listening on the desk port, its hub
+        // answering. The phone holds a standing grant of its own - QR-paired -
+        // and the owner pointer lets the hub draw a key for the client.
+        let dir_a = work.join("host-a");
+        std::fs::create_dir_all(&dir_a).unwrap();
+        let host_a = rhydesk_identity::Identity::generate();
+        let host_a_id = *host_a.device_id();
+        let host_a_key = host_a.public_key();
+        let host_a_keys = rhydesk_transport::StaticKeys::generate();
+        let phone = rhydesk_identity::Identity::generate();
+        let client = rhydesk_identity::Identity::generate();
+        let phone_id = *phone.device_id();
+        let client_id = *client.device_id();
+        rhydesk_directory::GrantStore::open(&dir_a)
+            .unwrap()
+            .issue_standing(host_a_id, phone_id, "Phone", view_and_control(), None, None)
+            .unwrap();
+        rhydesk_mesh::MeshOwnerPointer::save(
+            &dir_a,
+            &rhydesk_mesh::MeshOwnerPointer {
+                binary: headscale.clone(),
+                data_dir: owner_dir.clone(),
+            },
+        )
+        .unwrap();
+        let queue_a = Arc::new(crate::source::FrameQueue::new());
+        let ui_a = Arc::new(FixedHostUi::new(ConsentDecision::approved(
+            view_and_control(),
+        )));
+        let (hub_a, _lan_a) = spawn_hub(
+            &dir_a,
+            host_a,
+            &host_a_keys,
+            ui_a,
+            Arc::clone(&queue_a) as Arc<dyn crate::source::FrameSource>,
+            Arc::new(crate::source::NoopInputSink),
+        );
+        // The hub pins the binary it draws keys with: the fetched release.
+        let hub_a = hub_a.with_mesh_pin(rhydesk_mesh::sha256_of(&headscale).unwrap());
+        let run_a = crate::mesh::join(&dir_a, &control_url, &key_a, "mesh-a", MESH_DESK_PORT)
+            .expect("host A must join the owner's mesh");
+        hub_a.set_mesh_listener(run_a.sessions);
+        let address_a = run_a.member.address.clone();
+
+        // The phone draws a single-use key for the client and signs a ticket
+        // carrying the mesh block, exactly as the app's wallet does.
+        let mesh = hub_a
+            .issue_client_mesh_key(&phone_id, &client_id, "Road laptop")
+            .expect("a QR-paired phone must draw a mesh key for its client")
+            .expect("the host has a mesh, so the ticket carries the block");
+        let client_user = crate::mesh_clients::MeshClients::open(&dir_a)
+            .username(&client_id)
+            .map(str::to_string)
+            .expect("the drawn key is recorded against the client");
+        assert!(
+            client_user.starts_with(rhydesk_mesh::PHONE_USER_PREFIX),
+            "the client's mesh user must carry the phone tag, got {client_user}"
+        );
+        let issued_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let ticket = rhydesk_directory::Ticket::issue(
+            rhydesk_directory::TicketId::from_bytes([4u8; rhydesk_directory::TICKET_ID_LEN]),
+            &phone,
+            host_a_id,
+            view_and_control(),
+            Some(client_id),
+            issued_secs,
+            Some(mesh),
+        );
+
+        // The client: a Computer record whose only remembered route is dead, so
+        // the race fails and the ticket's mesh block is what carries it in.
+        let dir_c = work.join("client");
+        std::fs::create_dir_all(&dir_c).unwrap();
+        let mut computers = rhydesk_directory::Computers::open(&dir_c).unwrap();
+        computers
+            .add(rhydesk_directory::PeerRecord::new(
+                host_a_id,
+                *host_a_key.as_bytes(),
+                *host_a_keys.public(),
+                "Road",
+                "Road",
+                rhydesk_directory::Platform::Linux,
+            ))
+            .unwrap();
+        computers.add_route(&host_a_id, "127.0.0.1:1").unwrap();
+
+        // The join the ticket asks for: the client's own tsnet node started
+        // with the ticket's key, dialling the host's tailnet address.
+        let client_state = work.join("client-state");
+        let joined: Arc<std::sync::Mutex<Option<Arc<rhydesk_tsnet::Node>>>> =
+            Arc::new(std::sync::Mutex::new(None));
+        let joined_c = Arc::clone(&joined);
+        let mesh_join: rhydesk_core::client::MeshJoinCallback =
+            Arc::new(move |login_server: &str, auth_key: &str, _alias: &str| {
+                let node = Arc::new(
+                    rhydesk_tsnet::start(&client_state, "mesh-client", login_server, auth_key)
+                        .map_err(|e| rhydesk_core::CoreError::Protocol(e.to_string()))?,
+                );
+                *joined_c.lock().unwrap() = Some(Arc::clone(&node));
+                let node_c = Arc::clone(&node);
+                let dial_fn: Arc<dyn Fn(SocketAddr) -> std::io::Result<TcpStream> + Send + Sync> =
+                    Arc::new(move |addr: SocketAddr| {
+                        node_c
+                            .dial_tcp(&addr.to_string())
+                            .map_err(|e| std::io::Error::other(e.to_string()))
+                    });
+                Ok(dial_fn)
+            });
+
+        let mut established = rhydesk_core::client::establish(
+            &mut computers,
+            &client,
+            &rhydesk_transport::StaticKeys::generate(),
+            rhydesk_core::client::ClientOptions {
+                name: "Road".into(),
+                host: None,
+                port: None,
+                rate_hz: None,
+                width: None,
+                height: None,
+                i444: false,
+                ticket: Some(ticket.signed_bytes().to_vec()),
+                self_name: "Road laptop".into(),
+                mesh_join: Some(mesh_join),
+            },
+            &mut |_| {},
+        )
+        .expect("the client must reach the host over the mesh with the ticket's key");
+
+        // The session ran over the host's tailnet address, not the dead LAN
+        // route, and the first frame arrives over the mesh.
+        assert_eq!(
+            established.route,
+            SocketAddr::from((
+                address_a
+                    .parse::<std::net::Ipv4Addr>()
+                    .unwrap_or(std::net::Ipv4Addr::LOCALHOST),
+                rhydesk_core::DEFAULT_PORT
+            )),
+            "the session must run over the host's mesh address"
+        );
+        queue_a.push(crate::protocol::Frame::new(
+            0,
+            0,
+            640,
+            480,
+            vec![0x5A; 40_000],
+        ));
+        let first = receive_frame(&mut established.session, 30);
+        assert_eq!(first.seq, 0, "the first frame must arrive over the mesh");
+
+        // The revoke: the client's session ends at once, and the mesh node its
+        // own key created is expired - the daemon forgot the mapping, which it
+        // only does after the node was removed. The phone keeps its grant.
+        hub_a
+            .revoke_client(client_id)
+            .expect("revoking the client must work");
+        let mut buffer = Vec::new();
+        let result = established.session.recv(&mut buffer);
+        assert!(
+            matches!(result, Err(TransportError::Closed)),
+            "revoking must close the client's session, got {result:?}"
+        );
+        assert!(
+            crate::mesh_clients::MeshClients::open(&dir_a)
+                .username(&client_id)
+                .is_none(),
+            "the revoked client's mesh node must be expired and forgotten"
+        );
+        assert!(
+            hub_a.is_qr_paired_phone(&phone_id),
+            "revoking the client must not touch the phone's own grant"
+        );
+
+        hub_a.stop();
+        drop(guard);
+        testutil::cleanup(&dir_a);
+        testutil::cleanup(&dir_c);
+    }
+
+    /// The test-only ACL for the pass-on gate: the host and every phone user it
+    /// passes on reach each other on the desk port, TCP, both directions.
+    #[cfg(feature = "integration")]
+    fn mesh_policy_phone() -> String {
+        format!(
+            concat!(
+                "{{\n  \"acls\": [\n",
+                "    {{\n      \"action\": \"accept\",\n      \"proto\": \"tcp\",\n",
+                "      \"src\": [\"*\"],\n      \"dst\": [\"mesh-a@:{port}\"]\n    }},\n",
+                "    {{\n      \"action\": \"accept\",\n      \"proto\": \"tcp\",\n",
+                "      \"src\": [\"mesh-a@\"],\n      \"dst\": [\"*:{port}\"]\n    }}\n",
+                "  ]\n}}\n"
+            ),
+            port = MESH_DESK_PORT
+        )
+    }
+
     /// Task rk3o step 6: with a dead control URL the host still serves a real
     /// LAN session quickly (measured against 2 s), and when a real loopback
     /// Headscale appears on that same URL the mesh listener comes up by itself -
@@ -7511,6 +7786,45 @@ mod tests {
             .env(MESH_WORK_ENV, work)
             .status()
             .expect("the re-exec'd test run must start");
+        std::fs::remove_dir_all(work).ok();
+        std::process::exit(status.code().unwrap_or(1));
+    }
+
+    /// The first run hands the re-exec'd process the work directory and the CA
+    /// in SSL_CERT_FILE, inside a fresh network namespace (issue #39 step 4):
+    /// the owner, the hosts and the client all sit on this machine's loopback
+    /// and nothing else, so the test decides its own routes. Loopback comes up
+    /// inside the namespace, and a private veth pair with a default route gives
+    /// the namespace a routing table of its own - without one, the embedded
+    /// Tailscale client hangs in StartLoginInteractive instead of reaching the
+    /// loopback control plane. The veth stays inside the namespace (its peer is
+    /// on the same veth), so the client still cannot reach the host's LAN
+    /// address: only the loopback mesh and a dead default route exist.
+    #[cfg(feature = "integration")]
+    fn mesh_reexec_in_netns(work: &Path) -> ! {
+        let ca = work.join("tls").join("ca.pem");
+        let exe = std::env::current_exe().expect("the test binary must know its own path");
+        let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+        let status = std::process::Command::new("unshare")
+            .args([
+                "-Urn",
+                "sh",
+                "-c",
+                "ip link set lo up 2>/dev/null; \
+                 ip link add veth0 type veth peer name veth1 2>/dev/null; \
+                 ip addr add 10.9.0.1/24 dev veth0 2>/dev/null; \
+                 ip addr add 10.9.0.2/24 dev veth1 2>/dev/null; \
+                 ip link set veth0 up 2>/dev/null; \
+                 ip link set veth1 up 2>/dev/null; \
+                 ip route add default via 10.9.0.2 2>/dev/null; \
+                 exec \"$0\" \"$@\"",
+                exe.to_str().expect("the test binary path must be UTF-8"),
+            ])
+            .args(&args)
+            .env("SSL_CERT_FILE", &ca)
+            .env(MESH_WORK_ENV, work)
+            .status()
+            .expect("the re-exec'd test run must start inside a network namespace");
         std::fs::remove_dir_all(work).ok();
         std::process::exit(status.code().unwrap_or(1));
     }
