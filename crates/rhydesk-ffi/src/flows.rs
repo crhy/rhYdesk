@@ -1215,6 +1215,9 @@ mod tests {
         let server = std::thread::spawn(move || {
             let (stream, _) = listener.accept().unwrap();
             let mut writer = stream.try_clone().unwrap();
+            // The real daemon reads the hello. Closing a socket with unread
+            // bytes resets it on Windows, and the events are lost with it.
+            read_bounded_line(&mut std::io::BufReader::new(stream)).expect("the hello");
             let consent = serde_json::json!({
                 "kind": "consent",
                 "id": 7,
@@ -1256,6 +1259,9 @@ mod tests {
         let server = std::thread::spawn(move || {
             let (stream, _) = listener.accept().unwrap();
             let mut writer = stream.try_clone().unwrap();
+            // The real daemon reads the hello. Closing a socket with unread
+            // bytes resets it on Windows, and the events are lost with it.
+            read_bounded_line(&mut std::io::BufReader::new(stream)).expect("the hello");
             let consent = serde_json::json!({
                 "kind": "consent",
                 "id": 7,

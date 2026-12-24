@@ -162,14 +162,15 @@ try {
     # installer carries tailscale.dll beside the app and the daemon, and the
     # two binaries that use it import it by name.
     foreach ($tree in @(
-        [pscustomobject]@{ Label = "zip"; Root = $zipTree },
-        [pscustomobject]@{ Label = "install"; Root = $installDir }
+        # The zip keeps the app in app\; the installer puts it beside bin\.
+        [pscustomobject]@{ Label = "zip"; Root = $zipTree; App = "app\" },
+        [pscustomobject]@{ Label = "install"; Root = $installDir; App = "" }
     )) {
-        foreach ($rel in @("app\tailscale.dll", "bin\tailscale.dll")) {
+        foreach ($rel in @("$($tree.App)tailscale.dll", "bin\tailscale.dll")) {
             $p = Join-Path $tree.Root $rel
             if (-not (Test-Path $p)) { throw "the $($tree.Label) tree has no $rel - the mesh client is not inside" }
         }
-        foreach ($importer in @("bin\rhydeskd.exe", "app\rhydesk_ffi.dll")) {
+        foreach ($importer in @("bin\rhydeskd.exe", "$($tree.App)rhydesk_ffi.dll")) {
             $deps = Get-ImportedDlls (Join-Path $tree.Root $importer)
             if ($deps -notcontains "tailscale.dll") {
                 throw "$importer in the $($tree.Label) tree does not import tailscale.dll - the embedded mesh client is not wired in"
