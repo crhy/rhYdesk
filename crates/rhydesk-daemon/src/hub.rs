@@ -564,9 +564,10 @@ impl DaemonHub {
         Ok(grant)
     }
 
-    /// Treat a visitor from this computer like one from elsewhere (tests).
-    #[cfg(test)]
-    fn with_warnings_about_itself(mut self) -> Self {
+    /// Treat a visitor from this computer like one from elsewhere: for tests,
+    /// also those of the other crates, whose strangers all live here.
+    #[doc(hidden)]
+    pub fn with_warnings_about_itself(mut self) -> Self {
         self.warn_about_itself = true;
         self
     }

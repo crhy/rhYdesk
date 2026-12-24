@@ -34,6 +34,9 @@ use crate::{hex_encode, CoreError};
 /// than held.
 const POLL: Duration = Duration::from_millis(500);
 
+/// How long one connect may search in all when it has to join the mesh first.
+const MESH_JOIN_LIMIT_SECS: u64 = 60;
+
 /// Grace past the host's consent window before giving up on a decision.
 const CONSENT_GRACE_SECS: u64 = 5;
 
@@ -324,9 +327,10 @@ pub fn establish_with_dial(
 
     // Issue #39 step 2: at the 3 s give-up a ticket's mesh block starts the join
     // on its own thread, and the other candidates keep racing until their own
-    // limit. Without a mesh block nothing changes against main: the search ends
-    // at 3 s.
-    let candidate_deadline = race_start + Duration::from_secs(CONNECT_TIMEOUT_SECS) + POLL;
+    // limits. A first join takes many seconds (key, login, peers), a handshake
+    // over a slow relay takes some: neither is cut short, only bounded.
+    let search_deadline = race_start + Duration::from_secs(MESH_JOIN_LIMIT_SECS);
+    let mut candidates_done = false;
     let mut mesh_rx = None;
     let mut mesh_error = None;
     if established.is_none() {
@@ -364,7 +368,10 @@ pub fn establish_with_dial(
 
     // The first that authenticates wins, whether it is the mesh join or one of
     // the candidates, and the losers are closed by dropping their sessions.
-    while established.is_none() && Instant::now() < candidate_deadline {
+    while established.is_none()
+        && !(candidates_done && mesh_rx.is_none())
+        && Instant::now() < search_deadline
+    {
         let mesh_result = mesh_rx
             .as_ref()
             .map(|rx| rx.recv_timeout(Duration::from_millis(50)));
@@ -388,7 +395,7 @@ pub fn establish_with_dial(
             }
             Ok((_, Err(error))) => last_error = Some(error),
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {}
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => candidates_done = true,
         }
     }
 
@@ -1170,6 +1177,9 @@ mod tests {
         let calls_c = Arc::clone(&calls);
         let mesh_join: MeshJoinCallback =
             Arc::new(move |login_server: &str, auth_key: &str, alias: &str| {
+                // A first join takes its time: longer than any one candidate
+                // may take, and still in time.
+                std::thread::sleep(Duration::from_secs(4));
                 calls_c.lock().unwrap().push((
                     login_server.to_string(),
                     auth_key.to_string(),

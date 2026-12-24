@@ -2839,8 +2839,10 @@ mod tests {
 
     /// The host UI the test's daemon uses: it approves every consent and keeps
     /// the strip, so a test reads the host's state instead of watching a screen.
+    #[cfg(unix)]
     struct ApproveUi;
 
+    #[cfg(unix)]
     impl rhydesk_daemon::ui::HostUi for ApproveUi {
         fn ask_consent(
             &self,
@@ -2861,6 +2863,7 @@ mod tests {
     /// a fake CLI that answers `users create` and `preauthkeys create` with a
     /// single-use key, the owner config, the host's mesh membership and the
     /// pointer the hub reads to find them.
+    #[cfg(unix)]
     fn fake_headscale_owner(dir: &Path) -> PathBuf {
         use std::io::Write;
         use std::os::unix::fs::PermissionsExt;
@@ -2921,6 +2924,7 @@ mod tests {
     /// the host serves without taking the session slot - so the ticket carries
     /// the mesh block and the phone does not say "works on the same network
     /// only", and the running session is untouched.
+    #[cfg(unix)]
     #[test]
     fn a_reachable_host_answers_the_mesh_request_and_the_ticket_carries_the_key() {
         let host_dir = temp_dir("meshreq-host");

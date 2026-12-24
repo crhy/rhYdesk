@@ -122,6 +122,7 @@ fn the_refused_stranger_prints_exactly_one_warning_line() {
         .expect("the route is remembered");
 
     let hub = DaemonHub::new(host, static_keys, host_dir.clone())
+        .with_warnings_about_itself()
         .with_display(Some(host_xvfb.display.clone()));
     let hub_for_thread = hub.clone();
     let ui = Arc::new(FixedDecisionUi {
