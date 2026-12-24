@@ -27,10 +27,20 @@ pub const GEO_LITE_ENV: &str = "RHYDESK_GEOLITE";
 /// Where the package build installs the shipped DB-IP Country Lite database.
 pub const SHIPPED_GEOLITE: &str = "/usr/share/rhydesk/dbip-country-lite.mmdb";
 
+/// The shipped database's file name, for the exe-relative lookups below.
+pub const GEOLITE_FILE: &str = "dbip-country-lite.mmdb";
+
 /// The shipped country database's path: the environment override when set, else
-/// the system path when the file is there. `None` when neither answers - an
-/// address without a place.
+/// the system path when the file is there, else the database beside the
+/// executable or in its `../app` (the Windows ZIP has no installer to set
+/// `RHYDESK_GEOLITE`). `None` when none answers - an address without a place.
 pub fn shipped_path() -> Option<PathBuf> {
+    shipped_path_for(std::env::current_exe().ok())
+}
+
+/// `shipped_path` with the executable's path given, so a test can drive the
+/// exe-relative lookup without moving the test binary.
+fn shipped_path_for(exe: Option<PathBuf>) -> Option<PathBuf> {
     std::env::var_os(GEO_LITE_ENV)
         .filter(|value| !value.is_empty())
         .map(PathBuf::from)
@@ -39,6 +49,20 @@ pub fn shipped_path() -> Option<PathBuf> {
             let path = PathBuf::from(SHIPPED_GEOLITE);
             path.exists().then_some(path)
         })
+        .or_else(|| exe.as_deref().and_then(exe_local_geolite))
+}
+
+/// The database beside the executable, or one directory up in `app\`: the
+/// Windows ZIP ships `bin\rhydeskd.exe` and `app\dbip-country-lite.mmdb`, and
+/// the ZIP carries no installer to point `RHYDESK_GEOLITE` at it.
+fn exe_local_geolite(exe: &Path) -> Option<PathBuf> {
+    let dir = exe.parent()?;
+    let beside = dir.join(GEOLITE_FILE);
+    if beside.exists() {
+        return Some(beside);
+    }
+    let in_app = dir.join("..").join("app").join(GEOLITE_FILE);
+    in_app.exists().then_some(in_app)
 }
 
 /// A DB-IP record: a country in every database, a city in the city ones.
@@ -228,6 +252,35 @@ mod tests {
             place_text(tokyo, Some("Tokyo"), Some("Japan"), None),
             "approximately Tokyo, Japan"
         );
+    }
+
+    /// Task rk5 (b): the Windows ZIP has no installer to set RHYDESK_GEOLITE,
+    /// so the daemon finds the database beside itself or one directory up in
+    /// `app\` (the ZIP ships bin\rhydeskd.exe and app\dbip-country-lite.mmdb).
+    #[test]
+    fn the_database_beside_the_exe_and_in_app_answers() {
+        let dir = testutil::temp_dir("place-exe-local");
+        let bin = dir.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let exe = bin.join("rhydeskd.exe");
+        std::fs::write(&exe, b"not a real exe").unwrap();
+        // Nothing there yet: no exe-local answer.
+        assert_eq!(exe_local_geolite(&exe), None);
+        // Beside itself: the daemon's own directory answers.
+        let beside = bin.join(GEOLITE_FILE);
+        std::fs::write(&beside, b"x").unwrap();
+        assert_eq!(exe_local_geolite(&exe).as_deref(), Some(beside.as_path()));
+        std::fs::remove_file(&beside).unwrap();
+        // One directory up in app\: the ZIP layout.
+        let app = dir.join("app");
+        std::fs::create_dir_all(&app).unwrap();
+        let in_app = app.join(GEOLITE_FILE);
+        std::fs::write(&in_app, b"x").unwrap();
+        assert_eq!(
+            exe_local_geolite(&exe).map(|path| path.canonicalize().unwrap()),
+            Some(in_app.canonicalize().unwrap())
+        );
+        testutil::cleanup(&dir);
     }
 
     /// Issue #40 step 3: with no database file, the address simply has no

@@ -120,10 +120,18 @@ $geoUrl = ($pin | Where-Object { $_ -like 'url = *' }) -replace '^url = ', ''
 $geoSha = ($pin | Where-Object { $_ -like 'sha256 = *' }) -replace '^sha256 = ', ''
 if (-not $geoUrl -or -not $geoSha) { throw "crates\rhydesk-daemon\geolite.pin is incomplete" }
 $geoGz = Join-Path $stage "app\dbip-country-lite.mmdb.gz"
-Write-Host "  fetching $geoUrl"
-Invoke-WebRequest -Uri $geoUrl -OutFile $geoGz -UseBasicParsing
-$geoActual = (Get-FileHash $geoGz -Algorithm SHA256).Hash.ToLower()
-if ($geoActual -ne $geoSha) { throw "geolite sha256 mismatch: $geoActual" }
+# Our own release first (db-ip.com drops its monthly files), the pinned
+# db-ip.com URL second; both must have the pinned sha256.
+$inputsUrl = "https://github.com/crhy/rhYdesk/releases/download/build-inputs/dbip-country-lite.mmdb.gz"
+$geoOk = $false
+foreach ($candidate in @($inputsUrl, $geoUrl)) {
+    Write-Host "  fetching $candidate"
+    try { Invoke-WebRequest -Uri $candidate -OutFile $geoGz -UseBasicParsing } catch { continue }
+    $geoActual = (Get-FileHash $geoGz -Algorithm SHA256).Hash.ToLower()
+    if ($geoActual -eq $geoSha) { $geoOk = $true; break }
+    Write-Host "  sha256 mismatch from $candidate, trying the next source"
+}
+if (-not $geoOk) { throw "neither the build-inputs release nor db-ip.com gave the pinned database" }
 $geoMmdb = Join-Path $stage "app\dbip-country-lite.mmdb"
 # .NET resolves relative paths against the process, not PowerShell's location.
 $inFs = [IO.File]::OpenRead((Resolve-Path $geoGz).ProviderPath)
