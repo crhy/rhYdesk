@@ -1963,6 +1963,7 @@ mod tests {
         let before = source.captures();
         let motion_end = Instant::now() + Duration::from_secs(2);
         let mut top = true;
+        let mut repaints = 0u64;
         while Instant::now() < motion_end {
             fill_rect(
                 &conn,
@@ -1972,14 +1973,19 @@ mod tests {
                 400,
                 if top { 0x336699 } else { 0x996633 },
             );
+            repaints += 1;
             top = !top;
             while source.try_frame().is_some() {}
             std::thread::sleep(Duration::from_millis(25));
         }
         let motion_grabs = source.captures() - before;
+        // A slow machine makes fewer repaints in the window (GitHub's runner
+        // grabbed 26 of the ~40 it managed), so the grabs are compared with
+        // the repaints the test really made: at least the present share, half
+        // (40 of 80). A slow capture on a fast machine still fails.
         assert!(
-            motion_grabs >= 40,
-            "full-screen motion only grabbed {motion_grabs} frames in 2 s"
+            motion_grabs * 2 >= repaints,
+            "full-screen motion grabbed {motion_grabs} of {repaints} repaints in 2 s"
         );
         assert!(
             motion_grabs > static_grabs * 10,

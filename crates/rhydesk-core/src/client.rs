@@ -208,6 +208,7 @@ fn join_mesh_with_ticket(
         ticket: ticket.is_some(),
         name: None,
         mesh_only: false,
+        probe: false,
     };
     write_bounded(&mut stream, &serde_json::to_vec(&hello)?, HELLO_MAX_BYTES)?;
     let ack_bytes = read_bounded(&mut stream, HELLO_MAX_BYTES)?;
