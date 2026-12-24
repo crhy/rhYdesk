@@ -5,6 +5,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/scheduler.dart';
 
 import 'backend.dart';
+import 'lock.dart';
 import 'native/api.dart';
 import 'native/flows.dart';
 import 'native/session.dart';
@@ -105,11 +106,17 @@ class Controller extends ChangeNotifier {
     DateTime Function()? clock,
     double Function()? refreshRate,
     PhoneClipboard? phoneClipboard,
+    ScreenLock? screenLock,
   }) : _clock = clock ?? DateTime.now,
        _phoneClipboard =
            phoneClipboard ??
            (defaultTargetPlatform == TargetPlatform.android
                ? PhoneClipboard()
+               : null),
+       _screenLock =
+           screenLock ??
+           (defaultTargetPlatform == TargetPlatform.android
+               ? PlatformScreenLock()
                : null) {
     _refreshRate = refreshRate;
   }
@@ -120,6 +127,11 @@ class Controller extends ChangeNotifier {
 
   /// The phone's clipboard; null on a computer.
   final PhoneClipboard? _phoneClipboard;
+
+  /// The phone's screen lock in front of the wallet (issue #39 step 4); null
+  /// on a computer, where there is no lock to ask for.
+  ScreenLock? get screenLock => _screenLock;
+  final ScreenLock? _screenLock;
 
   /// The display's refresh rate, injected for tests (issue #32); null reads it
   /// from the scheduler's platform dispatcher at each pace change.

@@ -664,36 +664,41 @@ const CLAIM_TIMEOUT_SECS: u64 = 5;
 /// with a short budget, prove possession of the pairing secret inside the
 /// session and take the host's decision. The host's share listener approves a
 /// proving claim at once and issues the phone's standing grant; an
-/// unreachable host is the error the caller turns into "unpaired".
+/// unreachable host is the error the caller turns into "unpaired". The whole
+/// list is tried twice - the invitation stays good for its whole window, so
+/// a host that missed the first pass gets a second before the entry stays
+/// unpaired.
 fn claim_pair(dir: &Path, invitation: &Invitation, name: &str) -> Result<(), FfiError> {
     let (identity, mut secret) = load_vault_identity(dir)?;
     let keys = StaticKeys::from_secret_bytes(secret);
     secret.zeroize();
     let mut last = String::from("the host did not answer");
-    for hint in invitation.hints() {
-        let addr = SocketAddr::from((hint.addr(), hint.port()));
-        let stream =
-            match TcpStream::connect_timeout(&addr, Duration::from_secs(CLAIM_TIMEOUT_SECS)) {
-                Ok(stream) => stream,
-                Err(error) => {
-                    last = format!("cannot reach {addr}: {error}");
-                    continue;
-                }
-            };
-        let state = Arc::new(Mutex::new(LinkState::default()));
-        match join_over_stream(
-            stream,
-            addr,
-            &identity,
-            &keys,
-            invitation,
-            name,
-            &state,
-            Duration::from_secs(CLAIM_TIMEOUT_SECS),
-        ) {
-            JoinResult::Linked(_) => return Ok(()),
-            JoinResult::Decided(reason) => return Err(FfiError::new(reason)),
-            JoinResult::Failed(reason) => last = reason,
+    for _attempt in 0..2 {
+        for hint in invitation.hints() {
+            let addr = SocketAddr::from((hint.addr(), hint.port()));
+            let stream =
+                match TcpStream::connect_timeout(&addr, Duration::from_secs(CLAIM_TIMEOUT_SECS)) {
+                    Ok(stream) => stream,
+                    Err(error) => {
+                        last = format!("cannot reach {addr}: {error}");
+                        continue;
+                    }
+                };
+            let state = Arc::new(Mutex::new(LinkState::default()));
+            match join_over_stream(
+                stream,
+                addr,
+                &identity,
+                &keys,
+                invitation,
+                name,
+                &state,
+                Duration::from_secs(CLAIM_TIMEOUT_SECS),
+            ) {
+                JoinResult::Linked(_) => return Ok(()),
+                JoinResult::Decided(reason) => return Err(FfiError::new(reason)),
+                JoinResult::Failed(reason) => last = reason,
+            }
         }
     }
     Err(FfiError::new(last))

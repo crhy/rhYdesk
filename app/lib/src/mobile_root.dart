@@ -293,7 +293,11 @@ class _MobileFirstRunState extends State<MobileFirstRun> {
 /// live the overlay covers all. The scanner itself lives at the root
 /// (task rd28), so [onScan] and [onManual] come from there. The remembered
 /// computers have their own tab (see [MobileComputers]).
-class MobileHome extends StatelessWidget {
+///
+/// The wallet opens only after the phone's screen lock (issue #39 step 4);
+/// a phone without one is told that passing on needs it. A computer has no
+/// lock platform and carries no gate.
+class MobileHome extends StatefulWidget {
   const MobileHome({
     this.onHandoff,
     super.key,
@@ -308,7 +312,114 @@ class MobileHome extends StatelessWidget {
   final VoidCallback onManual;
 
   @override
+  State<MobileHome> createState() => _MobileHomeState();
+}
+
+class _MobileHomeState extends State<MobileHome> {
+  // Whether the phone has a screen lock, resolved once at first build: null
+  // while the question is open and when the phone has no lock platform at
+  // all (a computer), and false when the phone has no lock set.
+  bool? _hasLock;
+  bool _unlocked = false;
+  bool _rejected = false;
+
+  @override
+  void initState() {
+    super.initState();
+    final lock = widget.controller.screenLock;
+    if (lock != null) {
+      lock.hasLock().then((hasLock) {
+        if (mounted) setState(() => _hasLock = hasLock);
+      });
+    }
+  }
+
+  Future<void> _unlock() async {
+    final lock = widget.controller.screenLock;
+    if (lock == null) return;
+    final accepted = await lock.authenticate();
+    if (!mounted) return;
+    setState(() {
+      _unlocked = accepted;
+      _rejected = !accepted;
+    });
+  }
+
+  @override
   Widget build(BuildContext context) {
+    final lock = widget.controller.screenLock;
+    // No lock platform (a computer) and the unresolved first frame show the
+    // wallet; a phone with no lock is told passing on needs one; a phone with
+    // one opens only after it accepts.
+    if (lock == null || _hasLock == null) {
+      return _wallet();
+    }
+    if (!_hasLock!) {
+      return _gate(
+        const Text(
+          'Passing on needs a screen lock. Set one in the '
+          "phone's settings, then come back.",
+          style: TextStyle(fontSize: 16),
+        ),
+      );
+    }
+    if (!_unlocked) {
+      return _gate(Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(
+            'The wallet opens with the phone\'s screen lock.',
+            style: const TextStyle(fontSize: 16),
+          ),
+          if (_rejected) ...[
+            const SizedBox(height: 8),
+            Text(
+              'The phone did not accept the lock.',
+              style: TextStyle(color: Theme.of(context).colorScheme.error),
+            ),
+          ],
+          const SizedBox(height: 16),
+          FilledButton.icon(
+            onPressed: _unlock,
+            icon: const Icon(Icons.lock_outline),
+            label: const Text('Unlock with screen lock'),
+            style: FilledButton.styleFrom(minimumSize: const Size.fromHeight(56)),
+          ),
+        ],
+      ));
+    }
+    return _wallet();
+  }
+
+  Widget _gate(Widget body) {
+    return SafeArea(
+      child: Center(
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 480),
+          child: Padding(
+            padding: const EdgeInsets.all(24),
+            child: Card(
+              child: Padding(
+                padding: const EdgeInsets.all(24),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    const BrandWordmark(height: 28),
+                    const SizedBox(height: 16),
+                    body,
+                  ],
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _wallet() {
+    final controller = widget.controller;
     final link = controller.link;
     final phase = link?.phase ?? LinkPhase.idle;
     final linkLive = phase == LinkPhase.waiting ||
@@ -335,24 +446,27 @@ class MobileHome extends StatelessWidget {
             ),
             const SizedBox(height: 24),
             if (linkLive && link != null)
-              LinkFlowPanel(controller: controller, link: link, onHandoff: onHandoff)
+              LinkFlowPanel(controller: controller, link: link, onHandoff: widget.onHandoff)
             else if (linkFailed && link != null)
               LinkFailedPanel(
-                  controller: controller, link: link, onManual: onManual, onScan: onScan)
+                  controller: controller,
+                  link: link,
+                  onManual: widget.onManual,
+                  onScan: widget.onScan)
             else ...[
               if (controller.backend.meshStatus().phase == 'not joined')
                 const Text('Using Headscale? First scan a fresh QR from the mesh owner with “Let a phone join my mesh” enabled.'),
               const Text('To connect two computers, open Wallet → Link this computer on the one that will take control. Scan its QR first.'),
               const SizedBox(height: 12),
               FilledButton.icon(
-                onPressed: onScan,
+                onPressed: widget.onScan,
                 icon: const Icon(Icons.qr_code_scanner),
                 label: const Text("Scan a computer's QR code"),
                 style: FilledButton.styleFrom(minimumSize: const Size.fromHeight(56)),
               ),
               const SizedBox(height: 12),
               OutlinedButton.icon(
-                onPressed: onManual,
+                onPressed: widget.onManual,
                 icon: const Icon(Icons.keyboard_alt_outlined),
                 label: const Text('Enter 12 words'),
                 style: OutlinedButton.styleFrom(minimumSize: const Size.fromHeight(48)),
