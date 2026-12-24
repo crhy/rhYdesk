@@ -323,6 +323,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   WalletAdded dco_decode_wallet_added(dynamic raw);
 
   @protected
+  WalletClaim dco_decode_wallet_claim(dynamic raw);
+
+  @protected
   WalletRow dco_decode_wallet_row(dynamic raw);
 
   @protected
@@ -621,6 +624,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   WalletAdded sse_decode_wallet_added(SseDeserializer deserializer);
+
+  @protected
+  WalletClaim sse_decode_wallet_claim(SseDeserializer deserializer);
 
   @protected
   WalletRow sse_decode_wallet_row(SseDeserializer deserializer);
@@ -980,6 +986,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   void sse_encode_wallet_added(WalletAdded self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_wallet_claim(WalletClaim self, SseSerializer serializer);
 
   @protected
   void sse_encode_wallet_row(WalletRow self, SseSerializer serializer);

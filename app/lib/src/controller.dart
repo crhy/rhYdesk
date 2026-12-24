@@ -72,6 +72,24 @@ abstract final class LinkPhase {
   static const String failed = 'failed';
 }
 
+/// The wallet claim states the Rust FFI reports (wallet.rs `CLAIM_STATE_*`
+/// words), issue #39 step 2: adding a desktop never waits for the host, so the
+/// row shows where its background claim stands until the host answers or the
+/// code's window ends.
+abstract final class WalletClaimState {
+  /// The claim is running; the row says "Pairing...".
+  static const String pairing = 'pairing';
+
+  /// The host answered; the entry carries a ticket and the row is Ready.
+  static const String ready = 'ready';
+
+  /// The host did not answer; the claim tries again while the code is good.
+  static const String retrying = 'retrying';
+
+  /// The code's window ended; the row says "Scan the code again".
+  static const String expired = 'expired';
+}
+
 /// The session phases the Rust FFI reports (session.rs `SESSION_PHASE_*`
 /// words): the Tailremote-style single flow (task rd26).
 abstract final class SessionPhase {
@@ -980,6 +998,16 @@ class Controller extends ChangeNotifier {
     );
   }
 
+  /// Whether a wallet row's claim is still running (issue #39 step 2): the
+  /// add returns at once and the row is read again while its claim pairs or
+  /// retries, so the poll keeps running until the host answers or the code's
+  /// window ends.
+  bool get _walletClaimLive => _wallet.any(
+      (row) =>
+          row.claim.state == WalletClaimState.pairing ||
+          row.claim.state == WalletClaimState.retrying,
+  );
+
   bool _flowActive() {
     final share = _share?.phase ?? '';
     final pair = _pair?.phase ?? '';
@@ -1001,6 +1029,7 @@ class Controller extends ChangeNotifier {
         pairLive ||
         linkLive ||
         sessionLive ||
+        _walletClaimLive ||
         _daemonUi?.consent != null ||
         (_machine?.incomingEnabled == true && _daemonUi?.connected == true) ||
         (_daemon?.running ?? false);
@@ -1014,6 +1043,11 @@ class Controller extends ChangeNotifier {
     final pair = backend.pairStatus();
     final ui = backend.daemonUiState();
     final link = backend.walletLinkStatus();
+    // Issue #39 step 2: a wallet row's claim runs on its own thread, so the
+    // rows are read again while one is still pairing or retrying; a row that
+    // is Ready or expired needs no poll, and a row the app has not added yet
+    // carries no claim to watch.
+    final wallet = _walletClaimLive ? backend.walletList() : _wallet;
     // The bridge saves the linked computer when the join finishes (the Rust
     // run_join -> save_linked_computer), so the remembered list goes stale the
     // moment the link lands. Refresh it on that transition so the Computers tab
@@ -1036,6 +1070,7 @@ class Controller extends ChangeNotifier {
         _pair != pair ||
         _daemonUi != ui ||
         _link != link ||
+        _wallet != wallet ||
         _session != session ||
         _frame != frame;
     _joiningPhase = joiningPhase;
@@ -1044,6 +1079,7 @@ class Controller extends ChangeNotifier {
     _pair = pair;
     _daemonUi = ui;
     _link = link;
+    _wallet = wallet;
     _session = session;
     _frame = frame;
     _trackShareDeadline();

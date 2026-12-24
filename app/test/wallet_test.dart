@@ -6,11 +6,15 @@ import 'package:rhydesk/src/controller.dart';
 import 'package:rhydesk/src/fake_backend.dart';
 import 'package:rhydesk/src/native/api.dart';
 import 'package:rhydesk/src/native/wallet.dart';
+import 'package:rhydesk/src/wallet_tab.dart';
 
 /// Design 08: the wallet of remote desktops — add a desktop from its QR,
 /// send one, a selection or all, and the one-time link. The fake backend
 /// records every call; the link's phases are driven by the test itself.
 const int nowSecs = 1700000000;
+
+/// The unix second a retrying row's code stops being good (issue #39 step 2).
+const int claimDeadlineSecs = nowSecs + 305;
 final DateTime now =
     DateTime.fromMillisecondsSinceEpoch(nowSecs * 1000, isUtc: true);
 
@@ -125,16 +129,59 @@ void main() {
     expect(find.text('2 desktops sent, valid for 300s.'), findsOneWidget);
   });
 
-  testWidgets('wallet rows say whether the phone paired with the host',
+  testWidgets('wallet rows say where the background claim stands',
       (tester) async {
     final backend = FakeBackend(machine: machine(), wallet: [
-      testWalletRow(deviceId: 'desktop-a', displayName: 'Studio PC', paired: true),
-      testWalletRow(deviceId: 'desktop-b', displayName: 'Laptop'),
+      testWalletRow(
+        deviceId: 'desktop-a',
+        displayName: 'Studio PC',
+        paired: true,
+        claim: WalletClaim(state: WalletClaimState.ready, deadlineSecs: BigInt.zero),
+      ),
+      testWalletRow(
+        deviceId: 'desktop-b',
+        displayName: 'Laptop',
+        claim: WalletClaim(state: WalletClaimState.pairing, deadlineSecs: BigInt.zero),
+      ),
+      testWalletRow(
+        deviceId: 'desktop-c',
+        displayName: 'Office PC',
+        claim: WalletClaim(
+          state: WalletClaimState.retrying,
+          deadlineSecs: BigInt.from(claimDeadlineSecs),
+        ),
+      ),
+      testWalletRow(
+        deviceId: 'desktop-d',
+        displayName: 'Tablet',
+        claim: WalletClaim(state: WalletClaimState.expired, deadlineSecs: BigInt.zero),
+      ),
     ]);
     await openWallet(tester, backend);
 
-    expect(find.textContaining('· paired'), findsOneWidget);
-    expect(find.textContaining('· host asks'), findsOneWidget);
+    // Issue #39 step 2: the add never waits, so every row shows what its
+    // claim is doing until the host answers or the code's window ends.
+    expect(find.textContaining('· Ready'), findsOneWidget);
+    expect(find.textContaining('· Pairing...'), findsOneWidget);
+    expect(
+      find.textContaining('Not reachable yet. Trying again until '
+          '${claimDeadlineText(BigInt.from(claimDeadlineSecs))}'),
+      findsOneWidget,
+    );
+    expect(find.textContaining('· Scan the code again'), findsOneWidget);
+  });
+
+  test('the claim deadline reads as a 12-hour clock, never military time', () {
+    final afternoon = DateTime(2023, 1, 1, 17, 5);
+    expect(
+      claimDeadlineText(BigInt.from(afternoon.millisecondsSinceEpoch ~/ 1000)),
+      '5:05 p.m.',
+    );
+    final morning = DateTime(2023, 1, 1, 9, 5);
+    expect(
+      claimDeadlineText(BigInt.from(morning.millisecondsSinceEpoch ~/ 1000)),
+      '9:05 a.m.',
+    );
   });
 
   testWidgets('the linked strip counts the ready desktops of the last bundle',

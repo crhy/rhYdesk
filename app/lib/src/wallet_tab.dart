@@ -172,7 +172,7 @@ class _WalletTabState extends State<WalletTab> {
                 Text(
                   '${row.platform} · ${row.fingerprint}'
                   '${row.hints.isEmpty ? '' : ' · ${row.hints.join(', ')}'}'
-                  '${row.paired ? ' · paired' : ' · host asks'}',
+                  '${_claimLine(row)}',
                   overflow: TextOverflow.ellipsis,
                   style: Theme.of(context).textTheme.bodySmall,
                 ),
@@ -195,6 +195,17 @@ class _WalletTabState extends State<WalletTab> {
       ),
     );
   }
+
+  /// What the row says about its background claim (issue #39 step 2): the add
+  /// returns at once, so the row carries the claim's state until the host
+  /// answers or the code's window ends.
+  String _claimLine(WalletRow row) => switch (row.claim.state) {
+        WalletClaimState.ready => ' · Ready',
+        WalletClaimState.expired => ' · Scan the code again',
+        WalletClaimState.retrying =>
+          ' · Not reachable yet. Trying again until ${claimDeadlineText(row.claim.deadlineSecs)}',
+        _ => ' · Pairing...',
+      };
 
   // The one-time link strip (design 08): idle offers both directions; the
   // computer side shows its code and QR and answers the prompt; the phone
@@ -396,4 +407,14 @@ class _WalletTabState extends State<WalletTab> {
       ],
     );
   }
+}
+
+/// The claim deadline as the row shows it: a 12-hour clock, never military
+/// time (issue #39 step 2). `deadlineSecs` is the unix second the code stops
+/// being good, which is when the row asks for a new one.
+String claimDeadlineText(BigInt deadlineSecs) {
+  final when = DateTime.fromMillisecondsSinceEpoch(deadlineSecs.toInt() * 1000);
+  final hour = when.hour % 12 == 0 ? 12 : when.hour % 12;
+  return '$hour:${when.minute.toString().padLeft(2, '0')} '
+      '${when.hour < 12 ? 'a.m.' : 'p.m.'}';
 }

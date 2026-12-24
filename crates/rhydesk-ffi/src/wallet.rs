@@ -20,9 +20,11 @@
 //! each one as Pending - never approved. Both devices show the same
 //! verification phrase.
 
+use std::collections::HashMap;
 use std::io::Read;
 use std::net::{SocketAddr, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::LazyLock;
 use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -42,8 +44,8 @@ use rhydesk_cli::preface::{
     PREFACE_VERSION,
 };
 #[cfg(test)]
-use rhydesk_cli::{connect_bounded, CONNECT_TIMEOUT_SECS};
-use rhydesk_cli::{interface_addresses, RouteResolver};
+use rhydesk_cli::CONNECT_TIMEOUT_SECS;
+use rhydesk_cli::{connect_bounded, interface_addresses, RouteResolver};
 use rhydesk_directory::{
     validate_name, Clock, Computers, PeerRecord, Platform, ScopeFlag, ScopeFlags, SystemClock,
     Ticket, TicketId, TICKET_ID_LEN,
@@ -112,6 +114,9 @@ pub struct WalletRow {
     /// a paired entry carries a ticket on send and connects without the
     /// host asking.
     pub paired: bool,
+    /// Where the entry's background claim stands (issue #39 step 2): what the
+    /// row shows while the host is being reached.
+    pub claim: WalletClaim,
 }
 
 /// What was added to the wallet.
@@ -125,9 +130,42 @@ pub struct WalletAdded {
     pub display_name: String,
     /// Whether the claim against the host succeeded at add time (issue #39
     /// step 1): `false` means the host was unreachable and the entry waits
-    /// unpaired, so a send carries no ticket for it.
+    /// unpaired, so a send carries no ticket for it. Issue #39 step 2: the
+    /// add never waits, so this is `false` and [`WalletRow::claim`] says where
+    /// the background claim stands.
     pub paired: bool,
 }
+
+/// Where an entry's background claim stands (issue #39 step 2): the add
+/// returns at once and the row polls this, so scanning a code never freezes
+/// the window.
+#[derive(Clone, Debug)]
+pub struct WalletClaim {
+    /// One of the `CLAIM_STATE_*` words.
+    pub state: String,
+    /// The unix second the invitation stops being good - when the row turns to
+    /// "Scan the code again" - and `0` once the entry is paired.
+    pub deadline_secs: u64,
+}
+
+impl Default for WalletClaim {
+    fn default() -> Self {
+        Self {
+            state: CLAIM_STATE_PAIRING.to_string(),
+            deadline_secs: 0,
+        }
+    }
+}
+
+/// The claim is running; the row says "Pairing...".
+pub const CLAIM_STATE_PAIRING: &str = "pairing";
+/// The host answered: the entry carries a ticket and the row is Ready.
+pub const CLAIM_STATE_READY: &str = "ready";
+/// The host did not answer. The claim tries again every
+/// [`CLAIM_RETRY_SECS`] while the invitation is good.
+pub const CLAIM_STATE_RETRYING: &str = "retrying";
+/// The invitation's window ended; the row says "Scan the code again".
+pub const CLAIM_STATE_EXPIRED: &str = "expired";
 
 /// What one send produced (design section 08).
 #[derive(Clone, Debug)]
@@ -306,6 +344,19 @@ struct JoinRun {
     handle: Option<std::thread::JoinHandle<()>>,
 }
 
+/// A spawned wallet claim: its state, the cancel flag and the thread handle
+/// (issue #39 step 2).
+struct ClaimRun {
+    state: Arc<Mutex<WalletClaim>>,
+    cancel: Arc<AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+/// One entry's claim, by device ID, so a row can be added twice and the newer
+/// claim replaces the older one.
+static CLAIM_RUNS: LazyLock<Mutex<HashMap<String, ClaimRun>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
 static LINK_RUN: Mutex<Option<LinkRun>> = Mutex::new(None);
 static JOIN_RUN: Mutex<Option<JoinRun>> = Mutex::new(None);
 
@@ -383,6 +434,7 @@ fn wallet_row(entry: &WalletEntry) -> WalletRow {
             .map(|hint| format!("{}:{}", hint.addr(), hint.port()))
             .collect(),
         paired: entry.is_paired(),
+        claim: claim_of(entry),
     }
 }
 
@@ -624,6 +676,23 @@ pub(crate) fn wallet_list_in(dir: &Path) -> Result<Vec<WalletRow>, FfiError> {
     Ok(wallet.list().iter().map(wallet_row).collect())
 }
 
+/// Where one entry's claim stands (issue #39 step 2): a paired entry is ready,
+/// a running claim reports its own state, and a row with no run - after a
+/// restart, say - reads as pairing until it is added again.
+fn claim_of(entry: &WalletEntry) -> WalletClaim {
+    if entry.is_paired() {
+        return WalletClaim {
+            state: CLAIM_STATE_READY.to_string(),
+            deadline_secs: 0,
+        };
+    }
+    let id = entry.device_id().to_string();
+    if let Some(run) = CLAIM_RUNS.lock().unwrap().get(&id) {
+        return run.state.lock().unwrap().clone();
+    }
+    WalletClaim::default()
+}
+
 /// Add a desktop from its Show QR, a transfer QR or a protected envelope.
 #[frb(sync)]
 pub fn wallet_add_qr(qr_text: &str, words: Option<String>) -> Result<WalletAdded, FfiError> {
@@ -636,24 +705,160 @@ pub(crate) fn wallet_add_qr_in(
     qr_text: &str,
     words: Option<&str>,
 ) -> Result<WalletAdded, FfiError> {
+    wallet_add_qr_in_with(dir, qr_text, words, ClaimEnv::live())
+}
+
+/// Add from a QR with an injected claim environment (tests, issue #39 step 2):
+/// the clock, the wait between attempts and the dial come from the caller, so a
+/// test drives the retry window without sleeping.
+pub(crate) fn wallet_add_qr_in_with(
+    dir: &Path,
+    qr_text: &str,
+    words: Option<&str>,
+    env: ClaimEnv,
+) -> Result<WalletAdded, FfiError> {
     let invitation = resolve_invitation(qr_text, words)?;
     let mut wallet = Wallet::open(dir).map_err(FfiError::new)?;
     wallet
         .add_from_invitation(&invitation)
         .map_err(FfiError::new)?;
-    // Issue #39 step 1: claim against the host right after the add - the
-    // host's share listener approves a proving claim and issues the phone's
-    // standing grant. An unreachable host leaves the entry in the wallet
-    // unpaired; the row says so and a send carries no ticket for it.
+    // Issue #39 step 2: the add never dials, so the window never freezes. The
+    // entry is stored unpaired and a claim runs on its own thread (issue #39
+    // step 1): a successful claim marks it paired and a send carries its
+    // ticket; an unreachable host leaves it waiting, and the row says so.
     let device_id = DeviceId::from_public_key(invitation.host_public_key().as_bytes());
-    let paired = match claim_pair(dir, &invitation, &machine_name(dir)) {
-        Ok(()) => {
-            wallet.mark_paired(&device_id).map_err(FfiError::new)?;
-            true
+    start_claim(dir, &invitation, &device_id, env);
+    Ok(wallet_added_from(&invitation, false))
+}
+
+/// How long a claim waits between attempts while the invitation is good, in
+/// seconds (issue #39 step 2). The app polls the row, so the wait is the
+/// thread's, not the window's.
+const CLAIM_RETRY_SECS: u64 = 10;
+
+/// What one claim uses: the clock, the wait between attempts and the dial.
+/// Production dials and waits for real; the tests inject a clock the wait
+/// moves, so no test sleeps (design rule).
+#[derive(Clone)]
+pub(crate) struct ClaimEnv {
+    now: Arc<dyn Fn() -> u64 + Send + Sync>,
+    wait: Arc<dyn Fn(Duration) + Send + Sync>,
+    dial: Arc<JoinDial>,
+}
+
+impl ClaimEnv {
+    /// The production environment: the system clock, a real wait and the
+    /// bounded connect the join race uses.
+    fn live() -> Self {
+        Self {
+            now: Arc::new(|| SystemClock.now_unix_secs()),
+            wait: Arc::new(|duration: Duration| std::thread::sleep(duration)),
+            dial: Arc::new(|addr: SocketAddr| {
+                connect_bounded(addr, Duration::from_secs(CLAIM_TIMEOUT_SECS))
+            }),
         }
-        Err(_) => false,
-    };
-    Ok(wallet_added_from(&invitation, paired))
+    }
+
+    /// An environment from the three pieces (tests).
+    #[cfg(test)]
+    fn new(
+        now: Arc<dyn Fn() -> u64 + Send + Sync>,
+        wait: Arc<dyn Fn(Duration) + Send + Sync>,
+        dial: Arc<JoinDial>,
+    ) -> Self {
+        Self { now, wait, dial }
+    }
+}
+
+/// Start one entry's claim (issue #39 step 2): the thread dials the
+/// invitation's hints, marks the entry paired when the host answers and retries
+/// every [`CLAIM_RETRY_SECS`] until the invitation's window ends - the app in
+/// the background or the host asleep changes nothing here. Adding the same
+/// desktop twice replaces its earlier claim.
+fn start_claim(dir: &Path, invitation: &Invitation, device_id: &DeviceId, env: ClaimEnv) {
+    let id = device_id.to_string();
+    let state = Arc::new(Mutex::new(WalletClaim::default()));
+    let cancel = Arc::new(AtomicBool::new(false));
+    let mut runs = CLAIM_RUNS.lock().unwrap();
+    if let Some(previous) = runs.insert(
+        id.clone(),
+        ClaimRun {
+            state: Arc::clone(&state),
+            cancel: Arc::clone(&cancel),
+            handle: None,
+        },
+    ) {
+        previous.cancel.store(true, Ordering::Relaxed);
+    }
+    let deadline_secs = (env.now)().saturating_add(u64::from(invitation.expires_in_secs()));
+    let dir_owned = dir.to_path_buf();
+    let invitation_owned = invitation.clone();
+    let name = machine_name(dir);
+    let (thread_state, thread_cancel, thread_env) =
+        (Arc::clone(&state), Arc::clone(&cancel), env.clone());
+    let handle = std::thread::spawn(move || {
+        run_claim(
+            dir_owned,
+            invitation_owned,
+            name,
+            deadline_secs,
+            thread_state,
+            thread_cancel,
+            thread_env,
+        )
+    });
+    if let Some(run) = runs.get_mut(&id) {
+        run.handle = Some(handle);
+    }
+}
+
+/// One entry's claim thread: try the hints, mark the entry paired when the
+/// host answers, and retry while the invitation is good. When the window ends
+/// the state says so and the row asks for a new code.
+fn run_claim(
+    dir: PathBuf,
+    invitation: Invitation,
+    name: String,
+    deadline_secs: u64,
+    state: Arc<Mutex<WalletClaim>>,
+    cancel: Arc<AtomicBool>,
+    env: ClaimEnv,
+) {
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            return;
+        }
+        if (env.now)() >= deadline_secs {
+            *state.lock().unwrap() = WalletClaim {
+                state: CLAIM_STATE_EXPIRED.to_string(),
+                deadline_secs,
+            };
+            return;
+        }
+        let paired =
+            claim_pair(&dir, &invitation, &name, &env).is_ok() && pair_entry(&dir, &invitation);
+        *state.lock().unwrap() = WalletClaim {
+            state: if paired {
+                CLAIM_STATE_READY.to_string()
+            } else {
+                CLAIM_STATE_RETRYING.to_string()
+            },
+            deadline_secs,
+        };
+        if paired {
+            return;
+        }
+        (env.wait)(Duration::from_secs(CLAIM_RETRY_SECS));
+    }
+}
+
+/// Mark one wallet entry paired once its host answered (issue #39 step 2).
+fn pair_entry(dir: &Path, invitation: &Invitation) -> bool {
+    let device_id = DeviceId::from_public_key(invitation.host_public_key().as_bytes());
+    Wallet::open(dir)
+        .map_err(FfiError::new)
+        .and_then(|mut wallet| wallet.mark_paired(&device_id).map_err(FfiError::new))
+        .is_ok()
 }
 
 /// How long the add-time claim waits on one candidate, in seconds. The link
@@ -663,42 +868,43 @@ const CLAIM_TIMEOUT_SECS: u64 = 5;
 /// Claim the invitation against the host (issue #39 step 1): dial each hint
 /// with a short budget, prove possession of the pairing secret inside the
 /// session and take the host's decision. The host's share listener approves a
-/// proving claim at once and issues the phone's standing grant; an
-/// unreachable host is the error the caller turns into "unpaired". The whole
-/// list is tried twice - the invitation stays good for its whole window, so
-/// a host that missed the first pass gets a second before the entry stays
-/// unpaired.
-fn claim_pair(dir: &Path, invitation: &Invitation, name: &str) -> Result<(), FfiError> {
+/// proving claim at once and issues the phone's standing grant; an unreachable
+/// host is the error the caller turns into "not reachable yet". One pass per
+/// attempt: the claim thread repeats it while the invitation is good
+/// (issue #39 step 2), so a host that missed a pass gets the next one.
+fn claim_pair(
+    dir: &Path,
+    invitation: &Invitation,
+    name: &str,
+    env: &ClaimEnv,
+) -> Result<(), FfiError> {
     let (identity, mut secret) = load_vault_identity(dir)?;
     let keys = StaticKeys::from_secret_bytes(secret);
     secret.zeroize();
     let mut last = String::from("the host did not answer");
-    for _attempt in 0..2 {
-        for hint in invitation.hints() {
-            let addr = SocketAddr::from((hint.addr(), hint.port()));
-            let stream =
-                match TcpStream::connect_timeout(&addr, Duration::from_secs(CLAIM_TIMEOUT_SECS)) {
-                    Ok(stream) => stream,
-                    Err(error) => {
-                        last = format!("cannot reach {addr}: {error}");
-                        continue;
-                    }
-                };
-            let state = Arc::new(Mutex::new(LinkState::default()));
-            match join_over_stream(
-                stream,
-                addr,
-                &identity,
-                &keys,
-                invitation,
-                name,
-                &state,
-                Duration::from_secs(CLAIM_TIMEOUT_SECS),
-            ) {
-                JoinResult::Linked(_) => return Ok(()),
-                JoinResult::Decided(reason) => return Err(FfiError::new(reason)),
-                JoinResult::Failed(reason) => last = reason,
+    for hint in invitation.hints() {
+        let addr = SocketAddr::from((hint.addr(), hint.port()));
+        let stream = match (env.dial)(addr) {
+            Ok(stream) => stream,
+            Err(error) => {
+                last = format!("cannot reach {addr}: {error}");
+                continue;
             }
+        };
+        let state = Arc::new(Mutex::new(LinkState::default()));
+        match join_over_stream(
+            stream,
+            addr,
+            &identity,
+            &keys,
+            invitation,
+            name,
+            &state,
+            Duration::from_secs(CLAIM_TIMEOUT_SECS),
+        ) {
+            JoinResult::Linked(_) => return Ok(()),
+            JoinResult::Decided(reason) => return Err(FfiError::new(reason)),
+            JoinResult::Failed(reason) => last = reason,
         }
     }
     Err(FfiError::new(last))
@@ -2035,11 +2241,17 @@ fn import_delivery(dir: &Path, raw: &[u8]) -> DeliveryOutcome {
 mod tests {
     use super::*;
     use rhydesk_core::iface::route_addresses;
-    use rhydesk_directory::Access;
+    use rhydesk_directory::{Access, FixedClock};
     use std::net::{IpAddr, Ipv4Addr};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     static COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+    /// The clock's reading at the start of the claim tests, so the deadline is
+    /// a readable number and not the machine's time (issue #39 step 2).
+    const BASE_SECS: u64 = 1_000_000;
+    /// When the late host starts answering, in clock seconds.
+    const LATE_HOST_SECS: u64 = 15;
 
     /// How long the tests wait for a link thread, bounded; never sleeps.
     const TEST_DEADLINE: Duration = Duration::from_secs(10);
@@ -2110,6 +2322,204 @@ mod tests {
             target_device_id: None,
             target_path: Some(path.to_string_lossy().into_owned()),
         }
+    }
+
+    /// First-run a host directory, bind nothing and issue a Quick invitation
+    /// whose hint is `addr`: the host the wallet's claim dials, with the book
+    /// that holds it and the keys the host side needs (issue #39 step 2).
+    fn issue_host_at(
+        dir: &Path,
+        name: &str,
+        addr: SocketAddr,
+    ) -> (Identity, StaticKeys, Invitation, InvitationBook) {
+        crate::api::complete_first_run_in(dir.to_path_buf(), name).unwrap();
+        let (identity, mut static_secret) = Vault::new(dir).load().unwrap();
+        let keys = StaticKeys::from_secret_bytes(static_secret);
+        static_secret.zeroize();
+        let book = InvitationBook::new();
+        let invitation = book
+            .issue(
+                &identity,
+                keys.public(),
+                &MonotonicClock::new(),
+                &IssueSpec {
+                    mode: Mode::Quick,
+                    display_name: name.to_string(),
+                    hints: vec![EndpointHint::new(
+                        IpAddr::from(Ipv4Addr::LOCALHOST),
+                        addr.port(),
+                    )],
+                    expires_in_secs: MAX_EXPIRY_SECS,
+                    permissions: Permissions::VIEW | Permissions::CONTROL,
+                    mesh_invite: None,
+                },
+            )
+            .unwrap();
+        (identity, keys, invitation, book)
+    }
+
+    /// One row's claim state, by device ID (issue #39 step 2).
+    fn row_claim_state(dir: &Path, device_id: &str) -> String {
+        wallet_list_in(dir)
+            .unwrap()
+            .into_iter()
+            .find(|row| row.device_id == device_id)
+            .map(|row| row.claim.state)
+            .unwrap_or_default()
+    }
+
+    /// Issue #39 step 2: scanning a code never freezes the window. The add
+    /// returns at once with the entry unpaired, and the row's claim says the
+    /// host is not reachable yet.
+    #[test]
+    fn the_add_returns_at_once_when_the_host_never_answers() {
+        let host_dir = temp_dir("quick-add-host");
+        let phone_dir = temp_dir("quick-add-phone");
+        crate::api::complete_first_run_in(phone_dir.to_path_buf(), "Pixel").unwrap();
+        let (host_identity, invitation) = issue_host_invitation(
+            &host_dir,
+            "Studio PC",
+            vec![EndpointHint::new(IpAddr::from(Ipv4Addr::LOCALHOST), 1)],
+        );
+        let qr_text = encode_qr(&invitation, &host_identity);
+
+        // Nothing answers port 1, so every dial is refused at once and the
+        // wait between attempts is a real one: the thread sleeps, it does not
+        // spin while the test measures the add.
+        let env = ClaimEnv::new(
+            Arc::new(|| SystemClock.now_unix_secs()),
+            Arc::new(|duration: Duration| std::thread::sleep(duration)),
+            Arc::new(|_addr: SocketAddr| -> std::io::Result<TcpStream> {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::ConnectionRefused,
+                    "nothing answers",
+                ))
+            }),
+        );
+
+        let started = Instant::now();
+        let added = wallet_add_qr_in_with(&phone_dir, &qr_text, None, env).unwrap();
+        let elapsed = started.elapsed();
+        assert!(!added.paired, "the add never waits for the host");
+        assert!(
+            elapsed < Duration::from_millis(200),
+            "the add took {elapsed:?}; the window froze on the host"
+        );
+
+        let rows = wallet_list_in(&phone_dir).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].display_name, "Studio PC");
+        // The claim's first attempt has failed, so the row asks for patience
+        // and carries the invitation's window end as its deadline.
+        spin_until("the row says the host is not reachable", || {
+            row_claim_state(&phone_dir, &added.device_id) == CLAIM_STATE_RETRYING
+        });
+        let rows = wallet_list_in(&phone_dir).unwrap();
+        assert_eq!(rows[0].claim.state, CLAIM_STATE_RETRYING);
+        assert!(
+            rows[0].claim.deadline_secs > SystemClock.now_unix_secs(),
+            "the row carries no deadline for the app to count down"
+        );
+
+        cleanup(&host_dir);
+        cleanup(&phone_dir);
+    }
+
+    /// Issue #39 step 2: the claim keeps trying while the invitation is good,
+    /// so a host that appears later is paired without another scan. The clock
+    /// moves only when the claim waits, so nothing sleeps here.
+    #[test]
+    fn a_host_that_appears_after_the_first_attempts_is_paired_without_another_scan() {
+        let _lock = run_lock();
+        let host_dir = temp_dir("late-host");
+        let phone_dir = temp_dir("late-phone");
+        crate::api::complete_first_run_in(phone_dir.to_path_buf(), "Pixel").unwrap();
+
+        // The host listens on loopback and approves the proving claim at once.
+        // Its dial is refused until the clock passes 15 s: the attempts at 0 s
+        // and 10 s fail and the one at 20 s lands on it.
+        let host = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = host.local_addr().unwrap();
+        let (host_identity, host_keys, invitation, book) =
+            issue_host_at(&host_dir, "Studio PC", addr);
+        let qr_text = encode_qr(&invitation, &host_identity);
+
+        let approval = Arc::new(ApprovalSlot {
+            answer: Mutex::new(Some(LinkAnswer::Approved)),
+            cv: Condvar::new(),
+        });
+        let host_state = Arc::new(Mutex::new(LinkState::default()));
+        let host_cancel = Arc::new(AtomicBool::new(false));
+        let host_dir_owned = host_dir.clone();
+        std::thread::spawn(move || {
+            for accepted in host.incoming() {
+                let stream = match accepted {
+                    Ok(stream) => stream,
+                    Err(_) => return,
+                };
+                let peer = stream.peer_addr().unwrap_or(addr);
+                stream.set_read_timeout(Some(Duration::from_secs(30))).ok();
+                let result = handle_claim(
+                    stream,
+                    peer,
+                    &host_identity,
+                    &host_keys,
+                    &book,
+                    &MonotonicClock::new(),
+                    &host_dir_owned,
+                    &host_state,
+                    &approval,
+                    &host_cancel,
+                    Instant::now() + Duration::from_secs(LINK_WINDOW_SECS),
+                );
+                if matches!(result, ClaimResult::Linked(_, _)) {
+                    return;
+                }
+            }
+        });
+
+        let clock = Arc::new(FixedClock::new(BASE_SECS));
+        let ticking = Arc::clone(&clock);
+        let waiting = Arc::clone(&clock);
+        let dialing = Arc::clone(&clock);
+        let env = ClaimEnv::new(
+            Arc::new(move || ticking.get()),
+            Arc::new(move |duration: Duration| waiting.advance(duration.as_secs().max(1))),
+            Arc::new(move |target: SocketAddr| -> std::io::Result<TcpStream> {
+                if dialing.get() < BASE_SECS + LATE_HOST_SECS {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::HostUnreachable,
+                        "the host is not up yet",
+                    ));
+                }
+                connect_bounded(target, Duration::from_secs(CLAIM_TIMEOUT_SECS))
+            }),
+        );
+
+        let added = wallet_add_qr_in_with(&phone_dir, &qr_text, None, env).unwrap();
+        assert!(!added.paired, "the add never waits for the host");
+
+        spin_until("the late host is paired", || {
+            row_claim_state(&phone_dir, &added.device_id) == CLAIM_STATE_READY
+        });
+        let rows = wallet_list_in(&phone_dir).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].claim.state, CLAIM_STATE_READY);
+        assert_eq!(
+            rows[0].claim.deadline_secs, 0,
+            "a paired row shows no deadline"
+        );
+        assert!(
+            Wallet::open(&phone_dir).unwrap().list()[0].is_paired(),
+            "the entry carries a ticket without another scan"
+        );
+        assert!(
+            clock.get() >= BASE_SECS + LATE_HOST_SECS,
+            "the clock moved only through the claim's own waits"
+        );
+
+        cleanup(&host_dir);
+        cleanup(&phone_dir);
     }
 
     #[test]

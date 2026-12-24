@@ -48,7 +48,12 @@ void main() {
       final backend = FakeBackend(
         machine: machine(theme),
         wallet: [
-          testWalletRow(deviceId: 'desktop-a', displayName: 'Studio PC', paired: true),
+          testWalletRow(
+            deviceId: 'desktop-a',
+            displayName: 'Studio PC',
+            paired: true,
+            claim: WalletClaim(state: WalletClaimState.ready, deadlineSecs: BigInt.zero),
+          ),
           testWalletRow(deviceId: 'desktop-b', displayName: 'Laptop'),
         ],
         link: LinkState(
@@ -70,8 +75,8 @@ void main() {
       await tester.tap(find.text('Wallet'));
       await tester.pumpAndSettle();
 
-      expect(find.textContaining('· paired'), findsOneWidget);
-      expect(find.textContaining('· host asks'), findsOneWidget);
+      expect(find.textContaining('· Ready'), findsOneWidget);
+      expect(find.textContaining('· Pairing...'), findsOneWidget);
       expect(find.textContaining('last bundle: 1 added, 1 ready'), findsOneWidget);
 
       await expectLater(

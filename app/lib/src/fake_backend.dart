@@ -1,6 +1,7 @@
 import 'dart:typed_data';
 
 import 'backend.dart';
+import 'controller.dart';
 import 'native/api.dart';
 import 'native/flows.dart';
 import 'native/session.dart';
@@ -610,6 +611,7 @@ class FakeBackend implements Backend {
       platform: 'Linux',
       hints: const [],
       paired: false,
+      claim: WalletClaim(state: WalletClaimState.pairing, deadlineSecs: BigInt.zero),
     );
     _wallet.add(row);
     return WalletAdded(
@@ -633,6 +635,7 @@ class FakeBackend implements Backend {
       platform: row.platform,
       hints: row.hints,
       paired: row.paired,
+      claim: row.claim,
     );
   }
 
@@ -817,6 +820,7 @@ WalletRow testWalletRow({
   String platform = 'Linux',
   List<String> hints = const [],
   bool paired = false,
+  WalletClaim? claim,
 }) =>
     WalletRow(
       deviceId: deviceId,
@@ -825,6 +829,8 @@ WalletRow testWalletRow({
       platform: platform,
       hints: hints,
       paired: paired,
+      claim: claim ??
+          WalletClaim(state: WalletClaimState.pairing, deadlineSecs: BigInt.zero),
     );
 
 /// A session frame for tests (task rd26): one opaque black BGRA pixel, the
