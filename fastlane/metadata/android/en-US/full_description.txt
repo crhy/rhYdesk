@@ -15,4 +15,4 @@ Honest limits in 0.1.0:
 - The computer side runs on Linux (Spaced Linux, Linux Mint, Ubuntu). A Windows host is built in CI but is not yet a supported host.
 - The app has been driven on the Android emulator against a Linux host; a real-phone camera test is still pending.
 
-Free and open source under AGPL-3.0. rhYdesk reuses code from RustDesk (AGPL-3.0).
+Free and open source under the rhY License 1.0. rhYdesk reuses code from RustDesk (AGPL-3.0).

@@ -2,7 +2,10 @@ Categories:
   - Connectivity
   - Internet
   - System
-License: AGPL-3.0-or-later
+License: GPL-3.0-or-later
+# The whole program is offered under the rhY License 1.0 (LICENSE), whose point 7 is
+# GPL-3.0-or-later; the files adapted from RustDesk keep their AGPL-3.0 terms and
+# headers, and the AGPL text ships in LICENSES/AGPL-3.0.txt.
 AuthorName: rhY
 WebSite: https://rhydesk.com
 SourceCode: https://github.com/crhy/rhYdesk

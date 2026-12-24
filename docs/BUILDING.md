@@ -52,5 +52,7 @@ Two things worth knowing:
   end (BGRA conversion + libvpx). The workspace test profile runs at `opt-level = 2`
   (root `Cargo.toml`, `[profile.test]`) so unoptimized harness arithmetic does not dominate the
   measurement; production builds use release.
-- Code adapted from RustDesk is AGPL-3.0 (see LICENSE); every adapted file keeps its copyright notice
-  and an `Adapted from RustDesk <path> @ <commit>` header.
+- The project is under the rhY License 1.0 (see LICENSE); code adapted from RustDesk is AGPL-3.0 (see
+  LICENSES/AGPL-3.0.txt) and every adapted file keeps its copyright notice
+  and an `Adapted from RustDesk <path> @ <commit>` header. The borrowed files are listed in
+  [LICENSING.md](LICENSING.md).
