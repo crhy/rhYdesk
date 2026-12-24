@@ -890,7 +890,7 @@ fn pump(
                             let client_id = request.client.parse().map_err(|_| {
                                 DaemonError::Protocol("invalid client device id".into())
                             })?;
-                            if !hub.is_qr_paired_phone(&device) {
+                            if !hub.is_qr_paired_phone(device) {
                                 let reply = MeshReply {
                                     login_server: None,
                                     auth_key: None,

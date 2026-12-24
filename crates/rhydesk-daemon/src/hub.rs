@@ -582,9 +582,9 @@ impl DaemonHub {
     /// pointer is missing.
     ///
     /// qr3c: only a device whose own grant is live, standing and has no `via`
-    /// - a phone paired directly by QR - gets a key. Everybody else is
-    /// refused with "not allowed" and no key is created, and a phone draws at
-    /// most [`MESH_KEYS_PER_HOUR`] keys in an hour.
+    /// (a phone paired directly by QR) gets a key. Everybody else is refused
+    /// with "not allowed" and no key is created, and a phone draws at most
+    /// [`MESH_KEYS_PER_HOUR`] keys in an hour.
     pub fn issue_client_mesh_key(
         &self,
         client: &DeviceId,
