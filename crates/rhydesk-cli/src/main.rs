@@ -187,6 +187,7 @@ fn parse_share_args(args: &[String]) -> Result<ShareOptions, CliError> {
     let mut words = false;
     let mut advertise = false;
     let mut mesh_invite = false;
+    let mut clipboard = true;
     let mut timeout_secs = DEFAULT_TIMEOUT_SECS;
     let mut index = 0;
     while index < args.len() {
@@ -194,6 +195,7 @@ fn parse_share_args(args: &[String]) -> Result<ShareOptions, CliError> {
             "--words" => words = true,
             "--advertise" => advertise = true,
             "--mesh-invite" => mesh_invite = true,
+            "--no-clipboard" => clipboard = false,
             "--port" => {
                 port = flag_value(args, &mut index, "--port")?
                     .parse()
@@ -215,6 +217,7 @@ fn parse_share_args(args: &[String]) -> Result<ShareOptions, CliError> {
         words,
         advertise,
         mesh_invite,
+        clipboard,
         timeout_secs,
     })
 }
@@ -428,9 +431,10 @@ fn print_usage() {
 
 usage:
   rhydesk init                                   create this install's identity
-  rhydesk share [--words] [--advertise] [--mesh-invite] [--port N] [--name NAME] [--timeout SECS]
+  rhydesk share [--words] [--advertise] [--mesh-invite] [--no-clipboard] [--port N] [--name NAME] [--timeout SECS]
                                                 --name is the host's own name, shown in the invitation
                                                 --mesh-invite rides the owner's Headscale login server and a single-use phone key in the QR
+                                                --no-clipboard drops clipboard text from the QR's grant (view and control stay)
   rhydesk new-qr                                 a fresh invitation, like share
   rhydesk add <qr-text> [--discover] [--host ip:port] [--name NAME]
   rhydesk add <protected-qr> --words "..." [--discover] [--host ip:port] [--name NAME]

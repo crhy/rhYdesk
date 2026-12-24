@@ -2053,9 +2053,11 @@ fn wire__crate__flows__start_sharing_impl(
                 flutter_rust_bridge::for_generated::SseDeserializer::new(message);
             let api_protected = <bool>::sse_decode(&mut deserializer);
             let api_mesh_invite = <bool>::sse_decode(&mut deserializer);
+            let api_clipboard = <bool>::sse_decode(&mut deserializer);
             deserializer.end();
             transform_result_sse::<_, crate::api::FfiError>((move || {
-                let output_ok = crate::flows::start_sharing(api_protected, api_mesh_invite)?;
+                let output_ok =
+                    crate::flows::start_sharing(api_protected, api_mesh_invite, api_clipboard)?;
                 std::result::Result::Ok(output_ok)
             })())
         },

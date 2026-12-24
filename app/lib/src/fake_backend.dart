@@ -427,13 +427,14 @@ class FakeBackend implements Backend {
   void stopDaemon() => daemonRunning = false;
 
   @override
-  ShareState startSharing({required bool protected, required bool meshInvite}) {
+  ShareState startSharing({required bool protected, required bool meshInvite, bool clipboard = true}) {
     final failure = shareStartFailure;
     if (failure != null) throw failure;
     spawned.add([
       'share',
       protected ? '--words' : 'quick',
       if (meshInvite) '--mesh-invite',
+      if (!clipboard) '--no-clipboard',
     ]);
     share = const ShareState(phase: 'starting', incomingOff: false);
     return share;

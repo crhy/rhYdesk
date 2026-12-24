@@ -360,8 +360,13 @@ fn spawn_reader<T: Send + 'static>(
 /// mesh" consent (task rd58c): it asks the CLI to carry the owner's Headscale
 /// login server and a single-use preauth key in the QR, and only the mesh owner
 /// can honour it - the CLI reports why when this machine is not the owner.
+/// `clipboard` switches copy-and-paste off in the new QR's grant (issue #39).
 #[frb(sync)]
-pub fn start_sharing(protected: bool, mesh_invite: bool) -> Result<ShareState, FfiError> {
+pub fn start_sharing(
+    protected: bool,
+    mesh_invite: bool,
+    clipboard: bool,
+) -> Result<ShareState, FfiError> {
     stop_sharing()?;
     let program = spawn::resolve_binary("rhydesk")?;
     let name = machine::data_dir()
@@ -375,6 +380,9 @@ pub fn start_sharing(protected: bool, mesh_invite: bool) -> Result<ShareState, F
     }
     if mesh_invite {
         args.push("--mesh-invite".to_string());
+    }
+    if !clipboard {
+        args.push("--no-clipboard".to_string());
     }
     let run = spawn::spawn_piped(program, args)?;
     let state = Arc::new(Mutex::new(ShareState {
@@ -1066,7 +1074,7 @@ mod tests {
             },
         )));
 
-        start_sharing(true, false).unwrap();
+        start_sharing(true, false, true).unwrap();
         let args = recorded.lock().unwrap().clone();
         assert_eq!(args.len(), 1);
         assert_eq!(args[0][0], "share");
@@ -1117,13 +1125,71 @@ mod tests {
             },
         )));
 
-        start_sharing(false, true).unwrap();
+        start_sharing(false, true, true).unwrap();
         let args = recorded.lock().unwrap().clone();
         assert_eq!(args.len(), 1);
         assert!(
             args[0].contains(&"--mesh-invite".to_string()),
             "the owner's consent must reach the CLI: {:?}",
             args[0]
+        );
+        spawn::set_piped_override(None);
+        stop_sharing().unwrap();
+        std::env::remove_var(spawn::BIN_DIR_VAR);
+        std::fs::remove_dir_all(&bin).unwrap();
+    }
+
+    // Issue #39 step 4: the share window's clipboard switch decides whether the
+    // new QR grants clipboard text. Off puts --no-clipboard on the CLI, which
+    // is what drops clipboard from the invitation's permissions; on leaves it
+    // out, so clipboard is in the QR by default.
+    #[cfg(unix)]
+    #[test]
+    fn start_sharing_passes_no_clipboard_only_when_the_switch_is_off() {
+        let _lock = spawn::ENV_LOCK.lock().unwrap();
+        let bin = temp_dir("share-clipboard-bin");
+        write_script(&bin, "rhydesk", "exit 0");
+        std::env::set_var(spawn::BIN_DIR_VAR, &bin);
+
+        let recorded: Arc<Mutex<Vec<Vec<String>>>> = Arc::new(Mutex::new(Vec::new()));
+        let recorder = Arc::clone(&recorded);
+        spawn::set_piped_override(Some(Box::new(
+            move |_program: PathBuf, args: Vec<String>| {
+                recorder.lock().unwrap().push(args);
+                let mut child = std::process::Command::new("/bin/sh")
+                    .arg("-c")
+                    .arg("echo 'listening on 0.0.0.0:21000'; echo 'qr: rhYdesk:x'; sleep 30")
+                    .stdin(std::process::Stdio::piped())
+                    .stdout(std::process::Stdio::piped())
+                    .stderr(std::process::Stdio::piped())
+                    .spawn()
+                    .unwrap();
+                Ok(spawn::PipedChild {
+                    stdin: child.stdin.take().unwrap(),
+                    stdout: child.stdout.take().unwrap(),
+                    stderr: child.stderr.take().unwrap(),
+                    child,
+                })
+            },
+        )));
+
+        start_sharing(false, false, false).unwrap();
+        let args = recorded.lock().unwrap().clone();
+        assert_eq!(args.len(), 1);
+        assert!(
+            args[0].contains(&"--no-clipboard".to_string()),
+            "the switch off must reach the CLI: {:?}",
+            args[0]
+        );
+        stop_sharing().unwrap();
+
+        start_sharing(false, false, true).unwrap();
+        let args = recorded.lock().unwrap().clone();
+        assert_eq!(args.len(), 2);
+        assert!(
+            !args[1].contains(&"--no-clipboard".to_string()),
+            "clipboard is in the QR by default: {:?}",
+            args[1]
         );
         spawn::set_piped_override(None);
         stop_sharing().unwrap();
@@ -1160,7 +1226,7 @@ mod tests {
             })
         })));
 
-        start_sharing(false, false).unwrap();
+        start_sharing(false, false, true).unwrap();
         spin_until("the share lines", || {
             let current = share_status().unwrap();
             current.phase == PHASE_WAITING && current.qr_text.is_some()
@@ -1208,7 +1274,7 @@ mod tests {
             })
         })));
 
-        start_sharing(false, true).unwrap();
+        start_sharing(false, true, true).unwrap();
         spin_until("the phone invite lines", || {
             let current = share_status().unwrap();
             current.mesh_username.is_some() && current.mesh_key_id.is_some()

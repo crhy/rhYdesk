@@ -457,14 +457,14 @@ class Controller extends ChangeNotifier {
   /// window; it expires on its own. A failed start stays as a failed share
   /// state with its message (issue #4), so the dialog shows the error and a
   /// "Try again" button; it is never a spinner that runs forever.
-  void openShareWindow({required bool protected, bool meshInvite = false}) {
+  void openShareWindow({required bool protected, bool meshInvite = false, bool clipboard = true}) {
     final phase = _share?.phase ?? '';
     final spent = phase.isEmpty ||
         phase == SharePhase.closed ||
         phase == SharePhase.failed ||
         phase == SharePhase.approved;
     if (spent) {
-      _share = _startShare(protected: protected, meshInvite: meshInvite);
+      _share = _startShare(protected: protected, meshInvite: meshInvite, clipboard: clipboard);
       _shareDeadline = null;
     }
     _refreshMeshPhones();
@@ -476,8 +476,8 @@ class Controller extends ChangeNotifier {
   /// which cancels every outstanding invitation at once, and opens a fresh
   /// window. Used by the dialog's protected toggle too. A failed start
   /// stays as a failed share state with its message, like [openShareWindow].
-  void reissueShare({required bool protected, required bool meshInvite}) {
-    _share = _startShare(protected: protected, meshInvite: meshInvite);
+  void reissueShare({required bool protected, required bool meshInvite, required bool clipboard}) {
+    _share = _startShare(protected: protected, meshInvite: meshInvite, clipboard: clipboard);
     _shareDeadline = null;
     _refreshMeshPhones();
     _syncPolling();
@@ -490,9 +490,9 @@ class Controller extends ChangeNotifier {
   /// `meshInvite` is the owner's "Let a phone join my mesh" consent (task
   /// rd58c); only the mesh owner's CLI can honour it, and a machine that is
   /// not the owner fails here with the CLI's plain reason.
-  ShareState _startShare({required bool protected, required bool meshInvite}) {
+  ShareState _startShare({required bool protected, required bool meshInvite, required bool clipboard}) {
     try {
-      return backend.startSharing(protected: protected, meshInvite: meshInvite);
+      return backend.startSharing(protected: protected, meshInvite: meshInvite, clipboard: clipboard);
     } on FfiError catch (error) {
       return ShareState(
           phase: SharePhase.failed, error: error.message, incomingOff: false

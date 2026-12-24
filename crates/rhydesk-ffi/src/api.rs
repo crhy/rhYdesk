@@ -634,7 +634,8 @@ pub(crate) fn issue_invitation_in(
             .map(|addr| EndpointHint::new(addr, DEFAULT_PORT))
             .collect(),
         expires_in_secs: MAX_EXPIRY_SECS,
-        permissions: Permissions::VIEW | Permissions::CONTROL,
+        // Issue #39 step 4: a new QR gives view, control and clipboard.
+        permissions: Permissions::VIEW | Permissions::CONTROL | Permissions::CLIPBOARD,
         mesh_invite: None,
     };
     let invitation = if regenerate {

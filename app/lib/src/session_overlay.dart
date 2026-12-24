@@ -541,9 +541,15 @@ class _ViewingScreenState extends State<_ViewingScreen> {
       name: name,
       session: session,
       clipboardOn: session.clipboard && controller.sessionClipboardOn,
+      clipboardGranted: session.clipboard,
       onToggleClipboard: () => _barAction(() {
         if (session.clipboard) {
           controller.setSessionClipboard(!controller.sessionClipboardOn);
+        } else if (session.deviceId != null) {
+          // Issue #39 step 4: this session's grant has no clipboard, so the
+          // chip offers to turn it on for this computer instead of doing
+          // nothing; copy and paste starts without re-pairing.
+          controller.setClipboard(session.deviceId!, true);
         }
       }),
       live: frame != null,

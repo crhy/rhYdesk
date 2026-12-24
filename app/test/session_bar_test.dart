@@ -457,4 +457,74 @@ void main() {
       await endSession(tester, controller);
     });
   });
+
+  // Issue #39 step 4: a session whose grant has no clipboard cannot paste. The
+  // bar's clipboard chip is then the way to turn it on for that computer, so
+  // copy and paste starts without re-pairing.
+  testWidgets('the clipboard chip turns clipboard on for a grant without it',
+      (tester) async {
+    tester.view.physicalSize = const Size(1200, 800);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final backend = FakeBackend(
+      machine: MachineInfo(
+        deviceId: 'fake-machine-device-id',
+        fingerprint: 'FAKE01',
+        displayName: 'Road laptop',
+        incomingEnabled: false,
+        theme: 'system',
+        notifyConnected: true,
+      ),
+      computers: [
+        testRow(
+          deviceId: 'studio',
+          alias: 'Studio PC',
+          advertisedName: 'studio.local',
+          platform: 'Linux',
+          status: 'Online',
+          routes: ['192.168.1.20:21001'],
+        ),
+      ],
+      access: [
+        AccessRow(
+          subject: 'studio',
+          subjectName: 'Studio PC',
+          fingerprint: 'FAKE01',
+          scopes: ['view', 'control'],
+          expiresAtSecs: null,
+          revoked: false,
+          unattendedUntilSecs: null,
+        ),
+      ],
+    );
+    final controller = Controller(backend: backend, clock: () => now);
+    // A session with view and control but no clipboard.
+    backend.session = viewing();
+    controller.refresh();
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: ListenableBuilder(
+          listenable: controller,
+          builder: (context, _) =>
+              SessionOverlay(controller: controller, phone: false),
+        ),
+      ),
+    );
+    await tester.pump();
+    expect(barKey, findsOneWidget, reason: 'the bar is up in a live session');
+
+    await tester.tap(find.byIcon(Icons.content_paste_go));
+    await tester.pumpAndSettle();
+
+    expect(
+      backend.listAccess().single.scopes,
+      contains('clipboard'),
+      reason: 'the chip turns clipboard on for this computer',
+    );
+
+    await endSession(tester, controller);
+  });
 }

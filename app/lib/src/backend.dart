@@ -170,7 +170,8 @@ abstract class Backend {
   /// `meshInvite` is the owner's "Let a phone join my mesh" consent (task
   /// rd58c): it asks the CLI to carry the owner's Headscale login server and a
   /// single-use preauth key in the QR, and only the mesh owner can honour it.
-  ShareState startSharing({required bool protected, required bool meshInvite});
+  /// `clipboard` switches copy and paste off in the new QR's grant (issue #39).
+  ShareState startSharing({required bool protected, required bool meshInvite, bool clipboard = true});
 
   /// The share window's current state (the app polls this).
   ShareState shareStatus();

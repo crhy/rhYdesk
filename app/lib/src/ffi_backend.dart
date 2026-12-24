@@ -211,8 +211,8 @@ class FfiBackend implements Backend {
   void stopDaemon() => api.stopDaemon();
 
   @override
-  ShareState startSharing({required bool protected, required bool meshInvite}) =>
-      flows.startSharing(protected: protected, meshInvite: meshInvite);
+  ShareState startSharing({required bool protected, required bool meshInvite, bool clipboard = true}) =>
+      flows.startSharing(protected: protected, meshInvite: meshInvite, clipboard: clipboard);
 
   @override
   ShareState shareStatus() => flows.shareStatus();

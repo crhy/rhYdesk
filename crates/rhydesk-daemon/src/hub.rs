@@ -957,10 +957,11 @@ mod tests {
     use crate::desktop::VIDEO_AGE_BUDGET;
     use crate::notify::SessionMode;
     use crate::protocol::{
-        hex_encode, ConsentResult, EndpointList, Frame, FrameAssembler, Hello, HelloAck,
-        InputEvent, MouseButton, SessionRequest, TicketMessage, Warning, CODEC_VP9,
-        HELLO_MAX_BYTES, HELLO_VERSION, KIND_CONSENT, KIND_ENDPOINTS, KIND_FRAME, KIND_INPUT,
-        KIND_KEYFRAME, KIND_REQUEST, KIND_TICKET, KIND_WARNING, MAX_CHUNK_BODY, MAX_ENDPOINTS,
+        clipboard_message, clipboard_payload, hex_encode, message_kind, ConsentResult,
+        EndpointList, Frame, FrameAssembler, Hello, HelloAck, InputEvent, MouseButton,
+        SessionRequest, TicketMessage, Warning, CODEC_VP9, HELLO_MAX_BYTES, HELLO_VERSION,
+        KIND_CLIPBOARD, KIND_CONSENT, KIND_ENDPOINTS, KIND_FRAME, KIND_INPUT, KIND_KEYFRAME,
+        KIND_REQUEST, KIND_TICKET, KIND_WARNING, MAX_CHUNK_BODY, MAX_ENDPOINTS,
     };
     use crate::source::{
         FrameQueue, FrameSource, InputSink, NoopInputSink, NullFrameSource, RecordingSink,
@@ -2936,6 +2937,175 @@ mod tests {
         assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), event);
 
         let _ = established.session.close();
+        hub.stop();
+        testutil::cleanup(&dir);
+    }
+
+    /// Issue #39 step 4: the grant a QR claim writes carries clipboard, so a
+    /// session pastes right after pairing. Text copied on the host desktop
+    /// reaches the controller over that same session, on a private Xvfb.
+    #[cfg(unix)]
+    #[test]
+    fn a_qr_claim_session_pastes_the_hosts_copy() {
+        use rhydesk_session::{
+            xvfb::{x_access, Xvfb},
+            ClipboardGrant, SessionClipboard,
+        };
+
+        let _access = x_access();
+        let Some(host_xvfb) = Xvfb::start_unlocked() else {
+            eprintln!("skipping: Xvfb not available");
+            return;
+        };
+
+        let dir = testutil::temp_dir("qr-claim-clipboard");
+        let host = Identity::generate();
+        let host_device = *host.device_id();
+        let host_public = *host.public_key().as_bytes();
+        let host_keys = StaticKeys::generate();
+        let host_static = *host_keys.public();
+        let phone = Identity::generate();
+        let controller = Identity::generate();
+
+        // What a QR claim writes (rhydesk-cli's claim_scope): view, control and
+        // clipboard, all three, because the invitation carries them.
+        GrantStore::open(&dir)
+            .unwrap()
+            .issue_standing(
+                host_device,
+                *phone.device_id(),
+                "Phone",
+                ScopeFlags::from_flags([ScopeFlag::View, ScopeFlag::Control, ScopeFlag::Clipboard]),
+                None,
+                None,
+            )
+            .unwrap();
+
+        let mut ticket_id_bytes = [0u8; 16];
+        ticket_id_bytes[0] = 55;
+        let ticket = Ticket::issue(
+            TicketId::from_bytes(ticket_id_bytes),
+            &phone,
+            host_device,
+            ScopeFlags::from_flags([ScopeFlag::View, ScopeFlag::Control, ScopeFlag::Clipboard]),
+            None,
+            SystemClock.now_unix_secs(),
+            None,
+        );
+
+        let (tx, rx) = mpsc::channel();
+        let (sink_tx, _sink_rx) = mpsc::channel();
+        let sink = Arc::new(ChannelSink { tx: sink_tx });
+        let ui = Arc::new(FixedHostUi::new(ConsentDecision::denied("the host asked")));
+        // The host's clipboard worker owns a private display, as an end-to-end
+        // test does (issue #20).
+        let hub = DaemonHub::new_with_clock(
+            host.clone(),
+            StaticKeys::from_secret_bytes(*host_keys.secret()),
+            dir.clone(),
+            Arc::new(SystemClock),
+        )
+        .with_display(Some(host_xvfb.display.clone()));
+        let listener = DaemonHub::bind(0).unwrap();
+        let mut addr = listener.local_addr().unwrap();
+        addr.set_ip(std::net::Ipv4Addr::LOCALHOST.into());
+        let thread_hub = hub.clone();
+        std::thread::spawn(move || {
+            let _ = thread_hub.run(listener, ui, Arc::new(NullFrameSource), sink);
+        });
+
+        let established = establish_with_core_client(
+            &addr,
+            &controller,
+            host_device,
+            host_public,
+            host_static,
+            Some(ticket.signed_bytes().to_vec()),
+            "Road laptop",
+        )
+        .unwrap();
+        assert!(
+            established.granted.contains(&"clipboard".to_string()),
+            "a QR claim must grant clipboard: {:?}",
+            established.granted
+        );
+        assert!(established.clipboard, "the session must report clipboard");
+
+        // The controller's side of the session: one thread reads what the host
+        // sends until a clipboard message arrives, then hands the session back.
+        let Established { session, .. } = established;
+        let reader = std::thread::spawn(move || {
+            let mut session = session;
+            let mut buffer = Vec::new();
+            loop {
+                if session.recv(&mut buffer).is_err() {
+                    return session;
+                }
+                if matches!(message_kind(&buffer), Ok(KIND_CLIPBOARD)) {
+                    if let Ok(payload) = clipboard_payload(&buffer) {
+                        let _ = tx.send(payload.text.to_string());
+                        return session;
+                    }
+                }
+            }
+        });
+
+        // Copy on the host desktop and wait for the text to arrive. The worker
+        // seeds what the session found on its first pass, so every attempt
+        // copies different text - a repeat of the seed is never a change - and
+        // the deadline bounds the whole wait.
+        let mut host_clip =
+            SessionClipboard::new(Some(&host_xvfb.display), ClipboardGrant::Granted);
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let mut attempt = 0;
+        let received = loop {
+            attempt += 1;
+            let text = format!("copied after pairing #{attempt} ✓");
+            host_clip.set_text(&text).expect("the host copies");
+            // Keep the host's clipboard serving its selection request while the
+            // session's worker reads it (issue #20's end-to-end test does the
+            // same on both sides).
+            let _ = host_clip.get_text();
+            match rx.recv_timeout(Duration::from_millis(300)) {
+                Ok(received) => break received,
+                Err(_) => assert!(
+                    Instant::now() < deadline,
+                    "the host's copy did not reach the controller"
+                ),
+            }
+        };
+        assert!(
+            received.starts_with("copied after pairing #"),
+            "the controller pasted other text: {received:?}"
+        );
+
+        let mut session = reader.join().expect("the reader thread ends");
+
+        // The other way (issue #39 step 4: both directions): text the
+        // controller copied arrives on the host's desktop, where the session's
+        // worker puts it on the clipboard.
+        let reply = "copied on the controller";
+        session
+            .send(&clipboard_message(reply).expect("the text fits"))
+            .expect("the controller copies");
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let pasted = loop {
+            let text = host_clip
+                .get_text()
+                .expect("the host clipboard answers")
+                .unwrap_or_default();
+            if text == reply {
+                break text;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the controller's copy did not reach the host: {text:?}"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        assert_eq!(pasted, reply, "the host pasted other text");
+
+        let _ = session.close();
         hub.stop();
         testutil::cleanup(&dir);
     }

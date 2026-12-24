@@ -361,4 +361,26 @@ void main() {
     expect(find.textContaining('Incoming connections are off'), findsNothing);
     expect(find.text('Turn on'), findsNothing);
   });
+
+  // Issue #39 step 4: copy and paste is in the new QR by default, and the
+  // switch in the share window decides whether it is, like the mesh consent.
+  testWidgets('the clipboard switch re-issues the window with --no-clipboard',
+      (tester) async {
+    final backend = FakeBackend(machine: machine('system'), share: waiting());
+    await openShare(tester, backend);
+
+    expect(find.text('Copy and paste (clipboard)'), findsOneWidget);
+    final row = find.ancestor(
+      of: find.text('Copy and paste (clipboard)'),
+      matching: find.byType(Row),
+    );
+    // On by default: the first QR carries clipboard.
+    expect(tester.widget<Switch>(find.descendant(of: row, matching: find.byType(Switch))).value,
+        isTrue);
+
+    await tester.tap(find.descendant(of: row, matching: find.byType(Switch)));
+    await tester.pump();
+
+    expect(backend.spawned.last, ['share', 'quick', '--no-clipboard']);
+  });
 }

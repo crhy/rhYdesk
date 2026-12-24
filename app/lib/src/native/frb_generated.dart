@@ -235,6 +235,7 @@ abstract class RustLibApi extends BaseApi {
   ShareState crateFlowsStartSharing({
     required bool protected,
     required bool meshInvite,
+    required bool clipboard,
   });
 
   StartupStatus crateStartupStartupStatus();
@@ -1999,6 +2000,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   ShareState crateFlowsStartSharing({
     required bool protected,
     required bool meshInvite,
+    required bool clipboard,
   }) {
     return handler.executeSync(
       SyncTask(
@@ -2006,6 +2008,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           final serializer = SseSerializer(generalizedFrbRustBinding);
           sse_encode_bool(protected, serializer);
           sse_encode_bool(meshInvite, serializer);
+          sse_encode_bool(clipboard, serializer);
           return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 66)!;
         },
         codec: SseCodec(
@@ -2013,7 +2016,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           decodeErrorData: sse_decode_ffi_error,
         ),
         constMeta: kCrateFlowsStartSharingConstMeta,
-        argValues: [protected, meshInvite],
+        argValues: [protected, meshInvite, clipboard],
         apiImpl: this,
       ),
     );
@@ -2021,7 +2024,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
 
   TaskConstMeta get kCrateFlowsStartSharingConstMeta => const TaskConstMeta(
     debugName: "start_sharing",
-    argNames: ["protected", "meshInvite"],
+    argNames: ["protected", "meshInvite", "clipboard"],
   );
 
   @override

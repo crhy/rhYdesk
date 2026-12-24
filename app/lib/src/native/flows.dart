@@ -18,11 +18,16 @@ import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 /// mesh" consent (task rd58c): it asks the CLI to carry the owner's Headscale
 /// login server and a single-use preauth key in the QR, and only the mesh owner
 /// can honour it - the CLI reports why when this machine is not the owner.
-ShareState startSharing({required bool protected, required bool meshInvite}) =>
-    RustLib.instance.api.crateFlowsStartSharing(
-      protected: protected,
-      meshInvite: meshInvite,
-    );
+/// `clipboard` switches copy-and-paste off in the new QR's grant (issue #39).
+ShareState startSharing({
+  required bool protected,
+  required bool meshInvite,
+  required bool clipboard,
+}) => RustLib.instance.api.crateFlowsStartSharing(
+  protected: protected,
+  meshInvite: meshInvite,
+  clipboard: clipboard,
+);
 
 /// The share window's current state (the app polls this).
 ShareState shareStatus() => RustLib.instance.api.crateFlowsShareStatus();

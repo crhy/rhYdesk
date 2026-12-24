@@ -67,6 +67,9 @@ pub struct ShareOptions {
     /// joins the owner's own mesh through the built-in client. Only the mesh
     /// owner can issue it; the consent and the Cancel/Revoke live in the app.
     pub mesh_invite: bool,
+    /// Give the QR's claim clipboard text as well as view and control (issue
+    /// #39 step 4). On by default; `--no-clipboard` switches it off.
+    pub clipboard: bool,
     /// Length of the share window, in seconds.
     pub timeout_secs: u64,
 }
@@ -159,7 +162,15 @@ pub fn run_share(
                 // route a peer can dial (design section 04).
                 hints: interface_hints(addr.port()),
                 expires_in_secs: MAX_EXPIRY_SECS,
-                permissions: Permissions::VIEW | Permissions::CONTROL,
+                // Issue #39 step 4: a new QR gives view, control and clipboard
+                // unless the owner switched clipboard off in the share window.
+                permissions: Permissions::VIEW
+                    | Permissions::CONTROL
+                    | if options.clipboard {
+                        Permissions::CLIPBOARD
+                    } else {
+                        Permissions::NONE
+                    },
                 mesh_invite,
             },
         )
@@ -314,6 +325,23 @@ fn interface_hints(port: u16) -> Vec<EndpointHint> {
         .collect()
 }
 
+/// The scope a QR claim grants: the invitation's permissions mapped to the
+/// grant's flags (issue #39 step 4). A new QR gives view, control and
+/// clipboard; switching one off in the share window drops it from the grant.
+fn claim_scope(permissions: Permissions) -> ScopeFlags {
+    let mut flags = Vec::new();
+    if permissions.contains(Permissions::VIEW) {
+        flags.push(ScopeFlag::View);
+    }
+    if permissions.contains(Permissions::CONTROL) {
+        flags.push(ScopeFlag::Control);
+    }
+    if permissions.contains(Permissions::CLIPBOARD) {
+        flags.push(ScopeFlag::Clipboard);
+    }
+    ScopeFlags::from_flags(flags)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn handle_claim(
     mut stream: TcpStream,
@@ -431,9 +459,10 @@ fn handle_claim(
     }
 
     // A valid QR code is the permission (issue #39): a claim that proved the
-    // secret is approved at once with view, control and clipboard. The host
-    // shows who was paired; it does not ask.
-    let scope = ScopeFlags::from_flags([ScopeFlag::View, ScopeFlag::Control, ScopeFlag::Clipboard]);
+    // secret is approved at once with the invitation's scopes (issue #39 step
+    // 4: view, control and clipboard by default). The host shows who was
+    // paired; it does not ask.
+    let scope = claim_scope(peeked.permissions());
 
     // Approved: burn the invitation atomically now. A race lost here (another
     // claimant approved first) denies this claim without a grant.
@@ -623,5 +652,20 @@ mod tests {
         for hint in &hints {
             assert!(!hint.addr().is_unspecified());
         }
+    }
+
+    #[test]
+    fn a_qr_claim_grants_the_invitations_permissions() {
+        // Issue #39 step 4: a new QR gives view, control and clipboard, and the
+        // grant the claim writes is exactly those; switching clipboard off in
+        // the share window leaves view and control.
+        assert_eq!(
+            claim_scope(Permissions::VIEW | Permissions::CONTROL | Permissions::CLIPBOARD),
+            ScopeFlags::from_flags([ScopeFlag::View, ScopeFlag::Control, ScopeFlag::Clipboard])
+        );
+        assert_eq!(
+            claim_scope(Permissions::VIEW | Permissions::CONTROL),
+            ScopeFlags::from_flags([ScopeFlag::View, ScopeFlag::Control])
+        );
     }
 }

@@ -280,6 +280,10 @@ class _ShareDialogState extends State<_ShareDialog> {
   // the protection, because turning it on re-issues the window so the QR
   // carries the owner's login server and the single-use preauth key.
   bool _meshInvite = false;
+  // Copy and paste in the new QR (issue #39 step 4): on by default, and a
+  // switch like the others because turning it off re-issues the window, so the
+  // grant the paired computer receives carries view and control only.
+  bool _clipboard = true;
 
   @override
   void initState() {
@@ -302,7 +306,8 @@ class _ShareDialogState extends State<_ShareDialog> {
   // consent rides along: the re-issued QR carries or drops the phone invite.
   void _toggleProtected(bool value) {
     setState(() => _protected = value);
-    widget.controller.reissueShare(protected: value, meshInvite: _meshInvite);
+    widget.controller.reissueShare(
+        protected: value, meshInvite: _meshInvite, clipboard: _clipboard);
   }
 
   // Toggling the mesh consent (task rd58c) re-issues the window too: the QR
@@ -310,7 +315,17 @@ class _ShareDialogState extends State<_ShareDialog> {
   // agreed here, so the toggle decides whether the invite exists at all.
   void _toggleMeshInvite(bool value) {
     setState(() => _meshInvite = value);
-    widget.controller.reissueShare(protected: _protected, meshInvite: value);
+    widget.controller.reissueShare(
+        protected: _protected, meshInvite: value, clipboard: _clipboard);
+  }
+
+  // Turning copy and paste off re-issues the window: the grant written when a
+  // phone claims this QR is the invitation's permissions, so the switch
+  // decides whether clipboard text is in it at all.
+  void _toggleClipboard(bool value) {
+    setState(() => _clipboard = value);
+    widget.controller.reissueShare(
+        protected: _protected, meshInvite: _meshInvite, clipboard: value);
   }
 
   void _revokeAndNew() {
@@ -330,7 +345,7 @@ class _ShareDialogState extends State<_ShareDialog> {
             onPressed: () {
               Navigator.of(context).pop();
               widget.controller.reissueShare(
-                  protected: _protected, meshInvite: _meshInvite);
+                  protected: _protected, meshInvite: _meshInvite, clipboard: _clipboard);
             },
             child: const Text('Revoke and new QR'),
           ),
@@ -345,7 +360,7 @@ class _ShareDialogState extends State<_ShareDialog> {
   // acts; the error stays on screen, it is not a snackbar that vanishes.
   void _tryAgain() {
     widget.controller.openShareWindow(
-        protected: _protected, meshInvite: _meshInvite);
+        protected: _protected, meshInvite: _meshInvite, clipboard: _clipboard);
   }
 
   void _copy(String text) {
@@ -523,6 +538,14 @@ class _ShareDialogState extends State<_ShareDialog> {
               Switch(value: _meshInvite, onChanged: _toggleMeshInvite),
               const SizedBox(width: 8),
               const Text('Let a phone join my mesh'),
+            ],
+          ),
+          Row(
+            key: const ValueKey<String>('share-clipboard'),
+            children: [
+              Switch(value: _clipboard, onChanged: _toggleClipboard),
+              const SizedBox(width: 8),
+              const Text('Copy and paste (clipboard)'),
             ],
           ),
           _meshSection(share),

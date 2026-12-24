@@ -49,6 +49,7 @@ class SessionBar extends StatelessWidget {
     required this.name,
     required this.session,
     required this.clipboardOn,
+    required this.clipboardGranted,
     required this.onToggleClipboard,
     required this.live,
     required this.actualSize,
@@ -70,6 +71,9 @@ class SessionBar extends StatelessWidget {
   final String name;
   final SessionState session;
   final bool clipboardOn;
+  /// Whether the host's grant for this session includes clipboard text
+  /// (issue #39): false means the chip offers to turn it on.
+  final bool clipboardGranted;
   final VoidCallback onToggleClipboard;
   final bool live;
   final bool actualSize;
@@ -204,6 +208,7 @@ class SessionBar extends StatelessWidget {
                             ClipboardChip(
                               on: clipboardOn,
                               controlling: controlling,
+                              granted: clipboardGranted,
                               onTap: onToggleClipboard,
                             ),
                             if (session.clipboardNote != null) ...[
@@ -501,19 +506,23 @@ class ModeChip extends StatelessWidget {
   }
 }
 
-/// The clipboard chip (issue #20): shows whether clipboard text sharing is on
-/// for this session. A controller with control can switch it on or off once;
-/// a view-only session sees it but cannot change it.
+/// The clipboard chip (issue #20, #39): shows whether clipboard text sharing
+/// is on for this session. A controller with control can switch it on or off
+/// once; a session whose grant has no clipboard (issue #39) shows the chip as
+/// the way to turn it on for that computer, so copy and paste starts without
+/// re-pairing.
 class ClipboardChip extends StatelessWidget {
   const ClipboardChip({
     super.key,
     required this.on,
     required this.controlling,
+    required this.granted,
     required this.onTap,
   });
 
   final bool on;
   final bool controlling;
+  final bool granted;
   final VoidCallback onTap;
 
   @override
@@ -532,6 +541,17 @@ class ClipboardChip extends StatelessWidget {
         color: foreground,
       ),
     );
+    if (!controlling && !granted) {
+      return Semantics(
+        label: 'Copy and paste is off for this computer, tap to turn it on',
+        button: true,
+        child: InkWell(
+          onTap: onTap,
+          borderRadius: BorderRadius.circular(8),
+          child: chip,
+        ),
+      );
+    }
     if (!controlling) {
       return Semantics(label: 'Clipboard: ${on ? 'on' : 'off'}', child: chip);
     }

@@ -99,6 +99,10 @@ void main() {
       find.textContaining('Phone invite pending: phone-abc123'),
       findsOneWidget,
     );
+    // The clipboard switch (issue #39) made the window taller, so the mesh row
+    // sits below the scroll viewport until it is scrolled into view.
+    await tester.ensureVisible(find.text('Cancel'));
+    await tester.pumpAndSettle();
     await tester.tap(find.text('Cancel'));
     await tester.pumpAndSettle();
 
@@ -123,6 +127,9 @@ void main() {
     await openShare(tester, backend);
 
     expect(find.text('phone-abc123 (pixel)'), findsOneWidget);
+    // As above: the clipboard switch pushed the phone row below the viewport.
+    await tester.ensureVisible(find.text('Revoke'));
+    await tester.pumpAndSettle();
     await tester.tap(find.text('Revoke'));
     await tester.pumpAndSettle();
 
