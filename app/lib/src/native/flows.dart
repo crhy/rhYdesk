@@ -10,7 +10,7 @@ import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
 // These functions are ignored because they are not marked as `pub`: `apply_pair_line`, `apply_share_line`, `apply_ui_line`, `connect_ui`, `consent_expired`, `dismiss_warning`, `drain_stderr`, `parse_allow`, `parse_approved`, `parse_paired`, `parse_window`, `read_bounded_line`, `send_control_hello`, `send_ui_command`, `spawn_reader`, `split_trailing_parens`
 // These types are ignored because they are neither used by any `pub` functions nor (for structs and enums) marked `#[frb(unignore)]`: `PairRun`, `ShareRun`, `UiConnection`
-// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`
+// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`
 
 /// "Share this computer": spawn `rhydesk share`, the real host flow (design
 /// 03). `protected` seals the invitation into an envelope and shows the twelve
@@ -67,6 +67,15 @@ UiState daemonUiState() => RustLib.instance.api.crateFlowsDaemonUiState();
 /// Answer the open consent prompt: "control", "view" or anything else denies.
 void daemonUiAnswer({required BigInt id, required String answer}) =>
     RustLib.instance.api.crateFlowsDaemonUiAnswer(id: id, answer: answer);
+
+/// Answer the open "wants to connect too" line (task qr4c step 2): "let_in"
+/// ends the running session and serves the newcomer, anything else keeps the
+/// running session. The answer consumes the line, like the consent prompt.
+void daemonUiAnswerReplace({required BigInt id, required String answer}) =>
+    RustLib.instance.api.crateFlowsDaemonUiAnswerReplace(
+      id: id,
+      answer: answer,
+    );
 
 /// Press the host strip's "Stop sharing": close the active session now.
 void daemonUiStopSharing() =>
@@ -215,6 +224,43 @@ class PairState {
           error == other.error;
 }
 
+/// One "wants to connect too" line from the daemon (task qr4c step 2): one of
+/// the owner's own devices is trying to connect while another session runs.
+class ReplacePrompt {
+  /// The request id the answer must carry.
+  final BigInt id;
+
+  /// The device's name from the local inbound list.
+  final String name;
+
+  /// The short fingerprint of the device.
+  final String fingerprint;
+
+  /// The seconds the host may take before the line dismisses.
+  final BigInt timeoutSecs;
+
+  const ReplacePrompt({
+    required this.id,
+    required this.name,
+    required this.fingerprint,
+    required this.timeoutSecs,
+  });
+
+  @override
+  int get hashCode =>
+      id.hashCode ^ name.hashCode ^ fingerprint.hashCode ^ timeoutSecs.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is ReplacePrompt &&
+          runtimeType == other.runtimeType &&
+          id == other.id &&
+          name == other.name &&
+          fingerprint == other.fingerprint &&
+          timeoutSecs == other.timeoutSecs;
+}
+
 /// The state of the share window (design 03).
 class ShareState {
   /// One of the `PHASE_*` words.
@@ -333,6 +379,10 @@ class UiState {
   /// The consent prompt waiting for an answer, if any.
   final ConsentPrompt? consent;
 
+  /// The calm "wants to connect too" line, if one of the owner's devices is
+  /// asking while another session runs (task qr4c step 2).
+  final ReplacePrompt? replace;
+
   /// The host strip, when a session is running.
   final StripInfo? strip;
 
@@ -342,6 +392,7 @@ class UiState {
   const UiState({
     required this.connected,
     this.consent,
+    this.replace,
     this.strip,
     this.warning,
   });
@@ -351,7 +402,11 @@ class UiState {
 
   @override
   int get hashCode =>
-      connected.hashCode ^ consent.hashCode ^ strip.hashCode ^ warning.hashCode;
+      connected.hashCode ^
+      consent.hashCode ^
+      replace.hashCode ^
+      strip.hashCode ^
+      warning.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -360,6 +415,7 @@ class UiState {
           runtimeType == other.runtimeType &&
           connected == other.connected &&
           consent == other.consent &&
+          replace == other.replace &&
           strip == other.strip &&
           warning == other.warning;
 }

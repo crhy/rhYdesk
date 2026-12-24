@@ -89,18 +89,18 @@ fn the_refused_stranger_prints_exactly_one_warning_line() {
     let controller = Identity::generate();
     let stranger = Identity::generate();
 
+    // Only the controller holds a grant and is the connected session; the
+    // stranger holds none, so its refused attempt raises the red warning.
     let grants = GrantStore::open(&host_dir).expect("the grant store opens");
-    for identity in [&controller, &stranger] {
-        grants
-            .issue(
-                host_device,
-                *identity.device_id(),
-                "Warning harness",
-                scope(),
-                None,
-            )
-            .expect("the grant is issued");
-    }
+    grants
+        .issue(
+            host_device,
+            *controller.device_id(),
+            "Warning harness",
+            scope(),
+            None,
+        )
+        .expect("the grant is issued");
 
     let listener = DaemonHub::bind(0).expect("the hub binds");
     let addr: SocketAddr = listener.local_addr().expect("the address is known");

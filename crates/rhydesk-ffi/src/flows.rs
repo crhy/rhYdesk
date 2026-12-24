@@ -124,6 +124,20 @@ pub struct ConsentPrompt {
     pub timeout_secs: u64,
 }
 
+/// One "wants to connect too" line from the daemon (task qr4c step 2): one of
+/// the owner's own devices is trying to connect while another session runs.
+#[derive(Clone, Debug)]
+pub struct ReplacePrompt {
+    /// The request id the answer must carry.
+    pub id: u64,
+    /// The device's name from the local inbound list.
+    pub name: String,
+    /// The short fingerprint of the device.
+    pub fingerprint: String,
+    /// The seconds the host may take before the line dismisses.
+    pub timeout_secs: u64,
+}
+
 /// The host strip: who is viewing this computer now (design 06).
 #[derive(Clone, Debug)]
 pub struct StripInfo {
@@ -167,6 +181,9 @@ pub struct UiState {
     pub connected: bool,
     /// The consent prompt waiting for an answer, if any.
     pub consent: Option<ConsentPrompt>,
+    /// The calm "wants to connect too" line, if one of the owner's devices is
+    /// asking while another session runs (task qr4c step 2).
+    pub replace: Option<ReplacePrompt>,
     /// The host strip, when a session is running.
     pub strip: Option<StripInfo>,
     /// The host's red warning, until the owner dismisses it or acts (issue #40).
@@ -642,6 +659,19 @@ fn apply_ui_line(
                 timeout_secs,
             });
         }
+        rhydesk_daemon::control::UiEvent::Replace {
+            id,
+            name,
+            fingerprint,
+            timeout_secs,
+        } => {
+            state.lock().unwrap().replace = Some(ReplacePrompt {
+                id,
+                name,
+                fingerprint,
+                timeout_secs,
+            });
+        }
         rhydesk_daemon::control::UiEvent::Strip { name, scope } => {
             *consent_at.lock().unwrap() = None;
             let mut guard = state.lock().unwrap();
@@ -727,6 +757,22 @@ pub fn daemon_ui_answer(id: u64, answer: &str) -> Result<(), FfiError> {
     if let Some(connection) = guard.as_ref() {
         connection.consent_at.lock().unwrap().take();
         connection.state.lock().unwrap().consent = None;
+    }
+    Ok(())
+}
+
+/// Answer the open "wants to connect too" line (task qr4c step 2): "let_in"
+/// ends the running session and serves the newcomer, anything else keeps the
+/// running session. The answer consumes the line, like the consent prompt.
+#[frb(sync)]
+pub fn daemon_ui_answer_replace(id: u64, answer: &str) -> Result<(), FfiError> {
+    send_ui_command(&rhydesk_daemon::control::UiCommand::ReplaceAnswer {
+        id,
+        answer: answer.to_string(),
+    })?;
+    let guard = UI_CONNECTION.lock().unwrap();
+    if let Some(connection) = guard.as_ref() {
+        connection.state.lock().unwrap().replace = None;
     }
     Ok(())
 }

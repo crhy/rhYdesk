@@ -34,7 +34,7 @@ use crate::consent::{
 };
 use crate::hub::DaemonHub;
 use crate::lock::lock_state;
-use crate::ui::HostUi;
+use crate::ui::{HostUi, ReplaceDecision, ReplaceRequest};
 
 /// The loopback TCP port the control channel listens on by default: the share
 /// port is 21000 and the session port 21001, so the app channel takes the
@@ -145,6 +145,19 @@ pub enum UiEvent {
         /// The warning itself, bounded and cleaned by the daemon.
         warning: crate::protocol::Warning,
     },
+    /// Ask about one of the owner's own devices trying to connect while another
+    /// is connected (task qr4c step 2): a calm line, not the red warning.
+    /// `id` echoes back in the [`UiCommand::ReplaceAnswer`].
+    Replace {
+        /// The request id the answer must carry.
+        id: u64,
+        /// The device's name from the local inbound list.
+        name: String,
+        /// The short fingerprint of the device.
+        fingerprint: String,
+        /// The seconds the host may take before the line dismisses.
+        timeout_secs: u64,
+    },
 }
 
 /// One app-to-daemon command, tagged by `kind`.
@@ -156,6 +169,15 @@ pub enum UiCommand {
         /// The id of the consent event being answered.
         id: u64,
         /// The host's answer word.
+        answer: String,
+    },
+    /// Answer the open "wants to connect too" line (task qr4c step 2): "let_in"
+    /// ends the running session and serves the newcomer, anything else keeps the
+    /// running session and turns the newcomer away.
+    ReplaceAnswer {
+        /// The id of the replace event being answered.
+        id: u64,
+        /// The host's answer word: "let_in" or "dismiss".
         answer: String,
     },
     /// Close the active session now (the strip's "Stop sharing").
@@ -213,12 +235,20 @@ pub struct PendingConsent {
     answer: mpsc::Sender<Option<ConsentAnswer>>,
 }
 
+/// The "wants to connect too" line currently waiting for an answer (task qr4c
+/// step 2).
+pub struct PendingReplace {
+    id: u64,
+    answer: mpsc::Sender<Option<ReplaceDecision>>,
+}
+
 /// The shared state of the control channel: the connected app and the one
 /// pending consent wait. Clone it to hand to the serve thread and the UI.
 #[derive(Clone, Default)]
 pub struct UiChannel {
     pub client: Arc<Mutex<Option<AppClient>>>,
     pub pending: Arc<Mutex<Option<PendingConsent>>>,
+    pub pending_replace: Arc<Mutex<Option<PendingReplace>>>,
     next_id: Arc<AtomicU64>,
 }
 
@@ -417,6 +447,35 @@ impl HostUi for AppHostUi {
         resolve_consent(answer)
     }
 
+    fn ask_replace(&self, request: &ReplaceRequest) -> ReplaceDecision {
+        let client = lock_state(&self.channel.client, "control channel client").clone();
+        let Some(client) = client else {
+            return self.fallback.ask_replace(request);
+        };
+
+        let id = self.channel.next_id.fetch_add(1, Ordering::Relaxed) + 1;
+        let (tx, rx) = mpsc::channel();
+        *lock_state(&self.channel.pending_replace, "pending replace") =
+            Some(PendingReplace { id, answer: tx });
+        let event = UiEvent::Replace {
+            id,
+            name: request.name.clone(),
+            fingerprint: request.fingerprint.clone(),
+            timeout_secs: self.timeout.as_secs(),
+        };
+        if write_event(&client, &event).is_err() {
+            // The app died mid-request: drop it and let the fallback ask.
+            lock_state(&self.channel.client, "control channel client").take();
+            return self.fallback.ask_replace(request);
+        }
+
+        // The same rule as every other prompt: no answer within the window
+        // keeps the running session (task qr4c step 2).
+        let answer = rx.recv_timeout(self.timeout).ok().flatten();
+        lock_state(&self.channel.pending_replace, "pending replace").take();
+        answer.unwrap_or(ReplaceDecision::Dismiss)
+    }
+
     fn show_strip(&self, name: &str, scope: &[String]) {
         let event = UiEvent::Strip {
             name: name.to_string(),
@@ -517,6 +576,19 @@ fn serve_connection(
                 if let Some(waiting) = pending.as_mut() {
                     if waiting.id == id {
                         let _ = waiting.answer.send(Some(answer_to_consent(&answer)));
+                    }
+                }
+            }
+            Ok(UiCommand::ReplaceAnswer { id, answer }) => {
+                let mut pending = lock_state(&channel.pending_replace, "pending replace");
+                if let Some(waiting) = pending.as_mut() {
+                    if waiting.id == id {
+                        let decision = if answer == "let_in" {
+                            ReplaceDecision::LetItIn
+                        } else {
+                            ReplaceDecision::Dismiss
+                        };
+                        let _ = waiting.answer.send(Some(decision));
                     }
                 }
             }

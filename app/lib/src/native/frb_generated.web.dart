@@ -158,6 +158,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   MachineInfo dco_decode_box_autoadd_machine_info(dynamic raw);
 
   @protected
+  ReplacePrompt dco_decode_box_autoadd_replace_prompt(dynamic raw);
+
+  @protected
   StripInfo dco_decode_box_autoadd_strip_info(dynamic raw);
 
   @protected
@@ -263,6 +266,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   MachineInfo? dco_decode_opt_box_autoadd_machine_info(dynamic raw);
 
   @protected
+  ReplacePrompt? dco_decode_opt_box_autoadd_replace_prompt(dynamic raw);
+
+  @protected
   StripInfo? dco_decode_opt_box_autoadd_strip_info(dynamic raw);
 
   @protected
@@ -279,6 +285,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   PairState dco_decode_pair_state(dynamic raw);
+
+  @protected
+  ReplacePrompt dco_decode_replace_prompt(dynamic raw);
 
   @protected
   SendInfo dco_decode_send_info(dynamic raw);
@@ -441,6 +450,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   MachineInfo sse_decode_box_autoadd_machine_info(SseDeserializer deserializer);
 
   @protected
+  ReplacePrompt sse_decode_box_autoadd_replace_prompt(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   StripInfo sse_decode_box_autoadd_strip_info(SseDeserializer deserializer);
 
   @protected
@@ -562,6 +576,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  ReplacePrompt? sse_decode_opt_box_autoadd_replace_prompt(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   StripInfo? sse_decode_opt_box_autoadd_strip_info(
     SseDeserializer deserializer,
   );
@@ -582,6 +601,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   PairState sse_decode_pair_state(SseDeserializer deserializer);
+
+  @protected
+  ReplacePrompt sse_decode_replace_prompt(SseDeserializer deserializer);
 
   @protected
   SendInfo sse_decode_send_info(SseDeserializer deserializer);
@@ -772,6 +794,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  void sse_encode_box_autoadd_replace_prompt(
+    ReplacePrompt self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_box_autoadd_strip_info(
     StripInfo self,
     SseSerializer serializer,
@@ -922,6 +950,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  void sse_encode_opt_box_autoadd_replace_prompt(
+    ReplacePrompt? self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_opt_box_autoadd_strip_info(
     StripInfo? self,
     SseSerializer serializer,
@@ -944,6 +978,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   void sse_encode_pair_state(PairState self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_replace_prompt(ReplacePrompt self, SseSerializer serializer);
 
   @protected
   void sse_encode_send_info(SendInfo self, SseSerializer serializer);

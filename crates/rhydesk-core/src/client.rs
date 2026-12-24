@@ -607,6 +607,7 @@ pub fn handshake_candidate(
         ticket: ticket.is_some(),
         name: None,
         mesh_only,
+        probe: false,
     };
     write_bounded(&mut stream, &serde_json::to_vec(&hello)?, HELLO_MAX_BYTES)?;
     let ack_bytes = read_bounded(&mut stream, HELLO_MAX_BYTES)?;

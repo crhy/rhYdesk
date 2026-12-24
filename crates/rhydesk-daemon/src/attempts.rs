@@ -95,6 +95,11 @@ pub struct Attempt {
     pub claimed: Option<String>,
     /// Why it was refused.
     pub reason: AttemptReason,
+    /// Whether the connection said `probe` in its hello (task qr4c step 1): an
+    /// online check, not a real reach. A probe is kept in the list but never
+    /// counted in "and N more" (task qr4c step 4).
+    #[serde(default)]
+    pub probe: bool,
 }
 
 /// Whether to raise a warning now, and how many further attempts from this
@@ -160,11 +165,17 @@ impl AttemptLog {
             log.entries.drain(0..drop);
         }
 
+        // Task qr4c step 4: "and N more" never counts attempts from this
+        // computer or probes. They stay in the list and keep the warning window,
+        // but they add nothing to the folded count.
+        let counts = !attempt.probe && !peer_is_local(&attempt.peer);
         let key = ip_key(&attempt.peer);
         let gate = match log.warned.get(&key) {
             Some(state) if now.saturating_sub(state.last) < WARN_WINDOW_SECS => {
                 let state = log.warned.get_mut(&key).expect("the key was just read");
-                state.suppressed = state.suppressed.saturating_add(1);
+                if counts {
+                    state.suppressed = state.suppressed.saturating_add(1);
+                }
                 Gate {
                     warn: false,
                     more: state.suppressed,
@@ -233,6 +244,16 @@ impl AttemptLog {
         if let Ok(bytes) = serde_json::to_vec(&*log) {
             let _ = std::fs::write(&self.path, bytes);
         }
+    }
+}
+
+/// Whether `peer` started on this computer (task qr4c step 4): only an address
+/// of a local interface can be bound here. The mesh sentinel (loopback, port 0)
+/// is a visitor from elsewhere, not this computer. Mirrors the hub's check.
+fn peer_is_local(peer: &str) -> bool {
+    match peer.parse::<SocketAddr>() {
+        Ok(addr) if addr.port() != 0 => std::net::UdpSocket::bind((addr.ip(), 0)).is_ok(),
+        _ => false,
     }
 }
 
@@ -498,6 +519,7 @@ mod tests {
             name: None,
             claimed: None,
             reason,
+            probe: false,
         }
     }
 
@@ -632,6 +654,35 @@ mod tests {
         // A different address warns on its own.
         let other = log.record(&attempt("198.51.100.4:4000", AttemptReason::Busy), 1_000);
         assert!(other.warn && other.more == 0);
+        testutil::cleanup(&dir);
+    }
+
+    /// Task qr4c step 4: "and N more" never counts attempts from this computer
+    /// or probes. They stay in the list, but they neither fold into the next
+    /// warning nor open a window of their own.
+    #[test]
+    fn and_n_more_never_counts_this_computer_or_probes() {
+        let dir = testutil::temp_dir("attempts-count-exclude");
+        let log = AttemptLog::open(&dir);
+        // A real remote attempt warns and opens the window.
+        let first = log.record(&attempt("203.0.113.9:4000", AttemptReason::Busy), 1_000);
+        assert!(first.warn && first.more == 0);
+        // A probe from the same address is not counted.
+        let mut probe = attempt("203.0.113.9:4001", AttemptReason::Busy);
+        probe.probe = true;
+        let gate = log.record(&probe, 1_010);
+        assert!(!gate.warn && gate.more == 0, "a probe is not counted");
+        // A this-computer attempt is not counted either.
+        let local = log.record(&attempt("127.0.0.1:5000", AttemptReason::Busy), 1_020);
+        assert_eq!(local.more, 0, "this computer is not counted");
+        // After the window, the next real attempt warns and carries only the
+        // real folds: the probe and the local attempt added nothing.
+        let after = log.record(&attempt("203.0.113.9:4002", AttemptReason::Busy), 1_061);
+        assert!(after.warn);
+        assert_eq!(
+            after.more, 0,
+            "the probe and the local attempt were not counted"
+        );
         testutil::cleanup(&dir);
     }
 

@@ -92,6 +92,7 @@ fn establish(
         ticket: false,
         name: None,
         mesh_only: false,
+        probe: false,
     };
     write_bounded(
         &mut stream,

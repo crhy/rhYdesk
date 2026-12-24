@@ -536,6 +536,7 @@ fn establish(
         ticket: false,
         name: None,
         mesh_only: false,
+        probe: false,
     };
     rhydesk_daemon::protocol::write_bounded(
         &mut stream,
