@@ -33,6 +33,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::system::System;
 use crate::CoreError;
 
 /// Version of the plaintext hello exchange this daemon writes and accepts.
@@ -330,6 +331,15 @@ pub struct SessionRequest {
     /// before this field - means a session.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mesh_key_for: Option<String>,
+    /// What this computer runs (issue #5): the family, the distribution and the
+    /// families it derives from, so the host can show which system the viewer
+    /// sits on. Absent - every controller before this field - means nothing is
+    /// known, exactly as a host before this field refuses a request that carries
+    /// it (the same rule as `codecs` above: the formats are not frozen). The
+    /// value is untrusted: the receiver cleans it with
+    /// [`System::clean`](crate::system::System::clean) before use.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system: Option<System>,
 }
 
 fn is_false(value: &bool) -> bool {
@@ -348,6 +358,7 @@ impl SessionRequest {
             height: None,
             i444: false,
             mesh_key_for: None,
+            system: None,
         }
     }
 
@@ -362,6 +373,7 @@ impl SessionRequest {
             height: None,
             i444: false,
             mesh_key_for: None,
+            system: None,
         }
     }
 
@@ -395,6 +407,13 @@ pub struct ConsentResult {
     pub granted: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    /// What this host runs (issue #5), the answer to the controller's
+    /// [`SessionRequest::system`]: the family, the distribution and the families
+    /// it derives from. Absent - every host before this field - means nothing is
+    /// known. Untrusted like every in-session value: the receiver cleans it with
+    /// [`System::clean`](crate::system::System::clean) before use.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system: Option<System>,
 }
 
 impl ConsentResult {
@@ -403,6 +422,7 @@ impl ConsentResult {
         Self {
             granted: granted.to_vec(),
             reason: None,
+            system: None,
         }
     }
 
@@ -411,6 +431,7 @@ impl ConsentResult {
         Self {
             granted: Vec::new(),
             reason: Some(reason.into()),
+            system: None,
         }
     }
 
@@ -1069,6 +1090,7 @@ pub fn hex_decode(text: &str) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::system::{OS_LINUX, OS_MACOS, OS_WINDOWS};
 
     #[test]
     fn a_session_request_without_codecs_means_vp8_and_vp9_only() {
@@ -1096,6 +1118,7 @@ mod tests {
             height: None,
             i444: false,
             mesh_key_for: None,
+            system: None,
         };
         assert!(!flood.accepts(CODEC_H264), "an oversized list is ignored");
         assert!(flood.accepts(CODEC_VP9));
@@ -1119,6 +1142,7 @@ mod tests {
             height: Some(1440),
             i444: false,
             mesh_key_for: None,
+            system: None,
         };
         let json = serde_json::to_string(&request).unwrap();
         let round: SessionRequest = serde_json::from_str(&json).unwrap();
@@ -1542,5 +1566,135 @@ mod tests {
             }
         }
         assert_eq!(complete.as_deref(), Some(text.as_str()));
+    }
+
+    /// The session request exactly as main 5d58235 wrote and accepted it, with
+    /// its `deny_unknown_fields`, so a test can prove both directions of the
+    /// `system` field (issue #5).
+    #[derive(Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    struct Request5d58235 {
+        scope: Vec<String>,
+        #[serde(default)]
+        codecs: Vec<u8>,
+        #[serde(default)]
+        rate_hz: Option<u16>,
+        #[serde(default)]
+        width: Option<u32>,
+        #[serde(default)]
+        height: Option<u32>,
+        #[serde(default)]
+        i444: bool,
+        #[serde(default)]
+        mesh_key_for: Option<String>,
+    }
+
+    /// The consent decision exactly as main 5d58235 wrote and accepted it.
+    #[derive(Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    struct Consent5d58235 {
+        granted: Vec<String>,
+        #[serde(default)]
+        reason: Option<String>,
+    }
+
+    #[test]
+    fn an_old_request_reads_with_no_system() {
+        // Issue #5: a controller before the field sends exactly these bytes.
+        let old_bytes = r#"{"scope":["view","control","clipboard"],"codecs":[1,2],"rate_hz":60,"width":1920,"height":1080,"i444":true,"mesh_key_for":"abc123"}"#;
+        let request: SessionRequest = serde_json::from_str(old_bytes).unwrap();
+        assert_eq!(request.system, None);
+        assert_eq!(request.scope, vec!["view", "control", "clipboard"]);
+        assert_eq!(request.rate_hz, Some(60));
+        assert_eq!(request.mesh_key_for.as_deref(), Some("abc123"));
+        // And the plain request an older viewer sends still reads.
+        let plain: SessionRequest = serde_json::from_str(r#"{"scope":["view"]}"#).unwrap();
+        assert_eq!(plain.system, None);
+    }
+
+    #[test]
+    fn an_old_consent_reads_with_no_system() {
+        let approved: ConsentResult =
+            serde_json::from_str(r#"{"granted":["view","control"]}"#).unwrap();
+        assert_eq!(approved.system, None);
+        let denied: ConsentResult =
+            serde_json::from_str(r#"{"granted":[],"reason":"not today"}"#).unwrap();
+        assert_eq!(denied.system, None);
+        assert_eq!(denied.reason.as_deref(), Some("not today"));
+    }
+
+    #[test]
+    fn a_new_request_is_refused_by_an_old_host_the_way_codecs_is() {
+        // The formats are not frozen: a host before `system` refuses a request
+        // that carries it, exactly as it refuses one carrying `codecs`.
+        let with_system = serde_json::to_string(
+            &SessionRequest {
+                scope: vec!["view".to_string()],
+                system: Some(System::new(OS_LINUX, "spaced", vec!["debian".to_string()])),
+                ..SessionRequest::new(&["view".to_string()])
+            },
+        )
+        .unwrap();
+        assert!(with_system.contains("\"system\""));
+        assert!(serde_json::from_str::<Request5d58235>(&with_system).is_err());
+        // Without the field the same host reads it, so old to new works.
+        let without = serde_json::to_string(&SessionRequest::new(&["view".to_string()])).unwrap();
+        let read = serde_json::from_str::<Request5d58235>(&without).unwrap();
+        assert_eq!(read.scope, vec!["view".to_string()]);
+        assert_eq!(read.mesh_key_for, None);
+    }
+
+    #[test]
+    fn a_new_consent_is_refused_by_an_old_host_too() {
+        let with_system = serde_json::to_string(
+            &ConsentResult {
+                system: Some(System::new(OS_WINDOWS, OS_WINDOWS, Vec::new())),
+                ..ConsentResult::approved(&["view".to_string()])
+            },
+        )
+        .unwrap();
+        assert!(serde_json::from_str::<Consent5d58235>(&with_system).is_err());
+        let without = serde_json::to_string(&ConsentResult::approved(&["view".to_string()])).unwrap();
+        assert!(serde_json::from_str::<Consent5d58235>(&without).is_ok());
+    }
+
+    #[test]
+    fn a_system_travels_both_ways_inside_the_session() {
+        // Issue #5: the value rides in the encrypted session only, in the
+        // request the controller sends and the decision the host answers.
+        let request = SessionRequest {
+            system: Some(System::new(OS_LINUX, "spaced", vec!["debian".to_string()])),
+            ..SessionRequest::new(&["view".to_string()])
+        };
+        let mut bytes = vec![KIND_REQUEST];
+        bytes.extend_from_slice(&serde_json::to_vec(&request).unwrap());
+        assert_eq!(message_kind(&bytes).unwrap(), KIND_REQUEST);
+        let back: SessionRequest = serde_json::from_slice(&bytes[1..]).unwrap();
+        assert_eq!(
+            back.system,
+            Some(System::new(OS_LINUX, "spaced", vec!["debian".to_string()]))
+        );
+
+        let decision = ConsentResult {
+            system: Some(System::new(OS_MACOS, OS_MACOS, Vec::new())),
+            ..ConsentResult::approved(&["view".to_string()])
+        };
+        let mut consent = vec![KIND_CONSENT];
+        consent.extend_from_slice(&serde_json::to_vec(&decision).unwrap());
+        assert_eq!(message_kind(&consent).unwrap(), KIND_CONSENT);
+        let heard: ConsentResult = serde_json::from_slice(&consent[1..]).unwrap();
+        assert_eq!(heard.system, Some(System::new(OS_MACOS, OS_MACOS, Vec::new())));
+
+        // And the clear hello carries no system at all (issue #5).
+        let hello = Hello {
+            v: HELLO_VERSION,
+            public_key: hex_encode(&[7u8; 32]),
+            ticket: false,
+            name: None,
+            mesh_only: false,
+            probe: false,
+        };
+        let hello_json = serde_json::to_string(&hello).unwrap();
+        assert!(!hello_json.contains("system"));
     }
 }
