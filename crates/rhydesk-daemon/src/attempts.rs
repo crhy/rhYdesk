@@ -358,7 +358,9 @@ fn local_offset_secs(_now: i64) -> i64 {
         if libc::localtime_r(&secs, &mut broken).is_null() {
             return 0;
         }
-        broken.tm_gmtoff
+        // A C long: 32 bits on 32-bit phones.
+        #[allow(clippy::useless_conversion)]
+        i64::from(broken.tm_gmtoff)
     }
 }
 

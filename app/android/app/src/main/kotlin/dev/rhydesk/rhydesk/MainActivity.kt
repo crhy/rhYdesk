@@ -10,11 +10,11 @@ import android.provider.Settings
 import androidx.biometric.BiometricManager
 import androidx.biometric.BiometricPrompt
 import androidx.core.content.ContextCompat
-import io.flutter.embedding.android.FlutterActivity
+import io.flutter.embedding.android.FlutterFragmentActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
 
-class MainActivity : FlutterActivity() {
+class MainActivity : FlutterFragmentActivity() {
     private val storageChannel = "rhydesk/storage"
     private val permissionsChannel = "rhydesk/permissions"
     private val clipboardChannel = "rhydesk/clipboard"
@@ -83,7 +83,7 @@ class MainActivity : FlutterActivity() {
                 // opens only after the phone's lock - biometrics or the device
                 // credential - accepts; a phone without one is told so.
                 MethodChannel(messenger, lockChannel).setMethodCallHandler { call, result ->
-                    val auths = BiometricManager.Authenticators.BIOMETRIC_STRINGS or
+                    val auths = BiometricManager.Authenticators.BIOMETRIC_STRONG or
                         BiometricManager.Authenticators.DEVICE_CREDENTIAL
                     when (call.method) {
                         "hasLock" -> result.success(
