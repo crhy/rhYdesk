@@ -28,12 +28,16 @@ BUILD="$REPO/build/netlab"
 NETLAB="$REPO/scripts/netlab"
 NFT=/usr/sbin/nft
 CLI="$REPO/target/debug/rhydesk"
+DAEMON="$REPO/target/debug/rhydeskd"
 PIDS="$BUILD/pids"
 LOGS="$BUILD/logs"
 mkdir -p "$PIDS" "$LOGS" "$BUILD/data" "$BUILD/home"
 
 if [ ! -x "$CLI" ]; then
   RUSTC=/usr/bin/rustc RUSTDOC=/usr/bin/rustdoc /usr/bin/cargo build -p rhydesk-cli
+fi
+if [ ! -x "$DAEMON" ]; then
+  RUSTC=/usr/bin/rustc RUSTDOC=/usr/bin/rustdoc /usr/bin/cargo build -p rhydesk-daemon
 fi
 
 # ---------------------------------------------------------------- namespaces
@@ -161,7 +165,10 @@ nat_base_rules() {
   # (NETLAB_FORWARD=1) is the separate "router forwards the port" table: what
   # rung 3 (the router opening the way itself) builds towards.
   if [ "$no_share" != "1" ] && [ "${NETLAB_FORWARD:-0}" = "1" ]; then
-    share_rule="$NFT add rule inet r prt iifname weth tcp dport 21000 dnat ip to $nodeip:21000"
+    # 21000 is the one-use pairing (share) listener, 21001 the daemon that
+    # serves sessions (what `connect` speaks). Both must reach the node.
+    share_rule="$NFT add rule inet r prt iifname weth tcp dport 21000 dnat ip to $nodeip:21000
+    $NFT add rule inet r prt iifname weth tcp dport 21001 dnat ip to $nodeip:21001"
   fi
   nsx "$ns" "
     $NFT add rule inet r nat oifname weth ip protocol udp snat ip to $wanip:41000
@@ -355,18 +362,20 @@ sc_upnp_on() {
   nsx rhost "nohup python3 $NETLAB/upnp-standin.py 10.10.1.1 $NFT >$LOGS/upnp-host.log 2>&1 &"
   nsx rclient "nohup python3 $NETLAB/upnp-standin.py 10.20.1.1 $NFT >$LOGS/upnp-client.log 2>&1 &"
   sleep 0.5
-  # PCP from each node to its own router: open 21000.
+  # PCP from each node to its own router: open 21000 (pairing) and 21001 (daemon).
   nsx host "python3 - <<'EOF'
 import socket, struct
 s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-pkt = bytes([2,1,0,0]) + b'\x00'*8 + struct.pack('>I',3600) + bytes([6,0]) + struct.pack('>H',21000) + b'\x00\x00' + struct.pack('>H',21000) + b'\x00'*4
-s.sendto(pkt, ('10.10.1.1', 5351))
+for port in (21000, 21001):
+    pkt = bytes([2,1,0,0]) + b'\x00'*8 + struct.pack('>I',3600) + bytes([6,0]) + struct.pack('>H',port) + b'\x00\x00' + struct.pack('>H',port) + b'\x00'*4
+    s.sendto(pkt, ('10.10.1.1', 5351))
 EOF"
   nsx client "python3 - <<'EOF'
 import socket, struct
 s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-pkt = bytes([2,1,0,0]) + b'\x00'*8 + struct.pack('>I',3600) + bytes([6,0]) + struct.pack('>H',21000) + b'\x00\x00' + struct.pack('>H',21000) + b'\x00'*4
-s.sendto(pkt, ('10.20.1.1', 5351))
+for port in (21000, 21001):
+    pkt = bytes([2,1,0,0]) + b'\x00'*8 + struct.pack('>I',3600) + bytes([6,0]) + struct.pack('>H',port) + b'\x00\x00' + struct.pack('>H',port) + b'\x00'*4
+    s.sendto(pkt, ('10.20.1.1', 5351))
 EOF"
   sleep 0.5
 }
@@ -521,30 +530,49 @@ run_table() {
   local scen=$1 addr=$2
   ns_kill_all
   "sc_$scen"
-  rm -rf "$BUILD/data/$scen" "$BUILD/home/$scen"
-  mkdir -p "$BUILD/data/$scen" "$BUILD/home/$scen"
+  # Clean the host's AND the client's data dirs so every run starts from an
+  # empty store. Without this the client keeps one hostpc record per run (each
+  # host is a fresh identity with the same display name) and the name is
+  # ambiguous — a bench artifact, not an app fault.
+  rm -rf "$BUILD/data/$scen" "$BUILD/home/$scen" "$BUILD/data/$scen-client" "$BUILD/home/$scen-client"
+  mkdir -p "$BUILD/data/$scen" "$BUILD/home/$scen" "$BUILD/data/$scen-client" "$BUILD/home/$scen-client"
   local DH="$BUILD/data/$scen" HH="$BUILD/home/$scen"
+  local CD="$BUILD/data/$scen-client" CH="$BUILD/home/$scen-client"
 
   nsx host "env XDG_DATA_HOME=$DH HOME=$HH $CLI init" > "$LOGS/$scen-init-host.log" 2>&1
-  nsx client "env XDG_DATA_HOME=$DH-$scen HOME=$HH-$scen $CLI init" > "$LOGS/$scen-init-client.log" 2>&1 || true
-  # client gets its own data dir
-  nsx client "env XDG_DATA_HOME=$BUILD/data/$scen-client HOME=$HH-$scen-client $CLI init" > "$LOGS/$scen-init-client.log" 2>&1
+  nsx client "env XDG_DATA_HOME=$CD HOME=$CH $CLI init" > "$LOGS/$scen-init-client.log" 2>&1
 
   nsx host "env XDG_DATA_HOME=$DH HOME=$HH $CLI share --port 21000 --name $HOST_NAME --timeout 300" > "$LOGS/$scen-share.log" 2>&1 &
+  # The daemon serves sessions (what `connect` speaks); `share` is the one-use
+  # pairing listener. Both share the identity and access list via XDG_DATA_HOME.
+  # Headless consent is answered by StdioHostUi reading stdin: `yes y` approves.
+  nsx host "yes y | env XDG_DATA_HOME=$DH HOME=$HH $DAEMON --port 21001" > "$LOGS/$scen-daemon.log" 2>&1 &
   local t=0
   while ! grep -q "listening on" "$LOGS/$scen-share.log" 2>/dev/null && [ $t -lt 100 ]; do sleep 0.2; t=$((t+1)); done
+  sleep 1
 
   local qr
   qr=$(sed -n 's/^qr: //p' "$LOGS/$scen-share.log" | head -1)
 
-  nsx client "env XDG_DATA_HOME=$BUILD/data/$scen-client HOME=$BUILD/home/$scen-client $CLI add '$qr' --host $addr --name $CLIENT_NAME" > "$LOGS/$scen-add.log" 2>&1 || true
-  local add_rc=$?
-  nsx client "env XDG_DATA_HOME=$BUILD/data/$scen-client HOME=$BUILD/home/$scen-client $CLI connect $HOST_NAME" > "$LOGS/$scen-connect.log" 2>&1 &
+  local add_rc=0
+  nsx client "env XDG_DATA_HOME=$CD HOME=$CH $CLI add '$qr' --host $addr --name $CLIENT_NAME" > "$LOGS/$scen-add.log" 2>&1 || add_rc=$?
+  # Connect by the device id the pairing produced — the way the app does after a
+  # scan — never by display name.
+  local dev_id target
+  dev_id=$(sed -n 's/^paired with .* (\(.*\))/\1/p' "$LOGS/$scen-add.log" | head -1)
+  target=${dev_id:-$HOST_NAME}
+  nsx client "env XDG_DATA_HOME=$CD HOME=$CH $CLI connect $target" > "$LOGS/$scen-connect.log" 2>&1 &
   local ct=0
   while ! grep -qE "connected to|error" "$LOGS/$scen-connect.log" 2>/dev/null && [ $ct -lt 60 ]; do sleep 0.5; ct=$((ct+1)); done
-  pkill -f "connect $HOST_NAME" 2>/dev/null || true
+  pkill -f "connect $target" 2>/dev/null || true
 
-  echo "| $scen | $addr | $(tail -1 "$LOGS/$scen-add.log") | $(tail -1 "$LOGS/$scen-connect.log") |"
+  local conn_out
+  if grep -q "connected to" "$LOGS/$scen-connect.log" 2>/dev/null; then
+    conn_out="connected"
+  else
+    conn_out=$(tail -1 "$LOGS/$scen-connect.log" 2>/dev/null)
+  fi
+  echo "| $scen | $addr | $(tail -1 "$LOGS/$scen-add.log") | $conn_out |"
 }
 
 run_table_all() {
@@ -583,6 +611,14 @@ run_table_all() {
 case "${1:-}" in
   --selftest) check_selftest ;;
   --table) run_table_all ;;
+  --one)
+    # --one <scenario> [addr] [forward]: a single run_table for fast iteration.
+    scen=${2:-same_lan}
+    addr=${3:-10.10.1.5:21000}
+    NETLAB_FORWARD=${4:-0}
+    run_table "$scen" "$addr"
+    ns_kill_all
+    ;;
   --keep)
     sc_cone
     echo "namespaces alive: $(ls "$PIDS")"

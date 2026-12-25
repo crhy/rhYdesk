@@ -29,7 +29,7 @@ different external ports and classifies the mapping (`build/netlab/logs/`).
 
 | Rung | How the client reaches the host | Bench scenario | Today (measured) |
 |---|---|---|---|
-| 1. Same network | mDNS + direct LAN IP | `same_lan` | **Pairs.** Claim from `10.10.1.6`, approved (`same_lan-share.log`). |
+| 1. Same network | mDNS + direct LAN IP | `same_lan` | **Pairs and connects.** Claim from `10.10.1.6`, approved (`same_lan-share.log`); the session runs over the daemon. |
 | 2. IPv6 | Dial the host's global IPv6 directly | `ipv6_one`, `ipv6_both` | **Dead.** `Network is unreachable`; the share listener binds `0.0.0.0` (IPv4 only, `host.rs:102`). |
 | 3. Router opens the port | PCP / NAT-PMP / UPnP IGD mapping | `upnp_on` | **Not built.** rhYdesk has no PCP/NAT-PMP/UPnP code at all. The bench's PCP stand-in opens the WAN port by hand; the app never asks. A thing that is not built does not work. |
 | 4. No mapping at all | Port stays closed | `upnp_off` | **Fails.** No claim arrives; the WAN port is closed (`upnp-off (no mapping, port closed)`). |
@@ -50,7 +50,7 @@ nothing set up. This is what a stranger meets on a real home network.
 
 | scenario | NAT (measured) | dial address | pairing | connect |
 |---|---|---|---|---|
-| same_lan | — | `10.10.1.5:21000` | **paired** | fails (name ambiguity, bench artifact) |
+| same_lan | — | `10.10.1.5:21000` | **paired** | **connected** |
 | cone | cone | `10.77.0.2:21000` | **fails** (WAN port closed — refused; LAN hint unreachable) | — |
 | restricted | restricted | `10.77.0.2:21000` | **fails** (WAN port closed — refused; LAN hint unreachable) | — |
 | port_restricted | port-restricted | `10.77.0.2:21000` | **fails** (WAN port closed — refused; LAN hint unreachable) | — |
@@ -59,34 +59,38 @@ nothing set up. This is what a stranger meets on a real home network.
 | udp_blocked | no-reply (UDP dead) | `10.77.0.2:21000` | **fails** (WAN port closed — refused; LAN hint unreachable) | — |
 | ipv6_one | IPv6 host only | `[fd10::5]:21000` | **fails** (client has no IPv6) | — |
 | ipv6_both | IPv6 both sides | `[fd10::5]:21000` | **fails** (listener is IPv4-only) | — |
-| upnp_on | PCP stand-in opens 21000 | `10.77.0.2:21000` | **paired** | fails (remembered route unreachable) |
+| upnp_on | PCP stand-in opens 21000+21001 | `10.77.0.2:21000` | **paired** | **connected** |
 | upnp_off | no mapping | `10.77.0.2:21000` | **fails** (WAN port closed — refused; LAN hint unreachable) | — |
 
 Except for the same network and a router that actually opens the port, everything
 fails. That is the starting point, and it is the honest answer to "what happens
 on a normal home network with nothing set up". The `upnp_on` row is the proof of
-rung 3's worth: the moment the router opens 21000 (here via the PCP stand-in),
-the dial from the internet reaches the host and pairing succeeds behind NAT —
-no forwarding configured by hand. (`connect` still fails on the name/route bug
-below, not the network.)
+rung 3's worth: the moment the router opens the ports (here via the PCP
+stand-in — 21000 for pairing, 21001 for the daemon that serves sessions), the
+dial from the internet reaches the host, pairing succeeds behind NAT, and the
+full session connects — no forwarding configured by hand.
 
 The earlier table's "paired" rows for cone/restricted/port_restricted/symmetric/
-double_nat were real runs, but only because the bench forwarded port 21000 at
-each router by hand (`nat_base_rules` adds a DNAT rule). No home router does
-that. Those rows answered a question nobody asked. The forwarded case is kept
-as a separate table (`--table` prints both): **when the router does forward the
-port** — what rung 3 builds towards — pairing succeeds behind every
-NAT kind, because the dial reaches the host's listener. `connect` only fails on
-the name ambiguity below, not the network.
+double_nat were real runs, but only because the bench forwarded the ports at
+each router by hand (`nat_base_rules` adds DNAT rules for 21000 and 21001 when
+`NETLAB_FORWARD=1`). No home router does that. Those rows answered a question
+nobody asked. The forwarded case is kept as a separate table (`--table` prints
+both): **when the router does forward the ports** — what rung 3 builds towards —
+pairing and connect succeed behind every NAT kind, because the dials reach the
+host's listener and its daemon.
 
-Two real bugs surface in the forwarded runs, independent of the network:
+Two real bugs surfaced in the forwarded runs, independent of the network:
 
 - **Name-based connect is ambiguous** in the bench: `several computers match
-  hostpc; use the device id`. Cause: the bench never cleans the client's data
-  directory between runs, so its store keeps one `hostpc` record per run (each
+  hostpc; use the device id`. Cause: the bench never cleaned the client's data
+  directory between runs, so its store kept one `hostpc` record per run (each
   run's host is a fresh identity with the same display name). It is a bench
   artifact, not an app fault — the app connects by device ID after a scan,
-  never by name. Fixed in the bench (task rz2 step 2).
+  never by name. Fixed in the bench (task rz2 step 2): both sides' data dirs
+  are cleaned per run, and the table connects by the device id the pairing
+  produced. The bench now also runs `rhydeskd` next to `share`, because
+  `connect` speaks the daemon protocol on 21001 while `share` is the one-use
+  pairing listener on 21000.
 - **IPv6 is dead end to end.** The share listener and daemon bind `0.0.0.0`
   (IPv4 wildcard), so an IPv6 dial never reaches them (`ipv6_one-share.log`
   shows the listener up but no claim). Task rz2 step 3.
