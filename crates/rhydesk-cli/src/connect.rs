@@ -55,7 +55,12 @@ pub fn run_connect(
     static_secret.zeroize();
     let mut computers = Computers::open(data_dir)?;
 
-    let mut established = client::establish(
+    // Task rz2 step 6: when the host cannot be reached, a normal person gets a
+    // plain sentence, not a socket error. The technical detail still follows on
+    // stderr from `main`. The whole attempt — remembered addresses, then the
+    // ones in the list — is raced for a few seconds, so the sentence arrives
+    // well inside the eight-second budget.
+    let mut established = match client::establish(
         &mut computers,
         &identity,
         &keys,
@@ -84,7 +89,18 @@ pub fn run_connect(
         // The CLI prints nothing while connecting; the phases are for the
         // app's session screen, which drives the flow through the FFI bridge.
         &mut |_| {},
-    )?;
+    ) {
+        Ok(established) => established,
+        Err(error) => {
+            writeln!(
+                out,
+                "Could not reach {}. It may be off or asleep, or its router is not forwarding the connection.",
+                options.name
+            )?;
+            out.flush()?;
+            return Err(error.into());
+        }
+    };
 
     writeln!(
         out,

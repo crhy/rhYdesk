@@ -101,6 +101,24 @@ Two real bugs surfaced in the forwarded runs, independent of the network:
   and connects. What remains is honest and not a bug: `ipv6_one` fails because
   the client side has no IPv6 address at all; there is nothing to dial.
 
+### What `connect` tries, in order, and how long it takes
+
+When a person runs `rhydesk connect <name>` the client races the peer's known
+addresses concurrently and takes the first that authenticates (task rz2 step 6):
+
+1. **Remembered routes** — the last address that worked, first.
+2. **The manual `--host` endpoint**, if one was given.
+3. **The peer's manual/user routes** — a DNS name with a bounded DNS wait.
+
+The race window is **3 s** (`client.rs`, `race_deadline`); each individual dial is
+bounded by `CONNECT_TIMEOUT_SECS` = **5 s** (`routes.rs`). A plain `connect` carries
+no ticket, so there is no mesh join and the answer — a session, or the plain
+"Could not reach …" sentence — arrives within about **3 s**, well inside the
+**8 s** budget. The one documented exception is a ticket that carries a mesh block:
+if no candidate answered within the race, the client joins the owner's mesh, which
+is bounded by `MESH_JOIN_LIMIT_SECS` (60 s), not cut short. On failure the person
+gets the plain sentence on stdout and the technical error on stderr.
+
 ## 4. Learning your own outside address without a company's server
 
 A side needs to know its public endpoint to be reachable. Four ways, no server:
