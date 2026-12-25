@@ -266,11 +266,19 @@ void main() {
     await tester.pumpWidget(RhYdeskApp(controller: phone(backend: backend), mobile: true));
     await tester.pumpAndSettle();
 
+    // Task rq1 step 7: the headline is one sentence without addresses or
+    // "mesh"; the raw reason sits behind "More".
     expect(find.text('The connection did not go through'), findsOneWidget);
-    expect(find.text('The computer did not answer.'), findsOneWidget);
+    expect(
+        find.text('The computer is in another network and rhYdesk cannot '
+            'reach it from there yet.'),
+        findsOneWidget);
     expect(find.text('Scan again'), findsOneWidget);
     expect(find.text('Enter 12 words'), findsOneWidget);
     expect(find.text('Dismiss'), findsOneWidget);
+    await tester.tap(find.text('More'));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('The computer did not answer.'), findsOneWidget);
     // A failure never wears the green success check.
     expect(find.byIcon(Icons.check_circle), findsNothing);
     expect(find.byIcon(Icons.error), findsOneWidget);
@@ -281,7 +289,8 @@ void main() {
     // rd57 (issue #26): every candidate failed, so the panel lists the routes
     // it dialled and — because this phone holds no 100.64.x.x address — says
     // plainly what is missing. rd58b reworded the advice: the app carries the
-    // mesh client itself, so scanning the computer's QR is a real join.
+    // mesh client itself, so scanning the computer's QR is a real join. Task
+    // rq1 step 7 puts the addresses and the advice behind "More".
     final backend = FakeBackend(machine: phoneMachine())..onMesh = false
       ..mesh = const MeshStatus(phase: 'not joined');
     backend.link = const LinkState(
@@ -292,6 +301,8 @@ void main() {
     await tester.pumpAndSettle();
 
     expect(find.text('The connection did not go through'), findsOneWidget);
+    await tester.tap(find.text('More'));
+    await tester.pumpAndSettle();
     expect(
         find.textContaining('Tried: 192.168.88.50:53317, 100.64.0.2:53317'),
         findsOneWidget);
@@ -308,6 +319,8 @@ void main() {
       ..link = const LinkState(phase: 'failed', triedAddresses: ['100.64.0.2:53317']);
     await tester.pumpWidget(RhYdeskApp(controller: phone(backend: backend), mobile: true));
     await tester.pumpAndSettle();
+    await tester.tap(find.text('More'));
+    await tester.pumpAndSettle();
     expect(find.textContaining('Tried: 100.64.0.2'), findsOneWidget);
     expect(find.textContaining('not on your rhYdesk mesh'), findsNothing);
   });
@@ -323,6 +336,8 @@ void main() {
     await tester.pumpWidget(RhYdeskApp(controller: phone(backend: backend), mobile: true));
     await tester.pumpAndSettle();
 
+    await tester.tap(find.text('More'));
+    await tester.pumpAndSettle();
     expect(find.textContaining('Tried: 100.64.0.2:53317'), findsOneWidget);
     expect(find.textContaining('not on your rhYdesk mesh'), findsNothing);
   });

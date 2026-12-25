@@ -79,6 +79,10 @@ void main() {
     final backend = FakeBackend(machine: meshMachine(), share: waiting());
     await openShare(tester, backend);
 
+    // The 420 px QR (task rq1) makes the window taller still, so the consent
+    // row sits below the scroll viewport until it is scrolled into view.
+    await tester.ensureVisible(meshConsentSwitch());
+    await tester.pumpAndSettle();
     await tester.tap(meshConsentSwitch());
     // Re-issuing lands on the "starting" phase, whose spinner animates
     // forever, so pump one frame; the state is set by the tap.

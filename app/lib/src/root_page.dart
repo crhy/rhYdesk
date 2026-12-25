@@ -461,7 +461,9 @@ class _BottomStrip extends StatelessWidget {
               onSelectionChanged: (values) => controller.setTheme(values.first),
             ),
           const SizedBox(width: 8),
-          OutlinedButton(
+          // The big main button (task rq1 step 6): showing the code is the
+          // first thing a new host does, so it is filled, not outlined.
+          FilledButton(
             onPressed: () =>
                 showShareDialog(context, controller, title: 'Show QR code'),
             child: const Text('Show QR code'),

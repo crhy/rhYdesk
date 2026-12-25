@@ -186,6 +186,9 @@ class Controller extends ChangeNotifier {
   // window and after a revoke, so the once-a-second poll never re-runs the
   // headscale CLI; null until the first read.
   List<MeshPhoneRow>? _meshPhones;
+  // Whether this machine is the mesh owner (task rq1 step 7), read together
+  // with the phone list; null until the first read.
+  bool? _meshOwner;
 
   // The rd26 in-app session: the state the session screen reads, the newest
   // frame, the name being connected to, and the poll period (a live session
@@ -509,11 +512,24 @@ class Controller extends ChangeNotifier {
     return _meshPhones!;
   }
 
+  /// Whether this machine is the mesh owner (task rq1 step 7): the share dialog
+  /// offers "Let a phone join my mesh" only where it can work. Derived from the
+  /// bridge's plain refusal - a non-owner's phone list throws - so no new FFI
+  /// function is needed.
+  bool isMeshOwner() {
+    if (_meshPhones == null) _refreshMeshPhones();
+    return _meshOwner ?? false;
+  }
+
   void _refreshMeshPhones() {
     try {
       _meshPhones = backend.listMeshPhones();
-    } on FfiError {
+      _meshOwner = true;
+    } on FfiError catch (error) {
       _meshPhones = const [];
+      // The bridge's plain refusal names a non-owner; any other failure is a
+      // transient one on a machine that is still the owner.
+      _meshOwner = !error.message.contains('not the mesh owner');
     }
   }
 

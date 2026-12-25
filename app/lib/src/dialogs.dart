@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter/services.dart';
@@ -379,6 +380,9 @@ class _ShareDialogState extends State<_ShareDialog> {
         phase != SharePhase.failed &&
         phase != SharePhase.approved;
     return AlertDialog(
+      // The QR is the window's main element at 420 px beside the host details
+      // (task rq1 step 3); the default AlertDialog width would overflow it.
+      constraints: const BoxConstraints(maxWidth: 640),
       title: Text(widget.title),
       content: _content(share, phase),
       actions: [
@@ -434,10 +438,10 @@ class _ShareDialogState extends State<_ShareDialog> {
     }
   }
 
-  // The QR sits beside the host details so the whole window fits a 600 px-tall
-  // window even with the twelve words (design asks for condensed rows in small
-  // windows); the 8 px base spacing is kept throughout. The scroll view keeps
-  // the dialog inside the window once the mesh section adds its rows.
+  // The QR is the window's main element (task rq1 step 3): the 420 px white
+  // card sits beside the host details; the scroll view keeps the dialog
+  // inside the window once the mesh section adds its rows. Tapping the QR
+  // opens it full screen.
   Widget _windowContent(ShareState share) {
     final countdown = widget.controller.shareCountdown;
     return SingleChildScrollView(
@@ -534,13 +538,6 @@ class _ShareDialogState extends State<_ShareDialog> {
             ],
           ),
           Row(
-            children: [
-              Switch(value: _meshInvite, onChanged: _toggleMeshInvite),
-              const SizedBox(width: 8),
-              const Text('Let a phone join my mesh'),
-            ],
-          ),
-          Row(
             key: const ValueKey<String>('share-clipboard'),
             children: [
               Switch(value: _clipboard, onChanged: _toggleClipboard),
@@ -548,6 +545,25 @@ class _ShareDialogState extends State<_ShareDialog> {
               const Text('Copy and paste (clipboard)'),
             ],
           ),
+          // Task rq1 step 7: "Let a phone join my mesh" only works on the mesh
+          // owner, so it is offered there and nowhere else, inside an Expert
+          // section - a non-owner's copy fails with "this machine is not the
+          // mesh owner" and is hidden instead.
+          if (widget.controller.isMeshOwner()) ...[
+            const SizedBox(height: 12),
+            Text(
+              'Expert',
+              style: Theme.of(context).textTheme.bodySmall,
+            ),
+            const SizedBox(height: 4),
+            Row(
+              children: [
+                Switch(value: _meshInvite, onChanged: _toggleMeshInvite),
+                const SizedBox(width: 8),
+                const Text('Let a phone join my mesh'),
+              ],
+            ),
+          ],
           _meshSection(share),
         ],
       ),
@@ -603,27 +619,86 @@ class _ShareDialogState extends State<_ShareDialog> {
     );
   }
 
-  // The QR is inverted in dark mode as rhY asked: light modules on the dark
-  // surface; in light mode, dark modules on white. The fixed box keeps the
-  // AlertDialog's IntrinsicWidth from asking the QR's LayoutBuilder for
-  // intrinsic dimensions, which a LayoutBuilder cannot compute.
-  Widget _qr(String data) {
-    final dark = Theme.of(context).brightness == Brightness.dark;
-    final background = dark ? kDarkSurface : Colors.white;
-    final modules = dark ? kDarkText : Colors.black;
-    return SizedBox(
-      width: 200,
-      height: 200,
-      child: QrImageView(
-        data: data,
-        size: 200,
-        padding: const EdgeInsets.all(10),
-        errorCorrectionLevel: QrErrorCorrectLevel.M,
-        backgroundColor: background,
-        eyeStyle: QrEyeStyle(eyeShape: QrEyeShape.square, color: modules),
-        dataModuleStyle: QrDataModuleStyle(
-            dataModuleShape: QrDataModuleShape.square, color: modules),
-        semanticsLabel: 'Share invitation QR code',
+  // Task rq1 step 3: the share QR is the window's main element - 420 logical
+  // pixels, an integer number of pixels per module and a 4-module white quiet
+  // zone. The read table measured light-on-dark measurably worse than the
+  // white card (mesh: 0.2 vs 0.3 of the frame at 1080p), so the card is white
+  // even in the dark window. Tapping it opens it full screen. The fixed box
+  // keeps the AlertDialog's IntrinsicWidth from asking the QR's LayoutBuilder
+  // for intrinsic dimensions, which a LayoutBuilder cannot compute.
+  Widget _qr(String data, {double box = 420}) {
+    final code = _shareQrCode(data);
+    if (code == null) {
+      return SizedBox(width: box, height: box);
+    }
+    final modulePx = (box / (code.moduleCount + 8)).floor();
+    final content = modulePx * code.moduleCount.toDouble();
+    final pad = modulePx * 4.0;
+    return GestureDetector(
+      onTap: () => _showFullScreenQr(data),
+      child: Container(
+        color: Colors.white,
+        padding: EdgeInsets.all(pad),
+        child: SizedBox(
+          width: content,
+          height: content,
+          child: QrImageView.withQr(
+            qr: code,
+            size: content,
+            padding: EdgeInsets.zero,
+            errorCorrectionLevel: QrErrorCorrectLevel.M,
+            backgroundColor: Colors.white,
+            eyeStyle: const QrEyeStyle(
+                eyeShape: QrEyeShape.square, color: Colors.black),
+            dataModuleStyle: const QrDataModuleStyle(
+                dataModuleShape: QrDataModuleShape.square,
+                color: Colors.black),
+            semanticsLabel: 'Share invitation QR code',
+          ),
+        ),
+      ),
+    );
+  }
+
+  // The share QR image carries the raw payload bytes (task rq1 step 2): the
+  // RHYD1: text form is what the phone scans back and what the CLI prints;
+  // the image itself is the bytes - no prefix, no base64, one QR version
+  // smaller. Other codes (protected envelope, wallet bundle) stay text.
+  static QrCode? _shareQrCode(String data) {
+    if (data.isEmpty) return null;
+    if (data.startsWith('RHYD1:')) {
+      final body = data.substring(6);
+      final padding = (4 - body.length % 4) % 4;
+      try {
+        final bytes = base64Url.decode(body + '=' * padding);
+        return QrCode.fromUint8List(
+          data: bytes,
+          errorCorrectLevel: QrErrorCorrectLevel.M,
+        );
+      } on FormatException {
+        return null;
+      }
+    }
+    return QrCode.fromData(data: data, errorCorrectLevel: QrErrorCorrectLevel.M);
+  }
+
+  // Tapping the QR opens it full screen: the biggest square the window has,
+  // integer pixels per module, on the dark surface around the white card.
+  void _showFullScreenQr(String data) {
+    showDialog<void>(
+      context: context,
+      builder: (context) => Dialog(
+        backgroundColor: kDarkSurface,
+        child: LayoutBuilder(
+          builder: (context, constraints) {
+            final side = constraints.maxWidth < constraints.maxHeight
+                ? constraints.maxWidth
+                : constraints.maxHeight;
+            return SingleChildScrollView(
+              child: Center(child: _qr(data, box: (side * 0.92).floorToDouble())),
+            );
+          },
+        ),
       ),
     );
   }

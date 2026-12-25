@@ -346,7 +346,10 @@ void main() {
     await tester.pump(const Duration(seconds: 1));
     await tester.pump();
     expect(find.text('The connection did not go through'), findsOneWidget);
-    expect(find.text('the computer refused the link'), findsOneWidget);
+    // Task rq1 step 7: the raw reason sits behind "More".
+    await tester.tap(find.text('More'));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('the computer refused the link'), findsOneWidget);
     expect(find.text('Scan again'), findsOneWidget);
 
     // "Scan again" reopens the camera for a fresh attempt.

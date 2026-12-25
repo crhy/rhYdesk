@@ -595,10 +595,11 @@ String meshStatusLabel(MeshStatus mesh) => switch (mesh.phase) {
     };
 
 /// The failed link (task rd27): the bridge's plain-language reason and the
-/// ways forward — scan again, or enter the invitation by hand. When every
-/// candidate failed (rd57) the panel also names the addresses it dialled and,
-/// when the phone itself is off the mesh, says what to do first.
-class LinkFailedPanel extends StatelessWidget {
+/// ways forward — scan again, or enter the invitation by hand. Task rq1 step 7:
+/// the headline is one sentence without addresses or "mesh" - the computer is
+/// in another network and rhYdesk cannot reach it from there yet - with the
+/// raw reason, the dialled addresses and the mesh advice behind a small "More".
+class LinkFailedPanel extends StatefulWidget {
   const LinkFailedPanel({
     super.key,
     required this.controller,
@@ -613,19 +614,29 @@ class LinkFailedPanel extends StatelessWidget {
   final VoidCallback onScan;
 
   @override
+  State<LinkFailedPanel> createState() => _LinkFailedPanelState();
+}
+
+class _LinkFailedPanelState extends State<LinkFailedPanel> {
+  bool _showMore = false;
+
+  @override
   Widget build(BuildContext context) {
     // rd57: the tried list is the signal that the whole candidate list was
     // dialled and every one failed; the mesh advice is added only when this
     // phone has no mesh address of its own to blame the failure on.
-    final tried = link.triedAddresses;
-    final body = [
-      link.error ?? 'The computer did not accept the request.',
+    final tried = widget.link.triedAddresses;
+    final summary = 'The computer is in another network and rhYdesk cannot '
+        'reach it from there yet.';
+    final details = [
+      widget.link.error ?? 'The computer did not accept the request.',
       if (tried.isNotEmpty) 'Tried: ${tried.join(', ')}',
       if (tried.isNotEmpty &&
-          controller.backend.meshStatus().phase == 'not joined' &&
-          !controller.backend.deviceOnMesh())
+          widget.controller.backend.meshStatus().phase == 'not joined' &&
+          !widget.controller.backend.deviceOnMesh())
         meshJoinAdvice(),
     ].join('\n');
+    final body = _showMore ? '$summary\n\n$details' : summary;
     return _Panel(
       title: 'The connection did not go through',
       body: body,
@@ -633,18 +644,23 @@ class LinkFailedPanel extends StatelessWidget {
       failed: true,
       actions: [
         FilledButton(
-          onPressed: onScan,
+          onPressed: widget.onScan,
           style: FilledButton.styleFrom(minimumSize: const Size.fromHeight(48)),
           child: const Text('Scan again'),
         ),
         const SizedBox(height: 8),
         OutlinedButton(
-          onPressed: onManual,
+          onPressed: widget.onManual,
           child: const Text('Enter 12 words'),
         ),
         const SizedBox(height: 8),
         TextButton(
-          onPressed: controller.cancelLink,
+          onPressed: () => setState(() => _showMore = !_showMore),
+          child: Text(_showMore ? 'Less' : 'More'),
+        ),
+        const SizedBox(height: 8),
+        TextButton(
+          onPressed: widget.controller.cancelLink,
           child: const Text('Dismiss'),
         ),
       ],

@@ -10,8 +10,8 @@ import 'package:rhydesk/src/fake_backend.dart';
 import 'package:rhydesk/src/native/api.dart';
 import 'package:rhydesk/src/native/flows.dart';
 
-/// Design 03: the share window — QR (inverted in dark mode as rhY asked), the
-/// twelve words of a protected invitation, the expiry countdown, the host's
+/// Design 03: the share window — QR (a white card in both themes, task rq1),
+/// the twelve words of a protected invitation, the expiry countdown, the host's
 /// pairing prompt and "Revoke and new QR" behind an "Are you sure?".
 const int nowSecs = 1700000000;
 
@@ -133,15 +133,18 @@ void main() {
     expect(dark, greaterThan(100));
   });
 
-  testWidgets('the QR is inverted: light modules on the dark surface',
+  testWidgets('the QR stays a white card in the dark theme',
       (tester) async {
+    // Task rq1: the read table measured light-on-dark QRs reading worse than
+    // a white card (0.2-0.3 vs 0.3-0.5 of the frame), so the dark window keeps
+    // the white card with dark modules instead of inverting.
     final backend = FakeBackend(machine: machine('dark'), share: waiting());
     await openShare(tester, backend);
 
     final (corner, dark, light) = await renderQr(tester);
-    // The corner is the dark surface (#0D1721); the modules are light (#EDF5FC).
-    expect(corner, lessThan(60));
-    expect(light, greaterThan(100));
+    // The corner is the white card (#FFFFFF); the modules are dark.
+    expect(corner, greaterThan(200));
+    expect(dark, greaterThan(100));
   });
 
   testWidgets('a protected invitation shows the twelve words',
@@ -378,7 +381,12 @@ void main() {
     expect(tester.widget<Switch>(find.descendant(of: row, matching: find.byType(Switch))).value,
         isTrue);
 
-    await tester.tap(find.descendant(of: row, matching: find.byType(Switch)));
+    // The 420 px QR pushes the switch rows below the fold of the 600 px test
+    // surface; scroll them into view before tapping (task rq1 step 3).
+    final switchFinder = find.descendant(of: row, matching: find.byType(Switch));
+    await tester.ensureVisible(switchFinder);
+    await tester.pumpAndSettle();
+    await tester.tap(switchFinder);
     await tester.pump();
 
     expect(backend.spawned.last, ['share', 'quick', '--no-clipboard']);

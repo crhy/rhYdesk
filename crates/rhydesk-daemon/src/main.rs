@@ -38,41 +38,48 @@ use rhydesk_daemon::{
     },
     win_ui::WindowsHostUi,
     zenity_ui::ZenityHostUi,
-    DaemonError,
+    DaemonError, NO_IDENTITY_EXIT_CODE,
 };
 use rhydesk_transport::StaticKeys;
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let failed = match run(&args) {
-        Ok(()) => false,
+    let code = match run(&args) {
+        // The supervised path records its own end code (the no-identity stop);
+        // the plain path ends at 0.
+        Ok(()) => rhydesk_daemon::supervisor::last_exit_code(),
+        // Task rq1 step 6: no identity is a plain error the host ends with,
+        // not a state to wait in. The supervisor watches for this code and
+        // stops its restart loop instead of restarting a host that has
+        // nothing to serve.
+        Err(DaemonError::NoIdentity) => {
+            let error = DaemonError::NoIdentity;
+            eprintln!("error: {error}");
+            NO_IDENTITY_EXIT_CODE
+        }
         Err(error) => {
             eprintln!("error: {error}");
-            true
+            1
         }
     };
-    leave(failed)
+    leave(code)
 }
 
 /// End the process now that the hub has stopped and released everything. Not
 /// through `exit()`: after a session NVIDIA's libnvcuvid can deadlock in its
 /// own exit handler, and a host that never ends is never started again.
 #[cfg(unix)]
-fn leave(failed: bool) -> ExitCode {
+fn leave(code: i32) -> ExitCode {
     use std::io::Write;
     let _ = std::io::stdout().flush();
     let _ = std::io::stderr().flush();
     // SAFETY: `_exit` only ends the process; nothing is left to clean up.
-    unsafe { libc::_exit(i32::from(failed)) }
+    unsafe { libc::_exit(code) }
 }
 
 #[cfg(not(unix))]
-fn leave(failed: bool) -> ExitCode {
-    if failed {
-        ExitCode::FAILURE
-    } else {
-        ExitCode::SUCCESS
-    }
+fn leave(code: i32) -> ExitCode {
+    ExitCode::from(code as u8)
 }
 
 fn run(args: &[String]) -> Result<(), DaemonError> {

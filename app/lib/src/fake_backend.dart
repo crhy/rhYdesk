@@ -83,6 +83,11 @@ class FakeBackend implements Backend {
   /// phones yet.
   List<MeshPhoneRow> meshPhones = const [];
 
+  /// Whether this machine is the mesh owner (task rq1 step 7). On by default,
+  /// matching the real bridge for an owner; a test sets it false to drive the
+  /// share dialog's hidden "Let a phone join my mesh" switch.
+  bool meshOwner = true;
+
   /// The wallet's desktops and the link's state; tests set the link's phase
   /// directly to drive the phrase and linked screens.
   final List<WalletRow> _wallet;
@@ -473,7 +478,17 @@ class FakeBackend implements Backend {
   }
 
   @override
-  List<MeshPhoneRow> listMeshPhones() => meshPhones;
+  List<MeshPhoneRow> listMeshPhones() {
+    // Task rq1 step 7: the real bridge refuses a non-owner with a plain error;
+    // the controller reads that refusal as "not the mesh owner" and hides the
+    // mesh switch, so the fake must refuse too.
+    if (!meshOwner) {
+      throw const FfiError(
+        message: 'this machine is not the mesh owner; run the owner setup first',
+      );
+    }
+    return meshPhones;
+  }
 
   @override
   void cancelMeshInvite({required BigInt keyId}) {

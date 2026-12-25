@@ -58,10 +58,12 @@ void main() {
     addTearDown(tester.view.resetPhysicalSize);
   }
 
-  test('the scanner asks the camera for 1280x720, not 720x480', () {
-    // At ResolutionPreset.medium the share QR only decoded at 70 % of the
-    // frame height; at high it decodes from 30 % (the cases below).
-    expect(kScannerResolution, ResolutionPreset.high);
+  test('the scanner asks the camera for 1920x1080, not 720x480', () {
+    // Task rq1 step 4: at ResolutionPreset.medium the share QR only decoded
+    // at 70 % of the frame height; the read table measured the long mesh code
+    // reading at 0.2-0.3 of a 1080p frame and surviving tilt and glare that
+    // 720p could not.
+    expect(kScannerResolution, ResolutionPreset.veryHigh);
   });
 
   testWidgets('a phone-distance frame of the share QR decodes at 1280x720',
