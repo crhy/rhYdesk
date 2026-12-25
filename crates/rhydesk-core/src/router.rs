@@ -5,8 +5,10 @@
 //! route's next hop.
 //!
 //! The setting lives in `router.json` (`{"opening": bool}`) in the data dir and
-//! defaults to off (task rz2 step 4): the app does not touch the router until
-//! the user turns it on (step 5 flips the default after the safety proof).
+//! defaults to ON (task rz2 step 5): the safety proof landed before the flip —
+//! a stranger gets no byte back on every listener, connections are limited per
+//! address and in total, and a slow sender is cut off. An explicit
+//! `{"opening": false}` still turns it off.
 
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream, UdpSocket};
@@ -399,19 +401,24 @@ fn natpmp_close_at(gw: Ipv4Addr, port: u16, internal: u16) -> Result<(), RouterE
 }
 
 /// The opening setting: `router.json` `{"opening": bool}` in the data dir. A
-/// missing or malformed record is off — the app does not touch the router
-/// until the user turns it on (task rz2 step 4).
+/// missing or malformed record is ON (task rz2 step 5): the safety proof landed
+/// before the flip. An explicit `{"opening": false}` turns it off.
 #[derive(serde::Deserialize)]
 struct RouterSettings {
-    #[serde(default)]
+    #[serde(default = "default_opening")]
     opening: bool,
+}
+
+fn default_opening() -> bool {
+    true
 }
 
 pub fn opening(data_dir: &std::path::Path) -> bool {
     std::fs::read(data_dir.join(ROUTER_FILE))
         .ok()
         .and_then(|contents| serde_json::from_slice::<RouterSettings>(&contents).ok())
-        .is_some_and(|settings| settings.opening)
+        .map(|settings| settings.opening)
+        .unwrap_or(true)
 }
 
 pub fn set_opening(data_dir: &std::path::Path, on: bool) -> io::Result<()> {
@@ -593,16 +600,18 @@ eth0\t0001A8C0\t00000000\t0001\t0\t0\t100\t00FFFFFF\t0\t0\t0\n";
     }
 
     #[test]
-    fn the_opening_setting_defaults_to_off_and_reads_the_record() {
+    fn the_opening_setting_defaults_to_on_and_reads_the_record() {
+        // Task rz2 step 5: the safety proof landed before the flip, so a
+        // missing or malformed record is ON; an explicit false is off.
         let dir = std::env::temp_dir().join(format!("rhYdesk-router-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        assert!(!opening(&dir), "no record: off");
+        assert!(opening(&dir), "no record: on");
         set_opening(&dir, true).unwrap();
         assert!(opening(&dir));
         set_opening(&dir, false).unwrap();
         assert!(!opening(&dir));
         std::fs::write(dir.join(ROUTER_FILE), b"{not json").unwrap();
-        assert!(!opening(&dir), "malformed record: off");
+        assert!(opening(&dir), "malformed record: on");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

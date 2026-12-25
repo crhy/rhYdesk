@@ -15,7 +15,7 @@
 use std::io::Write;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rhydesk_directory::{
     validate_name, Access, Computers, ComputersError, GrantStore, PeerRecord, Platform, ScopeFlag,
@@ -36,7 +36,7 @@ use zeroize::Zeroize;
 
 use crate::messages::{SessionMessage, SessionOutcome};
 use crate::preface::{
-    parse_client_preface, write_preface, HostError, HostPreface, PREFACE_VERSION,
+    parse_client_preface, read_preface_deadline, write_preface, HostPreface, PREFACE_VERSION,
 };
 use crate::{hex_decode, load_identity, CliError};
 
@@ -48,6 +48,10 @@ pub const DEFAULT_TIMEOUT_SECS: u64 = 300;
 
 /// How long a single claim may stall before it is dropped, in seconds.
 const CLAIM_TIMEOUT_SECS: u64 = 60;
+
+/// The whole claim preface must arrive within this from the connection (task
+/// rz2 step 5): a slow sender is cut off, never kept alive by trickled bytes.
+const CLAIM_READ_SECS: u64 = 10;
 
 /// What `share` was asked to do.
 pub struct ShareOptions {
@@ -255,6 +259,9 @@ pub fn run_share(
     let refresh_every =
         Duration::from_secs(u64::from(rhydesk_core::router::DEFAULT_LIFETIME_SECS) / 2);
     let mut next_refresh = Instant::now() + refresh_every;
+    // Task rz2 step 5: connection limits per address and in total, on the
+    // wall clock. A flood is dropped silently - no byte, no claim handling.
+    let mut limiter = rhydesk_core::protocol::ConnectionLimiter::new();
     listener.set_nonblocking(true)?;
     loop {
         if Instant::now() >= deadline {
@@ -287,6 +294,17 @@ pub fn run_share(
         // The dual-stack listener delivers an IPv4 claimant as a mapped address;
         // the log and the grant carry the plain form (task rz2 step 3).
         let peer_addr = rhydesk_core::unmapped(peer_addr);
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|since| since.as_secs())
+            .unwrap_or(0);
+        if !limiter.allow(peer_addr, now) {
+            // Over the limit: the stream closes with no byte back, and the
+            // claim is never handled (task rz2 step 5).
+            writeln!(out, "claim from {peer_addr} dropped (limit)")?;
+            out.flush()?;
+            continue;
+        }
         stream.set_nonblocking(false)?;
         stream.set_nodelay(true)?;
         writeln!(out, "claim from {peer_addr}")?;
@@ -422,7 +440,10 @@ fn handle_claim(
     out: &mut impl Write,
 ) -> Result<ClaimOutcome, CliError> {
     stream.set_read_timeout(Some(Duration::from_secs(CLAIM_TIMEOUT_SECS)))?;
-    let bytes = crate::preface::read_preface(&mut stream)?;
+    // Task rz2 step 5: the whole preface must arrive within CLAIM_READ_SECS of
+    // the connection — a slow sender is cut off, never kept alive by trickles.
+    let deadline = Instant::now() + Duration::from_secs(CLAIM_READ_SECS);
+    let bytes = read_preface_deadline(&mut stream, deadline)?;
     let claimed = parse_client_preface(&bytes)?;
     let device_id = DeviceId::from_public_key(claimed.public_key.as_bytes());
 
@@ -448,7 +469,7 @@ fn handle_claim(
         .is_some_and(|grant| grant.is_revoked())
     {
         let reason = "access revoked";
-        refuse(&mut stream, out, reason)?;
+        refuse(out, reason)?;
         return Ok(ClaimOutcome::Denied {
             reason: reason.to_string(),
         });
@@ -460,7 +481,7 @@ fn handle_claim(
         Some(id) => id,
         None => {
             let reason = "malformed claim";
-            refuse(&mut stream, out, reason)?;
+            refuse(out, reason)?;
             return Ok(ClaimOutcome::Denied {
                 reason: reason.to_string(),
             });
@@ -475,7 +496,7 @@ fn handle_claim(
         Ok(invitation) => invitation,
         Err(error) => {
             let reason = redeem_reason(&error);
-            refuse(&mut stream, out, &reason)?;
+            refuse(out, &reason)?;
             return Ok(ClaimOutcome::Denied { reason });
         }
     };
@@ -613,7 +634,7 @@ fn handle_receipt(
         Ok(grant) => crate::scope_names(grant.scope()),
         Err(_) => {
             let reason = "no active grant for this device";
-            refuse(stream, out, reason)?;
+            refuse(out, reason)?;
             return Ok(ClaimOutcome::Denied {
                 reason: reason.to_string(),
             });
@@ -653,13 +674,11 @@ fn handle_receipt(
     })
 }
 
-/// Write the host's refusal to start the handshake and note it.
-fn refuse(stream: &mut TcpStream, out: &mut impl Write, reason: &str) -> Result<(), CliError> {
-    let error = HostError {
-        v: PREFACE_VERSION,
-        error: reason.to_string(),
-    };
-    write_preface(stream, &error)?;
+/// Note a refused claim and close with no byte back: a stranger without a
+/// paired key or a valid code gets silence (task rz2 step 5). The owner sees
+/// the refusal in the share log; the claimant's stream closes when
+/// `handle_claim` returns, with nothing written to it.
+fn refuse(out: &mut impl Write, reason: &str) -> Result<(), CliError> {
     writeln!(out, "claim refused: {reason}")?;
     out.flush()?;
     Ok(())
@@ -735,5 +754,113 @@ mod tests {
             claim_scope(Permissions::VIEW | Permissions::CONTROL),
             ScopeFlags::from_flags([ScopeFlag::View, ScopeFlag::Control])
         );
+    }
+
+    fn share_preface(public_key: &str, invitation: Option<&str>, receipt: Option<bool>) -> Vec<u8> {
+        let mut text = format!("{{\"v\":2,\"public_key\":\"{public_key}\"");
+        if let Some(invitation) = invitation {
+            text.push_str(&format!(",\"invitation\":\"{invitation}\""));
+        }
+        if let Some(receipt) = receipt {
+            text.push_str(&format!(",\"receipt\":{receipt}"));
+        }
+        text.push('}');
+        text.into_bytes()
+    }
+
+    fn share_test_dir(name: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |since| since.as_nanos());
+        let dir = std::env::temp_dir().join(format!("rhydesk-cli-{name}-{nanos}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn a_stranger_with_an_unknown_invitation_gets_no_byte_back_on_the_share_listener() {
+        // Task rz2 step 5: a claimant carrying an invitation the host never
+        // issued is refused in silence - the connection closes with no byte
+        // back, and the refusal lives only in the share log.
+        use std::io::{Read, Write};
+        let dir = share_test_dir("stranger-unknown-invite");
+        let identity = Identity::generate();
+        let keys = StaticKeys::generate();
+        let book = InvitationBook::new();
+        let clock = MonotonicClock::new();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut client = TcpStream::connect(addr).unwrap();
+        let (server, peer_addr) = listener.accept().unwrap();
+
+        let key = rhydesk_core::hex_encode(identity.public_key().as_bytes());
+        let preface = share_preface(&key, Some(&"ab".repeat(rhydesk_invite::ID_LEN)), None);
+        client
+            .write_all(&(preface.len() as u32).to_be_bytes())
+            .unwrap();
+        client.write_all(&preface).unwrap();
+
+        let mut out: Vec<u8> = Vec::new();
+        let outcome = handle_claim(
+            server, peer_addr, &identity, &keys, &book, &clock, &dir, &mut out,
+        )
+        .unwrap();
+        assert!(
+            matches!(outcome, ClaimOutcome::Denied { .. }),
+            "an unknown invitation is denied, got {outcome:?}"
+        );
+
+        let mut buf = [0u8; 64];
+        let got = client.read(&mut buf).unwrap();
+        assert_eq!(got, 0, "the stranger gets no byte back");
+        assert!(
+            String::from_utf8_lossy(&out).contains("invitation is unknown or was cancelled"),
+            "the share log names the refusal"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_receipt_stranger_gets_no_byte_back() {
+        // Task rz2 step 5: a receipt request from a device with no active
+        // grant is refused in silence - no byte back, the reason in the log.
+        use std::io::{Read, Write};
+        let dir = share_test_dir("receipt-stranger");
+        let identity = Identity::generate();
+        let keys = StaticKeys::generate();
+        let book = InvitationBook::new();
+        let clock = MonotonicClock::new();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut client = TcpStream::connect(addr).unwrap();
+        let (server, peer_addr) = listener.accept().unwrap();
+
+        let key = rhydesk_core::hex_encode(identity.public_key().as_bytes());
+        let preface = share_preface(&key, None, Some(true));
+        client
+            .write_all(&(preface.len() as u32).to_be_bytes())
+            .unwrap();
+        client.write_all(&preface).unwrap();
+
+        let mut out: Vec<u8> = Vec::new();
+        let outcome = handle_claim(
+            server, peer_addr, &identity, &keys, &book, &clock, &dir, &mut out,
+        )
+        .unwrap();
+        assert!(
+            matches!(outcome, ClaimOutcome::Denied { .. }),
+            "a receipt stranger is denied, got {outcome:?}"
+        );
+
+        let mut buf = [0u8; 64];
+        let got = client.read(&mut buf).unwrap();
+        assert_eq!(got, 0, "the receipt stranger gets no byte back");
+        assert!(
+            String::from_utf8_lossy(&out).contains("no active grant for this device"),
+            "the share log names the refusal"
+        );
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

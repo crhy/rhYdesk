@@ -31,14 +31,15 @@ different external ports and classifies the mapping (`build/netlab/logs/`).
 |---|---|---|---|
 | 1. Same network | mDNS + direct LAN IP | `same_lan` | **Pairs and connects.** Claim from `10.10.1.6`, approved (`same_lan-share.log`); the session runs over the daemon. |
 | 2. IPv6 | Dial the host's global IPv6 directly | `ipv6_one`, `ipv6_both` | **Works when both sides have IPv6** (`ipv6_both` pairs and connects). `ipv6_one` still fails — the client side has no IPv6 at all. |
-| 3. Router opens the port | PCP / NAT-PMP / UPnP IGD mapping | `upnp_on` | **Built** (task rz2 step 4): `rhydesk-core/src/router.rs` speaks PCP, then NAT-PMP, then UPnP IGD; with `router.json {"opening": true}` the app asks its own router — `share` opens the pairing port, the daemon opens the session port on its tick. The bench's `upnp_on` proves the app's own PCP request lands (`PCP MAPPING ext=21000`, `ext=21001` in the stand-in log). Default off until step 5. |
+| 3. Router opens the port | PCP / NAT-PMP / UPnP IGD mapping | `upnp_on` | **Built** (task rz2 step 4): `rhydesk-core/src/router.rs` speaks PCP, then NAT-PMP, then UPnP IGD; with `router.json {"opening": true}` the app asks its own router — `share` opens the pairing port, the daemon opens the session port on its tick. The bench's `upnp_on` proves the app's own PCP request lands (`PCP MAPPING ext=21000`, `ext=21001` in the stand-in log). On by default (task rz2 step 5); the daemon runs the open off its accept loop so a silent router never delays a connection. |
 | 4. No mapping at all | Port stays closed | `upnp_off` | **Fails.** No claim arrives; the WAN port is closed (`upnp-off (no mapping, port closed)`). |
 | 5. Both sides open at once | UDP hole punching, phone carries the addresses | `symmetric`, `double_nat` | **Not yet.** rhYdesk is TCP-only today; see §5. |
 
 Rung 1 works today. Rung 2 works when both sides have IPv6 (task rz2 step 3).
 Rung 3 is built (task rz2 step 4): rhYdesk asks its own router — PCP, then
-NAT-PMP, then UPnP IGD — when the opening setting is on; the bench's `upnp_on`
-turns the setting on and the stand-in log shows the app's request. Rung 4 is
+NAT-PMP, then UPnP IGD — when the opening setting is on, which it is by default
+(task rz2 step 5); the bench's `upnp_on` turns the setting on and the stand-in
+log shows the app's request. Rung 4 is
 exactly the case hole punching exists for. Rung 5 is the general case and is
 the next real step (§5, task rz3).
 
@@ -178,14 +179,25 @@ A mapped port is reachable from anywhere. The rules:
 
 - **Unpaired senders get no answer at all.** No banner, no version, no hint that
   rhYdesk is there. The first packet must already prove a paired key or carry a
-  fresh invitation code; anything else is dropped silently.
+  fresh invitation code; anything else is dropped silently. **Built** (task rz2
+  step 5): a refused claimant — unknown invitation, revoked device, incoming
+  off, a stranger on the daemon port — gets the connection closed with no byte
+  back on both the share listener (`host.rs`) and the daemon (`session.rs`); the
+  owner still sees the attempt in the log and the red warning.
 - **Nothing secret before proof.** The invitation secret is revealed only after
   the key or code checks out; the QR/words are the only secret and are entered
   once (`DESIGN.md:51`).
 - **Limits per source address.** Rate-limit per IP so a stranger cannot spray.
+  **Built** (task rz2 step 5): `ConnectionLimiter` (`protocol.rs`) admits at most
+  6 connections per address and 30 in total per 60 s window; over the limit the
+  connection is dropped silently and the claim is never handled. A slow sender is
+  cut off by an absolute deadline on the whole hello/preface read, not a
+  per-read timeout a trickle resets.
 - **The router port is opened only while incoming connections are on, with an
   expiry, and closed when they are switched off.** The bench maps with a TTL
-  (`upnp_on`, 3600 s) and `upnp_off` leaves it closed — matching this rule.
+  (`upnp_on`, 3600 s) and `upnp_off` leaves it closed — matching this rule. The
+  open runs off the daemon's accept loop, so a router that does not answer never
+  delays a waiting connection.
 
 ## 8. Every place today that asks for sudo, a terminal, a network setting or a password
 

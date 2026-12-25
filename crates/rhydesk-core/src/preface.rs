@@ -136,6 +136,29 @@ pub fn write_preface<W: Write>(writer: &mut W, message: &impl Serialize) -> Resu
     Ok(())
 }
 
+/// Read one bounded preface frame with an absolute deadline across the whole
+/// read: a slow sender is cut off at the deadline, never kept alive by
+/// trickled bytes (task rz2 step 5).
+pub fn read_preface_deadline(
+    stream: &mut std::net::TcpStream,
+    deadline: std::time::Instant,
+) -> Result<Vec<u8>, CoreError> {
+    let mut length = [0u8; 4];
+    crate::protocol::read_exact_by(stream, &mut length, deadline)?;
+    let declared = u32::from_be_bytes(length);
+    if usize::try_from(declared)
+        .map_err(|_| CoreError::Protocol("preface length out of range".into()))?
+        > PREFACE_MAX_BYTES
+    {
+        return Err(CoreError::Protocol(format!(
+            "preface declares {declared} bytes, over the {PREFACE_MAX_BYTES}-byte limit"
+        )));
+    }
+    let mut payload = vec![0u8; declared as usize];
+    crate::protocol::read_exact_by(stream, &mut payload, deadline)?;
+    Ok(payload)
+}
+
 /// Read one bounded preface frame; an oversized declaration is rejected
 /// before any payload is read. Reads exactly the declared bytes and never
 /// more, so the caller can hand the same stream to the Noise handshake.

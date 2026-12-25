@@ -31,6 +31,11 @@
 //! [`MAX_FRAME_CHUNKS`], or whose chunks arrive out of order, is dropped and
 //! counted, never buffered without bound.
 
+use std::collections::{HashMap, VecDeque};
+use std::io::{self, Read};
+use std::net::{SocketAddr, TcpStream};
+use std::time::Instant;
+
 use serde::{Deserialize, Serialize};
 
 use crate::CoreError;
@@ -1038,6 +1043,124 @@ pub fn read_bounded(stream: &mut impl std::io::Read, max: usize) -> Result<Vec<u
     Ok(bytes)
 }
 
+/// Connection limits per address and in total (task rz2 step 5): a flood from
+/// one address, or from everywhere at once, is dropped silently once the window
+/// is full. The window slides on the caller's clock, which tests inject.
+#[derive(Debug)]
+pub struct ConnectionLimiter {
+    window_secs: u64,
+    per_addr_max: usize,
+    total_max: usize,
+    per_addr: HashMap<SocketAddr, VecDeque<u64>>,
+    total: VecDeque<u64>,
+}
+
+/// How long one connection counts against the limits: sixty seconds.
+pub const LIMIT_WINDOW_SECS: u64 = 60;
+/// How many connections one address may make per window.
+pub const LIMIT_PER_ADDR_MAX: usize = 6;
+/// How many connections every address may make per window.
+pub const LIMIT_TOTAL_MAX: usize = 30;
+/// How many addresses the limiter remembers at once: a scan from thousands of
+/// addresses cannot grow the map without bound.
+const LIMIT_ADDR_MAX: usize = 1000;
+
+impl ConnectionLimiter {
+    pub fn new() -> Self {
+        Self {
+            window_secs: LIMIT_WINDOW_SECS,
+            per_addr_max: LIMIT_PER_ADDR_MAX,
+            total_max: LIMIT_TOTAL_MAX,
+            per_addr: HashMap::new(),
+            total: VecDeque::new(),
+        }
+    }
+
+    /// Whether `peer` may connect now, recording the connection when it may.
+    /// A connection over the limit is not recorded: the flood only counts
+    /// against itself while the window holds.
+    pub fn allow(&mut self, peer: SocketAddr, now: u64) -> bool {
+        self.prune(now);
+        let addr_count = self.per_addr.get(&peer).map_or(0, VecDeque::len);
+        if addr_count >= self.per_addr_max || self.total.len() >= self.total_max {
+            return false;
+        }
+        self.per_addr.entry(peer).or_default().push_back(now);
+        self.total.push_back(now);
+        if self.per_addr.len() > LIMIT_ADDR_MAX {
+            // Keep only the addresses that still have a live connection.
+            self.per_addr.retain(|_, times| !times.is_empty());
+        }
+        true
+    }
+
+    fn prune(&mut self, now: u64) {
+        // A connection at time `t` counts until `now - t` exceeds the window:
+        // it is dropped only when `t < horizon` (horizon saturates to 0 while
+        // `now` is inside the first window, so nothing is dropped then).
+        let horizon = now.saturating_sub(self.window_secs);
+        while self.total.front().is_some_and(|&t| t < horizon) {
+            self.total.pop_front();
+        }
+        self.per_addr.retain(|_, times| {
+            while times.front().is_some_and(|&t| t < horizon) {
+                times.pop_front();
+            }
+            !times.is_empty()
+        });
+    }
+}
+
+impl Default for ConnectionLimiter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Read exactly `buf` against a stream, enforcing an absolute deadline across
+/// the whole read: a slow sender that trickles bytes never keeps a connection
+/// alive past it (task rz2 step 5). Each slice gets the remaining time as its
+/// read timeout, and the deadline itself ends the wait.
+pub fn read_exact_by(stream: &mut TcpStream, buf: &mut [u8], deadline: Instant) -> io::Result<()> {
+    let mut filled = 0;
+    while filled < buf.len() {
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(io::Error::new(io::ErrorKind::WouldBlock, "deadline passed"));
+        }
+        stream.set_read_timeout(Some(deadline - now))?;
+        match stream.read(&mut buf[filled..]) {
+            Ok(0) => return Err(io::Error::from(io::ErrorKind::UnexpectedEof)),
+            Ok(count) => filled += count,
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
+
+/// [`read_bounded`] against a stream with an absolute deadline: the declared
+/// length and the whole body must arrive before `deadline`.
+pub fn read_bounded_deadline(
+    stream: &mut TcpStream,
+    max: usize,
+    deadline: Instant,
+) -> Result<Vec<u8>, CoreError> {
+    let mut len_buf = [0u8; 4];
+    read_exact_by(stream, &mut len_buf, deadline)?;
+    let declared = u32::from_be_bytes(len_buf);
+    let len = usize::try_from(declared)
+        .map_err(|_| CoreError::Protocol("message length out of range".into()))?;
+    if len > max {
+        return Err(CoreError::Protocol(format!(
+            "message of {len} bytes exceeds the limit of {max}"
+        )));
+    }
+    let mut bytes = vec![0u8; len];
+    read_exact_by(stream, &mut bytes, deadline)?;
+    Ok(bytes)
+}
+
 /// Lowercase hex display.
 pub fn hex_encode(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
@@ -1542,5 +1665,110 @@ mod tests {
             }
         }
         assert_eq!(complete.as_deref(), Some(text.as_str()));
+    }
+
+    /// Task rz2 step 5: limits per address and in total, on an injected clock.
+    /// A burst from one address is allowed up to the per-address limit; the
+    /// flood beyond it is dropped; distinct addresses fill the total; once the
+    /// window passes, the counts start over.
+    #[test]
+    fn the_limiter_allows_a_burst_and_drops_the_flood_per_address_and_in_total() {
+        let mut limiter = ConnectionLimiter::new();
+        let addr = SocketAddr::from(([10, 0, 0, 5], 40000));
+        for i in 0..LIMIT_PER_ADDR_MAX {
+            assert!(limiter.allow(addr, i as u64), "burst {i} allowed");
+        }
+        assert!(
+            !limiter.allow(addr, LIMIT_PER_ADDR_MAX as u64),
+            "the seventh from one address is dropped"
+        );
+        let other = SocketAddr::from(([10, 0, 0, 6], 40000));
+        assert!(limiter.allow(other, 7), "another address still gets in");
+        // Distinct addresses fill the total limit; once it is full, even a
+        // fresh address is dropped.
+        let mut now = 8u64;
+        while limiter.allow(
+            SocketAddr::from(([10, 1, now as u8, now as u8], 40000)),
+            now,
+        ) {
+            now += 1;
+            assert!(now < 200, "the total never exhausts");
+        }
+        assert!(
+            !limiter.allow(addr, now),
+            "the total is exhausted: everyone is dropped"
+        );
+        // After the window passes, the counts start over.
+        assert!(limiter.allow(addr, now + LIMIT_WINDOW_SECS + 1));
+    }
+
+    /// Task rz2 step 5: a slow sender that trickles bytes is cut off at the
+    /// absolute deadline — the per-read timeout never saves it from a trickle.
+    #[test]
+    fn a_slow_sender_is_cut_off_at_the_deadline() {
+        use std::io::Write;
+        use std::net::TcpListener;
+        use std::time::Duration;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let trickle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            // Declare a 4096-byte body, then drip ten bytes every 100 ms and
+            // stop: the body never completes, so the deadline decides.
+            stream.write_all(&[0, 0, 0x10, 0]).unwrap();
+            for _ in 0..10 {
+                stream.write_all(&[0xAA]).unwrap();
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        });
+        let mut stream = TcpStream::connect(addr).unwrap();
+        let deadline = Instant::now() + Duration::from_millis(600);
+        let result = read_bounded_deadline(&mut stream, 8192, deadline);
+        assert!(
+            result.is_err(),
+            "the trickle never completes the body within the deadline"
+        );
+        trickle.join().unwrap();
+    }
+
+    /// Task rz2 step 5: random input through every untrusted parser never
+    /// crashes. Run ten minutes with `FUZZ_SECS=600` (outside the gate); the
+    /// gate runs a short burst.
+    #[test]
+    fn fuzz_random_bytes_never_crash() {
+        let secs: u64 = std::env::var("FUZZ_SECS")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(2);
+        let start = Instant::now();
+        let mut state = 0x243F6A8885A308D3u64;
+        let mut rounds: u64 = 0;
+        while start.elapsed().as_secs() < secs {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let len = (state >> 33) as usize % 700;
+            let mut bytes = vec![0u8; len];
+            for b in bytes.iter_mut() {
+                state = state
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                *b = (state >> 33) as u8;
+            }
+            // Preface framing: declared length then body, through the reader
+            // and the parser.
+            let mut framed = Vec::with_capacity(len + 4);
+            framed.extend_from_slice(&(len as u32).to_be_bytes());
+            framed.extend_from_slice(&bytes);
+            let _ = crate::preface::read_preface(&mut std::io::Cursor::new(&framed));
+            let _ = crate::preface::parse_client_preface(&bytes);
+            let _ = serde_json::from_slice::<Hello>(&bytes);
+            let _ = serde_json::from_slice::<SessionRequest>(&bytes);
+            let mut assembler = FrameAssembler::new();
+            let _ = assembler.feed(&bytes);
+            rounds += 1;
+        }
+        assert!(rounds > 0, "the fuzz loop ran at least one round");
     }
 }

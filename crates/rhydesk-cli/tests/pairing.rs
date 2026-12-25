@@ -707,7 +707,10 @@ fn receipt_recovery_returns_the_granted_scope_and_stops_after_revoke() {
     run_ok(host_dir.path(), &["revoke", client_device.as_str()]);
     let (_, stderr, ok) = run(client_dir.path(), &["receipt", host_device.as_str()]);
     assert!(!ok, "a revoked device must not recover its receipt");
-    assert!(stderr.contains("no active grant"), "{stderr}");
+    assert!(
+        stderr.contains("failed to fill whole buffer"),
+        "the refusal is silence: the connection closes with no reply, {stderr}"
+    );
     host.kill();
 }
 
@@ -758,8 +761,8 @@ fn a_reused_invitation_is_rejected() {
     );
     assert!(!ok, "the reused invitation must fail");
     assert!(
-        stderr.contains("invitation was already redeemed"),
-        "{stderr}"
+        stderr.contains("failed to fill whole buffer"),
+        "the refusal is silence: the connection closes with no reply, {stderr}"
     );
     let refused = host.read_until("claim refused: ");
     assert!(
@@ -824,7 +827,10 @@ fn a_revoked_device_is_refused_even_with_a_fresh_invitation() {
         ],
     );
     assert!(!ok, "the revoked device must be refused");
-    assert!(stderr.contains("access revoked"), "{stderr}");
+    assert!(
+        stderr.contains("failed to fill whole buffer"),
+        "the refusal is silence: the connection closes with no reply, {stderr}"
+    );
     let refused = host2.read_until("claim refused: ");
     assert!(refused.contains("access revoked"), "{refused}");
     host2.kill();

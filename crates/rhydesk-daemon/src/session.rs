@@ -36,9 +36,9 @@ use crate::consent::{parse_scope_names, scope_names, ConsentDecision, ConsentReq
 use crate::hub::DaemonHub;
 use crate::notify::SessionMode;
 use crate::protocol::{
-    clipboard_messages, clipboard_payload, endpoint_hints, hex_decode, message_kind, read_bounded,
-    write_bounded, ClipboardReassembler, ConsentResult, EndpointList, Frame, Hello, HelloAck,
-    InputEvent, MeshReply, MeshRequest, SessionRequest, TicketMessage, Warning,
+    clipboard_messages, clipboard_payload, endpoint_hints, hex_decode, message_kind,
+    read_bounded_deadline, write_bounded, ClipboardReassembler, ConsentResult, EndpointList, Frame,
+    Hello, HelloAck, InputEvent, MeshReply, MeshRequest, SessionRequest, TicketMessage, Warning,
     ENDPOINTS_MAX_BYTES, HELLO_MAX_BYTES, HELLO_VERSION, KIND_CLIPBOARD, KIND_CONSENT,
     KIND_ENDPOINTS, KIND_FRAME, KIND_INPUT, KIND_KEYFRAME, KIND_MESH_REPLY, KIND_MESH_REQUEST,
     KIND_REQUEST, KIND_TICKET, KIND_WARNING, MESH_REQUEST_MAX_BYTES, TICKET_MESSAGE_MAX_BYTES,
@@ -53,6 +53,11 @@ use crate::DaemonError;
 /// the pump wakes on frame production and controller records, and the hub's
 /// cut or the peer's close ends the watch.
 const STREAM_TIMEOUT: Duration = Duration::from_millis(500);
+
+/// The whole hello must arrive within this from the connection (task rz2 step
+/// 5): a slow sender that trickles bytes is cut off, never kept alive by a
+/// per-read timeout that every trickle resets.
+const HELLO_DEADLINE: Duration = Duration::from_secs(5);
 
 /// The session's clipboard worker (issue #20): a thread that owns the host's
 /// clipboard for the session, polling it and serving paste requests. Android is
@@ -111,7 +116,15 @@ pub fn handle_connection(
     stream.set_read_timeout(Some(STREAM_TIMEOUT))?;
 
     // The bounded plaintext hello: the controller claims its identity key.
-    let hello_bytes = read_bounded(&mut stream, HELLO_MAX_BYTES)?;
+    // The whole hello must arrive within HELLO_DEADLINE (task rz2 step 5): a
+    // slow sender is cut off, never kept alive by trickled bytes.
+    let hello_deadline = Instant::now() + HELLO_DEADLINE;
+    let hello_bytes = read_bounded_deadline(&mut stream, HELLO_MAX_BYTES, hello_deadline)?;
+    // The deadline read leaves its own residual timeout on the stream; the
+    // handshake and the session pump go back to the short poll timeout they
+    // always used, so a slow link is still cut at STREAM_TIMEOUT, not at the
+    // hello deadline.
+    stream.set_read_timeout(Some(STREAM_TIMEOUT))?;
     // Issue #40 step 4: an address the owner blocked from the red warning is
     // refused before the handshake, for its twenty-four hours.
     if hub.is_blocked(peer_addr) {
@@ -124,6 +137,7 @@ pub fn handle_connection(
             AttemptReason::Blocked,
             "This address is blocked",
             false,
+            true,
         );
     }
     // Online mode (issue #39 step 3): with incoming connections off, nobody
@@ -139,6 +153,7 @@ pub fn handle_connection(
             AttemptReason::NotAccepting,
             "This computer is not accepting connections right now",
             false,
+            true,
         );
     }
     let hello: Hello = serde_json::from_slice(&hello_bytes)
@@ -153,6 +168,7 @@ pub fn handle_connection(
             AttemptReason::WrongCredentials,
             "unsupported hello version",
             hello.probe,
+            true,
         );
     }
     let key_array: [u8; 32] = match hex_decode(&hello.public_key) {
@@ -169,6 +185,7 @@ pub fn handle_connection(
                 AttemptReason::WrongCredentials,
                 "malformed public key",
                 hello.probe,
+                true,
             )
         }
     };
@@ -184,6 +201,7 @@ pub fn handle_connection(
                 AttemptReason::WrongCredentials,
                 "malformed public key",
                 hello.probe,
+                true,
             )
         }
     };
@@ -228,6 +246,9 @@ pub fn handle_connection(
             AttemptReason::Busy,
             "Somebody is already connected",
             hello.probe,
+            // Task rz2 step 5: the busy answer is for a device with a live
+            // grant; a stranger without one gets silence instead.
+            live_grant.is_none(),
         );
     }
 
@@ -249,6 +270,7 @@ pub fn handle_connection(
                 AttemptReason::WrongCredentials,
                 &format!("access list unavailable: {error}"),
                 hello.probe,
+                true,
             )
         }
         Err(_) if hello.ticket => None,
@@ -267,6 +289,7 @@ pub fn handle_connection(
                 reason,
                 &grant_reason(&error),
                 hello.probe,
+                true,
             );
         }
     };
@@ -1253,6 +1276,7 @@ fn refuse_attempt(
     reason: AttemptReason,
     text: &str,
     probe: bool,
+    silent: bool,
 ) -> Result<(), DaemonError> {
     let attempt = Attempt {
         time: hub.now(),
@@ -1268,6 +1292,12 @@ fn refuse_attempt(
     // the attempt is recorded, but no red warning is raised for it.
     if reason != AttemptReason::Blocked {
         hub.raise_warning(&attempt, gate, ui);
+    }
+    if silent {
+        // Task rz2 step 5: a stranger without a paired key or a valid code gets
+        // no byte back — the connection simply closes. The owner still sees the
+        // attempt and its warning; only the stranger's side is silent.
+        return Ok(());
     }
     refuse(stream, text)
 }
