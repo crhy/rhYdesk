@@ -76,7 +76,11 @@ void main() {
     await tester.pumpAndSettle();
     await tester.tap(find.text('Show QR code'));
     await tester.pumpAndSettle();
-    expect(find.text('Let a phone join my mesh'), findsOneWidget);
+    await tester.ensureVisible(find.text('Expert'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Expert'));
+    await tester.pumpAndSettle();
+    expect(find.text('Phones can reach this computer from anywhere'), findsOneWidget);
     await expectLater(
       find.byType(RhYdeskApp),
       matchesGoldenFile('../../docs/screens/rq1/rq1-share-owner-light.png'),
@@ -99,14 +103,14 @@ void main() {
     await tester.pumpAndSettle();
     await tester.tap(find.text('Show QR code'));
     await tester.pumpAndSettle();
-    expect(find.text('Let a phone join my mesh'), findsNothing);
+    expect(find.text('Phones can reach this computer from anywhere'), findsNothing);
     await expectLater(
       find.byType(RhYdeskApp),
       matchesGoldenFile('../../docs/screens/rq1/rq1-share-nonowner-light.png'),
     );
   });
 
-  testWidgets('rq1 phone link failure: one sentence, details behind More',
+  testWidgets('rq1 phone link failure: one sentence, details behind Expert',
       (tester) async {
     tester.view.physicalSize = const Size(420, 820);
     tester.view.devicePixelRatio = 1.0;
@@ -123,7 +127,7 @@ void main() {
     addTearDown(controller.dispose);
     await tester.pumpWidget(RhYdeskApp(controller: controller, mobile: true));
     await tester.pumpAndSettle();
-    await tester.tap(find.text('More'));
+    await tester.tap(find.text('Expert'));
     await tester.pumpAndSettle();
     await expectLater(
       find.byType(RhYdeskApp),

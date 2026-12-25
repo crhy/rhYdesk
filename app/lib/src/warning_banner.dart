@@ -33,7 +33,7 @@ class WarningBanner extends StatelessWidget {
       if (warning.place.isNotEmpty)
         warning.place
       else if (warning.mesh)
-        'over your mesh',
+        'from anywhere',
     ];
     final lines = [
       warning.who,

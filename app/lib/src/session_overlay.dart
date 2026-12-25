@@ -183,8 +183,8 @@ class _EndedCard extends StatelessWidget {
                   if (routeLost) ...[
                     const SizedBox(height: 8),
                     Text(
-                      'Update the address the session dials, or pair again '
-                      'with a fresh QR code.',
+                      'Tell rhYdesk another way to reach the computer, or '
+                      'pair again with a fresh QR code.',
                       style: Theme.of(context).textTheme.bodySmall,
                     ),
                   ],
@@ -196,7 +196,7 @@ class _EndedCard extends StatelessWidget {
                       if (routeLost)
                         OutlinedButton(
                           onPressed: () => _updateAddress(context),
-                          child: const Text('Update address'),
+                          child: const Text('Use a new way in'),
                         ),
                       if (routeLost && onExchangeQr != null)
                         OutlinedButton(
@@ -264,7 +264,7 @@ class _UpdateAddressDialogState extends State<_UpdateAddressDialog> {
     final route = _route.text.trim();
     if (route.isEmpty) {
       widget.controller.notice(
-        'Enter the computer\'s address, like 192.168.1.20:21001.',
+        'Enter how to reach the computer, like 192.168.1.20:21001.',
       );
       return;
     }
@@ -275,19 +275,19 @@ class _UpdateAddressDialogState extends State<_UpdateAddressDialog> {
   @override
   Widget build(BuildContext context) {
     return AlertDialog(
-      title: const Text('Update address'),
+      title: const Text('Use a new way in'),
       content: Column(
         mainAxisSize: MainAxisSize.min,
         children: [
           Text(
-            'Enter a reachable address for ${widget.name}, as ip:port. The '
+            'Enter how to reach ${widget.name}, like 192.168.1.20:21001. The '
             'session dials it again right away.',
             style: Theme.of(context).textTheme.bodySmall,
           ),
           const SizedBox(height: 16),
           TextField(
             controller: _route,
-            decoration: const InputDecoration(labelText: 'Address'),
+            decoration: const InputDecoration(labelText: 'Way in'),
             onSubmitted: (_) => _save(),
           ),
         ],

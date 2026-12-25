@@ -52,7 +52,7 @@ class _FirstRunPageState extends State<FirstRunPage> {
 
   void _add() {
     if (widget.controller.machine == null) {
-      widget.controller.notice('Create the identity first.');
+      widget.controller.notice('Set up this computer first.');
       return;
     }
     showAddDialog(context, widget.controller);
@@ -60,7 +60,7 @@ class _FirstRunPageState extends State<FirstRunPage> {
 
   void _share() {
     if (widget.controller.machine == null) {
-      widget.controller.notice('Create the identity first.');
+      widget.controller.notice('Set up this computer first.');
       return;
     }
     showShareDialog(context, widget.controller);
@@ -91,8 +91,8 @@ class _FirstRunPageState extends State<FirstRunPage> {
                       const BrandWordmark(height: 32),
                       const SizedBox(height: 12),
                       Text(
-                        'Your identity is created locally on this machine. Incoming '
-                        'connections start disabled. Add computer connects this '
+                        'This computer is set up on its own. Incoming '
+                        'connections start off. Add computer connects this '
                         'machine to another; Share this computer lets another '
                         'machine connect here.',
                         style: Theme.of(context).textTheme.bodyMedium,
@@ -112,7 +112,7 @@ class _FirstRunPageState extends State<FirstRunPage> {
                               children: [
                                 const Text('Start at sign-in'),
                                 Text(
-                                  'Starts the daemon after you sign in; access '
+                                  'Starts rhYdesk after you sign in; access '
                                   'before sign-in is not included.',
                                   style: Theme.of(context).textTheme.bodySmall,
                                 ),

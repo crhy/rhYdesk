@@ -146,8 +146,10 @@ void main() {
     expect(find.text('Unreachable'), findsNWidgets(2));
     expect(find.text('Checking'), findsOneWidget);
 
-    // Path or last contact under the word.
-    expect(find.textContaining('192.168.1.20:21001'), findsOneWidget);
+    // Path or last contact under the word: an online computer with a route
+    // reads as plain words (task rn1), never the raw address. The compact row
+    // joins it with the platform, so match the phrase, not the whole string.
+    expect(find.textContaining('On your network'), findsOneWidget);
     expect(find.textContaining('No direct route from here.'), findsOneWidget);
     expect(find.textContaining('Never contacted'), findsOneWidget);
     expect(find.textContaining('Last contact 3 d ago'), findsOneWidget);

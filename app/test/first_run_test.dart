@@ -18,7 +18,7 @@ void main() {
     expect(find.text('Add computer'), findsOneWidget);
     expect(find.text('Share this computer'), findsOneWidget);
     expect(
-      find.textContaining('Incoming connections start disabled'),
+      find.textContaining('Incoming connections start off'),
       findsOneWidget,
     );
 
@@ -57,10 +57,10 @@ void main() {
 
     await tester.tap(find.text('Add computer'));
     await tester.pumpAndSettle();
-    expect(find.text('Create the identity first.'), findsOneWidget);
+    expect(find.text('Set up this computer first.'), findsOneWidget);
 
     await tester.tap(find.text('Share this computer'));
     await tester.pumpAndSettle();
-    expect(find.text('Create the identity first.'), findsOneWidget);
+    expect(find.text('Set up this computer first.'), findsOneWidget);
   });
 }

@@ -32,9 +32,32 @@ class _MobileRootState extends State<MobileRoot> {
   String? _handoffTarget;
   bool _sending = false;
 
-  void _handoff() {
+  // Passing on needs the phone's screen lock (issue #39 step 4): the wallet
+  // itself opens freely (task rn1), and the lock stands in front of the handoff
+  // only, where the phone proves it is its owner's.
+  Future<void> _handoff() async {
     final target = widget.controller.link?.hostDeviceId;
     if (target == null || _sending) return;
+    final lock = widget.controller.screenLock;
+    if (lock != null) {
+      final hasLock = await lock.hasLock();
+      // null means no lock platform (a desktop): the handoff carries no gate.
+      if (hasLock == false) {
+        widget.controller.notice(
+          'Passing on needs a screen lock. Set one in the phone\'s settings, '
+          'then come back.',
+        );
+        return;
+      }
+      if (hasLock == true) {
+        final accepted = await lock.authenticate();
+        if (!accepted) {
+          widget.controller.notice('The phone did not accept the lock.');
+          return;
+        }
+      }
+    }
+    if (!mounted) return;
     setState(() {
       _handoffTarget = target;
       _scanning = true;
@@ -54,7 +77,7 @@ class _MobileRootState extends State<MobileRoot> {
       await widget.controller.backend.forwardInvitation(target: target, qr: raw);
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(
-          'On ${link?.hostName ?? "the receiving computer"}, choose Review invitation. Compare the phrase on both computers before allowing control.',
+          'This happens by itself on ${link?.hostName ?? "the receiving computer"}. The other computer will ask to allow control.',
         )));
       }
     } on FfiError catch (error) {
@@ -179,7 +202,7 @@ class _MobileRootState extends State<MobileRoot> {
                   ],
                 ),
           body: firstRun
-              ? MobileFirstRun(controller: controller)
+              ? _NotSetUpFallback(controller: controller)
               : _scanning
                   ? QrScanner(
                       recipient: _handoffTarget == null ? null : (controller.link?.hostName ?? 'the linked computer'),
@@ -214,31 +237,17 @@ class _MobileRootState extends State<MobileRoot> {
   }
 }
 
-/// First run on the phone: name it, create the identity locally. Nothing
-/// protocol-shaped is shown; the identity stays private on the device.
-class MobileFirstRun extends StatefulWidget {
-  const MobileFirstRun({super.key, required this.controller});
+/// The phone's first run happens by itself (task rn1): the controller creates
+/// the identity at the first refresh, so the phone opens straight to the scan
+/// screen. This card is only the fallback when that automatic setup failed -
+/// one sentence, one button.
+class _NotSetUpFallback extends StatelessWidget {
+  const _NotSetUpFallback({required this.controller});
 
   final Controller controller;
 
   @override
-  State<MobileFirstRun> createState() => _MobileFirstRunState();
-}
-
-class _MobileFirstRunState extends State<MobileFirstRun> {
-  final TextEditingController _name = TextEditingController();
-
-  @override
-  void dispose() {
-    _name.dispose();
-    super.dispose();
-  }
-
-  void _create() => widget.controller.completeFirstRun(_name.text);
-
-  @override
   Widget build(BuildContext context) {
-    final error = widget.controller.error;
     return SafeArea(
       child: Center(
         child: ConstrainedBox(
@@ -254,28 +263,17 @@ class _MobileFirstRunState extends State<MobileFirstRun> {
                   children: [
                     const BrandWordmark(height: 28),
                     const SizedBox(height: 8),
-                    Text(
-                      'Name this phone. Its identity is created here and stays '
-                      'private; you will connect it to a computer next.',
-                      style: Theme.of(context).textTheme.bodyMedium,
+                    const Text(
+                      'This phone is not set up yet. Tap to try again.',
+                      style: TextStyle(fontSize: 16),
                     ),
-                    const SizedBox(height: 16),
-                    TextField(
-                      controller: _name,
-                      decoration: const InputDecoration(labelText: 'Phone name'),
-                      onSubmitted: (_) => _create(),
-                    ),
-                    if (error != null) ...[
-                      const SizedBox(height: 8),
-                      Text(error,
-                          style: TextStyle(color: Theme.of(context).colorScheme.error)),
-                    ],
                     const SizedBox(height: 16),
                     FilledButton(
-                      onPressed: _create,
+                      onPressed: () =>
+                          controller.completeFirstRun('This phone'),
                       style: FilledButton.styleFrom(
                           minimumSize: const Size.fromHeight(48)),
-                      child: const Text('Continue'),
+                      child: const Text('Set up'),
                     ),
                   ],
                 ),
@@ -294,10 +292,11 @@ class _MobileFirstRunState extends State<MobileFirstRun> {
 /// (task rd28), so [onScan] and [onManual] come from there. The remembered
 /// computers have their own tab (see [MobileComputers]).
 ///
-/// The wallet opens only after the phone's screen lock (issue #39 step 4);
-/// a phone without one is told that passing on needs it. A computer has no
-/// lock platform and carries no gate.
-class MobileHome extends StatefulWidget {
+/// The wallet opens straight away (task rn1); the phone's screen lock stands
+/// in front of the handoff only (issue #39 step 4), checked by the root's
+/// [_MobileRootState._handoff]. A computer has no lock platform and carries
+/// no gate.
+class MobileHome extends StatelessWidget {
   const MobileHome({
     this.onHandoff,
     super.key,
@@ -312,114 +311,7 @@ class MobileHome extends StatefulWidget {
   final VoidCallback onManual;
 
   @override
-  State<MobileHome> createState() => _MobileHomeState();
-}
-
-class _MobileHomeState extends State<MobileHome> {
-  // Whether the phone has a screen lock, resolved once at first build: null
-  // while the question is open and when the phone has no lock platform at
-  // all (a computer), and false when the phone has no lock set.
-  bool? _hasLock;
-  bool _unlocked = false;
-  bool _rejected = false;
-
-  @override
-  void initState() {
-    super.initState();
-    final lock = widget.controller.screenLock;
-    if (lock != null) {
-      lock.hasLock().then((hasLock) {
-        if (mounted) setState(() => _hasLock = hasLock);
-      });
-    }
-  }
-
-  Future<void> _unlock() async {
-    final lock = widget.controller.screenLock;
-    if (lock == null) return;
-    final accepted = await lock.authenticate();
-    if (!mounted) return;
-    setState(() {
-      _unlocked = accepted;
-      _rejected = !accepted;
-    });
-  }
-
-  @override
   Widget build(BuildContext context) {
-    final lock = widget.controller.screenLock;
-    // No lock platform (a computer) and the unresolved first frame show the
-    // wallet; a phone with no lock is told passing on needs one; a phone with
-    // one opens only after it accepts.
-    if (lock == null || _hasLock == null) {
-      return _wallet();
-    }
-    if (!_hasLock!) {
-      return _gate(
-        const Text(
-          'Passing on needs a screen lock. Set one in the '
-          "phone's settings, then come back.",
-          style: TextStyle(fontSize: 16),
-        ),
-      );
-    }
-    if (!_unlocked) {
-      return _gate(Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Text(
-            'The wallet opens with the phone\'s screen lock.',
-            style: const TextStyle(fontSize: 16),
-          ),
-          if (_rejected) ...[
-            const SizedBox(height: 8),
-            Text(
-              'The phone did not accept the lock.',
-              style: TextStyle(color: Theme.of(context).colorScheme.error),
-            ),
-          ],
-          const SizedBox(height: 16),
-          FilledButton.icon(
-            onPressed: _unlock,
-            icon: const Icon(Icons.lock_outline),
-            label: const Text('Unlock with screen lock'),
-            style: FilledButton.styleFrom(minimumSize: const Size.fromHeight(56)),
-          ),
-        ],
-      ));
-    }
-    return _wallet();
-  }
-
-  Widget _gate(Widget body) {
-    return SafeArea(
-      child: Center(
-        child: ConstrainedBox(
-          constraints: const BoxConstraints(maxWidth: 480),
-          child: Padding(
-            padding: const EdgeInsets.all(24),
-            child: Card(
-              child: Padding(
-                padding: const EdgeInsets.all(24),
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    const BrandWordmark(height: 28),
-                    const SizedBox(height: 16),
-                    body,
-                  ],
-                ),
-              ),
-            ),
-          ),
-        ),
-      ),
-    );
-  }
-
-  Widget _wallet() {
-    final controller = widget.controller;
     final link = controller.link;
     final phase = link?.phase ?? LinkPhase.idle;
     final linkLive = phase == LinkPhase.waiting ||
@@ -446,27 +338,25 @@ class _MobileHomeState extends State<MobileHome> {
             ),
             const SizedBox(height: 24),
             if (linkLive && link != null)
-              LinkFlowPanel(controller: controller, link: link, onHandoff: widget.onHandoff)
+              LinkFlowPanel(controller: controller, link: link, onHandoff: onHandoff)
             else if (linkFailed && link != null)
               LinkFailedPanel(
                   controller: controller,
                   link: link,
-                  onManual: widget.onManual,
-                  onScan: widget.onScan)
+                  onManual: onManual,
+                  onScan: onScan)
             else ...[
-              if (controller.backend.meshStatus().phase == 'not joined')
-                const Text('Using Headscale? First scan a fresh QR from the mesh owner with “Let a phone join my mesh” enabled.'),
-              const Text('To connect two computers, open Wallet → Link this computer on the one that will take control. Scan its QR first.'),
+              const Text('Point the camera at the QR code the computer shows.'),
               const SizedBox(height: 12),
               FilledButton.icon(
-                onPressed: widget.onScan,
+                onPressed: onScan,
                 icon: const Icon(Icons.qr_code_scanner),
                 label: const Text("Scan a computer's QR code"),
                 style: FilledButton.styleFrom(minimumSize: const Size.fromHeight(56)),
               ),
               const SizedBox(height: 12),
               OutlinedButton.icon(
-                onPressed: widget.onManual,
+                onPressed: onManual,
                 icon: const Icon(Icons.keyboard_alt_outlined),
                 label: const Text('Enter 12 words'),
                 style: OutlinedButton.styleFrom(minimumSize: const Size.fromHeight(48)),
@@ -579,26 +469,26 @@ class LinkFlowPanel extends StatelessWidget {
 /// itself, so scanning the computer's QR is a real join - the phone joins the
 /// owner's Headscale in-process, with no Tailscale app and no VPN permission.
 /// The wording lives in this one function and nowhere else.
-String meshJoinAdvice() => 'This phone is not on your rhYdesk mesh yet. '
-    "For remote access, open Show QR code on the mesh owner, enable Let a phone join my mesh and scan that fresh code here. Then retry the computer link.";
+String meshJoinAdvice() => 'This phone cannot reach the computer from outside '
+    'its own network yet. On that computer, open Show QR code, turn on '
+    '"Phones can reach this computer from anywhere", scan that code here, '
+    'then try again.';
 
-/// The phone's mesh row (task rd58b): the embedded mesh client's own state -
-/// "joined" with this phone's 100.64 address, "connecting" while the join
-/// runs, "not joined" otherwise. The wording lives here and in the test that
-/// names it, nowhere else.
+/// The phone's network row (task rn1): what the embedded mesh client means to
+/// a person - remote reach works, is on its way, or stays local. The wording
+/// lives here and in the test that names it, nowhere else.
 String meshStatusLabel(MeshStatus mesh) => switch (mesh.phase) {
-      'joined' => mesh.address == null
-          ? 'Mesh: joined'
-          : 'Mesh: joined (${mesh.address})',
-      'connecting' => 'Mesh: connecting',
-      _ => 'Mesh: not joined',
+      'joined' => 'Works from anywhere',
+      'connecting' => 'Setting up remote access',
+      _ => 'Works on your local network only',
     };
 
 /// The failed link (task rd27): the bridge's plain-language reason and the
 /// ways forward — scan again, or enter the invitation by hand. Task rq1 step 7:
 /// the headline is one sentence without addresses or "mesh" - the computer is
 /// in another network and rhYdesk cannot reach it from there yet - with the
-/// raw reason, the dialled addresses and the mesh advice behind a small "More".
+/// raw reason, the dialled addresses and the network advice behind a small
+/// "Expert" tile (task rn1).
 class LinkFailedPanel extends StatefulWidget {
   const LinkFailedPanel({
     super.key,
@@ -656,7 +546,7 @@ class _LinkFailedPanelState extends State<LinkFailedPanel> {
         const SizedBox(height: 8),
         TextButton(
           onPressed: () => setState(() => _showMore = !_showMore),
-          child: Text(_showMore ? 'Less' : 'More'),
+          child: Text(_showMore ? 'Less' : 'Expert'),
         ),
         const SizedBox(height: 8),
         TextButton(
@@ -805,7 +695,7 @@ class _RecentRow extends StatelessWidget {
       builder: (dialogContext) => AlertDialog(
         title: Text('Forget ${row.alias}?'),
         content: Text(
-          'Its identity changed, so this record can no longer be trusted. '
+          'Its key changed, so this record can no longer be trusted. '
           'Forget it, then scan its QR code again to pair it afresh.',
         ),
         actions: [
@@ -848,7 +738,7 @@ class _RecentRow extends StatelessWidget {
         ),
         subtitle: changed
             ? const Text(
-                'This computer’s identity changed. Remove it here and '
+                'This computer’s key changed. Remove it here and '
                 'scan its QR code again.',
               )
             : Text(

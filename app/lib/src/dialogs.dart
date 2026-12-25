@@ -135,9 +135,8 @@ class _AddDialogState extends State<_AddDialog> {
       children: [
         Text(
           'Add computer connects this machine to another. Paste the invitation '
-          'from the other computer; it never changes trust. The host sees this '
-          'machine under its display name; on the CLI, `add --name` labels the '
-          'claimant — this machine — as the host will see it.',
+          'from the other computer; the host approves it under its display '
+          'name.',
           style: Theme.of(context).textTheme.bodyMedium,
         ),
         const SizedBox(height: 16),
@@ -439,9 +438,11 @@ class _ShareDialogState extends State<_ShareDialog> {
   }
 
   // The QR is the window's main element (task rq1 step 3): the 420 px white
-  // card sits beside the host details; the scroll view keeps the dialog
-  // inside the window once the mesh section adds its rows. Tapping the QR
-  // opens it full screen.
+  // card sits beside the host name; the scroll view keeps the dialog inside
+  // the window once the Expert section adds its rows. Tapping the QR opens
+  // it full screen. Everything protocol-shaped - the device ID, the words,
+  // the switches, the phone network - sits under the collapsed Expert tile
+  // (task rn1), so the plain screen is the QR and one sentence.
   Widget _windowContent(ShareState share) {
     final countdown = widget.controller.shareCountdown;
     return SingleChildScrollView(
@@ -450,8 +451,8 @@ class _ShareDialogState extends State<_ShareDialog> {
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           Text(
-            'Share this computer lets another computer connect here; the host '
-            'approves this peer.',
+            'The other computer connects to this one with this code. You '
+            'approve it here.',
             style: Theme.of(context).textTheme.bodyMedium,
           ),
           // Issue #39: the switch decides before the QR is read. Say so above
@@ -489,8 +490,6 @@ class _ShareDialogState extends State<_ShareDialog> {
                   children: [
                     if (share.hostName != null)
                       Text('Host: ${share.hostName}'),
-                    if (share.hostDeviceId != null)
-                      Text('Device ID: ${share.hostDeviceId}'),
                     if (countdown != null) ...[
                       const SizedBox(height: 8),
                       Text(countdown,
@@ -504,67 +503,73 @@ class _ShareDialogState extends State<_ShareDialog> {
                             color: Theme.of(context).colorScheme.error),
                       ),
                     ],
-                    // rd57: a host with no mesh address only advertises its LAN
-                    // route, so a phone off this network can never reach it.
-                    // Say so while the QR is on screen, not after a failed join.
-                    if (!widget.controller.backend.deviceOnMesh()) ...[
-                      const SizedBox(height: 8),
-                      Text(
-                        'This computer has no rhYdesk mesh address: the QR '
-                        'carries LAN routes only, so a phone off this network '
-                        'will not find it.',
-                        style: Theme.of(context).textTheme.bodySmall,
-                      ),
-                    ],
                   ],
                 ),
               ),
             ],
           ),
-          if (share.words != null) ...[
-            const SizedBox(height: 8),
-            const Text('Twelve words (protected):'),
-            SelectableText(
-              share.words!,
-              style: const TextStyle(fontFamily: 'monospace', fontSize: 13),
-            ),
-          ],
-          const SizedBox(height: 8),
-          Row(
+          const SizedBox(height: 12),
+          ExpansionTile(
+            title: const Text('Expert'),
+            tilePadding: EdgeInsets.zero,
+            childrenPadding: EdgeInsets.zero,
             children: [
-              Switch(value: _protected, onChanged: _toggleProtected),
-              const SizedBox(width: 8),
-              const Text('Protected invitation (twelve words)'),
-            ],
-          ),
-          Row(
-            key: const ValueKey<String>('share-clipboard'),
-            children: [
-              Switch(value: _clipboard, onChanged: _toggleClipboard),
-              const SizedBox(width: 8),
-              const Text('Copy and paste (clipboard)'),
-            ],
-          ),
-          // Task rq1 step 7: "Let a phone join my mesh" only works on the mesh
-          // owner, so it is offered there and nowhere else, inside an Expert
-          // section - a non-owner's copy fails with "this machine is not the
-          // mesh owner" and is hidden instead.
-          if (widget.controller.isMeshOwner()) ...[
-            const SizedBox(height: 12),
-            Text(
-              'Expert',
-              style: Theme.of(context).textTheme.bodySmall,
-            ),
-            const SizedBox(height: 4),
-            Row(
-              children: [
-                Switch(value: _meshInvite, onChanged: _toggleMeshInvite),
-                const SizedBox(width: 8),
-                const Text('Let a phone join my mesh'),
+              if (share.hostDeviceId != null)
+                Text('Device ID: ${share.hostDeviceId}'),
+              // rd57: a host with no mesh address only advertises its LAN
+              // route, so a phone off this network can never reach it. Say so
+              // while the QR is on screen, not after a failed join.
+              if (!widget.controller.backend.deviceOnMesh()) ...[
+                const SizedBox(height: 8),
+                Text(
+                  'This computer works from its own network only; a phone away '
+                  'from home will not find it.',
+                  style: Theme.of(context).textTheme.bodySmall,
+                ),
               ],
-            ),
-          ],
-          _meshSection(share),
+              if (share.words != null) ...[
+                const SizedBox(height: 8),
+                const Text('Twelve words (protected):'),
+                SelectableText(
+                  share.words!,
+                  style: const TextStyle(fontFamily: 'monospace', fontSize: 13),
+                ),
+              ],
+              const SizedBox(height: 8),
+              Row(
+                children: [
+                  Switch(value: _protected, onChanged: _toggleProtected),
+                  const SizedBox(width: 8),
+                  const Text('Protected invitation (twelve words)'),
+                ],
+              ),
+              Row(
+                key: const ValueKey<String>('share-clipboard'),
+                children: [
+                  Switch(value: _clipboard, onChanged: _toggleClipboard),
+                  const SizedBox(width: 8),
+                  const Text('Copy and paste (clipboard)'),
+                ],
+              ),
+              // Task rq1 step 7: the phone-network consent only works on the
+              // mesh owner, so it is offered there and nowhere else; a
+              // non-owner's copy fails with "this machine is not the mesh
+              // owner" and is hidden instead.
+              if (widget.controller.isMeshOwner()) ...[
+                const SizedBox(height: 4),
+                Row(
+                  children: [
+                    Switch(value: _meshInvite, onChanged: _toggleMeshInvite),
+                    const SizedBox(width: 8),
+                    const Expanded(
+                      child: Text('Phones can reach this computer from anywhere'),
+                    ),
+                  ],
+                ),
+              ],
+              _meshSection(share),
+            ],
+          ),
         ],
       ),
     );
@@ -823,8 +828,8 @@ class _WalletAddDialogState extends State<_WalletAddDialog> {
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           Text(
-            'The wallet keeps the desktop\'s public card only: its device ID, '
-            'keys, name and address hints. It never grants access.',
+            'The wallet keeps the desktop\'s public card only: its name and '
+            'how to reach it. It never lets it connect.',
             style: Theme.of(context).textTheme.bodyMedium,
           ),
           const SizedBox(height: 16),
@@ -1083,8 +1088,8 @@ class _WalletJoinDialogState extends State<_WalletJoinDialog> {
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
         Text(
-          'Paste the computer\'s link QR text. The link delivers bundles '
-          'only; it grants nothing.',
+          'Paste the computer\'s link QR text. The link delivers desktops '
+          'only; it never lets either control the other.',
           style: Theme.of(context).textTheme.bodyMedium,
         ),
         const SizedBox(height: 16),

@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io';
 import 'dart:ui' as ui;
 
 import 'package:flutter/foundation.dart';
@@ -168,6 +169,14 @@ class Controller extends ChangeNotifier {
   bool _accessTab = false;
   bool _walletTab = false;
   bool _firstRun = true;
+  // The auto first run (task rn1): the identity is created at the first
+  // refresh with the machine's own name, so a fresh install opens the main
+  // window with no question. One attempt per session; a failure leaves the
+  // first-run card as the fallback.
+  bool _autoIdentityTried = false;
+  bool _autoIdentityDone = false;
+  // Whether a phone's forwarded invitation has been redeemed by itself.
+  bool _autoRedeemedInvitation = false;
 
   // The rd16 wallet: the desktop cards, the ticked rows for a selection
   // send, and the one-time phone link (design 08).
@@ -259,6 +268,22 @@ class Controller extends ChangeNotifier {
   /// True until first run has created the identity.
   bool get firstRunNeeded => _firstRun;
 
+  /// True once the automatic first run (task rn1) created this machine's
+  /// identity; the main window opens the share dialog once on that frame.
+  bool get justCompletedFirstRun => _autoIdentityDone;
+
+  /// The name the automatic first run gives a fresh machine: its own hostname,
+  /// or a plain fallback when the platform has none.
+  static String _machineName() {
+    try {
+      final name = Platform.localHostname;
+      if (name.isNotEmpty) return name;
+    } on Object {
+      // A platform without a hostname falls through to the plain name.
+    }
+    return 'this computer';
+  }
+
   /// The share window's state, null before it has been opened (design 03).
   ShareState? get share => _share;
 
@@ -307,8 +332,17 @@ class Controller extends ChangeNotifier {
     return 'Denies in $remaining s';
   }
 
-  /// Reload every screen from the backend.
-  void refresh() => _apply(() {});
+  /// Reload every screen from the backend. A fresh install creates its
+  /// identity at the first refresh with the machine's own name (task rn1), so
+  /// the main window opens with no question; one attempt per session, and a
+  /// failure leaves the first-run card as the fallback.
+  void refresh() => _apply(() {
+    if (backend.firstRunNeeded() && !_autoIdentityTried) {
+      _autoIdentityTried = true;
+      _machine = backend.completeFirstRun(_machineName());
+      _autoIdentityDone = true;
+    }
+  });
 
   /// Ctrl+F: search across alias and advertised name (design 01).
   void search(String query) {
@@ -831,9 +865,11 @@ class Controller extends ChangeNotifier {
     notifyListeners();
   }
 
-  /// "path or last contact" under the status word (design 01).
+  /// "path or last contact" under the status word (design 01). A reachable
+  /// computer says "On your network" (task rn1); the raw address lives in the
+  /// Expert details.
   String describeContact(ComputerRow row) {
-    if (row.status == 'Online' && row.routes.isNotEmpty) return row.routes.first;
+    if (row.status == 'Online' && row.routes.isNotEmpty) return 'On your network';
     if (row.statusHint != null) return row.statusHint!;
     final last = row.lastAuthenticatedSecs;
     if (last == null) return 'Never contacted';
@@ -1106,6 +1142,19 @@ class Controller extends ChangeNotifier {
     _wallet = wallet;
     _session = session;
     _frame = frame;
+    // A phone's forwarded invitation is redeemed by itself (task rn1): the
+    // client machine gave the yes through its own consent, so the host
+    // starts pairing at once instead of waiting for "Review invitation";
+    // that button stays as a manual retry. One redemption per link.
+    if (!_autoRedeemedInvitation &&
+        link.phase == LinkPhase.linked &&
+        link.pendingInvitation != null) {
+      _autoRedeemedInvitation = true;
+      backend.walletLinkCancel();
+      _pair = backend.startPairing(invitation: link.pendingInvitation!);
+      _error = 'Setting up ${link.pendingHost ?? 'the computer'}; it joins '
+          'your Computers list once its computer agrees.';
+    }
     _trackShareDeadline();
     _trackConsent();
     final shareRemaining = _shareRemainingSecs();
@@ -1319,7 +1368,7 @@ String friendlySessionReason(String? error) {
     return 'The computer declined the request.';
   }
   if (text.contains('pinned key') || text.contains('identity proof')) {
-    return 'This computer\'s identity changed. Remove it here and pair it again.';
+    return 'This computer\'s key changed. Remove it here and pair it again.';
   }
   if (text.contains('noise')) {
     return 'The computers could not secure the connection. '

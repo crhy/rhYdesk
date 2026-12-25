@@ -103,8 +103,15 @@ void main() {
     await openShare(tester, backend, clock: () => now);
 
     expect(find.text('Host: Road laptop'), findsOneWidget);
-    expect(find.text('Device ID: host-device-id'), findsOneWidget);
     expect(find.text('Expires in 5 m 0 s'), findsOneWidget);
+    // The device id sits under the collapsed Expert tile (task rn1): the plain
+    // screen is the QR, the host and the countdown.
+    expect(find.text('Device ID: host-device-id'), findsNothing);
+    await tester.ensureVisible(find.text('Expert'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Expert'));
+    await tester.pumpAndSettle();
+    expect(find.text('Device ID: host-device-id'), findsOneWidget);
     // Opening an already-open window does not spawn a second program.
     expect(backend.spawned, isEmpty);
   });
@@ -118,8 +125,15 @@ void main() {
       ..onMesh = false;
     await openShare(tester, backend);
 
-    expect(find.textContaining('no rhYdesk mesh address'), findsOneWidget);
-    expect(find.textContaining('LAN routes only'), findsOneWidget);
+    // The warning sits under the Expert tile (task rn1), in plain words.
+    await tester.ensureVisible(find.text('Expert'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Expert'));
+    await tester.pumpAndSettle();
+    expect(
+      find.textContaining('This computer works from its own network only'),
+      findsOneWidget,
+    );
   });
 
   testWidgets('the QR is dark modules on white in the light theme',
@@ -157,6 +171,11 @@ void main() {
     );
     await openShare(tester, backend);
 
+    // The words sit under the Expert tile (task rn1).
+    await tester.ensureVisible(find.text('Expert'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Expert'));
+    await tester.pumpAndSettle();
     expect(find.text('Twelve words (protected):'), findsOneWidget);
     expect(find.textContaining('alpha bravo charlie'), findsOneWidget);
   });
@@ -372,6 +391,11 @@ void main() {
     final backend = FakeBackend(machine: machine('system'), share: waiting());
     await openShare(tester, backend);
 
+    // The switches sit under the Expert tile (task rn1).
+    await tester.ensureVisible(find.text('Expert'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Expert'));
+    await tester.pumpAndSettle();
     expect(find.text('Copy and paste (clipboard)'), findsOneWidget);
     final row = find.ancestor(
       of: find.text('Copy and paste (clipboard)'),

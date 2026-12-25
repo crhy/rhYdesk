@@ -39,11 +39,18 @@ void main() {
     final backend = FakeBackend(machine: phoneMachine(), link: const LinkState(
       phase: 'linked', hostName: 'Road', hostDeviceId: 'road-id', triedAddresses: [],
     ));
-    final controller = phone(backend: backend);
+    // The lock is injected so the handoff gate is deterministic; the test is
+    // about the second scan reaching the linked controller only.
+    final controller = Controller(
+      backend: backend,
+      clock: () => now,
+      screenLock: FakeScreenLock(),
+    )..refresh();
+    addTearDown(controller.dispose);
     await tester.pumpWidget(RhYdeskApp(controller: controller, mobile: true));
     await tester.pumpAndSettle();
     await tester.tap(find.text('Send a desktop to Road'));
-    await tester.pump();
+    await tester.pumpAndSettle();
     final scan = tester.widget<QrScanner>(find.byType(QrScanner)).onScan;
     scan('test-host-qr');
     scan('test-host-qr');
@@ -52,11 +59,14 @@ void main() {
     expect(find.byType(QrScanner), findsNothing);
   });
 
-  testWidgets('the wallet opens only after the phone\'s screen lock',
+  testWidgets('the wallet opens straight away; the handoff asks the lock',
       (tester) async {
     final lock = FakeScreenLock();
+    final backend = FakeBackend(machine: phoneMachine(), link: const LinkState(
+      phase: 'linked', hostName: 'Road', hostDeviceId: 'road-id', triedAddresses: [],
+    ));
     final controller = Controller(
-      backend: FakeBackend(machine: phoneMachine()),
+      backend: backend,
       clock: () => now,
       screenLock: lock,
     )..refresh();
@@ -64,58 +74,59 @@ void main() {
     await tester.pumpWidget(RhYdeskApp(controller: controller, mobile: true));
     await tester.pumpAndSettle();
 
-    // The wallet is closed until the lock accepts.
-    expect(find.text("Scan a computer's QR code"), findsNothing);
-    expect(
-      find.text('The wallet opens with the phone\'s screen lock.'),
-      findsOneWidget,
-    );
-    await tester.tap(find.widgetWithText(FilledButton, 'Unlock with screen lock'));
+    // Task rn1: the wallet itself opens with no gate. The lock stands in
+    // front of the handoff only, where the phone proves it is its owner's.
+    expect(find.text('Road is connected'), findsOneWidget);
+    expect(lock.prompts, 0);
+    await tester.tap(find.text('Send a desktop to Road'));
     await tester.pumpAndSettle();
 
     expect(lock.prompts, 1);
-    expect(find.text("Scan a computer's QR code"), findsOneWidget);
+    expect(find.byType(QrScanner), findsOneWidget);
   });
 
   testWidgets('a phone without a screen lock says passing on needs one',
       (tester) async {
     final lock = FakeScreenLock(locked: false);
+    final backend = FakeBackend(machine: phoneMachine(), link: const LinkState(
+      phase: 'linked', hostName: 'Road', hostDeviceId: 'road-id', triedAddresses: [],
+    ));
     final controller = Controller(
-      backend: FakeBackend(machine: phoneMachine()),
+      backend: backend,
       clock: () => now,
       screenLock: lock,
     )..refresh();
     addTearDown(controller.dispose);
     await tester.pumpWidget(RhYdeskApp(controller: controller, mobile: true));
+    await tester.pumpAndSettle();
+
+    // The wallet stays open; the handoff is refused with the one sentence
+    // that names the fix. No prompt was shown.
+    await tester.tap(find.text('Send a desktop to Road'));
     await tester.pumpAndSettle();
 
     expect(
       find.textContaining('Passing on needs a screen lock'),
       findsOneWidget,
     );
-    expect(find.text("Scan a computer's QR code"), findsNothing);
+    expect(find.byType(QrScanner), findsNothing);
     expect(lock.prompts, 0);
   });
 
-  testWidgets('first run names the phone and creates the identity',
+  testWidgets('first run happens by itself and opens the scan screen',
       (tester) async {
     final controller = phone(backend: FakeBackend());
     await tester.pumpWidget(RhYdeskApp(controller: controller, mobile: true));
     await tester.pumpAndSettle();
 
-    // No protocol words, no device ids: just the name and the promise.
-    expect(find.textContaining('identity is created here'), findsOneWidget);
-    expect(find.textContaining('RHYD1'), findsNothing);
-    expect(find.text('Continue'), findsOneWidget);
-
-    await tester.enterText(find.byType(TextField), 'Pixel');
-    await tester.tap(find.text('Continue'));
-    await tester.pumpAndSettle();
-
-    // The home replaces the first run: scan and words. The remembered
-    // computers live on the bottom nav's Computers tab (rd45).
+    // The identity was created by itself at the first refresh (task rn1);
+    // the phone opens straight to the wallet. No protocol words, no device
+    // ids: just the scan screen. The remembered computers live on the bottom
+    // nav's Computers tab (rd45).
+    expect(controller.machine, isNotNull);
     expect(find.text("Scan a computer's QR code"), findsOneWidget);
     expect(find.text('Enter 12 words'), findsOneWidget);
+    expect(find.textContaining('RHYD1'), findsNothing);
     expect(find.text('Recent computers'), findsNothing);
 
     await tester.tap(find.text('Computers'));
@@ -267,7 +278,7 @@ void main() {
     await tester.pumpAndSettle();
 
     // Task rq1 step 7: the headline is one sentence without addresses or
-    // "mesh"; the raw reason sits behind "More".
+    // "mesh"; the raw reason sits behind "Expert" (task rn1).
     expect(find.text('The connection did not go through'), findsOneWidget);
     expect(
         find.text('The computer is in another network and rhYdesk cannot '
@@ -276,7 +287,7 @@ void main() {
     expect(find.text('Scan again'), findsOneWidget);
     expect(find.text('Enter 12 words'), findsOneWidget);
     expect(find.text('Dismiss'), findsOneWidget);
-    await tester.tap(find.text('More'));
+    await tester.tap(find.text('Expert'));
     await tester.pumpAndSettle();
     expect(find.textContaining('The computer did not answer.'), findsOneWidget);
     // A failure never wears the green success check.
@@ -301,14 +312,16 @@ void main() {
     await tester.pumpAndSettle();
 
     expect(find.text('The connection did not go through'), findsOneWidget);
-    await tester.tap(find.text('More'));
+    await tester.tap(find.text('Expert'));
     await tester.pumpAndSettle();
     expect(
         find.textContaining('Tried: 192.168.88.50:53317, 100.64.0.2:53317'),
         findsOneWidget);
     expect(
-        find.textContaining("This phone is not on your rhYdesk mesh yet. "
-            "For remote access, open Show QR code on the mesh owner, enable Let a phone join my mesh and scan that fresh code here. Then retry the computer link."),
+        find.textContaining('This phone cannot reach the computer from outside '
+            'its own network yet. On that computer, open Show QR code, turn on '
+            '"Phones can reach this computer from anywhere", scan that code here, '
+            'then try again.'),
         findsOneWidget);
   });
 
@@ -319,10 +332,10 @@ void main() {
       ..link = const LinkState(phase: 'failed', triedAddresses: ['100.64.0.2:53317']);
     await tester.pumpWidget(RhYdeskApp(controller: phone(backend: backend), mobile: true));
     await tester.pumpAndSettle();
-    await tester.tap(find.text('More'));
+    await tester.tap(find.text('Expert'));
     await tester.pumpAndSettle();
     expect(find.textContaining('Tried: 100.64.0.2'), findsOneWidget);
-    expect(find.textContaining('not on your rhYdesk mesh'), findsNothing);
+    expect(find.textContaining('cannot reach the computer from outside'), findsNothing);
   });
 
   testWidgets('a phone on the mesh is never told to join one', (tester) async {
@@ -336,32 +349,32 @@ void main() {
     await tester.pumpWidget(RhYdeskApp(controller: phone(backend: backend), mobile: true));
     await tester.pumpAndSettle();
 
-    await tester.tap(find.text('More'));
+    await tester.tap(find.text('Expert'));
     await tester.pumpAndSettle();
     expect(find.textContaining('Tried: 100.64.0.2:53317'), findsOneWidget);
-    expect(find.textContaining('not on your rhYdesk mesh'), findsNothing);
+    expect(find.textContaining('cannot reach the computer from outside'), findsNothing);
   });
 
-  testWidgets('the phone home shows its mesh status', (tester) async {
-    // rd58b (issue #26): the app carries the mesh client itself, so its home
-    // screen names the membership state - joined with this phone's 100.64
-    // address, connecting while the join runs, not joined otherwise.
+  testWidgets('the phone home shows its network status in plain words', (tester) async {
+    // rd58b (issue #26): the app carries the mesh client itself. Task rn1:
+    // the home line says what that means to a person - remote reach works, is
+    // on its way, or stays local - never the protocol words.
     final backend = FakeBackend(machine: phoneMachine());
     final controller = phone(backend: backend);
     backend.mesh = const MeshStatus(phase: 'joined', address: '100.64.0.7');
     await tester.pumpWidget(RhYdeskApp(controller: controller, mobile: true));
     await tester.pumpAndSettle();
-    expect(find.text('Mesh: joined (100.64.0.7)'), findsOneWidget);
+    expect(find.text('Works from anywhere'), findsOneWidget);
 
     backend.mesh = const MeshStatus(phase: 'connecting');
     await tester.pumpWidget(RhYdeskApp(controller: controller, mobile: true));
     await tester.pumpAndSettle();
-    expect(find.text('Mesh: connecting'), findsOneWidget);
+    expect(find.text('Setting up remote access'), findsOneWidget);
 
     backend.mesh = const MeshStatus(phase: 'not joined');
     await tester.pumpWidget(RhYdeskApp(controller: controller, mobile: true));
     await tester.pumpAndSettle();
-    expect(find.text('Mesh: not joined'), findsOneWidget);
+    expect(find.text('Works on your local network only'), findsOneWidget);
   });
 
   testWidgets('the camera denial explains how to enable it and offers manual',
