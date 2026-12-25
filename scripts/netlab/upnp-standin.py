@@ -31,7 +31,10 @@ NFT = sys.argv[2]
 
 def dnat(proto, ext_port, int_ip, int_port):
     num = {"17": "udp", "6": "tcp"}[proto]
-    rule = f"{num} dport {ext_port} dnat ip to {int_ip}:{int_port}"
+    # Qualify with iifname weth so the mapping only catches WAN-side traffic,
+    # like nat_base_rules in netlab.sh. Without it, a node's own outbound SYN
+    # to the peer's WAN address gets hairpinned back through this router.
+    rule = f"iifname weth {num} dport {ext_port} dnat ip to {int_ip}:{int_port}"
     subprocess.run([NFT, "add", "rule", "inet", "r", "prt", rule], check=True)
 
 

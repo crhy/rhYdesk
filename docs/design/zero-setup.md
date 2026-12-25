@@ -31,48 +31,65 @@ different external ports and classifies the mapping (`build/netlab/logs/`).
 |---|---|---|---|
 | 1. Same network | mDNS + direct LAN IP | `same_lan` | **Pairs.** Claim from `10.10.1.6`, approved (`same_lan-share.log`). |
 | 2. IPv6 | Dial the host's global IPv6 directly | `ipv6_one`, `ipv6_both` | **Dead.** `Network is unreachable`; the share listener binds `0.0.0.0` (IPv4 only, `host.rs:102`). |
-| 3. Router opens the port | PCP / NAT-PMP / UPnP IGD mapping | `upnp_on` | **Pairs when mapped.** PCP stand-in opens the WAN port (`upnp-on (host WAN port open)`). |
+| 3. Router opens the port | PCP / NAT-PMP / UPnP IGD mapping | `upnp_on` | **Not built.** rhYdesk has no PCP/NAT-PMP/UPnP code at all. The bench's PCP stand-in opens the WAN port by hand; the app never asks. A thing that is not built does not work. |
 | 4. No mapping at all | Port stays closed | `upnp_off` | **Fails.** No claim arrives; the WAN port is closed (`upnp-off (no mapping, port closed)`). |
 | 5. Both sides open at once | UDP hole punching, phone carries the addresses | `symmetric`, `double_nat` | **Not yet.** rhYdesk is TCP-only today; see §5. |
 
-Rung 1 works today. Rung 2 is one bind away. Rung 3 works when the router honours
-PCP/UPnP. Rung 4 is exactly the case hole punching exists for. Rung 5 is the
-general case and is the next real step (§5, task rz3).
+Rung 1 works today. Rung 2 is one bind away. Rung 3 is unbuilt code (task rz2
+step 4): the bench proves the router *can* open the port when asked — today the
+bench asks by hand, not rhYdesk. Rung 4 is exactly the case hole punching
+exists for. Rung 5 is the general case and is the next real step (§5, task rz3).
 
 ## 3. What happens today, per router type — the table
 
 From real `rhydesk` runs (`scripts/netlab.sh --table`, RC=0). "Pairing" is the
 claim/approve on the host's share listener; "connect" is the full session.
 
+The honest case: **no home router forwards anything.** No port mapping, no UPnP,
+nothing set up. This is what a stranger meets on a real home network.
+
 | scenario | NAT (measured) | dial address | pairing | connect |
 |---|---|---|---|---|
-| same_lan | — | `10.10.1.5:21000` | **paired** | name ambiguous |
-| cone | cone | `10.77.0.2:21000` | **paired** | name ambiguous |
-| restricted | restricted | `10.77.0.2:21000` | **paired** | name ambiguous |
-| port_restricted | port-restricted | `10.77.0.2:21000` | **paired** | name ambiguous |
-| symmetric | symmetric | `10.77.0.2:21000` | **paired** | name ambiguous |
-| double_nat | cone (two hops) | `10.77.0.2:21000` | **paired** | name ambiguous |
-| udp_blocked | no-reply (UDP dead) | `10.77.0.2:21000` | **paired** | name ambiguous |
-| ipv6_one | IPv6 host only | `[fd10::5]:21000` | **fails** (unreachable) | — |
-| ipv6_both | IPv6 both sides | `[fd10::5]:21000` | **fails** (unreachable) | — |
-| upnp_on | PCP mapping | `10.77.0.2:21000` | **fails** (dial timed out) | — |
-| upnp_off | no mapping | `10.77.0.2:21000` | **fails** (unreachable) | — |
+| same_lan | — | `10.10.1.5:21000` | **paired** | fails (name ambiguity, bench artifact) |
+| cone | cone | `10.77.0.2:21000` | **fails** (WAN port closed — refused; LAN hint unreachable) | — |
+| restricted | restricted | `10.77.0.2:21000` | **fails** (WAN port closed — refused; LAN hint unreachable) | — |
+| port_restricted | port-restricted | `10.77.0.2:21000` | **fails** (WAN port closed — refused; LAN hint unreachable) | — |
+| symmetric | symmetric | `10.77.0.2:21000` | **fails** (WAN port closed — refused; LAN hint unreachable) | — |
+| double_nat | cone (two hops) | `10.77.0.2:21000` | **fails** (WAN port closed — refused; LAN hint unreachable) | — |
+| udp_blocked | no-reply (UDP dead) | `10.77.0.2:21000` | **fails** (WAN port closed — refused; LAN hint unreachable) | — |
+| ipv6_one | IPv6 host only | `[fd10::5]:21000` | **fails** (client has no IPv6) | — |
+| ipv6_both | IPv6 both sides | `[fd10::5]:21000` | **fails** (listener is IPv4-only) | — |
+| upnp_on | PCP stand-in opens 21000 | `10.77.0.2:21000` | **paired** | fails (remembered route unreachable) |
+| upnp_off | no mapping | `10.77.0.2:21000` | **fails** (WAN port closed — refused; LAN hint unreachable) | — |
 
-Two real bugs surface here, independent of the network:
+Except for the same network and a router that actually opens the port, everything
+fails. That is the starting point, and it is the honest answer to "what happens
+on a normal home network with nothing set up". The `upnp_on` row is the proof of
+rung 3's worth: the moment the router opens 21000 (here via the PCP stand-in),
+the dial from the internet reaches the host and pairing succeeds behind NAT —
+no forwarding configured by hand. (`connect` still fails on the name/route bug
+below, not the network.)
 
-- **Name-based connect is ambiguous.** Wherever pairing succeeded, `connect`
-  fails with `several computers match hostpc; use the device id`. The client
-  store resolves "hostpc" to more than one entry. This blocks the whole
-  "scan and connect" promise and is task rz2.
+The earlier table's "paired" rows for cone/restricted/port_restricted/symmetric/
+double_nat were real runs, but only because the bench forwarded port 21000 at
+each router by hand (`nat_base_rules` adds a DNAT rule). No home router does
+that. Those rows answered a question nobody asked. The forwarded case is kept
+as a separate table (`--table` prints both): **when the router does forward the
+port** — what rung 3 builds towards — pairing succeeds behind every
+NAT kind, because the dial reaches the host's listener. `connect` only fails on
+the name ambiguity below, not the network.
+
+Two real bugs surface in the forwarded runs, independent of the network:
+
+- **Name-based connect is ambiguous** in the bench: `several computers match
+  hostpc; use the device id`. Cause: the bench never cleans the client's data
+  directory between runs, so its store keeps one `hostpc` record per run (each
+  run's host is a fresh identity with the same display name). It is a bench
+  artifact, not an app fault — the app connects by device ID after a scan,
+  never by name. Fixed in the bench (task rz2 step 2).
 - **IPv6 is dead end to end.** The share listener and daemon bind `0.0.0.0`
   (IPv4 wildcard), so an IPv6 dial never reaches them (`ipv6_one-share.log`
-  shows the listener up but no claim). Task rz4.
-
-Pairing succeeding behind cone/restricted/port-restricted/symmetric/double-NAT
-is real: the client dials the host's WAN address and the router forwards it to
-the host's share listener. That is the "port is mapped" case. What is *not*
-covered by any of these is the case where nothing maps the port and there is no
-IPv6 — that is `upnp_off`, and it fails. That is the case hole punching fixes.
+  shows the listener up but no claim). Task rz2 step 3.
 
 ## 4. Learning your own outside address without a company's server
 
@@ -110,35 +127,41 @@ not there, three options, cheapest first:
 - **(b) Paired devices tell each other.** Over any existing authenticated link,
   a peer reports a new address it observed. Works while at least one pair is
   still connected. No strangers.
-- **(c) A signed, encrypted record in the public BitTorrent DHT.** Publish
-  `{device ID (public-key digest), endpoints, timestamp}`, signed by the device
-  key; peers fetch it from the DHT. **This uses strangers' computers as a phone
-  book.** What a stranger running a DHT node can see: your device ID, your
-  endpoints, and the timestamp — never the desktop, never the invitation words,
-  never the session. They cannot decrypt anything; they only store and forward
-  the signed blob. **This is rhY's decision** (option c), not a default: it
-  trades a little privacy for finding each other with no phone and no server.
-  No relay, no company STUN, no account.
+- **(c) A signed, encrypted record in the public BitTorrent DHT.** Not a
+  readable phone book. Each paired device publishes one record per time window:
+  the label is `HKDF(pairing secret, window)` — an opaque 20-byte name that
+  changes with the pairing secret and the window, so it rotates and cannot be
+  guessed or enumerated; the value is the record sealed with
+  X25519+ChaCha20Poly1305 to the pair's shared secret, carrying the device ID,
+  the endpoints and the timestamp. Only a device that holds the pairing secret
+  can derive the label, find the record and open it. **What a stranger running
+  a DHT node sees:** an opaque blob under a rotating label that changes with
+  time — no device ID, no address, no readable timestamp, nothing linking it
+  to a person; plus the DHT's own metadata (which node queried it, when). They
+  store and forward it and can decrypt nothing. **This is rhY's decision**
+  (option c), not a default: it trades a little privacy for finding each other
+  with no phone and no server. No relay, no company STUN, no account.
 
 ## 6. The transport
 
 - **Today: Noise over TCP.** `snow = "0.10"` (crates.io max stable `0.10.3`,
-  checked 2026-12-25), over `TcpListener` (`host.rs:102`, `hub.rs:233`). TCP hole
-  punching works on about **64% of NATs** (Ford, Srisuresh, Kegel, "Peer-to-Peer
-  Communication Across Network Address Translators", USENIX ATC 2005 — the paper
-  behind `bford.info/pub/net/p2pnat-abs/`). Cost: the TCP handshake through a NAT
-  is slower and fails outright on symmetric NATs.
-- **UDP is what full hole punching needs.** The same paper measures about
-  **82% of NATs supporting UDP hole punching** — a higher ceiling than TCP. The
-  repository has no QUIC dependency today; `quinn` (crates.io `0.11.12`, checked
-  2026-12-25) is the reviewed choice to add. Risk: a new dependency, and UDP is
-  blocked on some networks — the bench's `udp_blocked` scenario proves TCP
-  survives there while UDP is dead, so UDP must be an addition, never a
-  replacement. Speed: QUIC removes TCP head-of-line blocking; for a desktop
-  session the difference is small either way.
+  checked 2026-12-25), over `TcpListener` (`host.rs:102`, `hub.rs:233`). TCP
+  hole punching works through cone and restricted NATs and fails outright
+  through symmetric NATs. (The old 64%/82% figures were Ford 2005; dropped —
+  no current source replaces them, and the bench measures this network's own
+  NAT kinds instead.) Cost: the TCP handshake through a NAT is slower and fails
+  on symmetric NATs.
+- **UDP is what full hole punching needs.** UDP hole punching reaches symmetric
+  NATs too, a higher ceiling than TCP. The repository has no QUIC dependency
+  today; `quinn` (crates.io `0.11.12`, checked 2026-12-25) is the reviewed
+  choice to add. Risk: a new dependency, and UDP is blocked on some networks —
+  the bench's `udp_blocked` scenario proves TCP survives there while UDP is
+  dead, so UDP must be an addition, never a replacement. Speed: QUIC removes
+  TCP head-of-line blocking; for a desktop session the difference is small
+  either way.
 - **Decision:** keep Noise-over-TCP for pairing and claims (it works everywhere
   TCP works), add QUIC/UDP for the session transport where a path exists. Hole
-  punching over UDP raises the reachable share from ~64% to ~82% of NATs.
+  punching over UDP raises the reachable share beyond what TCP alone reaches.
 
 ## 7. Safety of a port reachable from the internet
 

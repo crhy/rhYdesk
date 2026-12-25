@@ -156,7 +156,13 @@ node_base() {
 nat_base_rules() {
   local ns=$1 wanip=$2 nodeip=$3 no_share=${4:-0}
   local share_rule=""
-  [ "$no_share" = "1" ] || share_rule="$NFT add rule inet r prt iifname weth tcp dport 21000 dnat ip to $nodeip:21000"
+  # The honest case: no home router forwards anything, so the WAN port stays
+  # closed and a dial from the internet times out. The forwarded case
+  # (NETLAB_FORWARD=1) is the separate "router forwards the port" table: what
+  # rung 3 (the router opening the way itself) builds towards.
+  if [ "$no_share" != "1" ] && [ "${NETLAB_FORWARD:-0}" = "1" ]; then
+    share_rule="$NFT add rule inet r prt iifname weth tcp dport 21000 dnat ip to $nodeip:21000"
+  fi
   nsx "$ns" "
     $NFT add rule inet r nat oifname weth ip protocol udp snat ip to $wanip:41000
     $NFT add rule inet r nat oifname weth masquerade
@@ -542,8 +548,13 @@ run_table() {
 }
 
 run_table_all() {
+  # The honest case first: nothing forwarded at any router, nothing set up.
+  # Every kind fails except the same network. Then the separate forwarded case:
+  # the router does forward the port (what rung 3 builds towards).
+  echo "## honest — no forwarding, nothing set up"
   echo "| scenario | dial address | pairing (add) | connect |"
-  echo "|---|---|---|---|"
+  echo "|---|---|---|---|---|"
+  NETLAB_FORWARD=0
   run_table same_lan 10.10.1.5:21000
   run_table cone 10.77.0.2:21000
   run_table restricted 10.77.0.2:21000
@@ -555,6 +566,16 @@ run_table_all() {
   run_table ipv6_both [fd10::5]:21000
   run_table upnp_on 10.77.0.2:21000
   run_table upnp_off 10.77.0.2:21000
+  echo "## forwarded — the router forwards port 21000"
+  echo "| scenario | dial address | pairing (add) | connect |"
+  echo "|---|---|---|---|---|"
+  NETLAB_FORWARD=1
+  run_table cone 10.77.0.2:21000
+  run_table restricted 10.77.0.2:21000
+  run_table port_restricted 10.77.0.2:21000
+  run_table symmetric 10.77.0.2:21000
+  run_table double_nat 10.77.0.2:21000
+  run_table udp_blocked 10.77.0.2:21000
   ns_kill_all
 }
 
@@ -588,6 +609,29 @@ case "${1:-}" in
     nsx rclient "ping -c1 -W1 10.77.0.10" || true
     echo "=== full probe ==="
     nsx client "python3 $NETLAB/probe.py --role node --server 10.77.0.10:5000 --server 10.77.0.11:5000 --server 10.77.0.12:5000 --local-port 40000" || true
+    ;;
+  --dbg-upnp)
+    sc_upnp_on
+    echo "=== rhost ruleset ==="
+    nsx rhost "$NFT list ruleset"
+    echo "=== host listener on 21000 ==="
+    nsx host "nohup python3 -c \"import socket; s=socket.socket(); s.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1); s.bind(('0.0.0.0',21000)); s.listen(8);
+while True:
+    c,a=s.accept(); c.sendall(b'HERE'); print('accepted from',a,flush=True)\" >$LOGS/dbg-upnp-listen.log 2>&1 &"
+    sleep 0.5
+    echo "=== client dial 10.77.0.2:21000 (via rhost DNAT) ==="
+    nsx client "python3 -c \"import socket; s=socket.create_connection(('10.77.0.2',21000),3); print('OK', s.recv(8))\"" || echo "client dial FAILED"
+    echo "=== rhost conntrack ==="
+    nsx rhost "cat /proc/net/nf_conntrack" || true
+    echo "=== rclient conntrack ==="
+    nsx rclient "cat /proc/net/nf_conntrack" || true
+    echo "=== client dial 10.77.0.2:2222 (closed on rhost, expect RST) ==="
+    nsx client "python3 -c \"import socket; s=socket.create_connection(('10.77.0.2',2222),2); print('connected')\"" 2>&1 | tail -1
+    echo "=== internet dial 10.77.0.2:21000 ==="
+    nsx internet "python3 -c \"import socket; s=socket.create_connection(('10.77.0.2',21000),3); print('OK', s.recv(8))\"" 2>&1 | tail -1
+    echo "=== listener accepts ==="
+    cat "$LOGS/dbg-upnp-listen.log" 2>/dev/null || echo "listener never accepted"
+    ns_kill_all
     ;;
   --dbg-ipv6one)
     sc_ipv6_one
