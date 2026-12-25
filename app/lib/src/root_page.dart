@@ -41,7 +41,13 @@ class _RootPageState extends State<RootPage> {
   void _maybeOpenShare() {
     final controller = widget.controller;
     if (_shareAutoShown || !controller.justCompletedFirstRun) return;
-    if (controller.share != null || controller.computers.isNotEmpty) return;
+    // The backend reports a default (empty-phase) share state before any
+    // window is opened, so "no window open" means no phase, not a null state.
+    final share = controller.share;
+    if ((share != null && share.phase.isNotEmpty) ||
+        controller.computers.isNotEmpty) {
+      return;
+    }
     _shareAutoShown = true;
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
