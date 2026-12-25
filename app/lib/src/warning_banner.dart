@@ -1,5 +1,6 @@
 import 'package:material_ui/material_ui.dart';
 
+import 'device_art.dart';
 import 'native/flows.dart';
 
 /// The big red warning (issue #40), one look for the host's own window and for
@@ -103,11 +104,19 @@ class ReplaceBanner extends StatelessWidget {
   const ReplaceBanner({
     super.key,
     required this.replace,
+    this.platform = 'Linux',
+    this.system,
     required this.onLetItIn,
     required this.onDismiss,
   });
 
   final ReplacePrompt replace;
+
+  /// What the newcomer runs (issue #5): the platforms and distribution words
+  /// from its stored record, so the banner draws its logo.
+  final String platform;
+  final String? system;
+
   final VoidCallback onLetItIn;
   final VoidCallback onDismiss;
 
@@ -120,7 +129,7 @@ class ReplaceBanner extends StatelessWidget {
         padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
         child: Row(
           children: [
-            const Icon(Icons.device_hub, size: 20, color: Colors.white),
+            DeviceArtwork(platform: platform, system: system, width: 28),
             const SizedBox(width: 8),
             Expanded(
               child: Text(

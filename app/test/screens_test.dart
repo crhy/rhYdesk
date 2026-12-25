@@ -28,12 +28,15 @@ Controller screenshot(String theme) {
       theme: theme,
       notifyConnected: true,
     ),
+    // Issue #5: one computer per logo shape, so the store screenshot shows the
+    // Spaced mark, Windows, Mint, an unknown Linux (Tux) and a phone.
     computers: [
       testRow(
         deviceId: 'studio',
         alias: 'Studio PC',
         advertisedName: 'studio.local',
-        platform: 'Windows',
+        platform: 'Linux',
+        system: 'linux:spaced:debian',
         pinned: true,
         status: 'Online',
         routes: ['192.168.1.20:21001'],
@@ -43,6 +46,7 @@ Controller screenshot(String theme) {
         deviceId: 'annex',
         alias: 'Road annex',
         advertisedName: 'road-annex.local',
+        system: 'windows:windows:',
         status: 'Unreachable',
         statusHint: 'No direct route from here.',
         lastAuthenticatedSecs: nowSecs - 7200,
@@ -51,6 +55,22 @@ Controller screenshot(String theme) {
         deviceId: 'work',
         alias: 'Work laptop',
         advertisedName: 'work.local',
+        system: 'linux:linuxmint:ubuntu,debian',
+      ),
+      testRow(
+        deviceId: 'atelier',
+        alias: 'Atelier box',
+        advertisedName: 'atelier.local',
+        system: 'linux:unknown:',
+        status: 'Online',
+      ),
+      testRow(
+        deviceId: 'pocket',
+        alias: 'Pocket phone',
+        advertisedName: 'pocket.local',
+        platform: 'Android',
+        system: 'android:unknown:',
+        status: 'Online',
       ),
     ],
   );

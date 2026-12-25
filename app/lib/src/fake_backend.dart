@@ -360,6 +360,7 @@ class FakeBackend implements Backend {
       clipboard: session.clipboard,
       clipboardNote: session.clipboardNote,
       error: session.error,
+      system: session.system,
     );
   }
 
@@ -813,6 +814,9 @@ ComputerRow testRow({
   required String alias,
   String advertisedName = '',
   String platform = 'Linux',
+
+  /// What the computer runs (issue #5): the `os:distro:like,like` word.
+  String? system,
   bool pinned = false,
   List<String> routes = const [],
   int? lastAuthenticatedSecs,
@@ -826,6 +830,7 @@ ComputerRow testRow({
       alias: alias,
       advertisedName: advertisedName,
       platform: platform,
+      system: system,
       pinned: pinned,
       routes: routes,
       lastAuthenticatedSecs: lastAuthenticatedSecs,
