@@ -436,6 +436,11 @@ class MachineInfo {
   /// The incoming policy: connections start disabled.
   final bool incomingEnabled;
 
+  /// Whether the user switched incoming off by hand (task rn2): showing a
+  /// code opens the way by itself unless the hand was deliberate, in which
+  /// case the share window asks once in friendly words.
+  final bool incomingOffByUser;
+
   /// The theme word: "system", "light" or "dark".
   final String theme;
 
@@ -448,6 +453,7 @@ class MachineInfo {
     required this.fingerprint,
     required this.displayName,
     required this.incomingEnabled,
+    this.incomingOffByUser = false,
     required this.theme,
     required this.notifyConnected,
   });
@@ -458,6 +464,7 @@ class MachineInfo {
       fingerprint.hashCode ^
       displayName.hashCode ^
       incomingEnabled.hashCode ^
+      incomingOffByUser.hashCode ^
       theme.hashCode ^
       notifyConnected.hashCode;
 
@@ -470,6 +477,7 @@ class MachineInfo {
           fingerprint == other.fingerprint &&
           displayName == other.displayName &&
           incomingEnabled == other.incomingEnabled &&
+          incomingOffByUser == other.incomingOffByUser &&
           theme == other.theme &&
           notifyConnected == other.notifyConnected;
 }

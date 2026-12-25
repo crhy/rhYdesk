@@ -341,6 +341,14 @@ class Controller extends ChangeNotifier {
       _autoIdentityTried = true;
       _machine = backend.completeFirstRun(_machineName());
       _autoIdentityDone = true;
+      // Task rn2 item 4: on a fresh install the sign-in startup entry has not
+      // run yet, so the first app start brings the host up itself - app and
+      // host run without signing out and in (the Linux package rule; the
+      // Windows installer's last page launches the app, which lands here).
+      if (!backend.daemonStatus().running &&
+          !backend.daemonUiState().connected) {
+        backend.startDaemon();
+      }
     }
   });
 
@@ -361,7 +369,9 @@ class Controller extends ChangeNotifier {
     _machine = backend.machineInfo();
   });
 
-  /// The incoming policy of the bottom strip.
+  /// The incoming policy of the bottom strip. The share window follows it
+  /// through [_reload] (task rn2 item 3): the open window reads the live
+  /// switch, not the state at issue time.
   void setIncomingEnabled(bool enabled) => _apply(() {
     backend.setIncomingEnabled(enabled);
     // On a fresh install the sign-in startup entry has not run yet.
@@ -926,6 +936,34 @@ class Controller extends ChangeNotifier {
     notifyListeners();
   }
 
+  /// Task rn2 item 3: the share window follows the incoming switch. The
+  /// backend's share state carries the CLI's "incoming off" line from when the
+  /// window was issued; the live switch decides what the window shows, so a
+  /// turn of the switch lands in the open window at once (item 3's screenshot
+  /// showed the switch ON with the warning still OFF). Both the reload and the
+  /// once-a-second poll go through here, so the window never shows a setting
+  /// older than the switch.
+  ShareState? _followingSwitch(ShareState? share) {
+    final machine = _machine;
+    if (share == null || machine == null || share.phase.isEmpty ||
+        share.incomingOff == !machine.incomingEnabled) {
+      return share;
+    }
+    return ShareState(
+      phase: share.phase,
+      qrText: share.qrText,
+      words: share.words,
+      hostDeviceId: share.hostDeviceId,
+      hostName: share.hostName,
+      meshUsername: share.meshUsername,
+      meshKeyId: share.meshKeyId,
+      timeoutSecs: share.timeoutSecs,
+      incomingOff: !machine.incomingEnabled,
+      claim: share.claim,
+      error: share.error,
+    );
+  }
+
   void _reload() {
     _firstRun = backend.firstRunNeeded();
     _machine = backend.machineInfo();
@@ -935,7 +973,7 @@ class Controller extends ChangeNotifier {
         : backend.searchComputers(_query);
     _access = backend.listAccess();
     _daemon = backend.daemonStatus();
-    _share = backend.shareStatus();
+    _share = _followingSwitch(backend.shareStatus());
     _pair = backend.pairStatus();
     _daemonUi = backend.daemonUiState();
     _wallet = backend.walletList();
@@ -1099,7 +1137,7 @@ class Controller extends ChangeNotifier {
     // The once-a-second poll reads the share, pairing, daemon and link states
     // and the session; while Viewing the display-paced timer takes the frames
     // between these ticks, so a still screen costs a few bridge calls a second.
-    final share = backend.shareStatus();
+    final share = _followingSwitch(backend.shareStatus());
     final pair = backend.pairStatus();
     final ui = backend.daemonUiState();
     final link = backend.walletLinkStatus();

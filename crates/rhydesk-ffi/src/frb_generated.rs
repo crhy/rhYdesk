@@ -3340,6 +3340,7 @@ impl SseDecode for crate::machine::MachineConfig {
         let mut var_version = <u32>::sse_decode(deserializer);
         let mut var_displayName = <String>::sse_decode(deserializer);
         let mut var_incomingEnabled = <bool>::sse_decode(deserializer);
+        let mut var_incomingOffByUser = <bool>::sse_decode(deserializer);
         let mut var_theme = <crate::machine::ThemeChoice>::sse_decode(deserializer);
         let mut var_startupEnabled = <Option<bool>>::sse_decode(deserializer);
         let mut var_notifyConnected = <bool>::sse_decode(deserializer);
@@ -3347,6 +3348,7 @@ impl SseDecode for crate::machine::MachineConfig {
             version: var_version,
             display_name: var_displayName,
             incoming_enabled: var_incomingEnabled,
+            incoming_off_by_user: var_incomingOffByUser,
             theme: var_theme,
             startup_enabled: var_startupEnabled,
             notify_connected: var_notifyConnected,
@@ -3361,6 +3363,7 @@ impl SseDecode for crate::api::MachineInfo {
         let mut var_fingerprint = <String>::sse_decode(deserializer);
         let mut var_displayName = <String>::sse_decode(deserializer);
         let mut var_incomingEnabled = <bool>::sse_decode(deserializer);
+        let mut var_incomingOffByUser = <bool>::sse_decode(deserializer);
         let mut var_theme = <String>::sse_decode(deserializer);
         let mut var_notifyConnected = <bool>::sse_decode(deserializer);
         return crate::api::MachineInfo {
@@ -3368,6 +3371,7 @@ impl SseDecode for crate::api::MachineInfo {
             fingerprint: var_fingerprint,
             display_name: var_displayName,
             incoming_enabled: var_incomingEnabled,
+            incoming_off_by_user: var_incomingOffByUser,
             theme: var_theme,
             notify_connected: var_notifyConnected,
         };
@@ -4312,6 +4316,7 @@ impl flutter_rust_bridge::IntoDart for crate::machine::MachineConfig {
             self.version.into_into_dart().into_dart(),
             self.display_name.into_into_dart().into_dart(),
             self.incoming_enabled.into_into_dart().into_dart(),
+            self.incoming_off_by_user.into_into_dart().into_dart(),
             self.theme.into_into_dart().into_dart(),
             self.startup_enabled.into_into_dart().into_dart(),
             self.notify_connected.into_into_dart().into_dart(),
@@ -4335,6 +4340,7 @@ impl flutter_rust_bridge::IntoDart for crate::api::MachineInfo {
             self.fingerprint.into_into_dart().into_dart(),
             self.display_name.into_into_dart().into_dart(),
             self.incoming_enabled.into_into_dart().into_dart(),
+            self.incoming_off_by_user.into_into_dart().into_dart(),
             self.theme.into_into_dart().into_dart(),
             self.notify_connected.into_into_dart().into_dart(),
         ]
@@ -4994,6 +5000,7 @@ impl SseEncode for crate::machine::MachineConfig {
         <u32>::sse_encode(self.version, serializer);
         <String>::sse_encode(self.display_name, serializer);
         <bool>::sse_encode(self.incoming_enabled, serializer);
+        <bool>::sse_encode(self.incoming_off_by_user, serializer);
         <crate::machine::ThemeChoice>::sse_encode(self.theme, serializer);
         <Option<bool>>::sse_encode(self.startup_enabled, serializer);
         <bool>::sse_encode(self.notify_connected, serializer);
@@ -5007,6 +5014,7 @@ impl SseEncode for crate::api::MachineInfo {
         <String>::sse_encode(self.fingerprint, serializer);
         <String>::sse_encode(self.display_name, serializer);
         <bool>::sse_encode(self.incoming_enabled, serializer);
+        <bool>::sse_encode(self.incoming_off_by_user, serializer);
         <String>::sse_encode(self.theme, serializer);
         <bool>::sse_encode(self.notify_connected, serializer);
     }

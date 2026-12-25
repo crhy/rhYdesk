@@ -23,6 +23,7 @@ class FakeBackend implements Backend {
     this.daemonRunning = false,
     this.share = const ShareState(phase: '', incomingOff: false),
     this.shareStartFailure,
+    this.linkJoinFailure,
     this.pair = const PairState(phase: '', scope: []),
     this.daemonUi = const UiState(connected: false),
     this.link = const LinkState(phase: 'idle', triedAddresses: []),
@@ -76,6 +77,11 @@ class FakeBackend implements Backend {
   /// found), so a test can drive the failed-start UI. Nothing is spawned
   /// when it is set.
   FfiError? shareStartFailure;
+
+  /// When set, [walletLinkJoin] throws this error (task rn2 item 6: the
+  /// bridge's "This rhYdesk is too old, please update" for a version it
+  /// cannot read), so a test can drive the too-old sentence on screen.
+  FfiError? linkJoinFailure;
 
   /// The phones that joined the owner's mesh (task rd58c); tests seed it to
   /// drive the host UI's joined-phone list and its Revoke buttons. Empty by
@@ -133,6 +139,7 @@ class FakeBackend implements Backend {
         fingerprint: current.fingerprint,
         displayName: current.displayName,
         incomingEnabled: current.incomingEnabled,
+        incomingOffByUser: current.incomingOffByUser,
         theme: theme,
         notifyConnected: current.notifyConnected,
       ));
@@ -144,6 +151,9 @@ class FakeBackend implements Backend {
         fingerprint: current.fingerprint,
         displayName: current.displayName,
         incomingEnabled: enabled,
+        // Task rn2: a hand switch off is the one case showing a code does not
+        // open the way by itself - the share window asks once instead.
+        incomingOffByUser: !enabled,
         theme: current.theme,
         notifyConnected: current.notifyConnected,
       ));
@@ -155,6 +165,7 @@ class FakeBackend implements Backend {
         fingerprint: current.fingerprint,
         displayName: current.displayName,
         incomingEnabled: current.incomingEnabled,
+        incomingOffByUser: current.incomingOffByUser,
         theme: current.theme,
         notifyConnected: enabled,
       ));
@@ -443,7 +454,24 @@ class FakeBackend implements Backend {
       if (meshInvite) '--mesh-invite',
       if (!clipboard) '--no-clipboard',
     ]);
-    share = const ShareState(phase: 'starting', incomingOff: false);
+    // Task rn2, like the real bridge's start_sharing: showing a code opens
+    // the way by itself (incoming on) unless the user switched it off by
+    // hand - then the CLI keeps it off and says so before the QR, and the
+    // share window asks once in friendly words.
+    final machine = this.machine;
+    if (machine != null && !machine.incomingOffByUser && !machine.incomingEnabled) {
+      this.machine = MachineInfo(
+        deviceId: machine.deviceId,
+        fingerprint: machine.fingerprint,
+        displayName: machine.displayName,
+        incomingEnabled: true,
+        incomingOffByUser: machine.incomingOffByUser,
+        theme: machine.theme,
+        notifyConnected: machine.notifyConnected,
+      );
+    }
+    final off = this.machine == null || !this.machine!.incomingEnabled;
+    share = ShareState(phase: 'starting', incomingOff: off);
     return share;
   }
 
@@ -743,6 +771,8 @@ class FakeBackend implements Backend {
 
   @override
   LinkState walletLinkJoin({required String qrText, String? words}) {
+    final failure = linkJoinFailure;
+    if (failure != null) throw failure;
     spawned.add(['wallet-link-join', qrText]);
     // As the Rust bridge does (wallet.rs wallet_link_join): the join runs on
     // its own thread and reports "waiting" while the computer listens; the

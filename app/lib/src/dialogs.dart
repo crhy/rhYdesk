@@ -1,4 +1,3 @@
-import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter/services.dart';
@@ -291,6 +290,10 @@ class _ShareDialog extends StatefulWidget {
 
 class _ShareDialogState extends State<_ShareDialog> {
   late bool _protected = widget.protected;
+  // Task rn2 item 2: the hand-off question is asked once. "Not now" hides it
+  // for this window without nagging; "Yes" turns the switch on, which makes
+  // the question go away because the window follows the switch (item 3).
+  bool _incomingAsked = false;
   // The owner's "Let a phone join my mesh" consent (task rd58c): a toggle like
   // the protection, because turning it on re-issues the window so the QR
   // carries the owner's login server and the single-use preauth key.
@@ -470,23 +473,36 @@ class _ShareDialogState extends State<_ShareDialog> {
             'approve it here.',
             style: Theme.of(context).textTheme.bodyMedium,
           ),
-          // Issue #39: the switch decides before the QR is read. Say so above
-          // the code, with the way to turn it on (qr2 step 0a).
-          if (share.incomingOff) ...[
+          // Task rn2 item 2: showing the code opens the way by itself (the
+          // bridge turns incoming on when the switch was never touched), so
+          // the red warning is gone. The one case it stays off is a hand: the
+          // user switched incoming off. The window asks once, in friendly
+          // words, and "Not now" is an answer, not a failure. One compact row:
+          // the question and the two answers, so even a 360 px tall window
+          // keeps the whole code on screen (task rn2 item 1).
+          if (share.incomingOff && !_incomingAsked) ...[
             const SizedBox(height: 8),
-            Text(
-              'Incoming connections are off. Nobody can connect with this code '
-              'until you turn them on.',
-              style: TextStyle(color: Theme.of(context).colorScheme.error),
-            ),
-            const SizedBox(height: 8),
-            Align(
-              alignment: AlignmentDirectional.centerStart,
-              child: FilledButton.tonal(
-                key: const ValueKey<String>('share-turn-on'),
-                onPressed: () => widget.controller.setIncomingEnabled(true),
-                child: const Text('Turn on'),
-              ),
+            Row(
+              children: [
+                Expanded(
+                  child: Text(
+                    'Can the other computer connect with this code?',
+                    style: Theme.of(context).textTheme.bodyMedium,
+                  ),
+                ),
+                const SizedBox(width: 8),
+                FilledButton.tonal(
+                  key: const ValueKey<String>('share-incoming-yes'),
+                  onPressed: () => widget.controller.setIncomingEnabled(true),
+                  child: const Text('Yes'),
+                ),
+                const SizedBox(width: 8),
+                TextButton(
+                  key: const ValueKey<String>('share-incoming-not-now'),
+                  onPressed: () => setState(() => _incomingAsked = true),
+                  child: const Text('Not now'),
+                ),
+              ],
             ),
           ],
           const SizedBox(height: 8),
@@ -495,7 +511,15 @@ class _ShareDialogState extends State<_ShareDialog> {
             children: [
               RepaintBoundary(
                 key: const ValueKey('shareQrBoundary'),
-                child: _qr(share.qrText ?? ''),
+                // Task rn2 item 1: the whole code with its quiet zone fits
+                // without scrolling. The dialog's content area shrinks with
+                // the window (measured: about 335 px at 1280x800), so the QR
+                // box follows the window height in whole pixels instead of a
+                // fixed 420 that ran off the bottom at 720 and 768.
+                child: _qr(
+                  share.qrText ?? '',
+                  box: _shareQrBox(context, share),
+                ),
               ),
               const SizedBox(width: 12),
               Expanded(
@@ -639,13 +663,26 @@ class _ShareDialogState extends State<_ShareDialog> {
     );
   }
 
-  // Task rq1 step 3: the share QR is the window's main element - 420 logical
-  // pixels, an integer number of pixels per module and a 4-module white quiet
-  // zone. The read table measured light-on-dark measurably worse than the
-  // white card (mesh: 0.2 vs 0.3 of the frame at 1080p), so the card is white
-  // even in the dark window. Tapping it opens it full screen. The fixed box
-  // keeps the AlertDialog's IntrinsicWidth from asking the QR's LayoutBuilder
-  // for intrinsic dimensions, which a LayoutBuilder cannot compute.
+  // Task rn2 item 1: the QR box that fits the share window without scrolling.
+  // The measured content area of the dialog is about 0.42 of the window height
+  // (335 px at 1280x800); the intro sentence, the Expert tile and the spacings
+  // take the rest. The hand-off question costs about 64 px more when it is
+  // shown. Whole pixels, clamped so the code stays on screen even in a 360 px
+  // tall window and the big 420 px card stays on tall windows.
+  static double _shareQrBox(BuildContext context, ShareState share) {
+    final windowHeight = MediaQuery.sizeOf(context).height;
+    final budget = windowHeight * 0.42 - (share.incomingOff ? 64.0 : 0.0);
+    return budget.floorToDouble().clamp(96.0, 420.0);
+  }
+
+  // Task rq1 step 3: the share QR is the window's main element - an integer
+  // number of pixels per module and a 4-module white quiet zone. The read
+  // table measured light-on-dark measurably worse than the white card (mesh:
+  // 0.2 vs 0.3 of the frame at 1080p), so the card is white even in the dark
+  // window. Tapping it opens it full screen. The box is passed in (task rn2
+  // item 1) so the whole card fits the window; the fixed box keeps the
+  // AlertDialog's IntrinsicWidth from asking the QR's LayoutBuilder for
+  // intrinsic dimensions, which a LayoutBuilder cannot compute.
   Widget _qr(String data, {double box = 420}) {
     final code = _shareQrCode(data);
     if (code == null) {
@@ -680,25 +717,13 @@ class _ShareDialogState extends State<_ShareDialog> {
     );
   }
 
-  // The share QR image carries the raw payload bytes (task rq1 step 2): the
-  // RHYD1: text form is what the phone scans back and what the CLI prints;
-  // the image itself is the bytes - no prefix, no base64, one QR version
-  // smaller. Other codes (protected envelope, wallet bundle) stay text.
+  // The share QR carries the RHYD1: text form - what the CLI prints and what
+  // the phone scans back. The phone's own decoder (zxing2) reads byte-mode high
+  // bytes as UTF-8 and turns each into U+FFFD, so the raw-bytes image rq1 drew
+  // cannot be read on the phone; the ASCII base64url text form is what zxing2
+  // decodes byte-exact, and wrapScanned passes a prefixed text through as-is.
   static QrCode? _shareQrCode(String data) {
     if (data.isEmpty) return null;
-    if (data.startsWith('RHYD1:')) {
-      final body = data.substring(6);
-      final padding = (4 - body.length % 4) % 4;
-      try {
-        final bytes = base64Url.decode(body + '=' * padding);
-        return QrCode.fromUint8List(
-          data: bytes,
-          errorCorrectLevel: QrErrorCorrectLevel.M,
-        );
-      } on FormatException {
-        return null;
-      }
-    }
     return QrCode.fromData(data: data, errorCorrectLevel: QrErrorCorrectLevel.M);
   }
 

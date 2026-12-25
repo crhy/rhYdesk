@@ -355,33 +355,42 @@ void main() {
         incomingOff: true,
       );
 
-  testWidgets('the share window says incoming is off above the QR',
+  testWidgets('the share window asks whether the other computer can connect',
       (tester) async {
     final backend =
         FakeBackend(machine: machine('light'), share: waitingIncomingOff());
     await openShare(tester, backend);
 
+    // Item 2: a friendly question, not a red warning, above the code.
     expect(
-      find.text(
-        'Incoming connections are off. Nobody can connect with this code '
-        'until you turn them on.',
-      ),
+      find.text('Can the other computer connect with this code?'),
       findsOneWidget,
     );
-    expect(find.text('Turn on'), findsOneWidget);
-    // The button turns the switch on through the controller.
-    await tester.tap(find.text('Turn on'));
+    // "Yes" turns the incoming switch on through the controller.
+    await tester.tap(find.text('Yes'));
     await tester.pumpAndSettle();
     expect(backend.machine?.incomingEnabled, isTrue);
   });
 
-  testWidgets('the incoming-off notice is absent when incoming is on',
+  testWidgets('the connect question is absent when incoming is on',
       (tester) async {
-    final backend = FakeBackend(machine: machine('light'), share: waiting());
+    // The window follows the incoming switch (item 3): with it on, the
+    // question is not asked.
+    final backend = FakeBackend(
+      machine: MachineInfo(
+        deviceId: 'fake-machine-device-id',
+        fingerprint: 'FAKE01',
+        displayName: 'Road laptop',
+        incomingEnabled: true,
+        theme: 'light',
+        notifyConnected: true,
+      ),
+      share: waiting(),
+    );
     await openShare(tester, backend);
 
-    expect(find.textContaining('Incoming connections are off'), findsNothing);
-    expect(find.text('Turn on'), findsNothing);
+    expect(find.textContaining('Can the other computer connect'), findsNothing);
+    expect(find.text('Yes'), findsNothing);
   });
 
   // Issue #39 step 4: copy and paste is in the new QR by default, and the

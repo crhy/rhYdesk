@@ -385,12 +385,16 @@ pub fn start_sharing(
     clipboard: bool,
 ) -> Result<ShareState, FfiError> {
     stop_sharing()?;
-    // Task rq1 step 6: incoming connections start disabled and stay so until
-    // the user shows a code or switches them on. Showing a code is one of
-    // those two ways: a QR nobody can dial through is useless, so issuing the
-    // window turns incoming on. The switch remains the other way.
+    // Task rq1 step 6, task rn2: incoming connections start disabled and stay
+    // so until the user shows a code or switches them on. Showing a code is
+    // one of those two ways: whoever shows the code wants to be reached, so
+    // issuing the window opens the way by itself - only for the holder of
+    // this code and only while it is valid. The one exception is a hand: a
+    // user who switched incoming off by hand is asked once in friendly words
+    // instead of being overridden, so the window stays off and the CLI says
+    // so before the QR. The switch remains the other way.
     if let Ok(Some(mut config)) = machine::load_config(&machine::data_dir()?) {
-        if !config.incoming_enabled {
+        if !config.incoming_enabled && !config.incoming_off_by_user {
             config.incoming_enabled = true;
             machine::save_config(&machine::data_dir()?, &config)?;
         }
@@ -1192,6 +1196,62 @@ mod tests {
         assert!(
             loaded.incoming_enabled,
             "showing a code turns incoming on, so the text and behaviour agree"
+        );
+
+        spawn::set_piped_override(None);
+        stop_sharing().unwrap();
+        machine::set_data_dir_override(None);
+        std::env::remove_var(spawn::BIN_DIR_VAR);
+        std::fs::remove_dir_all(&bin).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    // Task rn2 item 2: the one exception to "showing a code opens the way by
+    // itself" is a hand. A user who switched incoming off by hand is not
+    // overridden: the window stays off and the CLI says so before the QR, and
+    // the app asks once in friendly words instead.
+    #[cfg(unix)]
+    #[test]
+    fn start_sharing_leaves_incoming_off_when_the_user_switched_it_off_by_hand() {
+        let _lock = spawn::ENV_LOCK.lock().unwrap();
+        let bin = temp_dir("share-hand-off-bin");
+        write_script(&bin, "rhydesk", "exit 0");
+        std::env::set_var(spawn::BIN_DIR_VAR, &bin);
+
+        let dir = temp_dir("share-hand-off-data");
+        machine::set_data_dir_override(Some(dir.clone()));
+        let mut config = machine::MachineConfig::first_run("Road laptop");
+        config.incoming_off_by_user = true;
+        machine::save_config(&dir, &config).unwrap();
+
+        spawn::set_piped_override(Some(Box::new(
+            move |_program: PathBuf, _args: Vec<String>| {
+                let mut child = std::process::Command::new("/bin/sh")
+                    .arg("-c")
+                    .arg("echo 'incoming off: not accepting right now'; echo 'qr: rhYdesk:x'; sleep 30")
+                    .stdin(std::process::Stdio::piped())
+                    .stdout(std::process::Stdio::piped())
+                    .stderr(std::process::Stdio::piped())
+                    .spawn()
+                    .unwrap();
+                Ok(spawn::PipedChild {
+                    stdin: child.stdin.take().unwrap(),
+                    stdout: child.stdout.take().unwrap(),
+                    stderr: child.stderr.take().unwrap(),
+                    child,
+                })
+            },
+        )));
+
+        start_sharing(true, false, true).unwrap();
+        let loaded = machine::load_config(&dir).unwrap().unwrap();
+        assert!(
+            !loaded.incoming_enabled,
+            "a hand switch off is not overridden by showing a code"
+        );
+        assert!(
+            loaded.incoming_off_by_user,
+            "the hand flag survives the share window"
         );
 
         spawn::set_piped_override(None);

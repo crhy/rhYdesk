@@ -21,6 +21,10 @@ class MachineConfig {
   /// Incoming connections start disabled (design 01, first run).
   final bool incomingEnabled;
 
+  /// Whether the user switched incoming off by hand (task rn2): showing a
+  /// code opens the way by itself unless the hand was deliberate.
+  final bool incomingOffByUser;
+
   /// The theme choice.
   final ThemeChoice theme;
 
@@ -41,6 +45,7 @@ class MachineConfig {
     required this.version,
     required this.displayName,
     required this.incomingEnabled,
+    required this.incomingOffByUser,
     required this.theme,
     this.startupEnabled,
     required this.notifyConnected,
@@ -60,6 +65,7 @@ class MachineConfig {
       version.hashCode ^
       displayName.hashCode ^
       incomingEnabled.hashCode ^
+      incomingOffByUser.hashCode ^
       theme.hashCode ^
       startupEnabled.hashCode ^
       notifyConnected.hashCode;
@@ -72,6 +78,7 @@ class MachineConfig {
           version == other.version &&
           displayName == other.displayName &&
           incomingEnabled == other.incomingEnabled &&
+          incomingOffByUser == other.incomingOffByUser &&
           theme == other.theme &&
           startupEnabled == other.startupEnabled &&
           notifyConnected == other.notifyConnected;

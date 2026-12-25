@@ -22,10 +22,13 @@ without a tap. The screen says one sentence and shows the code:
 
 - "The other computer connects to this one with this code. You approve it
   here." - what the code is for, in one sentence.
-- The QR code is the big thing on the screen; the phone reads it.
-- "Incoming connections are off. Nobody can connect with this code until you
-  turn them on." with a single **Turn on** button - the one decision the host
-  makes, named and one tap.
+- The QR code is the big thing on the screen; the phone reads it. The image
+  carries the `RHYD1:` text form, the same string the CLI prints, so the
+  phone's own decoder (zxing2) reads it byte-exact.
+- When incoming is off because the host turned it off by hand, one friendly
+  question is asked once above the code - "Can the other computer connect with
+  this code?" with **Yes** and **Not now** - not a red warning. **Yes** turns
+  the switch on; the code opens the way by itself in the normal flow.
 - "Host: bigboy" - which computer this is, by name, not by address.
 
 Taps from install to code on screen: **0**. Questions: **0**. The code appears
@@ -82,7 +85,7 @@ fails if one of those words appears in its text.
 | | Before | After |
 |---|---|---|
 | Host taps to the code | 3 (open, dismiss onboarding, tap *Show QR code*) | 0 |
-| Host questions before the code | 2 (onboarding name, incoming switch) | 0 (incoming named on the code screen) |
+| Host questions before the code | 2 (onboarding name, incoming switch) | 0 in the normal flow (the code opens the way by itself); the hand-off case asks the one connect question once |
 | Phone taps to the scanner | 2 (setup, identity) | 0 |
 | Phone questions to scan | identity words, then camera | camera only (1) |
 | Client taps to the picture | 3 (open, find computer, connect) | 2 |
@@ -90,8 +93,9 @@ fails if one of those words appears in its text.
 
 ## Where nothing says what comes next
 
-- The share window's "Incoming connections are off" line is shown while the
-  QR is on screen, so the host decides before the code is read (issue #39).
+- The share window asks "Can the other computer connect with this code?" once,
+  while the QR is on screen, so the host decides before the code is read
+  (issue #39). It is a question, not a red warning, and **Yes** is one tap.
 - A host with no mesh route says, while the code is on screen, that a phone
   away from home will not find it - not after a failed join.
 - The camera denial recovery names the camera's purpose and offers the

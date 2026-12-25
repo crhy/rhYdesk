@@ -3161,15 +3161,16 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   MachineConfig dco_decode_machine_config(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     final arr = raw as List<dynamic>;
-    if (arr.length != 6)
-      throw Exception('unexpected arr length: expect 6 but see ${arr.length}');
+    if (arr.length != 7)
+      throw Exception('unexpected arr length: expect 7 but see ${arr.length}');
     return MachineConfig(
       version: dco_decode_u_32(arr[0]),
       displayName: dco_decode_String(arr[1]),
       incomingEnabled: dco_decode_bool(arr[2]),
-      theme: dco_decode_theme_choice(arr[3]),
-      startupEnabled: dco_decode_opt_box_autoadd_bool(arr[4]),
-      notifyConnected: dco_decode_bool(arr[5]),
+      incomingOffByUser: dco_decode_bool(arr[3]),
+      theme: dco_decode_theme_choice(arr[4]),
+      startupEnabled: dco_decode_opt_box_autoadd_bool(arr[5]),
+      notifyConnected: dco_decode_bool(arr[6]),
     );
   }
 
@@ -3177,15 +3178,16 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   MachineInfo dco_decode_machine_info(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     final arr = raw as List<dynamic>;
-    if (arr.length != 6)
-      throw Exception('unexpected arr length: expect 6 but see ${arr.length}');
+    if (arr.length != 7)
+      throw Exception('unexpected arr length: expect 7 but see ${arr.length}');
     return MachineInfo(
       deviceId: dco_decode_String(arr[0]),
       fingerprint: dco_decode_String(arr[1]),
       displayName: dco_decode_String(arr[2]),
       incomingEnabled: dco_decode_bool(arr[3]),
-      theme: dco_decode_String(arr[4]),
-      notifyConnected: dco_decode_bool(arr[5]),
+      incomingOffByUser: dco_decode_bool(arr[4]),
+      theme: dco_decode_String(arr[5]),
+      notifyConnected: dco_decode_bool(arr[6]),
     );
   }
 
@@ -4066,6 +4068,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     var var_version = sse_decode_u_32(deserializer);
     var var_displayName = sse_decode_String(deserializer);
     var var_incomingEnabled = sse_decode_bool(deserializer);
+    var var_incomingOffByUser = sse_decode_bool(deserializer);
     var var_theme = sse_decode_theme_choice(deserializer);
     var var_startupEnabled = sse_decode_opt_box_autoadd_bool(deserializer);
     var var_notifyConnected = sse_decode_bool(deserializer);
@@ -4073,6 +4076,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       version: var_version,
       displayName: var_displayName,
       incomingEnabled: var_incomingEnabled,
+      incomingOffByUser: var_incomingOffByUser,
       theme: var_theme,
       startupEnabled: var_startupEnabled,
       notifyConnected: var_notifyConnected,
@@ -4086,6 +4090,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     var var_fingerprint = sse_decode_String(deserializer);
     var var_displayName = sse_decode_String(deserializer);
     var var_incomingEnabled = sse_decode_bool(deserializer);
+    var var_incomingOffByUser = sse_decode_bool(deserializer);
     var var_theme = sse_decode_String(deserializer);
     var var_notifyConnected = sse_decode_bool(deserializer);
     return MachineInfo(
@@ -4093,6 +4098,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       fingerprint: var_fingerprint,
       displayName: var_displayName,
       incomingEnabled: var_incomingEnabled,
+      incomingOffByUser: var_incomingOffByUser,
       theme: var_theme,
       notifyConnected: var_notifyConnected,
     );
@@ -5049,6 +5055,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     sse_encode_u_32(self.version, serializer);
     sse_encode_String(self.displayName, serializer);
     sse_encode_bool(self.incomingEnabled, serializer);
+    sse_encode_bool(self.incomingOffByUser, serializer);
     sse_encode_theme_choice(self.theme, serializer);
     sse_encode_opt_box_autoadd_bool(self.startupEnabled, serializer);
     sse_encode_bool(self.notifyConnected, serializer);
@@ -5061,6 +5068,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     sse_encode_String(self.fingerprint, serializer);
     sse_encode_String(self.displayName, serializer);
     sse_encode_bool(self.incomingEnabled, serializer);
+    sse_encode_bool(self.incomingOffByUser, serializer);
     sse_encode_String(self.theme, serializer);
     sse_encode_bool(self.notifyConnected, serializer);
   }

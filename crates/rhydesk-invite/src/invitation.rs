@@ -656,7 +656,11 @@ pub enum DecodeError {
     PayloadTooShort(usize),
     #[error("signed payload is {0} bytes, over the {MAX_INPUT_BYTES}-byte limit")]
     PayloadTooLong(usize),
-    #[error("unsupported invitation version {0}")]
+    // Task rn2 item 6: a code from a newer rhYdesk (or one this app predates,
+    // like the version-4 codes the 24 December test release cannot read) is
+    // not "not a rhYdesk code" - it is a rhYdesk code this app is too old
+    // for, and the sentence says so.
+    #[error("This rhYdesk is too old, please update")]
     UnsupportedVersion(u8),
     #[error("unknown invitation mode {0}")]
     UnknownMode(u8),

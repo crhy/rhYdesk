@@ -51,6 +51,41 @@ class QrScanner extends StatefulWidget {
 
   @override
   State<QrScanner> createState() => _QrScannerState();
+
+  // A scanned code is a rhYdesk code when it carries one of the three text
+  // prefixes, or is a raw payload: a version byte followed by at least the
+  // canonical fields and the signature (task rn2 item 6). Every version byte
+  // up to 20 passes - versions this app cannot read (a newer rhYdesk's code,
+  // or the version-4 codes the 24 December test release cannot read) reach the
+  // bridge, which answers "This rhYdesk is too old, please update" instead of
+  // the scanner's "That is not a rhYdesk code". Printable ASCII (URLs, WiFi
+  // codes) starts above 20, so it stays the scanner's denial.
+  static bool isRhYdeskCode(String text) {
+    if (text.startsWith('RHYD1:') ||
+        text.startsWith('RHYD1P:') ||
+        text.startsWith('RHYDW1:')) {
+      return true;
+    }
+    if (text.length < 100) return false;
+    final first = text.codeUnitAt(0);
+    return first >= 1 && first <= 20;
+  }
+
+  // The version-4 invite scans as raw bytes; the Rust bridge takes text, so
+  // the bytes are wrapped into the RHYD1: text form (unpadded base64, as the
+  // encoder writes). Text codes pass through unchanged.
+  static String wrapScanned(String text) {
+    if (text.startsWith('RHYD1:') ||
+        text.startsWith('RHYD1P:') ||
+        text.startsWith('RHYDW1:')) {
+      return text;
+    }
+    final encoded = base64Url.encode(text.codeUnits.map((c) => c & 0xff).toList());
+    final end = encoded.endsWith('=')
+        ? encoded.length - encoded.lastIndexOf('=')
+        : 0;
+    return 'RHYD1:${encoded.substring(0, encoded.length - end)}';
+  }
 }
 
 enum _ScannerPhase {
@@ -274,43 +309,13 @@ class _QrScannerState extends State<QrScanner> with WidgetsBindingObserver {
       }
       return;
     }
-    if (!_isRhYdeskCode(text)) {
+    if (!QrScanner.isRhYdeskCode(text)) {
       if (!_wrongCode) setState(() => _wrongCode = true);
       return;
     }
     _everDecoded = true;
-    final emit = _gate.feed(_wrapScanned(text));
+    final emit = _gate.feed(QrScanner.wrapScanned(text));
     if (emit != null) widget.onScan(emit);
-  }
-
-  // A scanned code is a rhYdesk code when it carries one of the three text
-  // prefixes, or is a raw version-4 invite payload: a version byte (2, 3 or
-  // 4) followed by at least the canonical fields and the signature.
-  static bool _isRhYdeskCode(String text) {
-    if (text.startsWith('RHYD1:') ||
-        text.startsWith('RHYD1P:') ||
-        text.startsWith('RHYDW1:')) {
-      return true;
-    }
-    if (text.length < 100) return false;
-    final first = text.codeUnitAt(0);
-    return first == 2 || first == 3 || first == 4;
-  }
-
-  // The version-4 invite scans as raw bytes; the Rust bridge takes text, so
-  // the bytes are wrapped into the RHYD1: text form (unpadded base64, as the
-  // encoder writes). Text codes pass through unchanged.
-  static String _wrapScanned(String text) {
-    if (text.startsWith('RHYD1:') ||
-        text.startsWith('RHYD1P:') ||
-        text.startsWith('RHYDW1:')) {
-      return text;
-    }
-    final encoded = base64Url.encode(text.codeUnits.map((c) => c & 0xff).toList());
-    final end = encoded.endsWith('=')
-        ? encoded.length - encoded.lastIndexOf('=')
-        : 0;
-    return 'RHYD1:${encoded.substring(0, encoded.length - end)}';
   }
 
   // The torch (task rq1 step 4): the flashlight lights a dim room so the
