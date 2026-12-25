@@ -1,1 +1,3 @@
 SVG vector artwork. Icon plus full wordmarks for dark and light backgrounds. Wordmark lettering is converted to paths; no installed fonts required. All SVGs are self-contained.
+
+distro/ holds the system logos the computer list draws on a computer's screen (issue #5): one mark per distribution and family, committed as the source the app rasterises. They come from Simple Icons (CC0), the Font Awesome Free brands set for Windows (icons CC BY 4.0) and crhy/spaced's own mark; see THIRD_PARTY.md. app/scripts/render-distro-logos.py turns them into app/assets/logos/*.png at 96 px and is the only step between the two - no art is drawn from scratch.

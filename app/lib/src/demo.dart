@@ -9,9 +9,9 @@ import 'native/api.dart';
 import 'native/session.dart';
 
 /// Demo mode (task rd45b): the screenshot builds run the app's own widget
-/// tree on a [FakeBackend] seeded with three computers and one live session
-/// streaming a test pattern, so the real renders and the store screenshots
-/// show the whole UI without a second machine. Enable with
+/// tree on a [FakeBackend] seeded with five computers - one per logo shape -
+/// and one live session streaming a test pattern, so the real renders and the
+/// store screenshots show the whole UI without a second machine. Enable with
 /// `--dart-define=RHYDESK_DEMO=true` (the desktop bundle and the phone APK
 /// alike); the theme the demo opens with comes from the RHYDESK_DEMO_THEME
 /// environment variable (`light`, `dark` or unset for the system theme).
@@ -36,6 +36,8 @@ Backend demoBackend() {
         alias: 'Studio PC',
         advertisedName: 'studio.local',
         platform: 'Linux',
+        // Issue #5: this machine runs Spaced, so its logo is the Spaced mark.
+        system: 'linux:spaced:debian',
         pinned: true,
         status: 'Online',
         routes: const ['192.168.1.20:21001'],
@@ -47,6 +49,8 @@ Backend demoBackend() {
         alias: 'Road annex',
         advertisedName: 'road-annex.local',
         platform: 'Linux',
+        // A Windows machine, for the list screenshot.
+        system: 'windows:windows:',
         status: 'Unreachable',
         statusHint: 'No direct route from here.',
         lastAuthenticatedSecs:
@@ -56,7 +60,26 @@ Backend demoBackend() {
         deviceId: 'work',
         alias: 'Work laptop',
         advertisedName: 'work.local',
+        // Mint derives from Ubuntu and Debian.
+        system: 'linux:linuxmint:ubuntu,debian',
         status: 'Checking',
+      ),
+      testRow(
+        deviceId: 'atelier',
+        alias: 'Atelier box',
+        advertisedName: 'atelier.local',
+        // A Linux whose distribution is unknown: the Tux mark.
+        system: 'linux:unknown:',
+        status: 'Online',
+      ),
+      testRow(
+        deviceId: 'pocket',
+        alias: 'Pocket phone',
+        advertisedName: 'pocket.local',
+        platform: 'Android',
+        // A phone: the phone shape, its logo on the screen.
+        system: 'android:unknown:',
+        status: 'Online',
       ),
     ],
   );
@@ -70,6 +93,8 @@ Backend demoBackend() {
     granted: ['view', 'control'],
     control: true,
     clipboard: false,
+    // Issue #5: the session bar draws the peer's logo from this word.
+    system: 'linux:spaced:debian',
   );
   backend.startFrameFeed();
   return backend;

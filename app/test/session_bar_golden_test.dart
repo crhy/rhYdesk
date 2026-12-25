@@ -70,6 +70,8 @@ SessionState viewing() => const SessionState(
   granted: ['view', 'control'],
   control: true,
   clipboard: false,
+  // Issue #5: the peer runs Spaced, so the bar draws its mark on the screen.
+  system: 'linux:spaced:debian',
 );
 
 /// Mount the session overlay alone at an exact size in the given theme, already
@@ -112,6 +114,9 @@ Future<Controller> mountBar(
     ),
   );
   await tester.pump();
+  // Issue #5: the peer's logo is an asset, which loads on a future; settle so
+  // the golden shows the mark and not the empty screen.
+  await tester.pumpAndSettle();
   return controller;
 }
 

@@ -3087,6 +3087,7 @@ impl SseDecode for crate::api::ComputerRow {
         let mut var_identityChanged = <bool>::sse_decode(deserializer);
         let mut var_status = <String>::sse_decode(deserializer);
         let mut var_statusHint = <Option<String>>::sse_decode(deserializer);
+        let mut var_system = <Option<String>>::sse_decode(deserializer);
         return crate::api::ComputerRow {
             device_id: var_deviceId,
             fingerprint: var_fingerprint,
@@ -3099,6 +3100,7 @@ impl SseDecode for crate::api::ComputerRow {
             identity_changed: var_identityChanged,
             status: var_status,
             status_hint: var_statusHint,
+            system: var_system,
         };
     }
 }
@@ -3621,6 +3623,7 @@ impl SseDecode for crate::session::SessionState {
         let mut var_clipboardNote = <Option<String>>::sse_decode(deserializer);
         let mut var_warning = <Option<crate::flows::WarningInfo>>::sse_decode(deserializer);
         let mut var_error = <Option<String>>::sse_decode(deserializer);
+        let mut var_system = <Option<String>>::sse_decode(deserializer);
         return crate::session::SessionState {
             phase: var_phase,
             alias: var_alias,
@@ -3632,6 +3635,7 @@ impl SseDecode for crate::session::SessionState {
             clipboard_note: var_clipboardNote,
             warning: var_warning,
             error: var_error,
+            system: var_system,
         };
     }
 }
@@ -4127,6 +4131,7 @@ impl flutter_rust_bridge::IntoDart for crate::api::ComputerRow {
             self.identity_changed.into_into_dart().into_dart(),
             self.status.into_into_dart().into_dart(),
             self.status_hint.into_into_dart().into_dart(),
+            self.system.into_into_dart().into_dart(),
         ]
         .into_dart()
     }
@@ -4449,6 +4454,7 @@ impl flutter_rust_bridge::IntoDart for crate::session::SessionState {
             self.clipboard_note.into_into_dart().into_dart(),
             self.warning.into_into_dart().into_dart(),
             self.error.into_into_dart().into_dart(),
+            self.system.into_into_dart().into_dart(),
         ]
         .into_dart()
     }
@@ -4818,6 +4824,7 @@ impl SseEncode for crate::api::ComputerRow {
         <bool>::sse_encode(self.identity_changed, serializer);
         <String>::sse_encode(self.status, serializer);
         <Option<String>>::sse_encode(self.status_hint, serializer);
+        <Option<String>>::sse_encode(self.system, serializer);
     }
 }
 
@@ -5209,6 +5216,7 @@ impl SseEncode for crate::session::SessionState {
         <Option<String>>::sse_encode(self.clipboard_note, serializer);
         <Option<crate::flows::WarningInfo>>::sse_encode(self.warning, serializer);
         <Option<String>>::sse_encode(self.error, serializer);
+        <Option<String>>::sse_encode(self.system, serializer);
     }
 }
 

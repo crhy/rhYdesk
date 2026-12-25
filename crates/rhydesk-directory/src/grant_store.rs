@@ -189,6 +189,27 @@ impl GrantStore {
         Ok(grant)
     }
 
+    /// Give `subject`'s grant the name it goes by now (issue #5 step 4): the
+    /// connected notification and the access list show this word. `true` when a
+    /// grant for the device existed and its name changed; a device with no grant
+    /// changes nothing and writes nothing.
+    pub fn rename_subject(&self, subject: &DeviceId, name: &str) -> Result<bool, GrantStoreError> {
+        let expected = self.generation();
+        let mut changed = false;
+        self.compare_and_swap(expected, |grants| {
+            let Some(grant) = grants.iter_mut().find(|grant| grant.subject == *subject) else {
+                return false;
+            };
+            if grant.subject_name == name {
+                return false;
+            }
+            grant.subject_name = name.to_string();
+            changed = true;
+            true
+        })?;
+        Ok(changed)
+    }
+
     /// Approve (`Some(until)`) or withdraw (`None`) unattended access for
     /// `subject` (design 06). Approval needs a live grant and a window that ends
     /// in the future - the explicit expiry choice, never open-ended - and the
@@ -1013,6 +1034,40 @@ mod tests {
                 crate::store::StoreError::UnsupportedVersion(9)
             ))
         ));
+        testutil::cleanup(&dir);
+    }
+
+    #[test]
+    fn a_grant_takes_the_name_its_device_goes_by_now() {
+        // Issue #5 step 4: pairing stored the host's name for the laptop, so the
+        // grant - the word the connected notification shows - is corrected too.
+        let dir = testutil::temp_dir("grant-rename");
+        let store = GrantStore::open(&dir).unwrap();
+        let subject = device_id(3);
+        store
+            .issue_standing(
+                device_id(1),
+                subject,
+                "bigboy",
+                ScopeFlags::from_flags([ScopeFlag::View]),
+                None,
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            read_access(&dir).get(&subject).unwrap().subject_name(),
+            "bigboy"
+        );
+
+        assert!(store.rename_subject(&subject, "Road laptop").unwrap());
+        assert_eq!(
+            read_access(&dir).get(&subject).unwrap().subject_name(),
+            "Road laptop"
+        );
+        // The same name changes nothing, and a device with no grant changes
+        // nothing either.
+        assert!(!store.rename_subject(&subject, "Road laptop").unwrap());
+        assert!(!store.rename_subject(&device_id(9), "Nobody").unwrap());
         testutil::cleanup(&dir);
     }
 }

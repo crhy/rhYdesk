@@ -731,7 +731,7 @@ class _RecentRow extends StatelessWidget {
         horizontalTitleGap: 12,
         leading: changed
             ? const Icon(Icons.warning_amber, color: Colors.amber)
-            : DeviceArtwork(platform: row.platform),
+            : DeviceArtwork(platform: row.platform, system: row.system),
         title: Text(
           row.alias,
           style: const TextStyle(fontWeight: FontWeight.w600),

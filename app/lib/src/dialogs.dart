@@ -6,6 +6,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:qr_flutter/qr_flutter.dart';
 
 import 'controller.dart';
+import 'device_art.dart';
 import 'native/flows.dart';
 import 'native/wallet.dart';
 import 'theme.dart';
@@ -201,11 +202,25 @@ class _AddDialogState extends State<_AddDialog> {
 
   Widget _pairedContent(PairState pair) {
     final id = pair.deviceId == null ? '' : ' (${pair.deviceId})';
+    // Issue #5: the paired computer is in the list now, and its record says
+    // what it runs, so the dialog shows its logo.
+    final matching = widget.controller.computers
+        .where((computer) => computer.deviceId == pair.deviceId)
+        .toList();
+    final row = matching.isEmpty ? null : matching.first;
     return Column(
       mainAxisSize: MainAxisSize.min,
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        Text('Paired with ${pair.alias ?? ''}$id.'),
+        Row(
+          children: [
+            if (row != null) ...[
+              DeviceArtwork(platform: row.platform, system: row.system),
+              const SizedBox(width: 10),
+            ],
+            Expanded(child: Text('Paired with ${pair.alias ?? ''}$id.')),
+          ],
+        ),
         if (pair.scope.isNotEmpty) ...[
           const SizedBox(height: 8),
           Text(

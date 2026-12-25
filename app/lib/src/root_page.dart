@@ -349,10 +349,18 @@ class _HostReplace extends StatelessWidget {
   Widget build(BuildContext context) {
     final replace = controller.daemonUi?.replace;
     if (replace == null) return const SizedBox.shrink();
+    // Issue #5: the newcomer's stored record says what it runs, so the banner
+    // draws its logo rather than a generic hub.
+    final matching = controller.computers
+        .where((computer) => computer.fingerprint == replace.fingerprint)
+        .toList();
+    final row = matching.isEmpty ? null : matching.first;
     return SafeArea(
       bottom: false,
       child: ReplaceBanner(
         replace: replace,
+        platform: row?.platform ?? 'Linux',
+        system: row?.system,
         onLetItIn: () =>
             controller.answerDaemonReplace(id: replace.id, answer: 'let_in'),
         onDismiss: () =>

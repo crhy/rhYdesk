@@ -224,6 +224,11 @@ class SessionState {
   /// The last failure, when the flow failed.
   final String? error;
 
+  /// What the peer runs (issue #5): the same `os:distro:like,like` word the
+  /// computers list carries, so the session bar draws the peer's logo. `null`
+  /// from a peer before that field.
+  final String? system;
+
   const SessionState({
     required this.phase,
     this.alias,
@@ -235,6 +240,7 @@ class SessionState {
     this.clipboardNote,
     this.warning,
     this.error,
+    this.system,
   });
 
   static Future<SessionState> default_() =>
@@ -251,7 +257,8 @@ class SessionState {
       clipboard.hashCode ^
       clipboardNote.hashCode ^
       warning.hashCode ^
-      error.hashCode;
+      error.hashCode ^
+      system.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -267,5 +274,6 @@ class SessionState {
           clipboard == other.clipboard &&
           clipboardNote == other.clipboardNote &&
           warning == other.warning &&
-          error == other.error;
+          error == other.error &&
+          system == other.system;
 }

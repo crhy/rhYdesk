@@ -94,6 +94,10 @@ pub struct ComputerRow {
     pub status: String,
     /// The hint under the word ("No direct route from here.").
     pub status_hint: Option<String>,
+    /// What this computer runs (issue #5), one word per field:
+    /// `os:distro:like,like` ("linux:spaced:debian"). `None` for a computer that
+    /// has not said yet: the list shows the plain monitor.
+    pub system: Option<String>,
 }
 
 /// One row of the Access tab: who can connect here (design 06).
@@ -811,7 +815,15 @@ fn computer_row_from(record: &PeerRecord, now_secs: u64) -> ComputerRow {
         identity_changed: record.is_identity_changed(),
         status: status.to_string(),
         status_hint: status.hint().map(str::to_string),
+        system: record.system().map(system_word),
     }
+}
+
+/// One word for what a computer runs (issue #5): `os:distro:like,like`. The
+/// fields are already bounded and cleaned when they were stored, and the colon
+/// and comma cannot appear in them, so the app splits this without guessing.
+pub(crate) fn system_word(system: &rhydesk_directory::System) -> String {
+    format!("{}:{}:{}", system.os, system.distro, system.like.join(","))
 }
 
 fn access_row_from(grant: &rhydesk_directory::Grant) -> AccessRow {

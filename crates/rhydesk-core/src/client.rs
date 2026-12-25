@@ -27,6 +27,7 @@ use crate::routes::{
     connect_bounded, interface_addresses, manual_route_candidates, RouteResolver,
     CONNECT_TIMEOUT_SECS,
 };
+use crate::system::System;
 use crate::{hex_encode, CoreError};
 
 /// How long one stream wait blocks before the loop checks for a close. The same
@@ -122,6 +123,10 @@ pub struct Established {
     /// Whether the session shares clipboard text (issue #20): the host granted
     /// it, the viewer asked for it and the host's decision approved it.
     pub clipboard: bool,
+    /// What the host runs (issue #5), when the host answered: the family, the
+    /// distribution and the families it derives from. `None` from a host before
+    /// that field, and never trusted raw - callers clean it before use.
+    pub host_system: Option<System>,
 }
 
 /// The peer record for `name`: a device ID, else a unique alias match. Shared
@@ -427,6 +432,16 @@ pub fn establish_with_dial(
     request_json.width = options.width;
     request_json.height = options.height;
     request_json.i444 = options.i444;
+    // Issue #5 step 4: say what this computer is called, inside the session, so
+    // a host that stored a wrong name at pairing can correct it at this
+    // connection. Empty means the install has no name to give.
+    let self_name = options.self_name.trim();
+    if !self_name.is_empty() {
+        request_json.name = Some(self_name.to_string());
+    }
+    // Issue #5: say what this computer runs, so the host can show which system
+    // the viewer sits on.
+    request_json.system = Some(System::local());
     let mut request = vec![KIND_REQUEST];
     request.extend_from_slice(&serde_json::to_vec(&request_json)?);
     session.send(&request)?;
@@ -478,6 +493,13 @@ pub fn establish_with_dial(
     }
     let result: ConsentResult = serde_json::from_slice(&buffer[1..])
         .map_err(|_| CoreError::Protocol("malformed consent result".into()))?;
+    // Issue #5: remember what the host runs, cleaned because it came from the
+    // other side, so the computer list can draw its logo. Refreshed at every
+    // connection; a host before that field answers nothing and the record keeps
+    // what it had.
+    if let Some(system) = result.system.as_ref() {
+        computers.set_system(&record.device_id(), &system.clean())?;
+    }
     if !result.is_approved() {
         let reason = result.reason.unwrap_or_else(|| "denied".to_string());
         return Err(CoreError::Protocol(format!("host denied: {reason}")));
@@ -495,6 +517,7 @@ pub fn establish_with_dial(
         granted,
         control,
         clipboard,
+        host_system: result.system.map(|system| system.clean()),
     })
 }
 
@@ -1091,6 +1114,101 @@ mod tests {
         );
         assert!(established.control);
         assert_eq!(established.route, host_addr);
+        host.join().unwrap();
+        cleanup(&dir);
+    }
+
+    /// Issue #5: the controller says what it is called and what it runs inside
+    /// the session, and remembers what the host answered.
+    #[test]
+    fn a_controller_says_its_name_and_system_and_remembers_the_hosts() {
+        let host_identity = Identity::generate();
+        let host_keys = StaticKeys::generate();
+        let host_public = *host_identity.public_key().as_bytes();
+        let host_static = *host_keys.public();
+        let host_device = DeviceId::from_public_key(&host_public);
+        let client_identity = Identity::generate();
+        let client_keys = StaticKeys::generate();
+
+        // A host that reads the request and answers with a system of its own.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let host_system = System::new("windows", "windows", Vec::new());
+        let announced = host_system.clone();
+        let seen: Arc<Mutex<Option<SessionRequest>>> = Arc::new(Mutex::new(None));
+        let seen_clone = Arc::clone(&seen);
+        let host = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let hello_bytes = read_bounded(&mut stream, HELLO_MAX_BYTES).unwrap();
+            let hello: Hello = serde_json::from_slice(&hello_bytes).unwrap();
+            let key_bytes: [u8; 32] = hex_decode(&hello.public_key).unwrap().try_into().unwrap();
+            write_bounded(
+                &mut stream,
+                &serde_json::to_vec(&HelloAck::ok()).unwrap(),
+                HELLO_MAX_BYTES,
+            )
+            .unwrap();
+            let mut session = accept(
+                &host_identity,
+                &host_keys,
+                &SessionConfig::new(VerifyingKey::from_bytes(&key_bytes).unwrap()),
+                stream,
+            )
+            .unwrap();
+            let mut buffer = Vec::new();
+            session.recv(&mut buffer).unwrap();
+            let request: SessionRequest = serde_json::from_slice(&buffer[1..]).unwrap();
+            *seen_clone.lock().unwrap() = Some(request);
+            let mut decision = ConsentResult::approved(&["view".to_string()]);
+            decision.system = Some(announced);
+            let mut message = vec![KIND_CONSENT];
+            message.extend_from_slice(&serde_json::to_vec(&decision).unwrap());
+            session.send(&message).unwrap();
+        });
+
+        let dir = temp_dir("system-and-name");
+        let mut computers = Computers::open(&dir).unwrap();
+        host_record(
+            &mut computers,
+            host_device,
+            host_public,
+            host_static,
+            addr(&format!("127.0.0.1:{port}")),
+        );
+        let established = establish(
+            &mut computers,
+            &client_identity,
+            &client_keys,
+            ClientOptions {
+                name: "Road".into(),
+                host: None,
+                port: None,
+                rate_hz: None,
+                width: None,
+                height: None,
+                i444: false,
+                ticket: None,
+                self_name: "Road laptop".into(),
+                mesh_join: None,
+            },
+            &mut |_| {},
+        )
+        .unwrap();
+
+        let request = seen
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("the host read the request");
+        assert_eq!(request.name.as_deref(), Some("Road laptop"));
+        assert!(request.system.is_some(), "the controller says what it runs");
+        assert_eq!(established.host_system, Some(host_system.clone()));
+        // The host's system is stored, cleaned, for the computer list to draw.
+        let record = computers.get(&host_device).unwrap();
+        assert_eq!(record.system(), Some(&host_system.clean()));
         host.join().unwrap();
         cleanup(&dir);
     }
