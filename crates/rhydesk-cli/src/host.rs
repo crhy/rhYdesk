@@ -13,7 +13,7 @@
 //! a refused or failed claimant leaves the invitation usable until expiry.
 
 use std::io::Write;
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -99,7 +99,9 @@ pub fn run_share(
     static_secret.zeroize();
     let clock = MonotonicClock::new();
     let book = InvitationBook::new();
-    let listener = TcpListener::bind(("0.0.0.0", options.port))?;
+    // "::" is the dual-stack wildcard on Linux (bindv6only defaults to 0): it
+    // answers IPv4 dials (as mapped addresses) and IPv6 dials alike.
+    let listener = TcpListener::bind(("::", options.port))?;
     let addr = listener.local_addr()?;
     // The phone invite (task rd58c): only the mesh owner can issue it, and
     // only when the host asked with --mesh-invite. The login server URL and
@@ -235,6 +237,9 @@ pub fn run_share(
             }
             Err(error) => return Err(error.into()),
         };
+        // The dual-stack listener delivers an IPv4 claimant as a mapped address;
+        // the log and the grant carry the plain form (task rz2 step 3).
+        let peer_addr = rhydesk_core::unmapped(peer_addr);
         stream.set_nonblocking(false)?;
         stream.set_nodelay(true)?;
         writeln!(out, "claim from {peer_addr}")?;

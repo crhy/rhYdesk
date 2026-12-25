@@ -228,9 +228,10 @@ impl DaemonHub {
     }
 
     /// Bind the listening port; `0` asks the OS for an ephemeral port. The
-    /// listener is non-blocking: [`DaemonHub::run`] polls it.
+    /// listener is non-blocking: [`DaemonHub::run`] polls it. "::" is the
+    /// dual-stack wildcard on Linux: IPv4 dials arrive as mapped addresses.
     pub fn bind(port: u16) -> Result<TcpListener, DaemonError> {
-        let listener = TcpListener::bind(("0.0.0.0", port))?;
+        let listener = TcpListener::bind(("::", port))?;
         listener.set_nonblocking(true)?;
         Ok(listener)
     }
@@ -272,6 +273,9 @@ impl DaemonHub {
             self.service_close_request();
             match listener.accept() {
                 Ok((stream, peer_addr)) => {
+                    // The dual-stack listener delivers an IPv4 peer as a mapped
+                    // address; carry the plain form into the session.
+                    let peer_addr = rhydesk_core::unmapped(peer_addr);
                     stream.set_nonblocking(false)?;
                     // Input and frame tails must not wait on Nagle.
                     stream.set_nodelay(true)?;
