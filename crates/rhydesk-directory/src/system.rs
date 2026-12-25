@@ -3,9 +3,9 @@
 //! The value is small on purpose: the operating-system family, the
 //! distribution ID and the families it derives from. No version, no kernel —
 //! both would only help whoever reads them. It travels only inside the
-//! encrypted session, in the [`SessionRequest`](crate::protocol::SessionRequest)
-//! and the [`ConsentResult`](crate::protocol::ConsentResult), never in the clear
-//! hello, so both sides learn what the other runs.
+//! encrypted session, in the controller's session request and the host's consent
+//! decision (rhydesk-core's protocol), never in the clear hello, so both sides
+//! learn what the other runs.
 //!
 //! The value arrives from the other side and is untrusted: [`System::clean`]
 //! bounds every field before anything reads it, and the logo a screen draws
@@ -54,11 +54,7 @@ pub struct System {
 
 impl System {
     /// A system with the given family, distribution and families.
-    pub fn new(
-        os: impl Into<String>,
-        distro: impl Into<String>,
-        like: Vec<String>,
-    ) -> Self {
+    pub fn new(os: impl Into<String>, distro: impl Into<String>, like: Vec<String>) -> Self {
         Self {
             os: os.into(),
             distro: distro.into(),
@@ -237,11 +233,7 @@ mod tests {
     #[test]
     fn several_families_are_read_closest_first() {
         let dir = temp_dir("like");
-        let system = write_os_release(
-            &dir,
-            "os-release",
-            "ID=arch\nID_LIKE=linux\n",
-        );
+        let system = write_os_release(&dir, "os-release", "ID=arch\nID_LIKE=linux\n");
         assert_eq!(system.distro, "arch");
         assert_eq!(system.like, vec!["linux".to_string()]);
     }
@@ -259,9 +251,17 @@ mod tests {
         // The path separators and the NUL are gone; what is left is a name.
         assert_eq!(clean.distro, "..etcshadowroot");
         assert_eq!(clean.like.len(), SYSTEM_MAX_LIKE);
-        assert!(clean.like.iter().all(|entry| entry.len() <= SYSTEM_FIELD_MAX_CHARS));
+        assert!(clean
+            .like
+            .iter()
+            .all(|entry| entry.len() <= SYSTEM_FIELD_MAX_CHARS));
         // Uppercase is folded away, so "Debian" arrives as the ID it is.
-        assert_eq!(System::new(OS_LINUX, "Debian", vec!["Debian".into()]).clean().distro, "debian");
+        assert_eq!(
+            System::new(OS_LINUX, "Debian", vec!["Debian".into()])
+                .clean()
+                .distro,
+            "debian"
+        );
     }
 
     #[test]

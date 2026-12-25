@@ -287,6 +287,11 @@ class ComputerRow {
   /// The hint under the word ("No direct route from here.").
   final String? statusHint;
 
+  /// What this computer runs (issue #5), one word per field:
+  /// `os:distro:like,like` ("linux:spaced:debian"). `null` for a computer that
+  /// has not said yet: the list shows the plain monitor.
+  final String? system;
+
   const ComputerRow({
     required this.deviceId,
     required this.fingerprint,
@@ -299,6 +304,7 @@ class ComputerRow {
     required this.identityChanged,
     required this.status,
     this.statusHint,
+    this.system,
   });
 
   @override
@@ -313,7 +319,8 @@ class ComputerRow {
       lastAuthenticatedSecs.hashCode ^
       identityChanged.hashCode ^
       status.hashCode ^
-      statusHint.hashCode;
+      statusHint.hashCode ^
+      system.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -330,7 +337,8 @@ class ComputerRow {
           lastAuthenticatedSecs == other.lastAuthenticatedSecs &&
           identityChanged == other.identityChanged &&
           status == other.status &&
-          statusHint == other.statusHint;
+          statusHint == other.statusHint &&
+          system == other.system;
 }
 
 /// Whether the host daemon this app started is alive.

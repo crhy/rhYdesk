@@ -103,6 +103,10 @@ pub struct SessionState {
     pub warning: Option<WarningInfo>,
     /// The last failure, when the flow failed.
     pub error: Option<String>,
+    /// What the peer runs (issue #5): the same `os:distro:like,like` word the
+    /// computers list carries, so the session bar draws the peer's logo. `None`
+    /// from a peer before that field.
+    pub system: Option<String>,
 }
 
 impl Default for SessionState {
@@ -118,6 +122,7 @@ impl Default for SessionState {
             clipboard_note: None,
             warning: None,
             error: None,
+            system: None,
         }
     }
 }
@@ -694,6 +699,12 @@ fn set_viewing(
     current.granted = established.granted.clone();
     current.control = established.control;
     current.clipboard = established.clipboard;
+    // Issue #5: the peer's system, cleaned when it answered, so the session bar
+    // draws its logo. A peer before that field leaves it none.
+    current.system = established
+        .host_system
+        .as_ref()
+        .map(crate::api::system_word);
     drop(current);
     let mut handle = clipboard.lock().unwrap();
     handle

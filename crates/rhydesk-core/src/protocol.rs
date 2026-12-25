@@ -331,6 +331,14 @@ pub struct SessionRequest {
     /// before this field - means a session.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mesh_key_for: Option<String>,
+    /// What this computer calls itself (issue #5 step 4): the display name the
+    /// controller's install chose, so a host that stored a wrong name at pairing
+    /// can correct it at the next connection. Untrusted like every in-session
+    /// value: the host cleans it and keeps it only when the owner did not rename
+    /// that computer by hand. Absent - every controller before this field - means
+    /// the host keeps the name pairing stored.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
     /// What this computer runs (issue #5): the family, the distribution and the
     /// families it derives from, so the host can show which system the viewer
     /// sits on. Absent - every controller before this field - means nothing is
@@ -358,6 +366,7 @@ impl SessionRequest {
             height: None,
             i444: false,
             mesh_key_for: None,
+            name: None,
             system: None,
         }
     }
@@ -373,6 +382,7 @@ impl SessionRequest {
             height: None,
             i444: false,
             mesh_key_for: None,
+            name: None,
             system: None,
         }
     }
@@ -1118,6 +1128,7 @@ mod tests {
             height: None,
             i444: false,
             mesh_key_for: None,
+            name: None,
             system: None,
         };
         assert!(!flood.accepts(CODEC_H264), "an oversized list is ignored");
@@ -1142,6 +1153,7 @@ mod tests {
             height: Some(1440),
             i444: false,
             mesh_key_for: None,
+            name: None,
             system: None,
         };
         let json = serde_json::to_string(&request).unwrap();
@@ -1627,13 +1639,11 @@ mod tests {
     fn a_new_request_is_refused_by_an_old_host_the_way_codecs_is() {
         // The formats are not frozen: a host before `system` refuses a request
         // that carries it, exactly as it refuses one carrying `codecs`.
-        let with_system = serde_json::to_string(
-            &SessionRequest {
-                scope: vec!["view".to_string()],
-                system: Some(System::new(OS_LINUX, "spaced", vec!["debian".to_string()])),
-                ..SessionRequest::new(&["view".to_string()])
-            },
-        )
+        let with_system = serde_json::to_string(&SessionRequest {
+            scope: vec!["view".to_string()],
+            system: Some(System::new(OS_LINUX, "spaced", vec!["debian".to_string()])),
+            ..SessionRequest::new(&["view".to_string()])
+        })
         .unwrap();
         assert!(with_system.contains("\"system\""));
         assert!(serde_json::from_str::<Request5d58235>(&with_system).is_err());
@@ -1646,15 +1656,14 @@ mod tests {
 
     #[test]
     fn a_new_consent_is_refused_by_an_old_host_too() {
-        let with_system = serde_json::to_string(
-            &ConsentResult {
-                system: Some(System::new(OS_WINDOWS, OS_WINDOWS, Vec::new())),
-                ..ConsentResult::approved(&["view".to_string()])
-            },
-        )
+        let with_system = serde_json::to_string(&ConsentResult {
+            system: Some(System::new(OS_WINDOWS, OS_WINDOWS, Vec::new())),
+            ..ConsentResult::approved(&["view".to_string()])
+        })
         .unwrap();
         assert!(serde_json::from_str::<Consent5d58235>(&with_system).is_err());
-        let without = serde_json::to_string(&ConsentResult::approved(&["view".to_string()])).unwrap();
+        let without =
+            serde_json::to_string(&ConsentResult::approved(&["view".to_string()])).unwrap();
         assert!(serde_json::from_str::<Consent5d58235>(&without).is_ok());
     }
 
@@ -1683,7 +1692,10 @@ mod tests {
         consent.extend_from_slice(&serde_json::to_vec(&decision).unwrap());
         assert_eq!(message_kind(&consent).unwrap(), KIND_CONSENT);
         let heard: ConsentResult = serde_json::from_slice(&consent[1..]).unwrap();
-        assert_eq!(heard.system, Some(System::new(OS_MACOS, OS_MACOS, Vec::new())));
+        assert_eq!(
+            heard.system,
+            Some(System::new(OS_MACOS, OS_MACOS, Vec::new()))
+        );
 
         // And the clear hello carries no system at all (issue #5).
         let hello = Hello {

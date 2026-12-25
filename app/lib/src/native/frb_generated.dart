@@ -2972,8 +2972,8 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   ComputerRow dco_decode_computer_row(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     final arr = raw as List<dynamic>;
-    if (arr.length != 11)
-      throw Exception('unexpected arr length: expect 11 but see ${arr.length}');
+    if (arr.length != 12)
+      throw Exception('unexpected arr length: expect 12 but see ${arr.length}');
     return ComputerRow(
       deviceId: dco_decode_String(arr[0]),
       fingerprint: dco_decode_String(arr[1]),
@@ -2986,6 +2986,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       identityChanged: dco_decode_bool(arr[8]),
       status: dco_decode_String(arr[9]),
       statusHint: dco_decode_opt_String(arr[10]),
+      system: dco_decode_opt_String(arr[11]),
     );
   }
 
@@ -3347,8 +3348,8 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   SessionState dco_decode_session_state(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     final arr = raw as List<dynamic>;
-    if (arr.length != 10)
-      throw Exception('unexpected arr length: expect 10 but see ${arr.length}');
+    if (arr.length != 11)
+      throw Exception('unexpected arr length: expect 11 but see ${arr.length}');
     return SessionState(
       phase: dco_decode_String(arr[0]),
       alias: dco_decode_opt_String(arr[1]),
@@ -3360,6 +3361,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       clipboardNote: dco_decode_opt_String(arr[7]),
       warning: dco_decode_opt_box_autoadd_warning_info(arr[8]),
       error: dco_decode_opt_String(arr[9]),
+      system: dco_decode_opt_String(arr[10]),
     );
   }
 
@@ -3837,6 +3839,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     var var_identityChanged = sse_decode_bool(deserializer);
     var var_status = sse_decode_String(deserializer);
     var var_statusHint = sse_decode_opt_String(deserializer);
+    var var_system = sse_decode_opt_String(deserializer);
     return ComputerRow(
       deviceId: var_deviceId,
       fingerprint: var_fingerprint,
@@ -3849,6 +3852,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       identityChanged: var_identityChanged,
       status: var_status,
       statusHint: var_statusHint,
+      system: var_system,
     );
   }
 
@@ -4353,6 +4357,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     var var_clipboardNote = sse_decode_opt_String(deserializer);
     var var_warning = sse_decode_opt_box_autoadd_warning_info(deserializer);
     var var_error = sse_decode_opt_String(deserializer);
+    var var_system = sse_decode_opt_String(deserializer);
     return SessionState(
       phase: var_phase,
       alias: var_alias,
@@ -4364,6 +4369,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       clipboardNote: var_clipboardNote,
       warning: var_warning,
       error: var_error,
+      system: var_system,
     );
   }
 
@@ -4874,6 +4880,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     sse_encode_bool(self.identityChanged, serializer);
     sse_encode_String(self.status, serializer);
     sse_encode_opt_String(self.statusHint, serializer);
+    sse_encode_opt_String(self.system, serializer);
   }
 
   @protected
@@ -5287,6 +5294,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     sse_encode_opt_String(self.clipboardNote, serializer);
     sse_encode_opt_box_autoadd_warning_info(self.warning, serializer);
     sse_encode_opt_String(self.error, serializer);
+    sse_encode_opt_String(self.system, serializer);
   }
 
   @protected

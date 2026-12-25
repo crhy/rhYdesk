@@ -161,8 +161,32 @@ impl Computers {
     /// and every grant stay untouched.
     pub fn rename(&mut self, device_id: &DeviceId, candidate: &str) -> Result<(), ComputersError> {
         let alias = validate_name(candidate)?;
-        self.find_mut(device_id)?.alias = alias;
+        let record = self.find_mut(device_id)?;
+        record.alias = alias;
+        // Issue #5 step 4: a name the owner chose stands against the name a
+        // device says it goes by at its next connection.
+        record.renamed = true;
         self.persist()
+    }
+
+    /// Correct the name a computer is stored under when it says a different one
+    /// (issue #5 step 4): the alias and the advertised name both take the name
+    /// the device gives, unless the owner renamed it by hand. `true` when the
+    /// stored name changed; the routes, the pins and every grant stay untouched.
+    pub fn refresh_name(
+        &mut self,
+        device_id: &DeviceId,
+        name: &str,
+    ) -> Result<bool, ComputersError> {
+        let name = validate_name(name)?;
+        let record = self.find_mut(device_id)?;
+        if record.renamed || record.alias == name {
+            return Ok(false);
+        }
+        record.alias = name.clone();
+        record.advertised_name = name;
+        self.persist()?;
+        Ok(true)
     }
 
     /// Pin or unpin a peer (favorites list first).
@@ -238,6 +262,20 @@ impl Computers {
         }
         self.persist()?;
         Ok(true)
+    }
+
+    /// Remember what a computer runs, from the session it last had (issue #5):
+    /// the family, the distribution and the families it derives from, cleaned
+    /// before it is stored because it came from the other side. Refreshed at
+    /// every connection, so a computer that changed its system says so next time.
+    pub fn set_system(
+        &mut self,
+        device_id: &DeviceId,
+        system: &crate::system::System,
+    ) -> Result<(), ComputersError> {
+        let record = self.find_mut(device_id)?;
+        record.system = Some(system.clean());
+        self.persist()
     }
 
     /// Note that the peer authenticated successfully, stamped with the
@@ -413,6 +451,7 @@ mod tests {
     use rhydesk_identity::DeviceId;
 
     use super::*;
+    use crate::system::System;
     use crate::testutil;
     use crate::{Access, FixedClock, GrantStore, Platform, ScopeFlag, ScopeFlags};
 
@@ -1018,6 +1057,110 @@ mod tests {
         let dir = testutil::temp_dir("fresh");
         let computers = open(&dir);
         assert!(computers.list().is_empty());
+        testutil::cleanup(&dir);
+    }
+
+    #[test]
+    fn a_record_from_before_the_system_field_reads_with_no_system() {
+        // Issue #5: the field is additive, so a computer list written before it
+        // opens and keeps every field it has; the next write adds the new ones.
+        let dir = testutil::temp_dir("legacy-system");
+        let id = device_id(4);
+        std::fs::write(
+            dir.join("computers.json"),
+            format!(
+                r#"{{"version":2,"peers":[{{"device_id":"{}","public_key":"{}","static_key":"{}","alias":"bigboy","advertised_name":"bigboy","platform":"linux","pinned":true,"routes":["10.0.0.5:21001"],"manual_routes":[],"last_authenticated":900,"grant_ref":null,"identity_changed":false,"ticket":null}}]}}"#,
+                id,
+                "11".repeat(32),
+                "22".repeat(32)
+            ),
+        )
+        .unwrap();
+        let mut computers = open(&dir);
+        let record = computers.get(&id).unwrap();
+        assert_eq!(record.alias(), "bigboy");
+        assert_eq!(record.advertised_name(), "bigboy");
+        assert_eq!(record.platform(), Platform::Linux);
+        assert!(record.is_pinned());
+        assert_eq!(record.routes(), ["10.0.0.5:21001"]);
+        assert_eq!(record.last_authenticated(), Some(900));
+        assert_eq!(record.system(), None);
+        assert!(!record.is_renamed());
+
+        // Nothing is lost by the rewrite: the system lands beside the rest.
+        computers
+            .set_system(&id, &System::new("linux", "spaced", vec!["debian".into()]))
+            .unwrap();
+        let reopened = open(&dir);
+        let record = reopened.get(&id).unwrap();
+        assert_eq!(record.alias(), "bigboy");
+        assert_eq!(record.routes(), ["10.0.0.5:21001"]);
+        assert_eq!(
+            record.system(),
+            Some(&System::new("linux", "spaced", vec!["debian".to_string()]))
+        );
+        testutil::cleanup(&dir);
+    }
+
+    #[test]
+    fn a_stored_system_is_cleaned_before_it_is_kept() {
+        let dir = testutil::temp_dir("system-clean");
+        let id = device_id(5);
+        let mut computers = open(&dir);
+        computers.add(record(5, "Studio")).unwrap();
+        computers
+            .set_system(
+                &id,
+                &System::new(
+                    "LINUX",
+                    "../etc/passwd",
+                    vec!["Debian".to_string(), "".into()],
+                ),
+            )
+            .unwrap();
+        let reopened = open(&dir);
+        let record = reopened.get(&id).unwrap();
+        assert_eq!(
+            record.system(),
+            Some(&System::new(
+                "linux",
+                "..etcpasswd",
+                vec!["debian".to_string()]
+            ))
+        );
+        testutil::cleanup(&dir);
+    }
+
+    #[test]
+    fn a_device_that_says_a_different_name_is_stored_under_it() {
+        // Issue #5 step 4: pairing stored the host's name for the laptop, so the
+        // laptop's next connection corrects it in the list.
+        let dir = testutil::temp_dir("refresh-name");
+        let id = device_id(6);
+        let mut computers = open(&dir);
+        computers.add(record(6, "bigboy")).unwrap();
+        assert!(computers.refresh_name(&id, "Road laptop").unwrap());
+        let record = computers.get(&id).unwrap();
+        assert_eq!(record.alias(), "Road laptop");
+        assert_eq!(record.advertised_name(), "Road laptop");
+        assert!(!record.is_renamed());
+
+        // The same name again changes nothing and writes nothing.
+        assert!(!computers.refresh_name(&id, "Road laptop").unwrap());
+        testutil::cleanup(&dir);
+    }
+
+    #[test]
+    fn a_name_the_owner_chose_stands_against_the_devices_own() {
+        let dir = testutil::temp_dir("renamed-name");
+        let id = device_id(7);
+        let mut computers = open(&dir);
+        computers.add(record(7, "bigboy")).unwrap();
+        computers.rename(&id, "Workshop").unwrap();
+        assert!(computers.get(&id).unwrap().is_renamed());
+        // The device says "bigboy"; the owner's word wins.
+        assert!(!computers.refresh_name(&id, "bigboy").unwrap());
+        assert_eq!(computers.get(&id).unwrap().alias(), "Workshop");
         testutil::cleanup(&dir);
     }
 }
