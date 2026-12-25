@@ -7,8 +7,9 @@ use thiserror::Error;
 
 use crate::clock::Clock;
 use crate::invitation::{
-    Invitation, InvitationId, IssueSpec, ID_LEN, MAX_AUTH_KEY_BYTES, MAX_EXPIRY_SECS, MAX_HINTS,
-    MAX_LOGIN_SERVER_BYTES, MAX_NAME_CHARS, SECRET_LEN, STATIC_KEY_LEN,
+    Invitation, InvitationId, IssueSpec, BINARY_INVITE_VERSION, ID_LEN, MAX_AUTH_KEY_BYTES,
+    MAX_EXPIRY_SECS, MAX_HINTS, MAX_LOGIN_SERVER_BYTES, MAX_NAME_CHARS, MAX_NAME_CHARS_V4,
+    SECRET_LEN, STATIC_KEY_LEN,
 };
 
 /// Errors while issuing an invitation.
@@ -215,8 +216,14 @@ fn issue_locked(
     let mut secret = [0u8; SECRET_LEN];
     OsRng.fill_bytes(&mut secret);
     state.issue_counter += 1;
+    // Version 4 (task rq1): the display name is capped at 32 characters;
+    // a longer name is cut, not rejected - the name is cosmetic, the
+    // invitation ID is the identity.
+    let mut spec = spec.clone();
+    spec.display_name = spec.display_name.chars().take(MAX_NAME_CHARS_V4).collect();
     let invitation = Invitation::from_parts(
-        spec,
+        BINARY_INVITE_VERSION,
+        &spec,
         state.issue_counter,
         InvitationId::from_bytes(id_bytes),
         secret,
@@ -244,8 +251,8 @@ mod tests {
     use super::*;
     use crate::clock::FakeClock;
     use crate::invitation::{
-        EndpointHint, MeshInvite, Mode, Permissions, INVITE_VERSION, MAX_AUTH_KEY_BYTES,
-        MAX_LOGIN_SERVER_BYTES, MESH_INVITE_VERSION, STATIC_KEY_LEN,
+        EndpointHint, MeshInvite, Mode, Permissions, BINARY_INVITE_VERSION, MAX_AUTH_KEY_BYTES,
+        MAX_LOGIN_SERVER_BYTES, STATIC_KEY_LEN,
     };
 
     const HOST_STATIC_KEY: [u8; STATIC_KEY_LEN] = [7u8; STATIC_KEY_LEN];
@@ -350,7 +357,7 @@ mod tests {
         let plain = book
             .issue(&identity, &HOST_STATIC_KEY, &clock, &spec())
             .unwrap();
-        assert_eq!(plain.version(), INVITE_VERSION);
+        assert_eq!(plain.version(), BINARY_INVITE_VERSION);
         assert_eq!(plain.mesh_invite(), None);
 
         let mut with_mesh = spec();
@@ -361,7 +368,7 @@ mod tests {
         let issued = book
             .issue(&identity, &HOST_STATIC_KEY, &clock, &with_mesh)
             .unwrap();
-        assert_eq!(issued.version(), MESH_INVITE_VERSION);
+        assert_eq!(issued.version(), BINARY_INVITE_VERSION);
         assert_eq!(
             issued.mesh_invite().unwrap().login_server(),
             "https://mesh.example.org:443"

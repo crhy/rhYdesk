@@ -18,6 +18,19 @@ pub const INVITE_VERSION: u8 = 2;
 /// this crate wrote before rd58c still decodes unchanged.
 pub const MESH_INVITE_VERSION: u8 = 3;
 
+/// The payload version newly issued invitations carry (task rq1): the same
+/// canonical field order, but the issue counter is a u32 (four bytes saved)
+/// and the display name is capped at [`MAX_NAME_CHARS_V4`] characters. The
+/// mesh section rides along when present and is recognised at parse time by
+/// the bytes left after the pairing secret, so no extra version byte is
+/// needed. Versions 2 and 3 still parse, so older QRs stay readable.
+pub const BINARY_INVITE_VERSION: u8 = 4;
+
+/// The display-name cap for version-4 invitations: the name is what the peer
+/// sees before approving; 32 characters cover every real machine name and
+/// save up to 32 bytes (more for multi-byte UTF-8) in the QR.
+pub const MAX_NAME_CHARS_V4: usize = 32;
+
 /// Maximum login server URL length in the mesh section, in bytes.
 pub const MAX_LOGIN_SERVER_BYTES: usize = 100;
 
@@ -265,18 +278,18 @@ pub struct IssueSpec {
     /// The permission ceiling.
     pub permissions: Permissions,
     /// The owner's mesh invite (login server + single-use preauth key),
-    /// carried when the host shares with the phone invite enabled; the
-    /// invitation is then stamped [`MESH_INVITE_VERSION`]. `None` keeps the
-    /// plain [`INVITE_VERSION`] payload every earlier QR used.
+    /// carried when the host shares with the phone invite enabled. `None`
+    /// issues the plain payload with no mesh section.
     pub mesh_invite: Option<MeshInvite>,
 }
 
 /// One signed invitation (design section 03), bounded to 1 KiB.
 ///
 /// Invariants, enforced at construction and again by [`parse_canonical`]:
-/// version 2 (or 3 when it carries [`MeshInvite`]), a known mode, a display
-/// name of at most 64 characters, at most 8 endpoint hints, an expiry of at
-/// most 300 seconds and known permission bits. The pairing secret comes from
+/// version 4 for newly issued invitations (2 and 3 still parse), a known
+/// mode, a display name of at most 64 characters (32 when issued), at most 8
+/// endpoint hints, an expiry of at most 300 seconds and known permission
+/// bits. The pairing secret comes from
 /// the OS random source, is zeroized on drop and is never printed by `Debug`;
 /// the mesh auth key is zeroized on drop the same way.
 #[derive(Clone, PartialEq)]
@@ -298,8 +311,11 @@ pub struct Invitation {
 impl Invitation {
     /// Assemble a validated invitation. The caller must have enforced the
     /// limits; [`crate::InvitationBook::issue`] validates before calling this
-    /// and [`parse_canonical`] validates while parsing.
+    /// and [`parse_canonical`] validates while parsing. `version` is the wire
+    /// version the invitation carries: [`BINARY_INVITE_VERSION`] for newly
+    /// issued ones, the parsed version for older codes.
     pub(crate) fn from_parts(
+        version: u8,
         spec: &IssueSpec,
         issue_counter: u64,
         id: InvitationId,
@@ -308,11 +324,7 @@ impl Invitation {
         host_static_key: [u8; STATIC_KEY_LEN],
     ) -> Self {
         Self {
-            version: if spec.mesh_invite.is_some() {
-                MESH_INVITE_VERSION
-            } else {
-                INVITE_VERSION
-            },
+            version,
             mode: spec.mode,
             id,
             host_public_key,
@@ -327,8 +339,8 @@ impl Invitation {
         }
     }
 
-    /// The format version: 2 for a plain invitation, 3 when it carries a
-    /// [`MeshInvite`].
+    /// The format version: 4 for newly issued invitations (u32 counter,
+    /// capped name); 2 and 3 are older codes that still parse.
     pub fn version(&self) -> u8 {
         self.version
     }
@@ -425,7 +437,7 @@ impl fmt::Debug for Invitation {
 /// The canonical byte encoding: big-endian, fixed field order.
 ///
 /// ```text
-/// u8        version (2, or 3 when a mesh invite follows)
+/// u8        version (2, 3, or 4 - task rq1)
 /// u8        mode (1 Quick, 2 Protected)
 /// [u8; 16]  invitation ID
 /// [u8; 32]  host public key
@@ -434,10 +446,10 @@ impl fmt::Debug for Invitation {
 /// u8        hint count (<= 8)
 /// per hint: u8 family (4 or 6), address bytes (4 or 16), u16 port
 /// u16       expiry seconds from issue (<= 300)
-/// u64       issue counter
+/// u64       issue counter (u32 for version 4, task rq1)
 /// u8        permission bits
 /// [u8; 16]  pairing secret
-/// version 3 only, the mesh section (task rd58c):
+/// the mesh section (task rd58c), present when the invitation carries one:
 /// u16       login server byte length (<= 100) + UTF-8 bytes
 /// u16       auth key byte length (<= 64) + UTF-8 bytes
 /// ```
@@ -468,7 +480,13 @@ pub fn canonical_bytes(invitation: &Invitation) -> Vec<u8> {
         out.extend_from_slice(&hint.port().to_be_bytes());
     }
     out.extend_from_slice(&invitation.expires_in_secs.to_be_bytes());
-    out.extend_from_slice(&invitation.issue_counter.to_be_bytes());
+    if invitation.version == BINARY_INVITE_VERSION {
+        // Version 4 (task rq1): the counter is a u32, four bytes shorter
+        // than the u64 older codes carry.
+        out.extend_from_slice(&(invitation.issue_counter as u32).to_be_bytes());
+    } else {
+        out.extend_from_slice(&invitation.issue_counter.to_be_bytes());
+    }
     out.push(invitation.permissions.as_bits());
     out.extend_from_slice(invitation.pairing_secret());
     if let Some(mesh) = invitation.mesh_invite() {
@@ -516,12 +534,16 @@ pub fn parse_signed(bytes: &[u8]) -> Result<Invitation, DecodeError> {
 
 /// Parse canonical bytes with every limit re-checked. Trailing bytes, unknown
 /// versions or modes, over-limit names, hints and expiries are errors. A
-/// version-3 payload additionally carries the mesh section, parsed with its
-/// own limits; a version-2 payload ends at the pairing secret.
+/// version-3 payload carries the mesh section; a version-4 payload carries it
+/// when bytes remain after the pairing secret; a version-2 payload ends at
+/// the pairing secret.
 pub(crate) fn parse_canonical(bytes: &[u8]) -> Result<Invitation, DecodeError> {
     let mut reader = Reader::new(bytes);
     let version = reader.u8()?;
-    if version != INVITE_VERSION && version != MESH_INVITE_VERSION {
+    if version != INVITE_VERSION
+        && version != MESH_INVITE_VERSION
+        && version != BINARY_INVITE_VERSION
+    {
         return Err(DecodeError::UnsupportedVersion(version));
     }
     let mode_byte = reader.u8()?;
@@ -556,15 +578,21 @@ pub(crate) fn parse_canonical(bytes: &[u8]) -> Result<Invitation, DecodeError> {
     if expires_in_secs > MAX_EXPIRY_SECS {
         return Err(DecodeError::ExpiryTooLong(expires_in_secs));
     }
-    let issue_counter = reader.u64()?;
+    let issue_counter = if version == BINARY_INVITE_VERSION {
+        u64::from(reader.u32()?)
+    } else {
+        reader.u64()?
+    };
     let permission_bits = reader.u8()?;
     let permissions = Permissions::from_bits(permission_bits)
         .ok_or(DecodeError::InvalidPermissions(permission_bits))?;
     let pairing_secret = array_of(reader.take(SECRET_LEN)?);
-    let mesh_invite = if version == MESH_INVITE_VERSION {
-        Some(parse_mesh_section(&mut reader)?)
-    } else {
-        None
+    let mesh_invite = match version {
+        MESH_INVITE_VERSION => Some(parse_mesh_section(&mut reader)?),
+        // Version 4 carries the mesh section when bytes remain after the
+        // secret; a plain version-4 invitation ends there.
+        BINARY_INVITE_VERSION if reader.remaining() > 0 => Some(parse_mesh_section(&mut reader)?),
+        _ => None,
     };
     if reader.remaining() > 0 {
         return Err(DecodeError::TrailingBytes(reader.remaining()));
@@ -578,6 +606,7 @@ pub(crate) fn parse_canonical(bytes: &[u8]) -> Result<Invitation, DecodeError> {
         mesh_invite,
     };
     Ok(Invitation::from_parts(
+        version,
         &spec,
         issue_counter,
         id,
@@ -687,6 +716,13 @@ impl<'a> Reader<'a> {
         Ok(u16::from_be_bytes([slice[0], slice[1]]))
     }
 
+    fn u32(&mut self) -> Result<u32, DecodeError> {
+        let slice = self.take(4)?;
+        let mut buf = [0u8; 4];
+        buf.copy_from_slice(slice);
+        Ok(u32::from_be_bytes(buf))
+    }
+
     fn u64(&mut self) -> Result<u64, DecodeError> {
         let slice = self.take(8)?;
         let mut buf = [0u8; 8];
@@ -752,6 +788,7 @@ mod tests {
             mesh_invite: None,
         };
         Invitation::from_parts(
+            BINARY_INVITE_VERSION,
             &spec,
             7,
             id,
@@ -778,6 +815,7 @@ mod tests {
             mesh_invite: Some(mesh_invite()),
         };
         Invitation::from_parts(
+            BINARY_INVITE_VERSION,
             &spec,
             3,
             InvitationId::from_bytes([0xcd; ID_LEN]),
@@ -804,12 +842,12 @@ mod tests {
     }
 
     #[test]
-    fn a_plain_invitation_stays_version_two_and_a_mesh_invitation_is_version_three() {
+    fn a_plain_and_a_mesh_invitation_are_both_version_four() {
         let plain = sample_invitation();
-        assert_eq!(plain.version(), INVITE_VERSION);
+        assert_eq!(plain.version(), BINARY_INVITE_VERSION);
         assert_eq!(plain.mesh_invite(), None);
         let mesh = mesh_invitation();
-        assert_eq!(mesh.version(), MESH_INVITE_VERSION);
+        assert_eq!(mesh.version(), BINARY_INVITE_VERSION);
         assert_eq!(
             mesh.mesh_invite().unwrap().login_server(),
             "https://mesh.example.org:443"
@@ -825,7 +863,7 @@ mod tests {
         let invitation = mesh_invitation();
         let parsed = parse_canonical(&canonical_bytes(&invitation)).unwrap();
         assert_eq!(parsed, invitation);
-        assert_eq!(parsed.version(), MESH_INVITE_VERSION);
+        assert_eq!(parsed.version(), BINARY_INVITE_VERSION);
         assert_eq!(parsed.mesh_invite(), invitation.mesh_invite());
     }
 
@@ -852,25 +890,41 @@ mod tests {
     }
 
     #[test]
-    fn a_version_four_is_rejected() {
+    fn a_version_five_is_rejected() {
         let mut bytes = canonical_bytes(&mesh_invitation());
-        bytes[0] = MESH_INVITE_VERSION + 1;
+        bytes[0] = BINARY_INVITE_VERSION + 1;
         assert_eq!(
             parse_canonical(&bytes),
-            Err(DecodeError::UnsupportedVersion(MESH_INVITE_VERSION + 1))
+            Err(DecodeError::UnsupportedVersion(BINARY_INVITE_VERSION + 1))
         );
     }
 
     #[test]
     fn a_version_two_reader_rejects_the_mesh_section_cleanly() {
         // The version byte is checked first, so a version-2 reader (the
-        // parser the released phones run) never misreads a version-3
-        // payload: stamping the version back to 2 leaves the whole mesh
+        // parser the released phones run) never misreads a mesh payload:
+        // a version-2 invitation carrying the mesh section leaves the whole
         // section as trailing bytes, one clean error.
         let mesh = mesh_invite();
         let trailing = 2 + mesh.login_server().len() + 2 + mesh.auth_key().len();
-        let mut bytes = canonical_bytes(&mesh_invitation());
-        bytes[0] = INVITE_VERSION;
+        let spec = IssueSpec {
+            mode: Mode::Quick,
+            display_name: "Studio PC".to_string(),
+            hints: Vec::new(),
+            expires_in_secs: 300,
+            permissions: Permissions::VIEW,
+            mesh_invite: Some(mesh),
+        };
+        let invitation = Invitation::from_parts(
+            INVITE_VERSION,
+            &spec,
+            3,
+            InvitationId::from_bytes([0xcd; ID_LEN]),
+            [0x33; SECRET_LEN],
+            Identity::generate().public_key(),
+            [0x44; STATIC_KEY_LEN],
+        );
+        let bytes = canonical_bytes(&invitation);
         assert_eq!(
             parse_canonical(&bytes),
             Err(DecodeError::TrailingBytes(trailing))
@@ -955,6 +1009,7 @@ mod tests {
             mesh_invite: None,
         };
         let invitation = Invitation::from_parts(
+            BINARY_INVITE_VERSION,
             &spec,
             u64::MAX,
             InvitationId::from_bytes([2; ID_LEN]),
@@ -977,6 +1032,7 @@ mod tests {
             mesh_invite: None,
         };
         let invitation = Invitation::from_parts(
+            BINARY_INVITE_VERSION,
             &spec,
             1,
             InvitationId::from_bytes([1; ID_LEN]),
@@ -1013,7 +1069,26 @@ mod tests {
 
     #[test]
     fn canonical_parse_rejects_trailing_bytes() {
-        let mut bytes = canonical_bytes(&sample_invitation());
+        // A version-2 invitation (the older wire form) ends at the pairing
+        // secret; a trailing byte is one clean error.
+        let spec = IssueSpec {
+            mode: Mode::Quick,
+            display_name: "Studio".to_string(),
+            hints: Vec::new(),
+            expires_in_secs: 300,
+            permissions: Permissions::VIEW,
+            mesh_invite: None,
+        };
+        let invitation = Invitation::from_parts(
+            INVITE_VERSION,
+            &spec,
+            1,
+            InvitationId::from_bytes([1; ID_LEN]),
+            [2; SECRET_LEN],
+            Identity::generate().public_key(),
+            [3; STATIC_KEY_LEN],
+        );
+        let mut bytes = canonical_bytes(&invitation);
         bytes.push(0xff);
         assert_eq!(parse_canonical(&bytes), Err(DecodeError::TrailingBytes(1)));
     }
