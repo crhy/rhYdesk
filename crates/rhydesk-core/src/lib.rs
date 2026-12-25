@@ -15,6 +15,7 @@ pub mod messages;
 pub mod platform;
 pub mod preface;
 pub mod protocol;
+pub mod router;
 pub mod routes;
 
 use thiserror::Error;

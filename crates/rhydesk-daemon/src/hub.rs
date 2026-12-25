@@ -157,6 +157,10 @@ pub struct DaemonHub {
     /// The mesh keys each phone drew, by the second they were issued (qr3c):
     /// at most ten per hour, counted on the hub's clock.
     mesh_keys: Arc<Mutex<HashMap<DeviceId, Vec<u64>>>>,
+    /// The router's mapping state while opening is on (task rz2 step 4): the
+    /// daemon port is mapped while incoming connections are on, and removed
+    /// when they are off. `None` until the first tick that needs it.
+    router: Arc<Mutex<Option<rhydesk_core::router::Maintainer>>>,
 }
 
 impl DaemonHub {
@@ -200,6 +204,7 @@ impl DaemonHub {
             mesh_pin: Arc::new(Mutex::new(rhydesk_mesh::HEADSCALE_SHA256.to_string())),
             warn_about_itself: false,
             mesh_keys: Arc::new(Mutex::new(HashMap::new())),
+            router: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -1104,6 +1109,9 @@ impl DaemonHub {
         // Issue #39 step 3: catch up the mesh node removals noted while the mesh
         // was unreachable, so an unreachable mesh is done later, not lost.
         self.flush_pending_mesh_removals();
+        // Task rz2 step 4: keep the router's mapping in step with the setting
+        // and the incoming switch, on every tick.
+        self.maintain_router_port();
         let mtime = file_mtime(&self.data_dir);
         {
             let mut watch = lock_state(&self.watch, "grant watch");
@@ -1129,6 +1137,45 @@ impl DaemonHub {
         if let Err(error) = self.current_grant(&device) {
             println!("access changed for {device}; closing session: {error}");
             self.close_active_if(&device);
+        }
+    }
+
+    /// Keep the router's mapping in step with the opening setting (task rz2
+    /// step 4): when opening is on and incoming connections are on, the daemon
+    /// port is mapped (renewed at half the lifetime on the hub's clock); when
+    /// incoming is off, the mapping is removed. A router that does not answer
+    /// simply leaves the port closed.
+    fn maintain_router_port(&self) {
+        if !rhydesk_core::router::opening(&self.data_dir) {
+            return;
+        }
+        let mut state = lock_state(&self.router, "router state");
+        if !crate::notify::incoming_setting(&self.data_dir) {
+            if let Some(maintainer) = state.as_mut() {
+                maintainer.release();
+            }
+            return;
+        }
+        if state.is_none() {
+            let Some(gw) = rhydesk_core::router::gateway() else {
+                return;
+            };
+            let internal_ip = rhydesk_core::iface::interface_addresses()
+                .into_iter()
+                .find_map(|addr| match addr {
+                    std::net::IpAddr::V4(v4) => Some(v4),
+                    std::net::IpAddr::V6(_) => None,
+                })
+                .unwrap_or(std::net::Ipv4Addr::UNSPECIFIED);
+            *state = Some(rhydesk_core::router::Maintainer::new(
+                gw,
+                internal_ip,
+                DEFAULT_PORT,
+                rhydesk_core::router::DEFAULT_LIFETIME_SECS,
+            ));
+        }
+        if let Some(maintainer) = state.as_mut() {
+            maintainer.ensure_at(self.clock.now_unix_secs());
         }
     }
 }

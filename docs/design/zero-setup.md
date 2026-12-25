@@ -30,15 +30,17 @@ different external ports and classifies the mapping (`build/netlab/logs/`).
 | Rung | How the client reaches the host | Bench scenario | Today (measured) |
 |---|---|---|---|
 | 1. Same network | mDNS + direct LAN IP | `same_lan` | **Pairs and connects.** Claim from `10.10.1.6`, approved (`same_lan-share.log`); the session runs over the daemon. |
-| 2. IPv6 | Dial the host's global IPv6 directly | `ipv6_one`, `ipv6_both` | **Dead.** `Network is unreachable`; the share listener binds `0.0.0.0` (IPv4 only, `host.rs:102`). |
-| 3. Router opens the port | PCP / NAT-PMP / UPnP IGD mapping | `upnp_on` | **Not built.** rhYdesk has no PCP/NAT-PMP/UPnP code at all. The bench's PCP stand-in opens the WAN port by hand; the app never asks. A thing that is not built does not work. |
+| 2. IPv6 | Dial the host's global IPv6 directly | `ipv6_one`, `ipv6_both` | **Works when both sides have IPv6** (`ipv6_both` pairs and connects). `ipv6_one` still fails — the client side has no IPv6 at all. |
+| 3. Router opens the port | PCP / NAT-PMP / UPnP IGD mapping | `upnp_on` | **Built** (task rz2 step 4): `rhydesk-core/src/router.rs` speaks PCP, then NAT-PMP, then UPnP IGD; with `router.json {"opening": true}` the app asks its own router — `share` opens the pairing port, the daemon opens the session port on its tick. The bench's `upnp_on` proves the app's own PCP request lands (`PCP MAPPING ext=21000`, `ext=21001` in the stand-in log). Default off until step 5. |
 | 4. No mapping at all | Port stays closed | `upnp_off` | **Fails.** No claim arrives; the WAN port is closed (`upnp-off (no mapping, port closed)`). |
 | 5. Both sides open at once | UDP hole punching, phone carries the addresses | `symmetric`, `double_nat` | **Not yet.** rhYdesk is TCP-only today; see §5. |
 
-Rung 1 works today. Rung 2 is one bind away. Rung 3 is unbuilt code (task rz2
-step 4): the bench proves the router *can* open the port when asked — today the
-bench asks by hand, not rhYdesk. Rung 4 is exactly the case hole punching
-exists for. Rung 5 is the general case and is the next real step (§5, task rz3).
+Rung 1 works today. Rung 2 works when both sides have IPv6 (task rz2 step 3).
+Rung 3 is built (task rz2 step 4): rhYdesk asks its own router — PCP, then
+NAT-PMP, then UPnP IGD — when the opening setting is on; the bench's `upnp_on`
+turns the setting on and the stand-in log shows the app's request. Rung 4 is
+exactly the case hole punching exists for. Rung 5 is the general case and is
+the next real step (§5, task rz3).
 
 ## 3. What happens today, per router type — the table
 
@@ -58,17 +60,18 @@ nothing set up. This is what a stranger meets on a real home network.
 | double_nat | cone (two hops) | `10.77.0.2:21000` | **fails** (WAN port closed — refused; LAN hint unreachable) | — |
 | udp_blocked | no-reply (UDP dead) | `10.77.0.2:21000` | **fails** (WAN port closed — refused; LAN hint unreachable) | — |
 | ipv6_one | IPv6 host only | `[fd10::5]:21000` | **fails** (client has no IPv6) | — |
-| ipv6_both | IPv6 both sides | `[fd10::5]:21000` | **fails** (listener is IPv4-only) | — |
-| upnp_on | PCP stand-in opens 21000+21001 | `10.77.0.2:21000` | **paired** | **connected** |
+| ipv6_both | IPv6 both sides | `[fd10::5]:21000` | **paired** | **connected** |
+| upnp_on | app asks the stand-in router (PCP) | `10.77.0.2:21000` | **paired** | **connected** |
 | upnp_off | no mapping | `10.77.0.2:21000` | **fails** (WAN port closed — refused; LAN hint unreachable) | — |
 
 Except for the same network and a router that actually opens the port, everything
 fails. That is the starting point, and it is the honest answer to "what happens
 on a normal home network with nothing set up". The `upnp_on` row is the proof of
-rung 3's worth: the moment the router opens the ports (here via the PCP
-stand-in — 21000 for pairing, 21001 for the daemon that serves sessions), the
-dial from the internet reaches the host, pairing succeeds behind NAT, and the
-full session connects — no forwarding configured by hand.
+rung 3's worth: the moment the router opens the ports — here the app asks the
+stand-in router over PCP (21000 for pairing, 21001 for the daemon that serves
+sessions), and the stand-in's log shows both mappings landing — the dial from
+the internet reaches the host, pairing succeeds behind NAT, and the full
+session connects, with no forwarding configured by hand.
 
 The earlier table's "paired" rows for cone/restricted/port_restricted/symmetric/
 double_nat were real runs, but only because the bench forwarded the ports at
@@ -91,9 +94,11 @@ Two real bugs surfaced in the forwarded runs, independent of the network:
   produced. The bench now also runs `rhydeskd` next to `share`, because
   `connect` speaks the daemon protocol on 21001 while `share` is the one-use
   pairing listener on 21000.
-- **IPv6 is dead end to end.** The share listener and daemon bind `0.0.0.0`
-  (IPv4 wildcard), so an IPv6 dial never reaches them (`ipv6_one-share.log`
-  shows the listener up but no claim). Task rz2 step 3.
+- **IPv6 was dead end to end** (fixed, task rz2 step 3): the share listener and
+  daemon bound `0.0.0.0` (IPv4 wildcard), so an IPv6 dial never reached them.
+  Both now bind `::` — the dual-stack wildcard on Linux — and `ipv6_both` pairs
+  and connects. What remains is honest and not a bug: `ipv6_one` fails because
+  the client side has no IPv6 address at all; there is nothing to dial.
 
 ## 4. Learning your own outside address without a company's server
 

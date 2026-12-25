@@ -26,7 +26,8 @@ import sys
 import threading
 
 LAN_IP = sys.argv[1]
-NFT = sys.argv[2]
+WAN_IP = sys.argv[2]
+NFT = sys.argv[3]
 
 
 def dnat(proto, ext_port, int_ip, int_port):
@@ -54,7 +55,21 @@ def pcp_loop():
             ext_port = int_port
         dnat(str(proto), ext_port, addr[0], int_port)
         print(f"PCP MAPPING ext={ext_port} int={int_port} proto={proto}", flush=True)
-        reply = bytes([0x02, 0x81]) + b"\x00\x00" + nonce + struct.pack(">I", lifetime) + b"\x00"
+        # RFC 6887 success response, 40 bytes: version, opcode, reserved,
+        # nonce echo, lifetime, epoch, millis, external address (the router's
+        # WAN address), reserved, mapped port, reserved.
+        reply = (
+            bytes([0x02, 0x01])
+            + b"\x00\x00"
+            + nonce
+            + struct.pack(">I", lifetime)
+            + struct.pack(">I", 0)
+            + struct.pack(">I", 0)
+            + socket.inet_aton(WAN_IP)
+            + b"\x00\x00\x00\x00"
+            + struct.pack(">H", ext_port)
+            + b"\x00" * 6
+        )
         sock.sendto(reply, addr)
 
 

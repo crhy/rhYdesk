@@ -359,24 +359,12 @@ sc_ipv6_both() {
 
 sc_upnp_on() {
   sc_cone
-  nsx rhost "nohup python3 $NETLAB/upnp-standin.py 10.10.1.1 $NFT >$LOGS/upnp-host.log 2>&1 &"
-  nsx rclient "nohup python3 $NETLAB/upnp-standin.py 10.20.1.1 $NFT >$LOGS/upnp-client.log 2>&1 &"
-  sleep 0.5
-  # PCP from each node to its own router: open 21000 (pairing) and 21001 (daemon).
-  nsx host "python3 - <<'EOF'
-import socket, struct
-s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-for port in (21000, 21001):
-    pkt = bytes([2,1,0,0]) + b'\x00'*8 + struct.pack('>I',3600) + bytes([6,0]) + struct.pack('>H',port) + b'\x00\x00' + struct.pack('>H',port) + b'\x00'*4
-    s.sendto(pkt, ('10.10.1.1', 5351))
-EOF"
-  nsx client "python3 - <<'EOF'
-import socket, struct
-s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-for port in (21000, 21001):
-    pkt = bytes([2,1,0,0]) + b'\x00'*8 + struct.pack('>I',3600) + bytes([6,0]) + struct.pack('>H',port) + b'\x00\x00' + struct.pack('>H',port) + b'\x00'*4
-    s.sendto(pkt, ('10.20.1.1', 5351))
-EOF"
+  # The stand-in routers (WAN addresses passed so their PCP answers carry the
+  # right external address). The app asks them itself — `share` opens 21000 and
+  # the daemon opens 21001 on its tick (task rz2 step 4) — so no manual PCP
+  # packet here; the stand-in log proves the app's request really landed.
+  nsx rhost "nohup python3 $NETLAB/upnp-standin.py 10.10.1.1 10.77.0.2 $NFT >$LOGS/upnp-host.log 2>&1 &"
+  nsx rclient "nohup python3 $NETLAB/upnp-standin.py 10.20.1.1 10.77.0.3 $NFT >$LOGS/upnp-client.log 2>&1 &"
   sleep 0.5
 }
 
@@ -501,6 +489,20 @@ check_selftest() {
   grep -q v6probe "$LOGS/v6-both.txt" 2>/dev/null && echo "PASS ipv6-both (client reaches host v6 direct)" || { echo "FAIL ipv6-both"; fail=1; }
 
   run_case upnp-on sc_upnp_on
+  # No app runs in the self-test: send the PCP request the app would send.
+  nsx host "python3 - <<'EOF'
+import socket, struct
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+pkt = bytes([2,1,0,0]) + b'\x00'*8 + struct.pack('>I',3600) + bytes([6,0]) + struct.pack('>H',21000) + b'\x00\x00' + struct.pack('>H',21000) + b'\x00'*4
+s.sendto(pkt, ('10.10.1.1', 5351))
+EOF"
+  nsx client "python3 - <<'EOF'
+import socket, struct
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+pkt = bytes([2,1,0,0]) + b'\x00'*8 + struct.pack('>I',3600) + bytes([6,0]) + struct.pack('>H',21000) + b'\x00\x00' + struct.pack('>H',21000) + b'\x00'*4
+s.sendto(pkt, ('10.20.1.1', 5351))
+EOF"
+  sleep 0.5
   grep -q "PCP MAPPING ext=21000" "$LOGS/upnp-host.log" && grep -q "PCP MAPPING ext=21000" "$LOGS/upnp-client.log" || { echo "FAIL upnp-on (no mapping added)"; fail=1; }
   nsx host "nohup python3 -c \"import socket; s=socket.socket(); s.bind(('0.0.0.0',21000)); s.listen(1); c,_=s.accept(); c.sendall(b'HERE')\" >/dev/null 2>&1 &"
   nsx client "nohup python3 -c \"import socket; s=socket.socket(); s.bind(('0.0.0.0',21000)); s.listen(1); c,_=s.accept(); c.sendall(b'HERE')\" >/dev/null 2>&1 &"
@@ -538,6 +540,13 @@ run_table() {
   mkdir -p "$BUILD/data/$scen" "$BUILD/home/$scen" "$BUILD/data/$scen-client" "$BUILD/home/$scen-client"
   local DH="$BUILD/data/$scen" HH="$BUILD/home/$scen"
   local CD="$BUILD/data/$scen-client" CH="$BUILD/home/$scen-client"
+  # upnp_on turns the router-opening setting on: the app asks the stand-in
+  # router itself (task rz2 step 4). Other scenarios keep the default (off).
+  # The app's data dir is $XDG_DATA_HOME/rhydesk, so the setting goes there.
+  if [ "$scen" = "upnp_on" ]; then
+    mkdir -p "$DH/rhydesk"
+    echo '{"opening": true}' > "$DH/rhydesk/router.json"
+  fi
 
   nsx host "env XDG_DATA_HOME=$DH HOME=$HH $CLI init" > "$LOGS/$scen-init-host.log" 2>&1
   nsx client "env XDG_DATA_HOME=$CD HOME=$CH $CLI init" > "$LOGS/$scen-init-client.log" 2>&1

@@ -103,6 +103,29 @@ pub fn run_share(
     // answers IPv4 dials (as mapped addresses) and IPv6 dials alike.
     let listener = TcpListener::bind(("::", options.port))?;
     let addr = listener.local_addr()?;
+    // Task rz2 step 4: when the router-opening setting is on, the host asks its
+    // own router to open the share port (PCP, then NAT-PMP, then UPnP IGD); the
+    // router's external address rides in the QR when it is a public one.
+    let mut router = rhydesk_core::router::gateway().map(|gw| {
+        rhydesk_core::router::Maintainer::new(
+            gw,
+            host_lan_address(),
+            options.port,
+            rhydesk_core::router::DEFAULT_LIFETIME_SECS,
+        )
+    });
+    let mut external: Option<IpAddr> = None;
+    if rhydesk_core::router::opening(data_dir) {
+        if let Some(mapping) = router
+            .as_mut()
+            .and_then(rhydesk_core::router::Maintainer::ensure)
+        {
+            external = mapping
+                .external_ip
+                .map(IpAddr::V4)
+                .filter(|address| rhydesk_core::router::is_public(*address));
+        }
+    }
     // The phone invite (task rd58c): only the mesh owner can issue it, and
     // only when the host asked with --mesh-invite. The login server URL and
     // the single-use key ride in the share QR; the app's consent and the
@@ -161,8 +184,16 @@ pub fn run_share(
                 display_name: options.name.clone(),
                 // Every usable interface address of this host at the listen
                 // port, never the 0.0.0.0 listen address: a wildcard is not a
-                // route a peer can dial (design section 04).
-                hints: interface_hints(addr.port()),
+                // route a peer can dial (design section 04). The router's
+                // external address joins them when the opening is on and the
+                // address is public.
+                hints: {
+                    let mut hints = interface_hints(addr.port());
+                    if let Some(address) = external {
+                        hints.push(EndpointHint::new(address, addr.port()));
+                    }
+                    hints
+                },
                 expires_in_secs: MAX_EXPIRY_SECS,
                 // Issue #39 step 4: a new QR gives view, control and clipboard
                 // unless the owner switched clipboard off in the share window.
@@ -221,10 +252,21 @@ pub fn run_share(
     };
 
     let deadline = Instant::now() + Duration::from_secs(options.timeout_secs);
+    let refresh_every =
+        Duration::from_secs(u64::from(rhydesk_core::router::DEFAULT_LIFETIME_SECS) / 2);
+    let mut next_refresh = Instant::now() + refresh_every;
     listener.set_nonblocking(true)?;
     loop {
         if Instant::now() >= deadline {
             break;
+        }
+        // Renew the router's mapping at half the lifetime while the window is
+        // open, so a long share does not lose the port while it runs.
+        if Instant::now() >= next_refresh {
+            if let Some(maintainer) = router.as_mut() {
+                maintainer.ensure();
+            }
+            next_refresh += refresh_every;
         }
         if let Some(phone) = &mut mesh_phone {
             phone.keep_open()?;
@@ -235,7 +277,12 @@ pub fn run_share(
                 std::thread::sleep(Duration::from_millis(50));
                 continue;
             }
-            Err(error) => return Err(error.into()),
+            Err(error) => {
+                if let Some(maintainer) = router.as_mut() {
+                    maintainer.release();
+                }
+                return Err(error.into());
+            }
         };
         // The dual-stack listener delivers an IPv4 claimant as a mapped address;
         // the log and the grant carry the plain form (task rz2 step 3).
@@ -267,6 +314,10 @@ pub fn run_share(
             }
             Ok(ClaimOutcome::Denied { .. }) => {}
         }
+    }
+    // The window closes: remove the router's mapping with it (task rz2 step 4).
+    if let Some(mut maintainer) = router.take() {
+        maintainer.release();
     }
     if let Some(mut announcer) = announcer.take() {
         announcer.close().map_err(CliError::Discovery)?;
@@ -328,6 +379,18 @@ fn interface_hints(port: u16) -> Vec<EndpointHint> {
         .into_iter()
         .map(|addr| EndpointHint::new(addr, port))
         .collect()
+}
+
+/// The host's first usable IPv4 interface address — the one the router sees on
+/// the LAN side, the mapping's internal client (task rz2 step 4).
+fn host_lan_address() -> Ipv4Addr {
+    crate::routes::interface_addresses()
+        .into_iter()
+        .find_map(|addr| match addr {
+            IpAddr::V4(v4) => Some(v4),
+            IpAddr::V6(_) => None,
+        })
+        .unwrap_or(Ipv4Addr::UNSPECIFIED)
 }
 
 /// The scope a QR claim grants: the invitation's permissions mapped to the
