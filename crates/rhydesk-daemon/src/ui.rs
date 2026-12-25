@@ -194,6 +194,10 @@ pub trait HostUi: Send + Sync {
     /// Show the host strip: "Being viewed by <name> - Stop sharing".
     fn show_strip(&self, name: &str, scope: &[String]);
 
+    /// Tell the app, when it is open, who is viewing. Unlike [`Self::show_strip`]
+    /// it never puts a dialog on the desktop: the notification is up already.
+    fn show_strip_in_app(&self, _name: &str, _scope: &[String]) {}
+
     /// Hide the host strip when the session ends.
     fn hide_strip(&self);
 

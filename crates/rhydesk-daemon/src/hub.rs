@@ -2023,6 +2023,8 @@ mod tests {
     /// signal rather than sleeping (task rd44).
     struct RecordingNotifier {
         tx: mpsc::Sender<Announcement>,
+        /// Whether its notification reaches the screen.
+        shown: bool,
     }
 
     /// What a session announced to the host (task rd44).
@@ -2033,12 +2035,69 @@ mod tests {
     }
 
     impl HostNotifier for RecordingNotifier {
-        fn session_started(&self, name: &str, mode: SessionMode) {
+        fn session_started(&self, name: &str, mode: SessionMode) -> bool {
             let _ = self.tx.send(Announcement::Started(name.to_string(), mode));
+            self.shown
         }
 
         fn session_ended(&self, name: &str) {
             let _ = self.tx.send(Announcement::Ended(name.to_string()));
+        }
+    }
+
+    /// rhY, 24 December 2026: the notification is enough, the dialog in the
+    /// middle of the desktop is not needed. But one of the two always shows.
+    #[test]
+    fn the_strip_shows_only_when_the_notification_cannot() {
+        for shown in [true, false] {
+            let dir = testutil::temp_dir("one-sign");
+            let host_keys = StaticKeys::generate();
+            let host = Identity::generate();
+            let host_key = host.public_key();
+            let controller = Identity::generate();
+            GrantStore::open(&dir)
+                .unwrap()
+                .issue(
+                    *host.device_id(),
+                    *controller.device_id(),
+                    "Road laptop",
+                    view_and_control(),
+                    None,
+                )
+                .unwrap();
+            let (tx, rx) = mpsc::channel();
+            let ui = Arc::new(FixedHostUi::new(ConsentDecision::approved(
+                view_and_control(),
+            )));
+            let (hub, addr) = spawn_hub(
+                &dir,
+                host,
+                &host_keys,
+                Arc::clone(&ui) as Arc<dyn HostUi>,
+                Arc::new(NullFrameSource),
+                Arc::new(NoopInputSink),
+            );
+            hub.set_notifier(Arc::new(RecordingNotifier { tx, shown }));
+            let (mut session, consent) = establish(
+                &addr,
+                &controller,
+                host_key,
+                host_keys.public(),
+                &["view", "control"],
+            )
+            .unwrap();
+            assert!(consent.is_approved());
+            let wait = Duration::from_secs(5);
+            assert!(matches!(
+                rx.recv_timeout(wait),
+                Ok(Announcement::Started(..))
+            ));
+            let _ = session.close();
+            assert!(matches!(rx.recv_timeout(wait), Ok(Announcement::Ended(_))));
+            assert_eq!(ui.strip.lock().unwrap().len(), usize::from(!shown));
+            assert_eq!(ui.hidden.load(Ordering::Relaxed), 1);
+            hub.stop();
+            testutil::cleanup(&dir);
         }
     }
 
@@ -2050,7 +2109,7 @@ mod tests {
         let dir = testutil::temp_dir("announce-paths");
         let host_keys = StaticKeys::generate();
         let (tx, rx) = mpsc::channel();
-        let notifier = Arc::new(RecordingNotifier { tx }) as Arc<dyn HostNotifier>;
+        let notifier = Arc::new(RecordingNotifier { tx, shown: true }) as Arc<dyn HostNotifier>;
         let sink: Arc<dyn InputSink> = Arc::new(NoopInputSink);
 
         // Path 1 - consent: a first-contact controller the host approves at
@@ -3333,7 +3392,10 @@ mod tests {
             Arc::new(NullFrameSource),
             Arc::new(ChannelSink { tx }),
         );
-        hub.set_notifier(Arc::new(RecordingNotifier { tx: ann_tx }));
+        hub.set_notifier(Arc::new(RecordingNotifier {
+            tx: ann_tx,
+            shown: true,
+        }));
 
         // Client A, the known device: connects on its ticket, views and types
         // with no prompt, then ends its own session.

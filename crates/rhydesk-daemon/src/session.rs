@@ -528,9 +528,7 @@ pub fn handle_connection(
         None => return Ok(()),
     };
 
-    // Show the strip, then pump until the stop signal, the peer, or a fault.
     let granted_names = scope_names(negotiated.scope);
-    ui.show_strip(&name, &granted_names);
     // Issue #20: while clipboard holds, a worker thread owns the host's
     // clipboard for this session - it polls the desktop clipboard, serves paste
     // requests and takes the text the peer copied. Dropping it at the end stops
@@ -544,7 +542,7 @@ pub fn handle_connection(
     // effort: with no notifier wired (Android, Windows) it simply says
     // nothing, and the notifier itself decides whether the announcement is
     // silenced by the host's setting.
-    if let Some(notifier) = hub.notifier() {
+    let announced = hub.notifier().is_some_and(|notifier| {
         notifier.session_started(
             &name,
             if negotiated.scope.has(ScopeFlag::Control) {
@@ -552,7 +550,15 @@ pub fn handle_connection(
             } else {
                 SessionMode::Viewing
             },
-        );
+        )
+    });
+    // One sign that somebody is connected is enough (rhY, 24 December 2026):
+    // the strip, a dialog in the middle of the desktop, shows only when the
+    // notification could not.
+    if announced {
+        ui.show_strip_in_app(&name, &granted_names);
+    } else {
+        ui.show_strip(&name, &granted_names);
     }
     println!(
         "approved {name} ({device}) from {} scope: {}",

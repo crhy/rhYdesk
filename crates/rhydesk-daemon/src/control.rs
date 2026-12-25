@@ -486,10 +486,21 @@ impl HostUi for AppHostUi {
         }
     }
 
+    fn show_strip_in_app(&self, name: &str, scope: &[String]) {
+        send_to_app(
+            &self.channel,
+            &UiEvent::Strip {
+                name: name.to_string(),
+                scope: scope.to_vec(),
+            },
+        );
+    }
+
     fn hide_strip(&self) {
-        if !send_to_app(&self.channel, &UiEvent::StripHide) {
-            self.fallback.hide_strip();
-        }
+        // Both, always: the app may have been opened or closed since the strip
+        // went up, and a strip nobody takes down stays on the desktop.
+        send_to_app(&self.channel, &UiEvent::StripHide);
+        self.fallback.hide_strip();
     }
 
     fn show_warning(&self, warning: &crate::protocol::Warning) {

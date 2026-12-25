@@ -87,8 +87,10 @@ impl SessionMode {
 /// session runs them at the strip's seams: one announcement per approved
 /// start, one per end, whatever ended it.
 pub trait HostNotifier: Send + Sync {
-    /// A session started: announce it with the session's mode.
-    fn session_started(&self, name: &str, mode: SessionMode);
+    /// A session started: announce it with the session's mode. `true` when
+    /// the announcement is on the screen, with its "Stop sharing" button;
+    /// `false` asks the session to show the host strip instead.
+    fn session_started(&self, name: &str, mode: SessionMode) -> bool;
 
     /// A session ended, whatever ended it: announce the disconnect.
     fn session_ended(&self, name: &str);
@@ -117,11 +119,19 @@ pub trait NotifyBackend: Send + Sync {
     fn tray(&self, _active: Option<(&str, SessionMode)>) {}
 }
 
+/// How long a starting session waits to hear that its notification is up. A
+/// service that takes longer counts as absent, and the host strip shows.
+const SHOWN_TIMEOUT: Duration = Duration::from_secs(1);
+
 /// One command to the notifier's worker thread: the session never touches
 /// the notification service directly.
 pub(crate) enum NoticeCommand {
-    /// A session started.
-    Started { name: String, mode: SessionMode },
+    /// A session started; `shown` hears whether its notification is up.
+    Started {
+        name: String,
+        mode: SessionMode,
+        shown: mpsc::Sender<bool>,
+    },
     /// A session ended.
     Ended { name: String },
     /// A notification action was pressed.
@@ -235,11 +245,14 @@ impl DesktopNotifier {
 }
 
 impl HostNotifier for DesktopNotifier {
-    fn session_started(&self, name: &str, mode: SessionMode) {
+    fn session_started(&self, name: &str, mode: SessionMode) -> bool {
+        let (shown, answer) = mpsc::channel();
         let _ = self.commands.send(NoticeCommand::Started {
             name: name.to_string(),
             mode,
+            shown,
         });
+        answer.recv_timeout(SHOWN_TIMEOUT).unwrap_or(false)
     }
 
     fn session_ended(&self, name: &str) {
@@ -271,7 +284,7 @@ fn worker(
     loop {
         match commands.recv_timeout(interval) {
             Ok(NoticeCommand::Shutdown) => return,
-            Ok(NoticeCommand::Started { name, mode }) => {
+            Ok(NoticeCommand::Started { name, mode, shown }) => {
                 // The session is tracked even when the setting is off: the
                 // indicator still re-shows it (task rd44 step 4).
                 active = Some(ActiveNotice { name, mode, id: 0 });
@@ -283,6 +296,7 @@ fn worker(
                         active.id = show_connected(&*backend, 0, &active.name, active.mode);
                     }
                 }
+                let _ = shown.send(active.as_ref().is_some_and(|active| active.id != 0));
             }
             Ok(NoticeCommand::Ended { name }) => {
                 let replace_id = active.take().map(|active| active.id).unwrap_or(0);
@@ -797,7 +811,10 @@ mod tests {
             Duration::from_secs(60),
         );
 
-        notifier.session_started("Road laptop", SessionMode::Controlling);
+        assert!(
+            notifier.session_started("Road laptop", SessionMode::Controlling),
+            "the notification is up, so no strip is needed"
+        );
         assert!(
             matches!(
                 seen.recv_timeout(Duration::from_secs(5)).unwrap(),
@@ -872,7 +889,10 @@ mod tests {
         let recorder = backend.clone();
         let notifier = notifier_with(backend, false, Arc::new(|| {}), Duration::from_secs(1));
 
-        notifier.session_started("Road laptop", SessionMode::Controlling);
+        assert!(
+            !notifier.session_started("Road laptop", SessionMode::Controlling),
+            "nothing announced it, so the strip has to show"
+        );
         assert!(
             matches!(
                 seen.recv_timeout(Duration::from_secs(5)).unwrap(),
