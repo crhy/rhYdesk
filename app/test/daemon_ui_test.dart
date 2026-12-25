@@ -53,7 +53,9 @@ void main() {
     await openWithConsent(tester, backend, clock: () => now);
 
     expect(find.text('Allow Studio PC to connect?'), findsOneWidget);
-    expect(find.text('Fingerprint ABCD1234'), findsOneWidget);
+    // The fingerprint stays out of the consent prompt (task rn1): who asks,
+    // what is requested and the countdown are all a newcomer needs.
+    expect(find.textContaining('ABCD1234'), findsNothing);
     expect(find.text('Requested: View, Control'), findsOneWidget);
     expect(find.text('Denies in 30 s'), findsOneWidget);
     expect(find.textContaining('No answer within the window denies'),
@@ -198,7 +200,7 @@ void main() {
     expect(find.text('somebody is already connected'), findsOneWidget);
     expect(find.text('and 3 more attempts'), findsOneWidget);
     expect(find.text('Revoke this device'), findsOneWidget);
-    expect(find.text('Block this address'), findsNothing);
+    expect(find.text('Block this stranger'), findsNothing);
   });
 
   /// Issue #40: a device rhYdesk knows is revoked; the warning goes with the
@@ -236,7 +238,7 @@ void main() {
     expect(controllerWarning(backend), isNull);
   });
 
-  /// Issue #40: a stranger gets "Block this address", and Dismiss hides the
+  /// Issue #40: a stranger gets "Block this stranger", and Dismiss hides the
   /// warning without acting.
   testWidgets('a stranger is blocked by address, and Dismiss hides the warning',
       (tester) async {
@@ -260,7 +262,7 @@ void main() {
     );
     await openWithConsent(tester, backend, clock: () => now);
 
-    expect(find.text('Block this address'), findsOneWidget);
+    expect(find.text('Block this stranger'), findsOneWidget);
     expect(find.text('Revoke this device'), findsNothing);
 
     await tester.tap(find.text('Dismiss'));
@@ -269,7 +271,7 @@ void main() {
     expect(backend.spawned, [
       ['daemon-dismiss-warning'],
     ]);
-    expect(find.text('Block this address'), findsNothing);
+    expect(find.text('Block this stranger'), findsNothing);
   });
 
   /// qr4b step 1: a mesh visitor's address is the loopback sentinel every mesh
@@ -299,8 +301,10 @@ void main() {
     await openWithConsent(tester, backend, clock: () => now);
 
     expect(find.text('Block this device'), findsOneWidget);
-    expect(find.text('Block this address'), findsNothing);
-    expect(find.text('over your mesh'), findsOneWidget);
+    expect(find.text('Block this stranger'), findsNothing);
+    // The mesh visitor's place reads as plain words (task rn1), never the
+    // shared loopback sentinel.
+    expect(find.text('from anywhere'), findsOneWidget);
     expect(find.textContaining('127.0.0.1'), findsNothing);
 
     await tester.tap(find.text('Block this device'));
@@ -394,7 +398,7 @@ void main() {
       mesh: false,
       more: 14,
     );
-    for (final action in [null, const Text('Block this address')]) {
+    for (final action in [null, const Text('Block this stranger')]) {
       await tester.pumpWidget(MaterialApp(
         home: Column(children: [
           WarningBanner(warning: warning, onDismiss: () {}, action: action),

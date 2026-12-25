@@ -54,6 +54,12 @@ pub struct MachineConfig {
     pub display_name: String,
     /// Incoming connections start disabled (design 01, first run).
     pub incoming_enabled: bool,
+    /// Whether the user switched incoming off by hand (task rn2): showing a
+    /// code opens the way by itself unless the hand was that deliberate, in
+    /// which case the share window asks once. A record written before the
+    /// field existed has no field and loads as not-by-hand.
+    #[serde(default)]
+    pub incoming_off_by_user: bool,
     /// The theme choice.
     pub theme: ThemeChoice,
     /// The sign-in startup setting (issue #7): whether the host daemon is
@@ -85,6 +91,7 @@ impl MachineConfig {
             version: FORMAT_VERSION,
             display_name: display_name.to_string(),
             incoming_enabled: false,
+            incoming_off_by_user: false,
             theme: ThemeChoice::System,
             startup_enabled: Some(true),
             notify_connected: true,

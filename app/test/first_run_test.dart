@@ -18,7 +18,7 @@ void main() {
     expect(find.text('Add computer'), findsOneWidget);
     expect(find.text('Share this computer'), findsOneWidget);
     expect(
-      find.textContaining('Incoming connections start disabled'),
+      find.textContaining('Incoming connections start off'),
       findsOneWidget,
     );
 
@@ -26,8 +26,16 @@ void main() {
     // (issue #7).
     expect(tester.widget<Switch>(find.byType(Switch)).value, isTrue);
 
+    // Task rq1 step 6: the name is filled in with the computer's name and the
+    // button is "Start", so the first run needs no typing to begin.
+    expect(
+      tester.widget<TextField>(find.byType(TextField)).controller?.text ?? '',
+      isNotEmpty,
+      reason: 'the name starts filled in with the computer\'s name',
+    );
+
     await tester.enterText(find.byType(TextField), 'Road laptop');
-    await tester.tap(find.text('Create identity'));
+    await tester.tap(find.text('Start'));
     await tester.pumpAndSettle();
 
     // The bottom strip identifies this machine; incoming is off by default.
@@ -49,10 +57,10 @@ void main() {
 
     await tester.tap(find.text('Add computer'));
     await tester.pumpAndSettle();
-    expect(find.text('Create the identity first.'), findsOneWidget);
+    expect(find.text('Set up this computer first.'), findsOneWidget);
 
     await tester.tap(find.text('Share this computer'));
     await tester.pumpAndSettle();
-    expect(find.text('Create the identity first.'), findsOneWidget);
+    expect(find.text('Set up this computer first.'), findsOneWidget);
   });
 }

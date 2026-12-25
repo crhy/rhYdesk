@@ -188,7 +188,7 @@ void main() {
     controller.refresh();
     await tester.pump();
     expect(find.text('Ended: No direct route from here.'), findsOneWidget);
-    expect(find.text('Update address'), findsOneWidget);
+    expect(find.text('Use a new way in'), findsOneWidget);
     expect(find.text('Exchange fresh QR'), findsOneWidget);
 
     await expectLater(

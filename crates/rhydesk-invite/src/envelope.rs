@@ -221,7 +221,7 @@ mod tests {
     use crate::book::InvitationBook;
     use crate::clock::FakeClock;
     use crate::invitation::{
-        EndpointHint, IssueSpec, MeshInvite, Permissions, MESH_INVITE_VERSION, STATIC_KEY_LEN,
+        EndpointHint, IssueSpec, MeshInvite, Permissions, BINARY_INVITE_VERSION, STATIC_KEY_LEN,
     };
 
     fn sample() -> (Identity, Invitation) {
@@ -274,12 +274,12 @@ mod tests {
         let invitation = book
             .issue(&identity, &[0x5a; STATIC_KEY_LEN], &clock, &spec)
             .unwrap();
-        assert_eq!(invitation.version(), MESH_INVITE_VERSION);
+        assert_eq!(invitation.version(), BINARY_INVITE_VERSION);
         let words = InvitationWords::generate();
         let sealed = seal(&invitation, &identity, &words);
         let opened = open(sealed.bytes(), &words).unwrap();
         let parsed = crate::parse_signed(&opened).unwrap();
-        assert_eq!(parsed.version(), MESH_INVITE_VERSION);
+        assert_eq!(parsed.version(), BINARY_INVITE_VERSION);
         assert_eq!(
             parsed.mesh_invite().unwrap().login_server(),
             "https://mesh.example.org:443"

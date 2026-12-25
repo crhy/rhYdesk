@@ -12,6 +12,7 @@ import 'package:rhydesk/src/fake_backend.dart';
 import 'package:rhydesk/src/lock.dart';
 import 'package:rhydesk/src/native/api.dart';
 import 'package:rhydesk/src/native/wallet.dart';
+import 'package:rhydesk/src/scanner_page.dart';
 
 import 'golden_fonts.dart';
 
@@ -91,21 +92,33 @@ void main() {
       addTearDown(tester.view.resetPhysicalSize);
       addTearDown(tester.view.resetDevicePixelRatio);
 
+      // Task rn1: the wallet opens straight away; the phone's lock stands in
+      // front of the handoff only, where the phone proves it is its owner's.
+      final lock = FakeScreenLock();
       final controller = Controller(
-        backend: FakeBackend(machine: machine(theme)),
+        backend: FakeBackend(
+          machine: machine(theme),
+          link: const LinkState(
+            phase: 'linked',
+            hostName: 'Road',
+            hostDeviceId: 'road-id',
+            triedAddresses: [],
+          ),
+        ),
         clock: () => now,
-        screenLock: FakeScreenLock(),
+        screenLock: lock,
       )..refresh();
       addTearDown(controller.dispose);
       await tester.pumpWidget(RhYdeskApp(controller: controller, mobile: true));
       await tester.pumpAndSettle();
 
-      // The wallet stays closed until the phone's lock accepts.
-      expect(find.text("Scan a computer's QR code"), findsNothing);
-      expect(
-        find.text('The wallet opens with the phone\'s screen lock.'),
-        findsOneWidget,
-      );
+      expect(find.text('Road is connected'), findsOneWidget);
+      await tester.tap(find.text('Send a desktop to Road'));
+      await tester.pumpAndSettle();
+
+      // The lock accepted, so the handoff scan is open.
+      expect(find.byType(QrScanner), findsOneWidget);
+      expect(lock.prompts, 1);
 
       await expectLater(
         find.byType(RhYdeskApp),
@@ -119,20 +132,36 @@ void main() {
       addTearDown(tester.view.resetPhysicalSize);
       addTearDown(tester.view.resetDevicePixelRatio);
 
+      final lock = FakeScreenLock(locked: false);
       final controller = Controller(
-        backend: FakeBackend(machine: machine(theme)),
+        backend: FakeBackend(
+          machine: machine(theme),
+          link: const LinkState(
+            phase: 'linked',
+            hostName: 'Road',
+            hostDeviceId: 'road-id',
+            triedAddresses: [],
+          ),
+        ),
         clock: () => now,
-        screenLock: FakeScreenLock(locked: false),
+        screenLock: lock,
       )..refresh();
       addTearDown(controller.dispose);
       await tester.pumpWidget(RhYdeskApp(controller: controller, mobile: true));
       await tester.pumpAndSettle();
 
+      expect(find.text('Road is connected'), findsOneWidget);
+      await tester.tap(find.text('Send a desktop to Road'));
+      await tester.pumpAndSettle();
+
+      // The wallet stays open; the handoff is refused with the one sentence
+      // that names the fix. No prompt was shown.
       expect(
         find.textContaining('Passing on needs a screen lock'),
         findsOneWidget,
       );
-      expect(find.text("Scan a computer's QR code"), findsNothing);
+      expect(find.byType(QrScanner), findsNothing);
+      expect(lock.prompts, 0);
 
       await expectLater(
         find.byType(RhYdeskApp),

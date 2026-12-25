@@ -113,10 +113,21 @@ pub enum DaemonError {
     /// The identity vault could not be read.
     #[error("vault error: {0}")]
     Vault(#[from] VaultError),
+    /// No identity exists yet: the daemon ends with [`NO_IDENTITY_EXIT_CODE`]
+    /// so the supervisor stops the restart loop instead of waiting quietly
+    /// (task rq1 step 6).
+    #[error("no identity yet: run `rhydesk init` first")]
+    NoIdentity,
     /// The session backend (capture, encode or input) failed.
     #[error("session backend: {0}")]
     Session(#[from] rhydesk_session::SessionError),
 }
+
+/// The exit code the daemon ends with when no identity exists. The supervisor
+/// watches for it and stops the restart loop: a host with no identity has
+/// nothing to wait for, so restarting it every three seconds only hides the
+/// "run `rhydesk init` first" error.
+pub const NO_IDENTITY_EXIT_CODE: i32 = 3;
 
 /// The portable core's failures map onto the daemon's: a moved protocol module
 /// keeps its own error type, and `?` lifts it into [`DaemonError`] unchanged.
@@ -162,9 +173,7 @@ pub fn load_identity(data_dir: &Path) -> Result<(Identity, [u8; 32]), DaemonErro
     let vault = Vault::new(data_dir);
     match vault.load() {
         Ok((identity, static_secret)) => Ok((identity, static_secret)),
-        Err(VaultError::Missing) => Err(DaemonError::Argument(
-            "no identity yet: run `rhydesk init` first".into(),
-        )),
+        Err(VaultError::Missing) => Err(DaemonError::NoIdentity),
         Err(other) => Err(DaemonError::Vault(other)),
     }
 }
@@ -197,11 +206,23 @@ pub(crate) mod testutil {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testutil;
 
     #[test]
     fn data_dir_ends_with_rhydesk() {
         let dir = data_dir();
         assert!(dir.is_ok());
         assert!(dir.unwrap().ends_with("rhydesk"));
+    }
+
+    /// Task rq1 step 6: a host with no identity ends with the no-identity
+    /// error, not a generic vault failure - the message tells the user to run
+    /// `rhydesk init` first.
+    #[test]
+    fn a_host_with_no_identity_ends_with_the_no_identity_error() {
+        let dir = testutil::temp_dir("no-identity");
+        let result = load_identity(&dir);
+        assert!(matches!(result, Err(DaemonError::NoIdentity)), "{result:?}");
+        testutil::cleanup(&dir);
     }
 }

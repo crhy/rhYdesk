@@ -24,6 +24,7 @@ use std::sync::mpsc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use rhydesk_core::system::System;
 use rhydesk_directory::{AccessError, ScopeFlag, ScopeFlags};
 use rhydesk_identity::{DeviceId, VerifyingKey};
 #[cfg(any(target_os = "windows", all(unix, not(target_os = "android"))))]
@@ -446,7 +447,7 @@ pub fn handle_connection(
             .authorize_fresh(&device)
             .map_err(|error| DaemonError::Protocol(grant_reason(&error)))?,
     };
-    let name = grant.subject_name().to_string();
+    let stored = grant.subject_name().to_string();
 
     // Offer the host's reachable addresses once, right after the handshake
     // (design 04): a controller re-learns a changed address only through a
@@ -461,6 +462,28 @@ pub fn handle_connection(
     }
     let request: SessionRequest = serde_json::from_slice(&buffer[1..])
         .map_err(|_| DaemonError::Protocol("malformed session request".into()))?;
+
+    // Issue #5 step 4: the controller says what it is called now, inside the
+    // session. A name pairing stored wrong is corrected here - in the computer
+    // list and in the grant - unless the owner renamed this computer by hand, so
+    // the notification and the strip say the name the device itself uses.
+    let presented = request
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|name| !name.is_empty());
+    let name = match presented {
+        Some(name) => hub
+            .correct_names(device, name)
+            .unwrap_or_else(|| stored.clone()),
+        None => stored,
+    };
+
+    // Issue #5: remember what the controller runs, cleaned because it came from
+    // the other side, so this host's list draws the logo of its system.
+    if let Some(system) = request.system.as_ref() {
+        hub.remember_system(device, system);
+    }
 
     // Issue #39: a request that says "mesh key only" is served here, without
     // taking the session slot, so a phone paired by QR gets a key for the
@@ -825,7 +848,11 @@ fn consent_phase(
         return Ok(None);
     }
 
-    send_consent(session, &ConsentResult::approved(&scope_names(effective)))?;
+    // Issue #5: answer the controller's question about what this host runs,
+    // inside the session, so its computer list can show which system the host is.
+    let mut approval = ConsentResult::approved(&scope_names(effective));
+    approval.system = Some(System::local());
+    send_consent(session, &approval)?;
     Ok(Some(Negotiated {
         scope: effective,
         rights,

@@ -36,6 +36,7 @@ mod plan;
 mod rename;
 mod route;
 pub mod store;
+pub mod system;
 mod ticket;
 
 pub use access::{Access, AccessError};
@@ -48,6 +49,7 @@ pub use peer::{PeerRecord, Platform};
 pub use plan::{PlannedClient, RevokePlan};
 pub use rename::{validate_name, RenameError};
 pub use route::{parse_route, ManualRoute, RouteError, MAX_ROUTE_LEN};
+pub use system::System;
 pub use ticket::{
     MeshTicket, ReplayLog, Ticket, TicketEpoch, TicketError, TicketId, MAX_EXPIRY_SECS,
     MAX_MESH_KEY_BYTES, MAX_MESH_SERVER_BYTES, MAX_TICKET_BYTES, SIGNATURE_LEN, TICKET_EPOCH_FILE,

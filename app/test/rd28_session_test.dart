@@ -229,7 +229,7 @@ void main() {
         friendlySessionReason(
           'transport failed: peer identity is not the pinned key',
         ),
-        'This computer\'s identity changed. Remove it here and pair it again.',
+        "This computer's key changed. Remove it here and pair it again.",
       );
       // An unmapped message that carries protocol words still never surfaces.
       expect(
@@ -591,7 +591,7 @@ void main() {
   });
 
   testWidgets(
-    'the lost-route ended card offers Update address and Exchange fresh QR',
+    'the lost-route ended card offers Use a new way in and Exchange fresh QR',
     (tester) async {
       final backend = seededBackend();
       final controller = await openConnected(tester, backend);
@@ -605,16 +605,16 @@ void main() {
       );
       await tester.pump(const Duration(seconds: 1));
       expect(find.text('Ended: No direct route from here.'), findsOneWidget);
-      expect(find.text('Update address'), findsOneWidget);
+      expect(find.text('Use a new way in'), findsOneWidget);
       expect(find.text('Exchange fresh QR'), findsOneWidget);
       expect(find.text('Close'), findsOneWidget);
 
-      // Update address stores the manual route and dials again on it; the
+      // Use a new way in stores the manual route and dials again on it; the
       // device id is resolved from the list because the session never connected.
-      await tester.tap(find.text('Update address'));
+      await tester.tap(find.text('Use a new way in'));
       await tester.pumpAndSettle();
       await tester.enterText(
-        find.widgetWithText(TextField, 'Address'),
+        find.widgetWithText(TextField, 'Way in'),
         '192.168.1.30:21001',
       );
       await tester.tap(find.text('Save'));
@@ -702,7 +702,7 @@ void main() {
       find.text('Ended: The computer declined the request.'),
       findsOneWidget,
     );
-    expect(find.text('Update address'), findsNothing);
+    expect(find.text('Use a new way in'), findsNothing);
     expect(find.text('Exchange fresh QR'), findsNothing);
     expect(find.text('Close'), findsOneWidget);
 

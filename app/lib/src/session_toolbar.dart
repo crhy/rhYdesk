@@ -186,6 +186,20 @@ class SessionBar extends StatelessWidget {
                             const BrandMark(size: 20),
                             const SizedBox(width: 8),
                           ],
+                          // Issue #5: the peer's own logo on its screen, from
+                          // the system word the session carries; a peer before
+                          // that field shows the plain monitor. Below 320 px the
+                          // bar is down to the name and the mode chip, so the
+                          // logo gives way there; the folded bar tightens its
+                          // gaps to keep the logo on the one row.
+                          if (!narrow) ...[
+                            DeviceArtwork(
+                              platform: 'Linux',
+                              system: session.system,
+                              width: compactChip ? 20 : 28,
+                            ),
+                            SizedBox(width: compactChip ? 6 : 8),
+                          ],
                           Flexible(
                             child: Text(
                               name,
@@ -197,14 +211,14 @@ class SessionBar extends StatelessWidget {
                               ),
                             ),
                           ),
-                          const SizedBox(width: 8),
+                          SizedBox(width: compactChip ? 6 : 8),
                           ModeChip(
                             session: session,
                             controlling: controlling,
                             compact: compactChip,
                           ),
                           if (!narrow) ...[
-                            const SizedBox(width: 6),
+                            SizedBox(width: compactChip ? 4 : 6),
                             ClipboardChip(
                               on: clipboardOn,
                               controlling: controlling,
@@ -215,7 +229,7 @@ class SessionBar extends StatelessWidget {
                               const SizedBox(width: 6),
                               ClipboardNote(note: session.clipboardNote!),
                             ],
-                            const SizedBox(width: 6),
+                            SizedBox(width: compactChip ? 4 : 6),
                             StreamDot(live: live),
                           ],
                         ],

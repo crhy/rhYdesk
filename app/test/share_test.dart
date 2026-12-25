@@ -10,8 +10,8 @@ import 'package:rhydesk/src/fake_backend.dart';
 import 'package:rhydesk/src/native/api.dart';
 import 'package:rhydesk/src/native/flows.dart';
 
-/// Design 03: the share window — QR (inverted in dark mode as rhY asked), the
-/// twelve words of a protected invitation, the expiry countdown, the host's
+/// Design 03: the share window — QR (a white card in both themes, task rq1),
+/// the twelve words of a protected invitation, the expiry countdown, the host's
 /// pairing prompt and "Revoke and new QR" behind an "Are you sure?".
 const int nowSecs = 1700000000;
 
@@ -103,8 +103,15 @@ void main() {
     await openShare(tester, backend, clock: () => now);
 
     expect(find.text('Host: Road laptop'), findsOneWidget);
-    expect(find.text('Device ID: host-device-id'), findsOneWidget);
     expect(find.text('Expires in 5 m 0 s'), findsOneWidget);
+    // The device id sits under the collapsed Expert tile (task rn1): the plain
+    // screen is the QR, the host and the countdown.
+    expect(find.text('Device ID: host-device-id'), findsNothing);
+    await tester.ensureVisible(find.text('Expert'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Expert'));
+    await tester.pumpAndSettle();
+    expect(find.text('Device ID: host-device-id'), findsOneWidget);
     // Opening an already-open window does not spawn a second program.
     expect(backend.spawned, isEmpty);
   });
@@ -118,8 +125,15 @@ void main() {
       ..onMesh = false;
     await openShare(tester, backend);
 
-    expect(find.textContaining('no rhYdesk mesh address'), findsOneWidget);
-    expect(find.textContaining('LAN routes only'), findsOneWidget);
+    // The warning sits under the Expert tile (task rn1), in plain words.
+    await tester.ensureVisible(find.text('Expert'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Expert'));
+    await tester.pumpAndSettle();
+    expect(
+      find.textContaining('This computer works from its own network only'),
+      findsOneWidget,
+    );
   });
 
   testWidgets('the QR is dark modules on white in the light theme',
@@ -133,15 +147,18 @@ void main() {
     expect(dark, greaterThan(100));
   });
 
-  testWidgets('the QR is inverted: light modules on the dark surface',
+  testWidgets('the QR stays a white card in the dark theme',
       (tester) async {
+    // Task rq1: the read table measured light-on-dark QRs reading worse than
+    // a white card (0.2-0.3 vs 0.3-0.5 of the frame), so the dark window keeps
+    // the white card with dark modules instead of inverting.
     final backend = FakeBackend(machine: machine('dark'), share: waiting());
     await openShare(tester, backend);
 
     final (corner, dark, light) = await renderQr(tester);
-    // The corner is the dark surface (#0D1721); the modules are light (#EDF5FC).
-    expect(corner, lessThan(60));
-    expect(light, greaterThan(100));
+    // The corner is the white card (#FFFFFF); the modules are dark.
+    expect(corner, greaterThan(200));
+    expect(dark, greaterThan(100));
   });
 
   testWidgets('a protected invitation shows the twelve words',
@@ -154,6 +171,11 @@ void main() {
     );
     await openShare(tester, backend);
 
+    // The words sit under the Expert tile (task rn1).
+    await tester.ensureVisible(find.text('Expert'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Expert'));
+    await tester.pumpAndSettle();
     expect(find.text('Twelve words (protected):'), findsOneWidget);
     expect(find.textContaining('alpha bravo charlie'), findsOneWidget);
   });
@@ -333,33 +355,42 @@ void main() {
         incomingOff: true,
       );
 
-  testWidgets('the share window says incoming is off above the QR',
+  testWidgets('the share window asks whether the other computer can connect',
       (tester) async {
     final backend =
         FakeBackend(machine: machine('light'), share: waitingIncomingOff());
     await openShare(tester, backend);
 
+    // Item 2: a friendly question, not a red warning, above the code.
     expect(
-      find.text(
-        'Incoming connections are off. Nobody can connect with this code '
-        'until you turn them on.',
-      ),
+      find.text('Can the other computer connect with this code?'),
       findsOneWidget,
     );
-    expect(find.text('Turn on'), findsOneWidget);
-    // The button turns the switch on through the controller.
-    await tester.tap(find.text('Turn on'));
+    // "Yes" turns the incoming switch on through the controller.
+    await tester.tap(find.text('Yes'));
     await tester.pumpAndSettle();
     expect(backend.machine?.incomingEnabled, isTrue);
   });
 
-  testWidgets('the incoming-off notice is absent when incoming is on',
+  testWidgets('the connect question is absent when incoming is on',
       (tester) async {
-    final backend = FakeBackend(machine: machine('light'), share: waiting());
+    // The window follows the incoming switch (item 3): with it on, the
+    // question is not asked.
+    final backend = FakeBackend(
+      machine: MachineInfo(
+        deviceId: 'fake-machine-device-id',
+        fingerprint: 'FAKE01',
+        displayName: 'Road laptop',
+        incomingEnabled: true,
+        theme: 'light',
+        notifyConnected: true,
+      ),
+      share: waiting(),
+    );
     await openShare(tester, backend);
 
-    expect(find.textContaining('Incoming connections are off'), findsNothing);
-    expect(find.text('Turn on'), findsNothing);
+    expect(find.textContaining('Can the other computer connect'), findsNothing);
+    expect(find.text('Yes'), findsNothing);
   });
 
   // Issue #39 step 4: copy and paste is in the new QR by default, and the
@@ -369,6 +400,11 @@ void main() {
     final backend = FakeBackend(machine: machine('system'), share: waiting());
     await openShare(tester, backend);
 
+    // The switches sit under the Expert tile (task rn1).
+    await tester.ensureVisible(find.text('Expert'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Expert'));
+    await tester.pumpAndSettle();
     expect(find.text('Copy and paste (clipboard)'), findsOneWidget);
     final row = find.ancestor(
       of: find.text('Copy and paste (clipboard)'),
@@ -378,7 +414,12 @@ void main() {
     expect(tester.widget<Switch>(find.descendant(of: row, matching: find.byType(Switch))).value,
         isTrue);
 
-    await tester.tap(find.descendant(of: row, matching: find.byType(Switch)));
+    // The 420 px QR pushes the switch rows below the fold of the 600 px test
+    // surface; scroll them into view before tapping (task rq1 step 3).
+    final switchFinder = find.descendant(of: row, matching: find.byType(Switch));
+    await tester.ensureVisible(switchFinder);
+    await tester.pumpAndSettle();
+    await tester.tap(switchFinder);
     await tester.pump();
 
     expect(backend.spawned.last, ['share', 'quick', '--no-clipboard']);

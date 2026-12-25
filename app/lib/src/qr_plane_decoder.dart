@@ -23,10 +23,9 @@ String? decodeQrFromPlane(
   final bytes = Int8List.view(
       yPlane.buffer, yPlane.offsetInBytes, yPlane.length);
   final source = _PlaneLuminanceSource(bytes, width, height, rowStride);
-  // The host shows its QR inverted in dark mode (light modules on the dark
-  // surface, rhY's choice), so a frame that does not decode as-is is tried
-  // once more with the luminance inverted (issue #19: a dark-mode QR was
-  // never read).
+  // A frame that does not decode as-is is tried once more with the luminance
+  // inverted (issue #19): the host's dark window used to show an inverted QR,
+  // and phones in the wild still point at old screens.
   return _decode(source) ?? _decode(source.invert());
 }
 
@@ -41,15 +40,25 @@ String? _decode(LuminanceSource source) {
         ])
         // A phone frame is blurred, noisy and low in contrast; the share QR
         // is a dense version-11 grid (issue #19).
-        ..put(DecodeHintType.tryHarder),
+        ..put(DecodeHintType.tryHarder)
+        // The payload is binary (the version-4 invite) or plain text; forcing
+        // latin1 keeps every decoded byte as one code unit instead of letting
+        // the charset guess mangle high bytes into UTF-8 or Shift_JIS.
+        ..put(DecodeHintType.characterSet, 'ISO-8859-1'),
     );
-    final text = result.text;
-    return text.isEmpty ? null : text;
+    // The byte segments decode as latin1: every code unit is one payload byte,
+    // so the app can pass the bytes on unchanged.
+    return result.text.isEmpty ? null : result.text;
   } on ReaderException {
     // NotFoundException, ChecksumException, FormatReaderException: nothing
     // decodable in this frame. The caller simply tries the next one.
+  } on Object {
+    // zxing2's detector throws ArgumentError on a false finder pattern (a
+    // noise corner that measures like a version-53 grid); a bad frame is
+    // simply not decodable, never a crash of the scanner.
     return null;
   }
+  return null;
 }
 
 /// A [LuminanceSource] over one padded camera plane. Values are the plane's

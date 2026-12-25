@@ -77,7 +77,10 @@ pub fn run_connect(
                 // Issue #39: the CLI has no ticket of its own; the host names
                 // the device by its fingerprint when the name is empty.
                 ticket: None,
-                self_name: String::new(),
+                // Issue #5 step 4: say what this install is called inside the
+                // session, so a host that stored a wrong name at pairing corrects
+                // it at this connection.
+                self_name: crate::claimant_name(data_dir),
                 mesh_join: None,
             }
         },

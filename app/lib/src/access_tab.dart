@@ -81,7 +81,7 @@ class AccessTab extends StatelessWidget {
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
                   const Text(
-                    'Host daemon',
+                    'Host',
                     style: TextStyle(fontSize: 18, fontWeight: FontWeight.w600),
                   ),
                   Text(
@@ -131,7 +131,7 @@ class AccessTab extends StatelessWidget {
               ),
                 const SizedBox(height: 2),
                 Text(
-                  'Fingerprint ${row.fingerprint} · ${row.scopes.join(', ')} · '
+                  '${row.scopes.join(', ')} · '
                   '${controller.describeExpiry(row)}'
                   '${unattended == null ? '' : ' · $unattended'}'
                   '${via == null ? '' : " · from ${_phoneName(via)}'s wallet"}',

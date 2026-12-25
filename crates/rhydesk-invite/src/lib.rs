@@ -38,9 +38,10 @@ pub use envelope::{
 };
 pub use invitation::{
     canonical_bytes, parse_signed, signed_bytes, DecodeError, EndpointHint, Invitation,
-    InvitationId, IssueSpec, MeshInvite, Mode, Permissions, ID_LEN, INVITE_VERSION,
-    MAX_AUTH_KEY_BYTES, MAX_EXPIRY_SECS, MAX_HINTS, MAX_INPUT_BYTES, MAX_LOGIN_SERVER_BYTES,
-    MAX_NAME_CHARS, MESH_INVITE_VERSION, PUBLIC_KEY_LEN, SECRET_LEN, SIGNATURE_LEN, STATIC_KEY_LEN,
+    InvitationId, IssueSpec, MeshInvite, Mode, Permissions, BINARY_INVITE_VERSION, ID_LEN,
+    INVITE_VERSION, MAX_AUTH_KEY_BYTES, MAX_EXPIRY_SECS, MAX_HINTS, MAX_INPUT_BYTES,
+    MAX_LOGIN_SERVER_BYTES, MAX_NAME_CHARS, MAX_NAME_CHARS_V4, MESH_INVITE_VERSION, PUBLIC_KEY_LEN,
+    SECRET_LEN, SIGNATURE_LEN, STATIC_KEY_LEN,
 };
 pub use proof::{open_proof, seal_proof, ProofError};
 pub use qr::{decode_qr, encode_qr, QR_PREFIX};

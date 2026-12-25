@@ -82,6 +82,9 @@ flutter:
   # connection mark and the connection art for the first-run/empty state.
   assets:
     - assets/brand/
+    # The system logos (issue #5): one 96 px PNG per distribution and family,
+    # rendered from branding/artwork/distro/ by app/scripts/render-distro-logos.py.
+    - assets/logos/
     # The monospace font the golden harness registers under the generic
     # 'monospace' family (task rd45b): the goldens then show the same glyphs
     # the desktop app draws there on a system whose monospace default is

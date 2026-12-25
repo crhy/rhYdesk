@@ -22,8 +22,8 @@ use std::thread;
 use std::time::{Duration, SystemTime};
 
 use rhydesk_directory::{
-    Access, AccessError, Clock, Grant, GrantStore, MeshTicket, ReplayLog, SystemClock, Ticket,
-    TicketEpoch, TicketError,
+    Access, AccessError, Clock, Computers, Grant, GrantStore, MeshTicket, ReplayLog, System,
+    SystemClock, Ticket, TicketEpoch, TicketError,
 };
 use rhydesk_identity::{DeviceId, Identity};
 use rhydesk_transport::StaticKeys;
@@ -453,6 +453,33 @@ impl DaemonHub {
         self.authorize_fresh(device)
             .ok()
             .filter(|grant| grant.is_standing())
+    }
+
+    /// Correct the name a connected computer is stored under (issue #5 step 4):
+    /// the computer list and its grant both take the name the device says it goes
+    /// by now, unless the owner renamed that computer by hand. Best effort - a
+    /// list that cannot be read changes nothing and the session goes on. `Some`
+    /// when a stored name changed, so the caller can use the new word.
+    pub fn correct_names(&self, device: DeviceId, name: &str) -> Option<String> {
+        let mut changed = false;
+        if let Ok(mut computers) = Computers::open(self.data_dir.clone()) {
+            changed |= computers.refresh_name(&device, name).unwrap_or(false);
+        }
+        if let Ok(store) = GrantStore::open(self.data_dir.clone()) {
+            changed |= store.rename_subject(&device, name).unwrap_or(false);
+        }
+        changed.then(|| name.to_string())
+    }
+
+    /// Remember what a connected computer runs (issue #5): the family, the
+    /// distribution and the families it derives from, cleaned because they came
+    /// from the other side. Refreshed at every connection, so the list draws the
+    /// logo of the system the computer has now. Best effort - a list that cannot
+    /// be read changes nothing and the session goes on.
+    pub fn remember_system(&self, device: DeviceId, system: &System) {
+        if let Ok(mut computers) = Computers::open(self.data_dir.clone()) {
+            let _ = computers.set_system(&device, system);
+        }
     }
 
     /// The name the inbound list knows for `device`, whatever its state: a
@@ -1163,7 +1190,7 @@ mod tests {
 
     use rhydesk_directory::{
         Access, AccessError, Clock, Computers, FixedClock, GrantStore, PeerRecord, Platform,
-        ScopeFlag, ScopeFlags, SystemClock, TicketId,
+        ScopeFlag, ScopeFlags, System, SystemClock, TicketId,
     };
     use rhydesk_identity::{DeviceId, Identity, VerifyingKey};
     // The real controller flow (issue #39 step 2): the same code the CLI and
@@ -9154,6 +9181,112 @@ mod tests {
         assert!(
             err.contains("not allowed"),
             "expected 'not allowed', got: {err}"
+        );
+        testutil::cleanup(&dir);
+    }
+
+    /// Issue #5 step 4, the bigboy bug: pairing stored the host's name for the
+    /// laptop, so the connected notification said "bigboy is connected". The
+    /// laptop's next connection corrects the list and the grant, unless the
+    /// owner renamed that computer by hand.
+    #[test]
+    fn a_connection_corrects_a_name_pairing_stored_wrong() {
+        let dir = testutil::temp_dir("correct-names");
+        let host = Identity::generate();
+        let laptop = Identity::generate();
+        let laptop_id = *laptop.device_id();
+
+        // What pairing stored: the host's own name for the laptop, in both lists.
+        Computers::open(&dir)
+            .unwrap()
+            .add(PeerRecord::new(
+                laptop_id,
+                *laptop.public_key().as_bytes(),
+                [3u8; 32],
+                "bigboy",
+                "bigboy",
+                Platform::Linux,
+            ))
+            .unwrap();
+        GrantStore::open(&dir)
+            .unwrap()
+            .issue_standing(
+                *host.device_id(),
+                laptop_id,
+                "bigboy",
+                ScopeFlags::from_flags([ScopeFlag::View, ScopeFlag::Control]),
+                None,
+                None,
+            )
+            .unwrap();
+
+        let hub = DaemonHub::new(host.clone(), StaticKeys::generate(), dir.to_path_buf());
+        assert_eq!(hub.known_name(&laptop_id).as_deref(), Some("bigboy"));
+
+        // The laptop says what it is called; both lists take that word.
+        assert_eq!(
+            hub.correct_names(laptop_id, "Road laptop").as_deref(),
+            Some("Road laptop")
+        );
+        assert_eq!(hub.known_name(&laptop_id).as_deref(), Some("Road laptop"));
+        let mut computers = Computers::open(&dir).unwrap();
+        let record = computers.get(&laptop_id).unwrap();
+        assert_eq!(record.alias(), "Road laptop");
+        assert_eq!(record.advertised_name(), "Road laptop");
+
+        // The same name again changes nothing.
+        assert_eq!(hub.correct_names(laptop_id, "Road laptop"), None);
+
+        // A name the owner chose stands against the device's own.
+        computers.rename(&laptop_id, "Workshop").unwrap();
+        assert_eq!(hub.correct_names(laptop_id, "Road laptop"), None);
+        assert_eq!(
+            Computers::open(&dir)
+                .unwrap()
+                .get(&laptop_id)
+                .unwrap()
+                .alias(),
+            "Workshop"
+        );
+        testutil::cleanup(&dir);
+    }
+
+    /// Issue #5 step 2: what a connected computer says about itself is kept in
+    /// the list, cleaned because it came from the other side, and refreshed at
+    /// the next connection.
+    #[test]
+    fn a_connection_remembers_what_the_computer_runs() {
+        let dir = testutil::temp_dir("remember-system");
+        let host = Identity::generate();
+        let laptop = Identity::generate();
+        let laptop_id = *laptop.device_id();
+        Computers::open(&dir)
+            .unwrap()
+            .add(PeerRecord::new(
+                laptop_id,
+                *laptop.public_key().as_bytes(),
+                [3u8; 32],
+                "Road laptop",
+                "road-annex.local",
+                Platform::Linux,
+            ))
+            .unwrap();
+
+        let hub = DaemonHub::new(host.clone(), StaticKeys::generate(), dir.to_path_buf());
+        hub.remember_system(
+            laptop_id,
+            &System::new("LINUX", "../etc/os-release", vec!["Debian".into()]),
+        );
+
+        let stored = Computers::open(&dir).unwrap();
+        let record = stored.get(&laptop_id).unwrap();
+        assert_eq!(
+            record.system(),
+            Some(&System::new(
+                "linux",
+                "..etcos-release",
+                vec!["debian".to_string()]
+            ))
         );
         testutil::cleanup(&dir);
     }

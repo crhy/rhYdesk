@@ -1,9 +1,9 @@
 //! The supervisor end to end (task rd37, issue #14): the real `rhydeskd`
 //! binary run with `--supervise`. The restart test uses a child that exits at
-//! once (an empty data dir: the daemon refuses to start without an identity);
-//! the lock test starts a second supervisor against a held lock; the SIGTERM
-//! test runs a real daemon with a live vault and proves the signal ends both
-//! processes. No test sleeps: every wait blocks on a process pipe or a
+//! once with a restartable code (a held port: the child cannot bind it and
+//! exits 1); the lock test starts a second supervisor against a held lock; the
+//! SIGTERM test runs a real daemon with a live vault and proves the signal ends
+//! both processes. No test sleeps: every wait blocks on a process pipe or a
 //! bounded channel receive.
 
 #![cfg(unix)]
@@ -53,6 +53,24 @@ fn free_port() -> u16 {
     port
 }
 
+/// A port the caller holds: the listener is kept alive, so the daemon child
+/// refuses to bind it and exits 1 - a restartable code (the supervisor itself
+/// parses the same arguments, so the exit must come from the child's bind, not
+/// from argument parsing).
+fn held_port() -> (TcpListener, u16) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    (listener, port)
+}
+
+/// A live vault in the data dir, so the child gets past `load_identity` and
+/// only the held port stops it.
+fn live_vault(dir: &std::path::Path) {
+    rhydesk_identity::Vault::new(dir)
+        .save(&rhydesk_identity::Identity::generate(), &[0x5a; 32])
+        .unwrap();
+}
+
 /// The supervisor's own child, via /proc (the main thread's tid is the pid).
 fn child_pids_of(pid: u32) -> Vec<u32> {
     fs::read_to_string(format!("/proc/{pid}/task/{pid}/children"))
@@ -62,16 +80,20 @@ fn child_pids_of(pid: u32) -> Vec<u32> {
         .collect()
 }
 
-/// Issue #14: the daemon exits (here it refuses to start without an identity)
-/// and the supervisor restarts it, logging every exit in the interim
-/// script's form; SIGTERM ends the supervisor with 0.
+/// Issue #14: the daemon exits (here it cannot bind the held port and exits 1,
+/// a restartable code) and the supervisor restarts it, logging every exit in
+/// the interim script's form; SIGTERM ends the supervisor with 0.
 #[test]
 fn a_fake_child_that_exits_is_restarted() {
     let data = TempDir::new("restart-data");
     let runtime = TempDir::new("restart-runtime");
+    live_vault(&data.0);
+    let (_held, port) = held_port();
     let mut supervisor = Command::new(BIN)
         .args(["--supervise", "--data-dir"])
         .arg(&data.0)
+        .arg("--port")
+        .arg(port.to_string())
         .env("XDG_RUNTIME_DIR", &runtime.0)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -89,7 +111,7 @@ fn a_fake_child_that_exits_is_restarted() {
         if reader.read_line(&mut line).unwrap_or(0) == 0 {
             break;
         }
-        if line.contains("no identity yet") {
+        if line.starts_with("error: ") {
             saw_child_error = true;
         }
         if line.starts_with("rhydeskd exited with status ")
@@ -121,9 +143,13 @@ fn a_fake_child_that_exits_is_restarted() {
 fn a_second_supervisor_with_the_lock_held_exits_zero() {
     let data = TempDir::new("lock-data");
     let runtime = TempDir::new("lock-runtime");
+    live_vault(&data.0);
+    let (_held, port) = held_port();
     let mut first = Command::new(BIN)
         .args(["--supervise", "--data-dir"])
         .arg(&data.0)
+        .arg("--port")
+        .arg(port.to_string())
         .env("XDG_RUNTIME_DIR", &runtime.0)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -139,13 +165,15 @@ fn a_second_supervisor_with_the_lock_held_exits_zero() {
     let mut line = String::new();
     first_stderr.read_line(&mut line).unwrap();
     assert!(
-        line.contains("no identity yet"),
+        line.starts_with("error: "),
         "the first supervisor must be running: {line}"
     );
 
     let mut second = Command::new(BIN)
         .args(["--supervise", "--data-dir"])
         .arg(&data.0)
+        .arg("--port")
+        .arg(port.to_string())
         .env("XDG_RUNTIME_DIR", &runtime.0)
         .stdin(Stdio::null())
         .stdout(Stdio::null())

@@ -41,9 +41,9 @@ mod tests {
     use crate::book::InvitationBook;
     use crate::clock::FakeClock;
     use crate::invitation::{
-        canonical_bytes, EndpointHint, IssueSpec, MeshInvite, Mode, Permissions, ID_LEN,
-        INVITE_VERSION, MAX_AUTH_KEY_BYTES, MAX_LOGIN_SERVER_BYTES, MAX_NAME_CHARS,
-        MESH_INVITE_VERSION, PUBLIC_KEY_LEN, SIGNATURE_LEN, STATIC_KEY_LEN,
+        canonical_bytes, EndpointHint, IssueSpec, MeshInvite, Mode, Permissions,
+        BINARY_INVITE_VERSION, ID_LEN, INVITE_VERSION, MAX_AUTH_KEY_BYTES, MAX_LOGIN_SERVER_BYTES,
+        MAX_NAME_CHARS, MAX_NAME_CHARS_V4, PUBLIC_KEY_LEN, SIGNATURE_LEN, STATIC_KEY_LEN,
     };
 
     const HOST_STATIC_KEY: [u8; STATIC_KEY_LEN] = [0x5a; STATIC_KEY_LEN];
@@ -82,7 +82,7 @@ mod tests {
         assert!(text.starts_with(QR_PREFIX));
         let decoded = decode_qr(&text).unwrap();
         assert_eq!(decoded, invitation);
-        assert_eq!(decoded.version(), INVITE_VERSION);
+        assert_eq!(decoded.version(), BINARY_INVITE_VERSION);
         assert_eq!(decoded.mode(), Mode::Quick);
         assert_eq!(decoded.id(), invitation.id());
         assert_eq!(decoded.host_public_key(), &id.public_key());
@@ -175,11 +175,11 @@ mod tests {
     fn wrong_version_is_rejected() {
         let (id, invitation) = issued();
         let mut tampered = signed_bytes(&invitation, &id);
-        // One past the version this crate accepts (the mesh version).
-        tampered[0] = MESH_INVITE_VERSION + 1;
+        // One past the version this crate accepts (the binary version).
+        tampered[0] = BINARY_INVITE_VERSION + 1;
         assert_eq!(
             decode_qr(&qr_text(&tampered)),
-            Err(DecodeError::UnsupportedVersion(MESH_INVITE_VERSION + 1))
+            Err(DecodeError::UnsupportedVersion(BINARY_INVITE_VERSION + 1))
         );
     }
 
@@ -194,12 +194,12 @@ mod tests {
             "hsk_phone_single_use_key".to_string(),
         ));
         let invitation = book.issue(&id, &HOST_STATIC_KEY, &clock, &spec).unwrap();
-        assert_eq!(invitation.version(), MESH_INVITE_VERSION);
+        assert_eq!(invitation.version(), BINARY_INVITE_VERSION);
         let text = encode_qr(&invitation, &id);
         assert!(text.len() <= MAX_INPUT_BYTES);
         let decoded = decode_qr(&text).unwrap();
         assert_eq!(decoded, invitation);
-        assert_eq!(decoded.version(), MESH_INVITE_VERSION);
+        assert_eq!(decoded.version(), BINARY_INVITE_VERSION);
         assert_eq!(
             decoded.mesh_invite().unwrap().login_server(),
             "https://mesh.example.org:443"
@@ -207,6 +207,36 @@ mod tests {
         assert_eq!(
             decoded.mesh_invite().unwrap().auth_key(),
             "hsk_phone_single_use_key"
+        );
+    }
+
+    #[test]
+    fn a_version_4_invite_caps_the_name_at_32_characters() {
+        let id = identity();
+        let book = InvitationBook::new();
+        let clock = FakeClock::new(0);
+        let mut spec = spec();
+        spec.display_name = "n".repeat(MAX_NAME_CHARS); // 64 characters
+        let invitation = book.issue(&id, &HOST_STATIC_KEY, &clock, &spec).unwrap();
+        let decoded = decode_qr(&encode_qr(&invitation, &id)).unwrap();
+        assert_eq!(decoded.display_name().chars().count(), MAX_NAME_CHARS_V4);
+        assert_eq!(decoded.version(), BINARY_INVITE_VERSION);
+    }
+
+    #[test]
+    fn the_version_4_signed_bytes_parse_without_the_prefix_and_are_shorter() {
+        let (id, invitation) = issued();
+        let signed = signed_bytes(&invitation, &id);
+        // The QR image carries these raw bytes; the text form adds the
+        // prefix and the base64 expansion on top of them.
+        let decoded = parse_signed(&signed).unwrap();
+        assert_eq!(decoded, invitation);
+        let text = encode_qr(&invitation, &id);
+        assert!(signed.len() < text.len());
+        // The u32 counter is four bytes shorter than the u64 older codes.
+        assert_eq!(
+            signed.len(),
+            canonical_bytes(&invitation).len() + SIGNATURE_LEN
         );
     }
 
@@ -240,7 +270,7 @@ mod tests {
             text.len()
         );
         let decoded = decode_qr(&text).unwrap();
-        assert_eq!(decoded.display_name().chars().count(), MAX_NAME_CHARS);
+        assert_eq!(decoded.display_name().chars().count(), MAX_NAME_CHARS_V4);
         assert_eq!(decoded.hints().len(), 8);
         assert_eq!(
             decoded.mesh_invite().unwrap().auth_key().len(),
@@ -261,11 +291,13 @@ mod tests {
 
     #[test]
     fn trailing_bytes_are_rejected() {
-        let (id, invitation) = issued();
-        let mut padded = signed_bytes(&invitation, &id);
-        padded.push(0xff);
+        // The live version-2 fixture: its payload ends at the pairing
+        // secret, so one appended byte is a clean trailing-bytes error.
+        let body = LIVE_SHARE_QR.strip_prefix(QR_PREFIX).unwrap();
+        let mut payload = Base64UrlUnpadded::decode_vec(body).unwrap();
+        payload.push(0xff);
         assert_eq!(
-            decode_qr(&qr_text(&padded)),
+            decode_qr(&qr_text(&payload)),
             Err(DecodeError::TrailingBytes(1))
         );
     }
@@ -348,7 +380,7 @@ mod tests {
             "QR body must be URL-safe base64"
         );
         let decoded = decode_qr(&text).unwrap();
-        assert_eq!(decoded.display_name().chars().count(), 64);
+        assert_eq!(decoded.display_name().chars().count(), MAX_NAME_CHARS_V4);
         assert_eq!(decoded.hints().len(), 8);
     }
 }

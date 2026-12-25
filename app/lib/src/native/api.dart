@@ -287,6 +287,11 @@ class ComputerRow {
   /// The hint under the word ("No direct route from here.").
   final String? statusHint;
 
+  /// What this computer runs (issue #5), one word per field:
+  /// `os:distro:like,like` ("linux:spaced:debian"). `null` for a computer that
+  /// has not said yet: the list shows the plain monitor.
+  final String? system;
+
   const ComputerRow({
     required this.deviceId,
     required this.fingerprint,
@@ -299,6 +304,7 @@ class ComputerRow {
     required this.identityChanged,
     required this.status,
     this.statusHint,
+    this.system,
   });
 
   @override
@@ -313,7 +319,8 @@ class ComputerRow {
       lastAuthenticatedSecs.hashCode ^
       identityChanged.hashCode ^
       status.hashCode ^
-      statusHint.hashCode;
+      statusHint.hashCode ^
+      system.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -330,7 +337,8 @@ class ComputerRow {
           lastAuthenticatedSecs == other.lastAuthenticatedSecs &&
           identityChanged == other.identityChanged &&
           status == other.status &&
-          statusHint == other.statusHint;
+          statusHint == other.statusHint &&
+          system == other.system;
 }
 
 /// Whether the host daemon this app started is alive.
@@ -428,6 +436,11 @@ class MachineInfo {
   /// The incoming policy: connections start disabled.
   final bool incomingEnabled;
 
+  /// Whether the user switched incoming off by hand (task rn2): showing a
+  /// code opens the way by itself unless the hand was deliberate, in which
+  /// case the share window asks once in friendly words.
+  final bool incomingOffByUser;
+
   /// The theme word: "system", "light" or "dark".
   final String theme;
 
@@ -440,6 +453,7 @@ class MachineInfo {
     required this.fingerprint,
     required this.displayName,
     required this.incomingEnabled,
+    this.incomingOffByUser = false,
     required this.theme,
     required this.notifyConnected,
   });
@@ -450,6 +464,7 @@ class MachineInfo {
       fingerprint.hashCode ^
       displayName.hashCode ^
       incomingEnabled.hashCode ^
+      incomingOffByUser.hashCode ^
       theme.hashCode ^
       notifyConnected.hashCode;
 
@@ -462,6 +477,7 @@ class MachineInfo {
           fingerprint == other.fingerprint &&
           displayName == other.displayName &&
           incomingEnabled == other.incomingEnabled &&
+          incomingOffByUser == other.incomingOffByUser &&
           theme == other.theme &&
           notifyConnected == other.notifyConnected;
 }

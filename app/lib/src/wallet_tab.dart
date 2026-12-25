@@ -74,7 +74,7 @@ class _WalletTabState extends State<WalletTab> {
         title: Text('Remove ${row.displayName}?'),
         content: const Text(
           'The desktop leaves the wallet. Its host still asks on first '
-          'connect; nothing here granted access.',
+          'connect; nothing here lets it connect.',
         ),
         actions: [
           TextButton(
@@ -170,7 +170,7 @@ class _WalletTabState extends State<WalletTab> {
                   ),
                 ),
                 Text(
-                  '${row.platform} · ${row.fingerprint}'
+                  '${row.platform}'
                   '${row.hints.isEmpty ? '' : ' · ${row.hints.join(', ')}'}'
                   '${_claimLine(row)}',
                   overflow: TextOverflow.ellipsis,
@@ -240,7 +240,8 @@ class _WalletTabState extends State<WalletTab> {
         const SizedBox(width: 8),
         Expanded(
           child: Text(
-            'Link once to deliver bundles; it grants nothing.',
+            'Link once to deliver desktops; it never lets either control the '
+            'other.',
             style: Theme.of(context).textTheme.bodySmall,
           ),
         ),
