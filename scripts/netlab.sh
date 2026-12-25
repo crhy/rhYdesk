@@ -1,0 +1,635 @@
+#!/bin/bash
+# netlab.sh — unprivileged network lab for rhYdesk (task rz1, issue #41).
+#
+# Builds host, client and phone — each behind its own router — out of user
+# namespaces (unshare -Urnm), veth and nftables. No sudo, nothing of the real
+# network touched. Router kinds: cone, address-restricted, port-restricted,
+# symmetric, double NAT, UDP blocked, IPv6 on one or both sides, UPnP/PCP on
+# or off. Every kind is proved by its own check (probe.py classification).
+#
+# Usage:
+#   bash scripts/netlab.sh --selftest   prove every router kind (fast)
+#   bash scripts/netlab.sh --table      real rhYdesk runs per scenario
+#   bash scripts/netlab.sh --keep       leave the namespaces alive for poking
+#
+# Logs land in build/netlab/. The CLI binary is built first if missing.
+set -euo pipefail
+
+# Run the whole lab inside one user+net namespace so every child namespace is
+# owned by the same user ns and nsenter works unprivileged. Nested children
+# then use `unshare -nm` (no -U) to stay in this user ns.
+if [ "${NETLAB_INSIDE:-}" != "1" ]; then
+  export NETLAB_INSIDE=1
+  exec unshare -Urnm bash ${NETLAB_TRACE:+-x} "$0" "$@"
+fi
+
+REPO=$(cd "$(dirname "$0")/.." && pwd)
+BUILD="$REPO/build/netlab"
+NETLAB="$REPO/scripts/netlab"
+NFT=/usr/sbin/nft
+CLI="$REPO/target/debug/rhydesk"
+PIDS="$BUILD/pids"
+LOGS="$BUILD/logs"
+mkdir -p "$PIDS" "$LOGS" "$BUILD/data" "$BUILD/home"
+
+if [ ! -x "$CLI" ]; then
+  RUSTC=/usr/bin/rustc RUSTDOC=/usr/bin/rustdoc /usr/bin/cargo build -p rhydesk-cli
+fi
+
+# ---------------------------------------------------------------- namespaces
+ns_start() {
+  local name=$1
+  # unshare creates the net ns first, then bash records its pid, so nsx never
+  # enters a half-created namespace.
+  setsid -f unshare -nm bash -c "echo \$\$ > '$PIDS/$name'; exec sleep infinity" </dev/null >/dev/null 2>&1
+  local t=0
+  while [ ! -s "$PIDS/$name" ] && [ "$t" -lt 150 ]; do sleep 0.1; t=$((t+1)); done
+  [ -s "$PIDS/$name" ] || { echo "netlab: namespace $name failed to start" >&2; exit 1; }
+  # Gate on the net ns actually being enterable before the caller configures it.
+  t=0
+  while ! nsenter -t "$(cat "$PIDS/$name")" -n true 2>/dev/null && [ "$t" -lt 50 ]; do sleep 0.1; t=$((t+1)); done
+}
+
+nsx() {
+  local name=$1; shift
+  nsenter -t "$(cat "$PIDS/$name")" -n -- bash -c "$*"
+}
+
+ns_kill_all() {
+  local f alive t
+  for f in "$PIDS"/*; do
+    [ -f "$f" ] && kill "$(cat "$f")" 2>/dev/null || true
+  done
+  # Wait for the old namespace holders to actually exit before rebuilding.
+  t=0
+  while [ "$t" -lt 50 ]; do
+    alive=0
+    for f in "$PIDS"/*; do
+      [ -f "$f" ] && kill -0 "$(cat "$f")" 2>/dev/null && alive=1
+    done
+    [ "$alive" -eq 0 ] && break
+    sleep 0.1; t=$((t+1))
+  done
+  rm -f "$PIDS"/*
+}
+
+# wire <nsA> <ifA-created-in-A> <nsB> <ifB-moved-to-B> [extra ignored]
+wire() {
+  nsx "$1" "ip link add $2 type veth peer name $4"
+  nsx "$1" "ip link set $4 netns $(cat "$PIDS/$3")"
+  nsx "$3" "ip link set $4 up"
+}
+
+# ---------------------------------------------------------------- topology
+# internet: 10.77.0.0/24 (gw .1), servers S1 .10 S2 .11 S3 .12, v6 fd77::/64
+# host:     router WAN 10.77.0.2, LAN 10.10.1.0/24 (host .5), v6 fd10::/64
+# client:   router WAN 10.77.0.3, LAN 10.20.1.0/24 (client .5), v6 fd20::/64
+# phone:    router WAN 10.77.0.4, LAN 10.30.1.0/24 (phone .5)
+# provider: WAN 10.77.0.5, LAN 10.21.1.0/24 (home router WAN .2)
+
+setup_internet() {
+  [ -s "$PIDS/internet" ] || ns_start internet
+  nsx internet "
+    ip link set lo up
+    ip link add br0 type bridge
+    ip link set br0 up
+    ip addr add 10.77.0.1/24 dev br0
+    ip addr add 10.77.0.10/32 dev br0
+    ip addr add 10.77.0.11/32 dev br0
+    ip addr add 10.77.0.12/32 dev br0
+    ip -6 addr add fd77::1/64 dev br0 nodad
+    ip -6 route add fd10::/64 via fd77::2
+    ip -6 route add fd20::/64 via fd77::3
+    /sbin/sysctl -w net.ipv4.ip_forward=1 net.ipv6.conf.all.forwarding=1 net.ipv4.conf.all.rp_filter=0
+    nohup python3 $NETLAB/probe.py --role server --bind 10.77.0.10 --udp 5000 --tcp 7000 >$LOGS/server-s1.log 2>&1 &
+    nohup python3 $NETLAB/probe.py --role server --bind 10.77.0.11 --udp 5000 --tcp 7001 >$LOGS/server-s2.log 2>&1 &
+    nohup python3 $NETLAB/probe.py --role server --bind 10.77.0.12 --udp 5000 --tcp 7002 >$LOGS/server-s3.log 2>&1 &
+  "
+  # Wait until S1 actually answers, so the first probe never races startup.
+  local t=0
+  while [ "$t" -lt 40 ]; do
+    nsx internet "python3 -c \"import socket;s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM);s.settimeout(0.3);s.sendto(b'PING',('10.77.0.10',5000));s.recvfrom(64)\"" >/dev/null 2>&1 && break
+    sleep 0.1; t=$((t+1))
+  done
+  return 0
+}
+
+# wan_link <internet_if> <router_ns>: veth from internet's br0 to the router's weth.
+wan_link() {
+  nsx internet "ip link add $1 type veth peer name weth"
+  nsx internet "ip link set weth netns $(cat "$PIDS/$2")"
+  nsx internet "ip link set $1 master br0; ip link set $1 up"
+  nsx "$2" "ip link set weth up"
+}
+
+# router_base <ns> <wan_ip> <wan_v6|-> <lan_ip> <lan_v6|-> <node_default_gw>
+router_base() {
+  local ns=$1 wan=$2 wv6=$3 lan=$4 lv6=$5
+  nsx "$ns" "
+    ip link set lo up
+    ip addr add $wan/24 dev weth
+    if [ '$wv6' != '-' ]; then ip -6 addr add $wv6/64 dev weth nodad; fi
+    ip addr add $lan/24 dev leth
+    if [ '$lv6' != '-' ]; then ip -6 addr add $lv6/64 dev leth nodad; fi
+    ip link set weth up; ip link set leth up
+    if [ '$wv6' != '-' ]; then ip -6 route add default via fd77::1; fi
+    /sbin/sysctl -w net.ipv4.ip_forward=1 net.ipv6.conf.all.forwarding=1 net.ipv4.conf.all.rp_filter=0
+    $NFT add table inet r
+    $NFT add chain inet r nat \"{ type nat hook postrouting priority 0; }\"
+    $NFT add chain inet r prt \"{ type nat hook prerouting priority 0; }\"
+    $NFT add chain inet r fw \"{ type filter hook forward priority 0; }\"
+  "
+}
+
+node_base() {
+  local ns=$1 ip=$2 gw=$3 v6=$4 v6gw=${5:--}
+  nsx "$ns" "
+    ip link set lo up
+    ip addr add $ip/24 dev eth0
+    if [ '$v6' != '-' ]; then ip -6 addr add $v6/64 dev eth0 nodad; fi
+    ip link set eth0 up
+    ip route add default via $gw
+    if [ '$v6' != '-' ] && [ '$v6gw' != '-' ]; then ip -6 route add default via $v6gw; fi
+  "
+}
+
+nat_base_rules() {
+  local ns=$1 wanip=$2 nodeip=$3 no_share=${4:-0}
+  local share_rule=""
+  [ "$no_share" = "1" ] || share_rule="$NFT add rule inet r prt iifname weth tcp dport 21000 dnat ip to $nodeip:21000"
+  nsx "$ns" "
+    $NFT add rule inet r nat oifname weth ip protocol udp snat ip to $wanip:41000
+    $NFT add rule inet r nat oifname weth masquerade
+    $NFT add rule inet r prt iifname weth udp dport 41000 dnat ip to $nodeip:40000
+    $share_rule
+    $NFT add rule inet r fw iifname leth oifname weth accept
+    $NFT add rule inet r fw iifname weth oifname leth accept
+  "
+}
+
+# ---------------------------------------------------------------- scenarios
+sc_cone() {
+  for n in internet rhost rclient rphone host client phone; do ns_start "$n"; done
+  setup_internet
+  wan_link veth-ir rhost
+  wire rhost leth host eth0
+  wan_link veth-cr rclient
+  wire rclient leth client eth0
+  wan_link veth-pr rphone
+  wire rphone leth phone eth0
+  router_base rhost 10.77.0.2 - 10.10.1.1 -
+  router_base rclient 10.77.0.3 - 10.20.1.1 -
+  router_base rphone 10.77.0.4 - 10.30.1.1 -
+  nat_base_rules rhost 10.77.0.2 10.10.1.5
+  nat_base_rules rclient 10.77.0.3 10.20.1.5
+  nat_base_rules rphone 10.77.0.4 10.30.1.5
+  node_base host 10.10.1.5 10.10.1.1 -
+  node_base client 10.20.1.5 10.20.1.1 -
+  node_base phone 10.30.1.5 10.30.1.1 -
+}
+
+sc_restricted() {
+  sc_cone
+  # Rebuild rclient's forward chain so the filter precedes the blanket accept.
+  nsx rclient "
+    $NFT flush chain inet r fw
+    $NFT add rule inet r fw iifname weth oifname leth udp dport 40000 ip saddr { 10.77.0.10, 10.77.0.11 } accept
+    $NFT add rule inet r fw iifname weth oifname leth udp dport 40000 drop
+    $NFT add rule inet r fw iifname leth oifname weth accept
+    $NFT add rule inet r fw iifname weth oifname leth accept
+  "
+}
+
+sc_port_restricted() {
+  sc_cone
+  nsx rclient "
+    $NFT flush chain inet r fw
+    $NFT add rule inet r fw iifname weth oifname leth udp dport 40000 ip saddr 10.77.0.10 udp sport 5000 accept
+    $NFT add rule inet r fw iifname weth oifname leth udp dport 40000 ip saddr 10.77.0.11 udp sport 5000 accept
+    $NFT add rule inet r fw iifname weth oifname leth udp dport 40000 drop
+    $NFT add rule inet r fw iifname leth oifname weth accept
+    $NFT add rule inet r fw iifname weth oifname leth accept
+  "
+}
+
+sc_symmetric() {
+  for n in internet rhost rclient rphone host client phone; do ns_start "$n"; done
+  setup_internet
+  wan_link veth-ir rhost
+  wire rhost leth host eth0
+  wan_link veth-cr rclient
+  wire rclient leth client eth0
+  wan_link veth-pr rphone
+  wire rphone leth phone eth0
+  router_base rhost 10.77.0.2 - 10.10.1.1 -
+  router_base rphone 10.77.0.4 - 10.30.1.1 -
+  nsx rclient "
+    ip link set lo up
+    ip addr add 10.77.0.3/24 dev weth
+    ip addr add 10.20.1.1/24 dev leth
+    ip link set weth up; ip link set leth up
+    /sbin/sysctl -w net.ipv4.ip_forward=1 net.ipv4.conf.all.rp_filter=0
+    $NFT add table inet r
+    $NFT add chain inet r nat \"{ type nat hook postrouting priority 0; }\"
+    $NFT add chain inet r prt \"{ type nat hook prerouting priority 0; }\"
+    $NFT add chain inet r fw \"{ type filter hook forward priority 0; }\"
+    $NFT add rule inet r nat oifname weth ip protocol udp ip daddr 10.77.0.10 snat ip to 10.77.0.3:30001
+    $NFT add rule inet r nat oifname weth ip protocol udp ip daddr 10.77.0.11 snat ip to 10.77.0.3:30002
+    $NFT add rule inet r nat oifname weth masquerade
+    $NFT add rule inet r fw iifname weth oifname leth udp dport 40000 ip saddr 10.77.0.10 udp sport 5000 accept
+    $NFT add rule inet r fw iifname weth oifname leth udp dport 40000 ip saddr 10.77.0.11 udp sport 5000 accept
+    $NFT add rule inet r fw iifname weth oifname leth udp dport 40000 drop
+    $NFT add rule inet r fw iifname leth oifname weth accept
+    $NFT add rule inet r fw iifname weth oifname leth accept
+  "
+  nat_base_rules rhost 10.77.0.2 10.10.1.5
+  node_base host 10.10.1.5 10.10.1.1 -
+  node_base client 10.20.1.5 10.20.1.1 -
+  node_base phone 10.30.1.5 10.30.1.1 -
+}
+
+sc_double_nat() {
+  for n in internet rhost rclient rphone provider host client phone; do ns_start "$n"; done
+  setup_internet
+  wan_link veth-ir rhost
+  wire rhost leth host eth0
+  wire provider leth rclient weth
+  wan_link veth-pv provider
+  wire rclient leth client eth0
+  wan_link veth-pr rphone
+  wire rphone leth phone eth0
+  router_base rhost 10.77.0.2 - 10.10.1.1 -
+  router_base rphone 10.77.0.4 - 10.30.1.1 -
+  router_base provider 10.77.0.5 - 10.21.1.1 -
+  # home (client) router sits on the provider's LAN
+  nsx rclient "
+    ip link set lo up
+    ip addr add 10.21.1.2/24 dev weth
+    ip addr add 10.20.1.1/24 dev leth
+    ip link set weth up; ip link set leth up
+    /sbin/sysctl -w net.ipv4.ip_forward=1 net.ipv4.conf.all.rp_filter=0
+    ip route add default via 10.21.1.1
+    $NFT add table inet r
+    $NFT add chain inet r nat \"{ type nat hook postrouting priority 0; }\"
+    $NFT add chain inet r prt \"{ type nat hook prerouting priority 0; }\"
+    $NFT add chain inet r fw \"{ type filter hook forward priority 0; }\"
+    $NFT add rule inet r nat oifname weth masquerade
+    $NFT add rule inet r prt iifname weth udp dport 40000 dnat ip to 10.20.1.5:40000
+    $NFT add rule inet r fw iifname weth oifname leth udp dport 40000 accept
+    $NFT add rule inet r fw iifname leth oifname weth accept
+    $NFT add rule inet r fw iifname weth oifname leth accept
+  "
+  nsx provider "
+    $NFT add rule inet r nat oifname weth masquerade
+    $NFT add rule inet r prt iifname weth udp dport 40000 dnat ip to 10.21.1.2:40000
+    $NFT add rule inet r fw iifname weth oifname leth udp dport 40000 accept
+    $NFT add rule inet r fw iifname leth oifname weth accept
+    $NFT add rule inet r fw iifname weth oifname leth accept
+    ip route add 10.20.1.0/24 via 10.21.1.2
+  "
+  nat_base_rules rhost 10.77.0.2 10.10.1.5
+  node_base host 10.10.1.5 10.10.1.1 -
+  node_base client 10.20.1.5 10.20.1.1 -
+  node_base phone 10.30.1.5 10.30.1.1 -
+}
+
+sc_udp_blocked() {
+  sc_cone
+  nsx rclient "
+    $NFT flush chain inet r fw
+    $NFT add rule inet r fw iifname leth oifname weth meta l4proto udp drop
+    $NFT add rule inet r fw iifname weth oifname leth meta l4proto udp drop
+    $NFT add rule inet r fw iifname leth oifname weth accept
+    $NFT add rule inet r fw iifname weth oifname leth accept
+  "
+}
+
+sc_ipv6_one() {
+  for n in internet rhost rclient rphone host client phone; do ns_start "$n"; done
+  setup_internet
+  wan_link veth-ir rhost
+  wire rhost leth host eth0
+  wan_link veth-cr rclient
+  wire rclient leth client eth0
+  wan_link veth-pr rphone
+  wire rphone leth phone eth0
+  router_base rhost 10.77.0.2 fd77::2 10.10.1.1 fd10::1
+  router_base rclient 10.77.0.3 - 10.20.1.1 -
+  router_base rphone 10.77.0.4 - 10.30.1.1 -
+  nat_base_rules rhost 10.77.0.2 10.10.1.5
+  nat_base_rules rclient 10.77.0.3 10.20.1.5
+  nat_base_rules rphone 10.77.0.4 10.30.1.5
+  node_base host 10.10.1.5 10.10.1.1 fd10::5 fd10::1
+  node_base client 10.20.1.5 10.20.1.1 - -
+  node_base phone 10.30.1.5 10.30.1.1 - -
+}
+
+sc_ipv6_both() {
+  for n in internet rhost rclient rphone host client phone; do ns_start "$n"; done
+  setup_internet
+  wan_link veth-ir rhost
+  wire rhost leth host eth0
+  wan_link veth-cr rclient
+  wire rclient leth client eth0
+  wan_link veth-pr rphone
+  wire rphone leth phone eth0
+  router_base rhost 10.77.0.2 fd77::2 10.10.1.1 fd10::1
+  router_base rclient 10.77.0.3 fd77::3 10.20.1.1 fd20::1
+  router_base rphone 10.77.0.4 - 10.30.1.1 -
+  nat_base_rules rhost 10.77.0.2 10.10.1.5
+  nat_base_rules rclient 10.77.0.3 10.20.1.5
+  nat_base_rules rphone 10.77.0.4 10.30.1.5
+  node_base host 10.10.1.5 10.10.1.1 fd10::5 fd10::1
+  node_base client 10.20.1.5 10.20.1.1 fd20::5 fd20::1
+  node_base phone 10.30.1.5 10.30.1.1 - -
+}
+
+sc_upnp_on() {
+  sc_cone
+  nsx rhost "nohup python3 $NETLAB/upnp-standin.py 10.10.1.1 $NFT >$LOGS/upnp-host.log 2>&1 &"
+  nsx rclient "nohup python3 $NETLAB/upnp-standin.py 10.20.1.1 $NFT >$LOGS/upnp-client.log 2>&1 &"
+  sleep 0.5
+  # PCP from each node to its own router: open 21000.
+  nsx host "python3 - <<'EOF'
+import socket, struct
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+pkt = bytes([2,1,0,0]) + b'\x00'*8 + struct.pack('>I',3600) + bytes([6,0]) + struct.pack('>H',21000) + b'\x00\x00' + struct.pack('>H',21000) + b'\x00'*4
+s.sendto(pkt, ('10.10.1.1', 5351))
+EOF"
+  nsx client "python3 - <<'EOF'
+import socket, struct
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+pkt = bytes([2,1,0,0]) + b'\x00'*8 + struct.pack('>I',3600) + bytes([6,0]) + struct.pack('>H',21000) + b'\x00\x00' + struct.pack('>H',21000) + b'\x00'*4
+s.sendto(pkt, ('10.20.1.1', 5351))
+EOF"
+  sleep 0.5
+}
+
+# upnp-off: cone NAT, no UPnP/PCP daemon, no manual mapping -> WAN 21000 stays closed.
+sc_upnp_off() {
+  for n in internet rhost rclient rphone host client phone; do ns_start "$n"; done
+  setup_internet
+  wan_link veth-ir rhost
+  wire rhost leth host eth0
+  wan_link veth-cr rclient
+  wire rclient leth client eth0
+  wan_link veth-pr rphone
+  wire rphone leth phone eth0
+  router_base rhost 10.77.0.2 - 10.10.1.1 -
+  router_base rclient 10.77.0.3 - 10.20.1.1 -
+  router_base rphone 10.77.0.4 - 10.30.1.1 -
+  nat_base_rules rhost 10.77.0.2 10.10.1.5 1
+  nat_base_rules rclient 10.77.0.3 10.20.1.5 1
+  nat_base_rules rphone 10.77.0.4 10.30.1.5 1
+  node_base host 10.10.1.5 10.10.1.1 -
+  node_base client 10.20.1.5 10.20.1.1 -
+  node_base phone 10.30.1.5 10.30.1.1 -
+}
+
+sc_same_lan() {
+  for n in internet rlan host client phone; do ns_start "$n"; done
+  setup_internet
+  nsx rlan "
+    ip link set lo up
+    ip link add br0 type bridge
+    ip link set br0 up
+    ip addr add 10.10.1.1/24 dev br0
+    ip link add veth-h type veth peer name hostv
+    ip link add veth-c type veth peer name clientv
+    ip link add veth-p type veth peer name phonev
+    ip link set veth-h up; ip link set veth-c up; ip link set veth-p up
+    ip link set veth-h master br0; ip link set veth-c master br0; ip link set veth-p master br0
+    /sbin/sysctl -w net.ipv4.ip_forward=1 net.ipv4.conf.all.rp_filter=0
+    $NFT add table inet r
+    $NFT add chain inet r nat \"{ type nat hook postrouting priority 0; }\"
+    $NFT add chain inet r prt \"{ type nat hook prerouting priority 0; }\"
+    $NFT add chain inet r fw \"{ type filter hook forward priority 0; }\"
+    $NFT add rule inet r nat oifname weth masquerade
+    $NFT add rule inet r fw iifname br0 oifname weth accept
+    $NFT add rule inet r fw iifname weth oifname br0 accept
+  "
+  nsx rlan "ip link set hostv netns $(cat "$PIDS/host"); ip link set clientv netns $(cat "$PIDS/client"); ip link set phonev netns $(cat "$PIDS/phone")"
+  nsx host "ip link set lo up; ip link set hostv name eth0; ip link set eth0 up; ip addr add 10.10.1.5/24 dev eth0; ip route add default via 10.10.1.1"
+  nsx client "ip link set lo up; ip link set clientv name eth0; ip link set eth0 up; ip addr add 10.10.1.6/24 dev eth0; ip route add default via 10.10.1.1"
+  nsx phone "ip link set lo up; ip link set phonev name eth0; ip link set eth0 up; ip addr add 10.10.1.7/24 dev eth0; ip route add default via 10.10.1.1"
+  wan_link veth-ir rlan
+  nsx rlan "ip addr add 10.77.0.6/24 dev weth; ip link set weth up"
+}
+
+# ---------------------------------------------------------------- checks
+check_probe() { # check_probe <ns> <expect-class> [extra args]
+  local ns=$1 expect=$2; shift 2
+  local out class t=0
+  # Warm ARP + the NAT mapping so the first real probe never races.
+  nsx "$ns" "python3 -c \"import socket;s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM);s.sendto(b'PING',('10.77.0.10',5000))\"" >/dev/null 2>&1 || true
+  sleep 0.2
+  while [ "$t" -lt 3 ]; do
+    out=$(nsx "$ns" "python3 $NETLAB/probe.py --role node --server 10.77.0.10:5000 --server 10.77.0.11:5000 --server 10.77.0.12:5000 --local-port 40000 $*")
+    class=$(echo "$out" | sed -n 's/^CLASS //p')
+    [ "$class" = "$expect" ] && { echo "$out"; return 0; }
+    sleep 0.5; t=$((t+1))
+  done
+  echo "$out"
+  return 1
+}
+
+check_selftest() {
+  local fail=0
+  run_case() {
+    local name=$1; shift
+    ns_kill_all
+    echo "== $name"
+    if "$@"; then echo "PASS $name"; else echo "FAIL $name"; fail=1; fi
+  }
+
+  run_case cone sc_cone
+  check_probe client cone || fail=1
+
+  run_case restricted sc_restricted
+  check_probe client restricted || fail=1
+
+  run_case port-restricted sc_port_restricted
+  check_probe client port-restricted || fail=1
+
+  run_case symmetric sc_symmetric
+  check_probe client symmetric || fail=1
+
+  run_case double-nat sc_double_nat
+  local out; out=$(nsx client "python3 $NETLAB/probe.py --role node --server 10.77.0.10:5000 --server 10.77.0.11:5000 --server 10.77.0.12:5000 --local-port 40000") || true
+  echo "$out"
+  echo "$out" | grep -q "MAP1 10.77.0.5:" && echo "$out" | grep -q "CLASS cone" || { echo "FAIL double-nat (source not provider WAN)"; fail=1; }
+
+  run_case udp-blocked sc_udp_blocked
+  local out; out=$(nsx client "python3 $NETLAB/probe.py --role node --server 10.77.0.10:5000 --server 10.77.0.11:5000 --server 10.77.0.12:5000 --local-port 40000 --tcp-check 10.77.0.10:7000 --udp-dead 10.77.0.10:5000") || true
+  echo "$out"
+  echo "$out" | grep -q "UDP DEAD" && echo "$out" | grep -q "TCP OK" || { echo "FAIL udp-blocked"; fail=1; }
+
+  run_case ipv6-one sc_ipv6_one
+  nsx host "nohup python3 -c \"import socket; s=socket.socket(socket.AF_INET6, socket.SOCK_DGRAM); s.bind(('::',40000)); d,a=s.recvfrom(100); open('$LOGS/v6-one.txt','w').write(d.decode())\" >/dev/null 2>&1 &"
+  sleep 0.5
+  local v6t=0
+  while [ ! -s "$LOGS/v6-one.txt" ] && [ "$v6t" -lt 6 ]; do
+    nsx internet "python3 -c \"import socket; s=socket.socket(socket.AF_INET6, socket.SOCK_DGRAM); s.sendto(b'v6probe', ('fd10::5',40000))\"" >/dev/null 2>&1
+    sleep 0.4; v6t=$((v6t+1))
+  done
+  grep -q v6probe "$LOGS/v6-one.txt" 2>/dev/null && echo "PASS ipv6-one (internet reaches host v6)" || { echo "FAIL ipv6-one"; fail=1; }
+  nsx client "ip -6 addr show scope global" | grep -q fd20 && { echo "FAIL ipv6-one (client should have no global v6)"; fail=1; }
+
+  run_case ipv6-both sc_ipv6_both
+  nsx host "nohup python3 -c \"import socket; s=socket.socket(socket.AF_INET6, socket.SOCK_DGRAM); s.bind(('::',40000)); d,a=s.recvfrom(100); open('$LOGS/v6-both.txt','w').write(d.decode())\" >/dev/null 2>&1 &"
+  sleep 0.5
+  v6t=0
+  while [ ! -s "$LOGS/v6-both.txt" ] && [ "$v6t" -lt 6 ]; do
+    nsx client "python3 -c \"import socket; s=socket.socket(socket.AF_INET6, socket.SOCK_DGRAM); s.sendto(b'v6probe', ('fd10::5',40000))\"" >/dev/null 2>&1
+    sleep 0.4; v6t=$((v6t+1))
+  done
+  grep -q v6probe "$LOGS/v6-both.txt" 2>/dev/null && echo "PASS ipv6-both (client reaches host v6 direct)" || { echo "FAIL ipv6-both"; fail=1; }
+
+  run_case upnp-on sc_upnp_on
+  grep -q "PCP MAPPING ext=21000" "$LOGS/upnp-host.log" && grep -q "PCP MAPPING ext=21000" "$LOGS/upnp-client.log" || { echo "FAIL upnp-on (no mapping added)"; fail=1; }
+  nsx host "nohup python3 -c \"import socket; s=socket.socket(); s.bind(('0.0.0.0',21000)); s.listen(1); c,_=s.accept(); c.sendall(b'HERE')\" >/dev/null 2>&1 &"
+  nsx client "nohup python3 -c \"import socket; s=socket.socket(); s.bind(('0.0.0.0',21000)); s.listen(1); c,_=s.accept(); c.sendall(b'HERE')\" >/dev/null 2>&1 &"
+  sleep 0.3
+  nsx internet "python3 -c \"import socket; s=socket.create_connection(('10.77.0.2',21000),3); print(s.recv(8))\"" | grep -q HERE && echo "PASS upnp-on (host WAN port open)" || { echo "FAIL upnp-on host"; fail=1; }
+  nsx internet "python3 -c \"import socket; s=socket.create_connection(('10.77.0.3',21000),3); print(s.recv(8))\"" | grep -q HERE && echo "PASS upnp-on (client WAN port open)" || { echo "FAIL upnp-on client"; fail=1; }
+
+  run_case upnp-off sc_upnp_off
+  nsx host "nohup python3 -c \"import socket; s=socket.socket(); s.bind(('0.0.0.0',21000)); s.listen(1); c,_=s.accept(); c.sendall(b'HERE')\" >/dev/null 2>&1 &"
+  sleep 0.3
+  nsx internet "python3 -c \"import socket; s=socket.create_connection(('10.77.0.2',21000),2)\"" 2>/dev/null && { echo "FAIL upnp-off (port should be closed)"; fail=1; } || echo "PASS upnp-off (no mapping, port closed)"
+
+  run_case same-lan sc_same_lan
+  nsx host "nohup python3 -c \"import socket; s=socket.socket(); s.bind(('0.0.0.0',21000)); s.listen(1); c,_=s.accept(); c.sendall(b'HERE')\" >/dev/null 2>&1 &"
+  sleep 0.3
+  nsx client "python3 -c \"import socket; s=socket.create_connection(('10.10.1.5',21000),3); print(s.recv(8))\"" | grep -q HERE && echo "PASS same-lan" || { echo "FAIL same-lan"; fail=1; }
+
+  ns_kill_all
+  return $fail
+}
+
+# ---------------------------------------------------------------- table (real runs)
+HOST_NAME=hostpc
+CLIENT_NAME=clientpc
+
+run_table() {
+  local scen=$1 addr=$2
+  ns_kill_all
+  "sc_$scen"
+  rm -rf "$BUILD/data/$scen" "$BUILD/home/$scen"
+  mkdir -p "$BUILD/data/$scen" "$BUILD/home/$scen"
+  local DH="$BUILD/data/$scen" HH="$BUILD/home/$scen"
+
+  nsx host "env XDG_DATA_HOME=$DH HOME=$HH $CLI init" > "$LOGS/$scen-init-host.log" 2>&1
+  nsx client "env XDG_DATA_HOME=$DH-$scen HOME=$HH-$scen $CLI init" > "$LOGS/$scen-init-client.log" 2>&1 || true
+  # client gets its own data dir
+  nsx client "env XDG_DATA_HOME=$BUILD/data/$scen-client HOME=$HH-$scen-client $CLI init" > "$LOGS/$scen-init-client.log" 2>&1
+
+  nsx host "env XDG_DATA_HOME=$DH HOME=$HH $CLI share --port 21000 --name $HOST_NAME --timeout 300" > "$LOGS/$scen-share.log" 2>&1 &
+  local t=0
+  while ! grep -q "listening on" "$LOGS/$scen-share.log" 2>/dev/null && [ $t -lt 100 ]; do sleep 0.2; t=$((t+1)); done
+
+  local qr
+  qr=$(sed -n 's/^qr: //p' "$LOGS/$scen-share.log" | head -1)
+
+  nsx client "env XDG_DATA_HOME=$BUILD/data/$scen-client HOME=$BUILD/home/$scen-client $CLI add '$qr' --host $addr --name $CLIENT_NAME" > "$LOGS/$scen-add.log" 2>&1 || true
+  local add_rc=$?
+  nsx client "env XDG_DATA_HOME=$BUILD/data/$scen-client HOME=$BUILD/home/$scen-client $CLI connect $HOST_NAME" > "$LOGS/$scen-connect.log" 2>&1 &
+  local ct=0
+  while ! grep -qE "connected to|error" "$LOGS/$scen-connect.log" 2>/dev/null && [ $ct -lt 60 ]; do sleep 0.5; ct=$((ct+1)); done
+  pkill -f "connect $HOST_NAME" 2>/dev/null || true
+
+  echo "| $scen | $addr | $(tail -1 "$LOGS/$scen-add.log") | $(tail -1 "$LOGS/$scen-connect.log") |"
+}
+
+run_table_all() {
+  echo "| scenario | dial address | pairing (add) | connect |"
+  echo "|---|---|---|---|"
+  run_table same_lan 10.10.1.5:21000
+  run_table cone 10.77.0.2:21000
+  run_table restricted 10.77.0.2:21000
+  run_table port_restricted 10.77.0.2:21000
+  run_table symmetric 10.77.0.2:21000
+  run_table double_nat 10.77.0.2:21000
+  run_table udp_blocked 10.77.0.2:21000
+  run_table ipv6_one [fd10::5]:21000
+  run_table ipv6_both [fd10::5]:21000
+  run_table upnp_on 10.77.0.2:21000
+  run_table upnp_off 10.77.0.2:21000
+  ns_kill_all
+}
+
+# ---------------------------------------------------------------- main
+case "${1:-}" in
+  --selftest) check_selftest ;;
+  --table) run_table_all ;;
+  --keep)
+    sc_cone
+    echo "namespaces alive: $(ls "$PIDS")"
+    ;;
+  --dbg-restricted)
+    sc_restricted
+    echo "=== rclient nat/prt/fw ==="
+    nsx rclient "$NFT list ruleset"
+    echo "=== client -> S1 single PING ==="
+    nsx client "python3 -c \"import socket;s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM);s.settimeout(2);s.bind(('0.0.0.0',40000));s.sendto(b'PING',('10.77.0.10',5000));print('REPLY',s.recvfrom(64))\"" || true
+    echo "=== conntrack rclient ==="
+    nsx rclient "cat /proc/net/nf_conntrack" || true
+    echo "=== client routes ==="
+    nsx client "ip route; ip -s link show eth0" || true
+    echo "=== rclient routes ==="
+    nsx rclient "ip route" || true
+    echo "=== internet: did S1 get it? ==="
+    nsx internet "cat $LOGS/server-s1.log" || true
+    echo "=== internet neigh + br0 ==="
+    nsx internet "ip neigh; ip -s link show br0" || true
+    echo "=== internet ping S1 and rclient ==="
+    nsx internet "ping -c1 -W1 10.77.0.10; ping -c1 -W1 10.77.0.3" || true
+    echo "=== rclient ping S1 ==="
+    nsx rclient "ping -c1 -W1 10.77.0.10" || true
+    echo "=== full probe ==="
+    nsx client "python3 $NETLAB/probe.py --role node --server 10.77.0.10:5000 --server 10.77.0.11:5000 --server 10.77.0.12:5000 --local-port 40000" || true
+    ;;
+  --dbg-ipv6one)
+    sc_ipv6_one
+    echo "=== client ip -6 addr ==="
+    nsx client "ip -6 addr show" || true
+    echo "=== client scope global ==="
+    nsx client "ip -6 addr show scope global" || true
+    echo "=== rclient ip -6 addr ==="
+    nsx rclient "ip -6 addr show" || true
+    echo "=== host ip -6 addr ==="
+    nsx host "ip -6 addr show; ip -6 route" || true
+    echo "=== rhost ip -6 addr + route ==="
+    nsx rhost "ip -6 addr show; ip -6 route; /sbin/sysctl net.ipv6.conf.all.forwarding" || true
+    echo "=== internet ip -6 route ==="
+    nsx internet "ip -6 route" || true
+    echo "=== host v6 listener + internet probe ==="
+    nsx host "nohup python3 -c \"import socket; s=socket.socket(socket.AF_INET6, socket.SOCK_DGRAM); s.bind(('::',40000)); d,a=s.recvfrom(100); open('$LOGS/v6-one.txt','w').write(d.decode())\" >/dev/null 2>&1 &"
+    sleep 0.3
+    nsx internet "python3 -c \"import socket; s=socket.socket(socket.AF_INET6, socket.SOCK_DGRAM); s.sendto(b'v6probe', ('fd10::5',40000))\"" || true
+    sleep 0.5
+    echo "v6-one.txt: $(cat "$LOGS/v6-one.txt" 2>/dev/null || echo MISSING)"
+    ;;
+  --dbg-doublenat)
+    sc_double_nat
+    echo "=== client -> S1 single PING (bound 40000) ==="
+    nsx client "python3 -c \"import socket;s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM);s.settimeout(3);s.bind(('0.0.0.0',40000));s.sendto(b'PING',('10.77.0.10',5000));print('REPLY',s.recvfrom(64))\"" || true
+    echo "=== client routes ==="
+    nsx client "ip route" || true
+    echo "=== rclient conntrack ==="
+    nsx rclient "cat /proc/net/nf_conntrack" || true
+    echo "=== provider conntrack ==="
+    nsx provider "cat /proc/net/nf_conntrack" || true
+    echo "=== provider routes ==="
+    nsx provider "ip route" || true
+    echo "=== rclient ping S1 ==="
+    nsx rclient "ping -c1 -W1 10.77.0.10" || true
+    echo "=== provider ping S1 ==="
+    nsx provider "ping -c1 -W1 10.77.0.10" || true
+    echo "=== S1 log ==="
+    nsx internet "cat $LOGS/server-s1.log" || true
+    echo "=== full probe ==="
+    nsx client "python3 $NETLAB/probe.py --role node --server 10.77.0.10:5000 --server 10.77.0.11:5000 --server 10.77.0.12:5000 --local-port 40000" || true
+    ;;
+  *) echo "usage: netlab.sh --selftest|--table|--keep" >&2; exit 2 ;;
+esac
