@@ -106,6 +106,12 @@ jobs:
           bash scripts/build-tsnet.sh --only x86_64-linux
       - name: Package (tar.gz + .deb + SHA256SUMS)
         run: bash scripts/package-linux.sh
+      # Task rk5 (c)/(d): the .deb installed into an empty root with unshare -r
+      # dpkg - the administrator's mesh scripts byte for byte the same on
+      # install, upgrade and removal; every library found; the upgrade asks
+      # nothing.
+      - name: Test the Linux package
+        run: bash scripts/test-linux-package.sh
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: rhYdesk-linux
