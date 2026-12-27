@@ -239,6 +239,10 @@ if not exist C:\ProgramData\ssh\sshd_config copy /Y sshd_config_default C:\Progr
 for %%f in (C:\ProgramData\ssh\ssh_host_*_key) do icacls "%%f" /setowner "NT AUTHORITY\SYSTEM" >nul
 netsh advfirewall firewall delete rule name=sshd >nul 2>&1
 netsh advfirewall firewall add rule name=RD47sshd dir=in action=allow program="C:\Program Files\OpenSSH\sshd.exe" profile=any >nul
+rem Win32-OpenSSH sshd needs an explicit default shell. With DefaultShell unset
+rem the session channel for rd47 closes the instant it opens (ssh rc 255, no
+rem output) even though password auth succeeds; point it at cmd.exe.
+reg add "HKLM\SOFTWARE\OpenSSH" /v DefaultShell /t REG_SZ /d "C:\Windows\System32\cmd.exe" /f
 rem The service route (sc start sshd, LocalSystem) terminates with 1067 on this
 rem image, yet sshd.exe run directly as the logon user binds 22 and serves (the
 rem -d -ddd run proved it: "Server listening on 0.0.0.0 port 22"). Start it
@@ -251,7 +255,9 @@ rem Run the service as the logon user, not LocalSystem: the LocalSystem service
 rem terminated with 1067, while sshd.exe as rd47 listens fine.
 sc.exe create sshd binPath= "C:\Program Files\OpenSSH\sshd.exe" start= auto obj= ".\rd47" password= "Rd47-gate-Passw0rd" >nul
 sc.exe start sshd >nul 2>&1
-start "" /min "C:\Program Files\OpenSSH\sshd.exe"
+rem Run the surviving listener with full debug so every session (including the
+rem gate's probe) is logged to C:\rd47\sshd-run.log for the gate to pull back.
+start "" /min cmd.exe /c "\"C:\Program Files\OpenSSH\sshd.exe\" -d -ddd 1>>C:\rd47\sshd-run.log 2>&1"
 >COM1 echo RD47_STEP_SSHD_START
 set TRY=0
 :poll
