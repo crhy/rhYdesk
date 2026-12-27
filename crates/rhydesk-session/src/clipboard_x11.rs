@@ -85,20 +85,27 @@ impl Backend {
             return Ok(None);
         }
         let hint = convert_and_read(conn, self.text.as_deref(), conn.hint_target, HINT_TIMEOUT)?;
-        if hint
-            .as_deref()
-            .map(|value| !value.trim().is_empty())
-            .unwrap_or(false)
-        {
-            return Ok(None);
-        }
+        let mut text = None;
         for target in [conn.utf8, conn.text_target, conn.string_target] {
-            let result = convert_and_read(conn, self.text.as_deref(), target, PUMP_TIMEOUT)?;
-            if result.is_some() {
-                return Ok(result);
+            if let Some(result) =
+                convert_and_read(conn, self.text.as_deref(), target, PUMP_TIMEOUT)?
+            {
+                text = Some(result);
+                break;
             }
         }
-        Ok(None)
+        // An owner that converts every asked target to its stored text (xclip
+        // and anything else that answers a hint request with the clipboard
+        // itself) returns the text as the hint. That is not a password: a real
+        // manager answers the hint with a token that differs from the text.
+        let hint_is_password = hint
+            .as_deref()
+            .map(|value| !value.trim().is_empty() && text.as_deref() != Some(value))
+            .unwrap_or(false);
+        if hint_is_password {
+            return Ok(None);
+        }
+        Ok(text)
     }
 
     /// Release the session's claim on the selection so its text does not
