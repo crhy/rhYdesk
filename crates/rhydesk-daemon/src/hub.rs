@@ -13,7 +13,7 @@
 
 use std::collections::HashMap;
 use std::io;
-use std::net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream};
+use std::net::{IpAddr, Shutdown, SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
@@ -39,6 +39,7 @@ use crate::session;
 use crate::source::{FrameSource, InputSink};
 use crate::ui::HostUi;
 use crate::DaemonError;
+use rhydesk_core::dualstack::Listeners;
 use rhydesk_core::protocol::ConnectionLimiter;
 use rhydesk_mesh;
 
@@ -243,18 +244,17 @@ impl DaemonHub {
     }
 
     /// Bind the listening port; `0` asks the OS for an ephemeral port. The
-    /// listener is non-blocking: [`DaemonHub::run`] polls it. "::" is the
-    /// dual-stack wildcard on Linux: IPv4 dials arrive as mapped addresses.
-    pub fn bind(port: u16) -> Result<TcpListener, DaemonError> {
-        let listener = TcpListener::bind(("::", port))?;
-        listener.set_nonblocking(true)?;
-        Ok(listener)
+    /// listeners are non-blocking: [`DaemonHub::run`] polls them. They answer
+    /// both stacks - the IPv6 socket carries `IPV6_V6ONLY` off explicitly, so
+    /// an IPv4 dial arrives on Windows too (task rz2b step 1).
+    pub fn bind(port: u16) -> Result<Listeners, DaemonError> {
+        Ok(Listeners::bind(port)?)
     }
 
     /// Accept connections until [`DaemonHub::stop`] is signalled.
     pub fn run(
         &self,
-        listener: TcpListener,
+        listener: Listeners,
         ui: Arc<dyn HostUi>,
         source: Arc<dyn FrameSource>,
         sink: Arc<dyn InputSink>,
@@ -274,7 +274,7 @@ impl DaemonHub {
     /// every tick, and a close request served when one is pending.
     fn accept(
         &self,
-        listener: TcpListener,
+        listener: Listeners,
         ui: Arc<dyn HostUi>,
         source: Arc<dyn FrameSource>,
         sink: Arc<dyn InputSink>,
@@ -1366,6 +1366,23 @@ mod tests {
             let _ = thread_hub.run(listener, ui, source, sink);
         });
         (hub, addr)
+    }
+
+    /// Task rz2b step 4: while opening is OFF (the default) nothing talks to the
+    /// router at all. The daemon builds no maintainer and spawns no open, so no
+    /// PCP, NAT-PMP or UPnP packet leaves the machine.
+    #[test]
+    fn with_opening_off_the_daemon_talks_to_no_router() {
+        let dir = testutil::temp_dir("router-off");
+        let hub = DaemonHub::new(Identity::generate(), StaticKeys::generate(), dir.clone());
+        // No router.json: opening is off by default.
+        assert!(!rhydesk_core::router::opening(&dir));
+        hub.maintain_router_port();
+        assert!(
+            hub.router.lock().unwrap().is_none(),
+            "opening off: no maintainer is built, so no router packet is sent"
+        );
+        testutil::cleanup(&dir);
     }
 
     /// A UI that revokes the grant while the consent prompt is open, then

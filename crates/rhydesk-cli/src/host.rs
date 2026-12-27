@@ -13,7 +13,7 @@
 //! a refused or failed claimant leaves the invitation usable until expiry.
 
 use std::io::Write;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -103,21 +103,27 @@ pub fn run_share(
     static_secret.zeroize();
     let clock = MonotonicClock::new();
     let book = InvitationBook::new();
-    // "::" is the dual-stack wildcard on Linux (bindv6only defaults to 0): it
-    // answers IPv4 dials (as mapped addresses) and IPv6 dials alike.
-    let listener = TcpListener::bind(("::", options.port))?;
+    // Both stacks on one port: the IPv6 socket carries IPV6_V6ONLY off
+    // explicitly, so an IPv4 dial arrives on Windows too (task rz2b step 1).
+    let listener = rhydesk_core::dualstack::Listeners::bind(options.port)?;
     let addr = listener.local_addr()?;
-    // Task rz2 step 4: when the router-opening setting is on, the host asks its
-    // own router to open the share port (PCP, then NAT-PMP, then UPnP IGD); the
-    // router's external address rides in the QR when it is a public one.
-    let mut router = rhydesk_core::router::gateway().map(|gw| {
-        rhydesk_core::router::Maintainer::new(
-            gw,
-            host_lan_address(),
-            options.port,
-            rhydesk_core::router::DEFAULT_LIFETIME_SECS,
-        )
-    });
+    // Task rz2 step 4 + rz2b step 4: the opening setting is OFF by default, and
+    // while it is off nothing talks to the router at all - the maintainer is
+    // not even built. When it is on, the host asks its own router to open the
+    // share port (PCP, then NAT-PMP, then UPnP IGD); the router's external
+    // address rides in the QR when it is a public one.
+    let mut router = if rhydesk_core::router::opening(data_dir) {
+        rhydesk_core::router::gateway().map(|gw| {
+            rhydesk_core::router::Maintainer::new(
+                gw,
+                host_lan_address(),
+                options.port,
+                rhydesk_core::router::DEFAULT_LIFETIME_SECS,
+            )
+        })
+    } else {
+        None
+    };
     let mut external: Option<IpAddr> = None;
     if rhydesk_core::router::opening(data_dir) {
         if let Some(mapping) = router
@@ -262,7 +268,6 @@ pub fn run_share(
     // Task rz2 step 5: connection limits per address and in total, on the
     // wall clock. A flood is dropped silently - no byte, no claim handling.
     let mut limiter = rhydesk_core::protocol::ConnectionLimiter::new();
-    listener.set_nonblocking(true)?;
     loop {
         if Instant::now() >= deadline {
             break;
@@ -696,6 +701,7 @@ fn redeem_reason(error: &RedeemError) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::TcpListener;
 
     #[test]
     fn redeem_reason_names_every_failure() {

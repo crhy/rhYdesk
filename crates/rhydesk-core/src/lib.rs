@@ -10,6 +10,7 @@
 //! a backend is unsupported.
 
 pub mod client;
+pub mod dualstack;
 pub mod iface;
 pub mod messages;
 pub mod platform;
