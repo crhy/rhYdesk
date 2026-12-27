@@ -246,6 +246,7 @@ echo PubkeyAuthentication yes
 echo Match user rd47
 echo     AuthorizedKeysFile __PROGRAMDATA__/ssh/rd47_authorized_keys
 echo     PasswordAuthentication yes
+echo     ForceCommand C:\Windows\System32\cmd.exe
 ) > C:\ProgramData\ssh\sshd_config
 for %%f in (C:\ProgramData\ssh\ssh_host_*_key) do icacls "%%f" /setowner "NT AUTHORITY\SYSTEM" >nul
 netsh advfirewall firewall delete rule name=sshd >nul 2>&1
