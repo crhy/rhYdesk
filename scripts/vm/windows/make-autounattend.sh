@@ -243,14 +243,21 @@ rem Win32-OpenSSH sshd needs an explicit default shell. With DefaultShell unset
 rem the session channel for rd47 closes the instant it opens (ssh rc 255, no
 rem output) even though password auth succeeds; point it at cmd.exe.
 reg add "HKLM\SOFTWARE\OpenSSH" /v DefaultShell /t REG_SZ /d "C:\Windows\System32\cmd.exe" /f
+rem sshd's lookup_sid() fails with 1332 (ERROR_NONE_MAPPED) on this fresh eval
+rem install: rd47's SID is not in the local SAM yet when sshd starts, so sshd
+rem sees the user as (null) and the auth child stalls. Updating the password
+rem forces the SID into the SAM before sshd binds.
+net user rd47 Rd47-gate-Passw0rd /y >nul 2>&1
 rem Primary listener: sshd -d -ddd as the logon user, full debug appended to
 rem C:\rd47\sshd-run.log (block-buffered, so repeated connections force flushes
 rem that survive a hard kill). The 8.3 short path keeps the cmd /c string
 rem quote-free. The LocalSystem service exits 1067 on this eval image, so the
 rem logon-user sshd is the listener; the Run key gives overlay boots one too.
 taskkill /im sshd.exe /f >nul 2>&1
-start "" /min cmd.exe /c "C:\Progra~1\OpenSSH\sshd.exe -d -ddd 1>>C:\rd47\sshd-run.log 2>&1"
-reg add "HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Run" /v rd47sshd /d "C:\Progra~1\OpenSSH\sshd.exe" /f >nul
+rem The port-22 listener is sshd -d -ddd with debug straight to COM1: it binds
+rem 22, handles the gate's first probe, then exits and flushes the full session
+rem trace to the serial line, which is where the session-close cause is read.
+start "" /b cmd.exe /c "C:\Progra~1\OpenSSH\sshd.exe -d -ddd 1>COM1 2>&1"
 >COM1 echo RD47_STEP_SSHD_START
 set TRY=0
 :poll
