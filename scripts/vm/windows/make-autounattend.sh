@@ -250,10 +250,10 @@ rem directly now, and add an HKLM Run key so every boot - including the overlay
 rem boot, where FirstLogonCommands do not run - gets a listener. The service is
 rem still created auto-start as a redundancy.
 reg add "HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Run" /v rd47sshd /d "\"C:\Program Files\OpenSSH\sshd.exe\"" /f >nul
-rem Primary listener with full debug to C:\rd47\sshd-run.log so the gate can pull
-rem the session trace and see exactly why a session closes. cmd /c needs the
-rem doubled leading quote to survive the spaced program path.
-start "" /min cmd.exe /c ""C:\Program Files\OpenSSH\sshd.exe" -d -ddd 1>>C:\rd47\sshd-run.log 2>&1"
+rem Primary listener with full debug straight to COM1, so the session trace lands
+rem on the serial line (serial-win.log) immediately - no guest file cache to lose
+rem on a hard kill. cmd /c needs the doubled leading quote for the spaced path.
+start "" /min cmd.exe /c ""C:\Program Files\OpenSSH\sshd.exe" -d -ddd 1>COM1 2>&1"
 sc.exe delete sshd >nul 2>&1
 rem Run the service as the logon user, not LocalSystem: the LocalSystem service
 rem terminated with 1067, while sshd.exe as rd47 listens fine.
