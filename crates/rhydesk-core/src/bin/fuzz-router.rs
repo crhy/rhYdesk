@@ -50,7 +50,7 @@ fn main() {
     while Instant::now() < end {
         let len = 36 + (rng.next() % 40) as usize;
         let mut answer = rng.bytes(len);
-        if rng.next() % 2 == 0 {
+        if rng.next().is_multiple_of(2) {
             answer[0] = 2;
             answer[1] = 1;
         }
@@ -66,13 +66,13 @@ fn main() {
     while Instant::now() < end {
         let len = 14 + (rng.next() % 20) as usize;
         let mut map = rng.bytes(len);
-        if rng.next() % 2 == 0 {
+        if rng.next().is_multiple_of(2) {
             map[1] = 1;
         }
         let _ = natpmp_parse_map(&map, 55332);
         let len = 12 + (rng.next() % 20) as usize;
         let mut public = rng.bytes(len);
-        if rng.next() % 2 == 0 {
+        if rng.next().is_multiple_of(2) {
             public[1] = 0;
         }
         let _ = natpmp_parse_public(&public);
@@ -93,7 +93,7 @@ fn main() {
         let junk_len = rng.next() as usize % 64;
         let junk = rng.bytes(junk_len);
         shaped.push_str(&String::from_utf8_lossy(&junk));
-        if rng.next() % 2 == 0 {
+        if rng.next().is_multiple_of(2) {
             shaped.push_str("</controlURL></root>");
         }
         let _ = upnp_control_url(&shaped);
