@@ -24,14 +24,19 @@
 # installed-app acceptance script (scripts/installed-app-acceptance) both
 # call this script, so one naming rule gates both.
 #
-# Usage: scripts/check-apk-abis.sh <apk>
+# A per-ABI split APK carries one ABI only, so the ABIs to check can be named
+# after the file (task rk6 step 7): every named ABI still needs all four
+# libraries. Without them the rule above applies.
+#
+# Usage: scripts/check-apk-abis.sh <apk> [ABI ...]
 set -euo pipefail
 
-if [ "$#" -ne 1 ]; then
-    echo "usage: scripts/check-apk-abis.sh <apk>" >&2
+if [ "$#" -lt 1 ]; then
+    echo "usage: scripts/check-apk-abis.sh <apk> [ABI ...]" >&2
     exit 2
 fi
 apk="$1"
+shift
 if [ ! -f "$apk" ]; then
     echo "error: $apk does not exist" >&2
     exit 2
@@ -39,7 +44,9 @@ fi
 
 name="$(basename -- "$apk")"
 libs=(libflutter.so libapp.so librhydesk_ffi.so libtailscale.so)
-if [[ "$name" == *-emulator-x64.apk ]]; then
+if [ "$#" -gt 0 ]; then
+    abis=("$@")
+elif [[ "$name" == *-emulator-x64.apk ]]; then
     # Emulator-only build: x86_64 alone, by the naming rule above.
     abis=(x86_64)
 else

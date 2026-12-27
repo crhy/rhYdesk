@@ -113,3 +113,61 @@ jobs:
       - name: flutter test
         working-directory: app
         run: flutter test
+
+  # The phone app compiles on every push, not only at a tag (issue #5): the
+  # android job above only checks the Rust daemon for Android, so the Gradle and
+  # Kotlin side went unbuilt for days and nobody saw it (issue #20, and main's
+  # "The phone app builds again"). Two ABIs only - arm64-v8a and armeabi-v7a,
+  # the phones rhYdesk is used on - JDK 21 as the release build needs, the caches
+  # the other jobs use, and no signing key: key.properties is not a CI secret, so
+  # Gradle signs with the debug key and this job proves the build, not the
+  # signature.
+  apk:
+    name: Android APK builds (arm64-v8a, armeabi-v7a)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          targets: aarch64-linux-android, armv7-linux-androideabi
+      - uses: subosito/flutter-action@65e5822761c45b7f5db6a348c78e39e77e3ff2dc # v2
+        with:
+          channel: stable
+          cache: true
+      # AGP's lint runs on the Gradle JVM and calls a JDK 21 API: under JDK 17
+      # every lintVital task of a dependency dies with NoSuchMethodError
+      # (release.yml's android job says the same).
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: 21
+      # The APK carries the Rust bridge and the embedded mesh client for both
+      # ABIs, so both are built from the pinned sources before Gradle runs.
+      - name: Install the pinned Go toolchain (go1.27.5, sha256 verified)
+        run: |
+          curl -fL --retry 3 -o "$RUNNER_TEMP/go.tar.gz" \
+            "https://dl.google.com/go/go1.27.5.linux-amd64.tar.gz"
+          echo "174b28eaedab04ef98bf14ee72d24122d14f66fcde618c76028b61d9f88fff91  $RUNNER_TEMP/go.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/go.tar.gz" -C "$RUNNER_TEMP"
+          echo "RHYDESK_GO=$RUNNER_TEMP/go/bin/go" >> "$GITHUB_ENV"
+      - name: Build the embedded mesh client for the two phone ABIs
+        run: |
+          export NDK_ROOT="$(ls -d "$ANDROID_HOME"/ndk/* | sort -V | tail -1)"
+          export RHYDESK_TSNET_CACHE="$RUNNER_TEMP/rhYdesk-tsnet"
+          for abi in aarch64-linux-android armv7-linux-androideabi; do
+            bash scripts/build-tsnet.sh --only "$abi"
+          done
+      - name: Build the Android bridge and static libvpx into jniLibs
+        run: bash app/scripts/build-android-libs.sh
+      - name: flutter build apk (debug-signed, no signing key in CI)
+        working-directory: app
+        run: |
+          flutter pub get
+          flutter build apk --release --split-per-abi --target-platform android-arm,android-arm64
+      - name: Both APKs carry the engine, the app and the bridge
+        run: |
+          for abi in arm64-v8a armeabi-v7a; do
+            bash scripts/check-apk-abis.sh "app/build/app/outputs/flutter-apk/app-$abi-release.apk" "$abi"
+          done
