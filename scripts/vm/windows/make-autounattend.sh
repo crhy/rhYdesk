@@ -281,13 +281,7 @@ goto poll
 >COM1 echo RD47_STEP_NETSTAT
 netstat -ano | findstr ":22" >C:\rd47\net.log 2>&1
 for /f "usebackq delims=" %%l in (C:\rd47\net.log) do >COM1 echo RD47_NET %%l
-rem Confirm sshd survives past the first-logon script ending: a /b instance dies
-rem with its console, the service and the /min instance should not.
-ping -n 90 127.0.0.1 >nul
->COM1 echo RD47_STEP_SURVIVAL
-tasklist | findstr /I sshd >>C:\rd47\net.log 2>&1
-netstat -ano | findstr ":22" >>C:\rd47\net.log 2>&1
-for /f "usebackq delims=" %%l in (C:\rd47\net.log) do >COM1 echo RD47_SURV %%l
+rem Exit immediately; the /min sshd persists and the gate's ssh probe connects.
 exit /b 0
 :down
 >COM1 echo RD47_STEP_SSHD_DIAG
