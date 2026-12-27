@@ -1,6 +1,7 @@
 import 'dart:typed_data';
 
 import 'backend.dart';
+import 'controller.dart';
 import 'native/api.dart';
 import 'native/flows.dart';
 import 'native/session.dart';
@@ -20,12 +21,15 @@ class FakeBackend implements Backend {
     List<AccessRow> access = const [],
     List<WalletRow> wallet = const [],
     this.daemonRunning = false,
-    this.share = const ShareState(phase: ''),
+    this.share = const ShareState(phase: '', incomingOff: false),
     this.shareStartFailure,
+    this.linkJoinFailure,
     this.pair = const PairState(phase: '', scope: []),
     this.daemonUi = const UiState(connected: false),
     this.link = const LinkState(phase: 'idle', triedAddresses: []),
-    this.session = const SessionState(phase: 'idle', granted: [], control: false),
+    this.session = const SessionState(
+        phase: 'idle', granted: [], control: false, clipboard: false,
+    ),
     DateTime Function()? clock,
   })  : _computers = List.of(computers),
         _access = List.of(access),
@@ -74,11 +78,21 @@ class FakeBackend implements Backend {
   /// when it is set.
   FfiError? shareStartFailure;
 
+  /// When set, [walletLinkJoin] throws this error (task rn2 item 6: the
+  /// bridge's "This rhYdesk is too old, please update" for a version it
+  /// cannot read), so a test can drive the too-old sentence on screen.
+  FfiError? linkJoinFailure;
+
   /// The phones that joined the owner's mesh (task rd58c); tests seed it to
   /// drive the host UI's joined-phone list and its Revoke buttons. Empty by
   /// default, which is also what the real bridge returns for an owner with no
   /// phones yet.
   List<MeshPhoneRow> meshPhones = const [];
+
+  /// Whether this machine is the mesh owner (task rq1 step 7). On by default,
+  /// matching the real bridge for an owner; a test sets it false to drive the
+  /// share dialog's hidden "Let a phone join my mesh" switch.
+  bool meshOwner = true;
 
   /// The wallet's desktops and the link's state; tests set the link's phase
   /// directly to drive the phrase and linked screens.
@@ -91,6 +105,7 @@ class FakeBackend implements Backend {
   final List<SessionFrame> frames = [];
   final DateTime Function() _clock;
   DateTime? _consentShownAt;
+  DateTime? _replaceShownAt;
 
   @override
   bool firstRunNeeded() => machine == null;
@@ -124,6 +139,7 @@ class FakeBackend implements Backend {
         fingerprint: current.fingerprint,
         displayName: current.displayName,
         incomingEnabled: current.incomingEnabled,
+        incomingOffByUser: current.incomingOffByUser,
         theme: theme,
         notifyConnected: current.notifyConnected,
       ));
@@ -135,6 +151,9 @@ class FakeBackend implements Backend {
         fingerprint: current.fingerprint,
         displayName: current.displayName,
         incomingEnabled: enabled,
+        // Task rn2: a hand switch off is the one case showing a code does not
+        // open the way by itself - the share window asks once instead.
+        incomingOffByUser: !enabled,
         theme: current.theme,
         notifyConnected: current.notifyConnected,
       ));
@@ -146,6 +165,7 @@ class FakeBackend implements Backend {
         fingerprint: current.fingerprint,
         displayName: current.displayName,
         incomingEnabled: current.incomingEnabled,
+        incomingOffByUser: current.incomingOffByUser,
         theme: current.theme,
         notifyConnected: enabled,
       ));
@@ -232,6 +252,18 @@ class FakeBackend implements Backend {
   }
 
   @override
+  List<String> revokePhoneAccess(String deviceId) {
+    final closed = <String>[deviceId];
+    for (final row in _access) {
+      if (row.via == deviceId && !row.revoked) closed.add(row.subject);
+    }
+    for (final id in closed) {
+      _markRevoked(id);
+    }
+    return closed;
+  }
+
+  @override
   List<String> revokeAllAccess() {
     final open = _access
         .where((row) => !row.revoked)
@@ -294,6 +326,7 @@ class FakeBackend implements Backend {
       expiresAtSecs: row.expiresAtSecs,
       revoked: true,
       unattendedUntilSecs: row.unattendedUntilSecs,
+      via: row.via,
     );
   }
 
@@ -317,7 +350,8 @@ class FakeBackend implements Backend {
   SessionState connectComputer(String name) {
     spawned.add(['connect', name]);
     session = const SessionState(
-        phase: 'connecting', granted: [], control: false);
+        phase: 'connecting', granted: [], control: false, clipboard: false,
+    );
     return session;
   }
 
@@ -329,6 +363,22 @@ class FakeBackend implements Backend {
 
   @override
   SessionState sessionStatus() => session;
+
+  @override
+  void sessionDismissWarning() {
+    session = SessionState(
+      phase: session.phase,
+      alias: session.alias,
+      deviceId: session.deviceId,
+      route: session.route,
+      granted: session.granted,
+      control: session.control,
+      clipboard: session.clipboard,
+      clipboardNote: session.clipboardNote,
+      error: session.error,
+      system: session.system,
+    );
+  }
 
   @override
   SessionFrame? sessionFrame() => frames.isEmpty ? null : frames.removeAt(0);
@@ -373,7 +423,9 @@ class FakeBackend implements Backend {
   void disconnectSession() {
     spawned.add(['disconnect']);
     frames.clear();
-    session = const SessionState(phase: 'idle', granted: [], control: false);
+    session = const SessionState(
+        phase: 'idle', granted: [], control: false, clipboard: false,
+    );
   }
 
   @override
@@ -393,15 +445,33 @@ class FakeBackend implements Backend {
   void stopDaemon() => daemonRunning = false;
 
   @override
-  ShareState startSharing({required bool protected, required bool meshInvite}) {
+  ShareState startSharing({required bool protected, required bool meshInvite, bool clipboard = true}) {
     final failure = shareStartFailure;
     if (failure != null) throw failure;
     spawned.add([
       'share',
       protected ? '--words' : 'quick',
       if (meshInvite) '--mesh-invite',
+      if (!clipboard) '--no-clipboard',
     ]);
-    share = const ShareState(phase: 'starting');
+    // Task rn2, like the real bridge's start_sharing: showing a code opens
+    // the way by itself (incoming on) unless the user switched it off by
+    // hand - then the CLI keeps it off and says so before the QR, and the
+    // share window asks once in friendly words.
+    final machine = this.machine;
+    if (machine != null && !machine.incomingOffByUser && !machine.incomingEnabled) {
+      this.machine = MachineInfo(
+        deviceId: machine.deviceId,
+        fingerprint: machine.fingerprint,
+        displayName: machine.displayName,
+        incomingEnabled: true,
+        incomingOffByUser: machine.incomingOffByUser,
+        theme: machine.theme,
+        notifyConnected: machine.notifyConnected,
+      );
+    }
+    final off = this.machine == null || !this.machine!.incomingEnabled;
+    share = ShareState(phase: 'starting', incomingOff: off);
     return share;
   }
 
@@ -424,6 +494,7 @@ class FakeBackend implements Backend {
       meshUsername: share.meshUsername,
       meshKeyId: share.meshKeyId,
       timeoutSecs: share.timeoutSecs,
+      incomingOff: share.incomingOff,
       claim: approved ? share.claim : null,
       error: approved ? null : 'the request was denied',
     );
@@ -432,11 +503,21 @@ class FakeBackend implements Backend {
   @override
   void stopSharing() {
     spawned.add(['stop-share']);
-    share = const ShareState(phase: '');
+    share = const ShareState(phase: '', incomingOff: false);
   }
 
   @override
-  List<MeshPhoneRow> listMeshPhones() => meshPhones;
+  List<MeshPhoneRow> listMeshPhones() {
+    // Task rq1 step 7: the real bridge refuses a non-owner with a plain error;
+    // the controller reads that refusal as "not the mesh owner" and hides the
+    // mesh switch, so the fake must refuse too.
+    if (!meshOwner) {
+      throw const FfiError(
+        message: 'this machine is not the mesh owner; run the owner setup first',
+      );
+    }
+    return meshPhones;
+  }
 
   @override
   void cancelMeshInvite({required BigInt keyId}) {
@@ -452,6 +533,7 @@ class FakeBackend implements Backend {
         hostDeviceId: share.hostDeviceId,
         hostName: share.hostName,
         timeoutSecs: share.timeoutSecs,
+        incomingOff: share.incomingOff,
         claim: share.claim,
         error: share.error,
       );
@@ -496,7 +578,25 @@ class FakeBackend implements Backend {
         daemonUi = UiState(connected: daemonUi.connected);
       }
     }
+    // The calm line dismisses the same way (task qr4c step 2).
+    final replace = daemonUi.replace;
+    if (replace != null) {
+      _replaceShownAt ??= _clock();
+      final elapsed = _clock().difference(_replaceShownAt!).inSeconds;
+      if (elapsed >= replace.timeoutSecs.toInt()) {
+        spawned.add(['replace-timeout']);
+        daemonUi = UiState(connected: daemonUi.connected);
+      }
+    }
     return daemonUi;
+  }
+
+  @override
+  void daemonUiAnswerReplace({required BigInt id, required String answer}) {
+    spawned.add(['daemon-answer-replace', id.toString(), answer]);
+    final replace = daemonUi.replace;
+    if (replace == null || replace.id != id) return;
+    daemonUi = UiState(connected: daemonUi.connected);
   }
 
   @override
@@ -526,6 +626,30 @@ class FakeBackend implements Backend {
   }
 
   @override
+  void daemonUiRevokeDevice({required String device}) {
+    spawned.add(['daemon-revoke', device]);
+    daemonUi = UiState(connected: daemonUi.connected);
+  }
+
+  @override
+  void daemonUiBlockAddress({required String address}) {
+    spawned.add(['daemon-block', address]);
+    daemonUi = UiState(connected: daemonUi.connected);
+  }
+
+  @override
+  void daemonUiBlockDevice({required String device}) {
+    spawned.add(['daemon-block-device', device]);
+    daemonUi = UiState(connected: daemonUi.connected);
+  }
+
+  @override
+  void daemonUiDismissWarning() {
+    spawned.add(['daemon-dismiss-warning']);
+    daemonUi = UiState(connected: daemonUi.connected);
+  }
+
+  @override
   List<WalletRow> walletList() => List.unmodifiable(_wallet);
 
   @override
@@ -550,12 +674,15 @@ class FakeBackend implements Backend {
       displayName: 'Desktop $number',
       platform: 'Linux',
       hints: const [],
+      paired: false,
+      claim: WalletClaim(state: WalletClaimState.pairing, deadlineSecs: BigInt.zero),
     );
     _wallet.add(row);
     return WalletAdded(
       deviceId: row.deviceId,
       fingerprint: row.fingerprint,
       displayName: row.displayName,
+      paired: false,
     );
   }
 
@@ -571,6 +698,8 @@ class FakeBackend implements Backend {
       displayName: name,
       platform: row.platform,
       hints: row.hints,
+      paired: row.paired,
+      claim: row.claim,
     );
   }
 
@@ -605,6 +734,7 @@ class FakeBackend implements Backend {
       qrText: request.targetKind == 'qr' ? 'rhYdesk-bundle:fake' : null,
       expiresInSecs: BigInt.from(300),
       deliveredTo: request.targetKind,
+      sameNetworkOnly: request.targetKind != 'computer',
     );
   }
 
@@ -612,14 +742,20 @@ class FakeBackend implements Backend {
   ImportInfo walletImportQr({required String qrText}) {
     spawned.add(['wallet-import-qr', qrText]);
     return ImportInfo(
-        added: BigInt.one, alreadyPresent: BigInt.zero, identityChanged: const []);
+        added: BigInt.one,
+        alreadyPresent: BigInt.zero,
+        ready: BigInt.zero,
+        identityChanged: const []);
   }
 
   @override
   ImportInfo walletImportFile({required String path}) {
     spawned.add(['wallet-import-file', path]);
     return ImportInfo(
-        added: BigInt.one, alreadyPresent: BigInt.zero, identityChanged: const []);
+        added: BigInt.one,
+        alreadyPresent: BigInt.zero,
+        ready: BigInt.zero,
+        identityChanged: const []);
   }
 
   @override
@@ -635,6 +771,8 @@ class FakeBackend implements Backend {
 
   @override
   LinkState walletLinkJoin({required String qrText, String? words}) {
+    final failure = linkJoinFailure;
+    if (failure != null) throw failure;
     spawned.add(['wallet-link-join', qrText]);
     // As the Rust bridge does (wallet.rs wallet_link_join): the join runs on
     // its own thread and reports "waiting" while the computer listens; the
@@ -721,6 +859,9 @@ ComputerRow testRow({
   required String alias,
   String advertisedName = '',
   String platform = 'Linux',
+
+  /// What the computer runs (issue #5): the `os:distro:like,like` word.
+  String? system,
   bool pinned = false,
   List<String> routes = const [],
   int? lastAuthenticatedSecs,
@@ -734,6 +875,7 @@ ComputerRow testRow({
       alias: alias,
       advertisedName: advertisedName,
       platform: platform,
+      system: system,
       pinned: pinned,
       routes: routes,
       lastAuthenticatedSecs: lastAuthenticatedSecs,
@@ -748,6 +890,8 @@ WalletRow testWalletRow({
   required String displayName,
   String platform = 'Linux',
   List<String> hints = const [],
+  bool paired = false,
+  WalletClaim? claim,
 }) =>
     WalletRow(
       deviceId: deviceId,
@@ -755,6 +899,9 @@ WalletRow testWalletRow({
       displayName: displayName,
       platform: platform,
       hints: hints,
+      paired: paired,
+      claim: claim ??
+          WalletClaim(state: WalletClaimState.pairing, deadlineSecs: BigInt.zero),
     );
 
 /// A session frame for tests (task rd26): one opaque black BGRA pixel, the
@@ -774,6 +921,7 @@ AccessRow testGrant({
   int? expiresAtSecs,
   bool revoked = false,
   int? unattendedUntilSecs,
+  String? via,
 }) =>
     AccessRow(
       subject: subject,
@@ -783,4 +931,5 @@ AccessRow testGrant({
       expiresAtSecs: expiresAtSecs,
       revoked: revoked,
       unattendedUntilSecs: unattendedUntilSecs,
+      via: via,
     );

@@ -8,7 +8,7 @@
 use rhydesk_identity::Identity;
 use rhydesk_invite::{
     canonical_bytes, parse_signed, signed_bytes, InvitationBook, IssueSpec, MeshInvite, Mode,
-    MonotonicClock, Permissions, MAX_INPUT_BYTES, MESH_INVITE_VERSION, STATIC_KEY_LEN,
+    MonotonicClock, Permissions, BINARY_INVITE_VERSION, MAX_INPUT_BYTES, STATIC_KEY_LEN,
 };
 
 #[test]
@@ -37,9 +37,9 @@ fn a_real_size_headscale_auth_key_rides_in_a_mesh_invite() {
                 )),
             },
         )
-        .expect("an 88-byte Headscale key must issue inside a version-3 invite");
+        .expect("an 88-byte Headscale key must issue inside a version-4 invite");
 
-    assert_eq!(invitation.version(), MESH_INVITE_VERSION);
+    assert_eq!(invitation.version(), BINARY_INVITE_VERSION);
 
     // The signed envelope a phone scans parses back with the key intact.
     let parsed = parse_signed(&signed_bytes(&invitation, &identity))

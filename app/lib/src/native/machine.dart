@@ -8,7 +8,7 @@ import 'frb_generated.dart';
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
 // These functions are ignored because they are not marked as `pub`: `data_dir_override`, `data_dir`, `default_notify_connected`, `load_config`, `save_config`, `set_data_dir_override`, `set_owner_only`
-// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `clone`, `clone`, `eq`, `fmt`, `fmt`
+// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `clone`, `clone`, `eq`, `fmt`, `fmt`
 
 /// The persisted machine record (`machine.json`).
 class MachineConfig {
@@ -20,6 +20,10 @@ class MachineConfig {
 
   /// Incoming connections start disabled (design 01, first run).
   final bool incomingEnabled;
+
+  /// Whether the user switched incoming off by hand (task rn2): showing a
+  /// code opens the way by itself unless the hand was deliberate.
+  final bool incomingOffByUser;
 
   /// The theme choice.
   final ThemeChoice theme;
@@ -41,6 +45,7 @@ class MachineConfig {
     required this.version,
     required this.displayName,
     required this.incomingEnabled,
+    required this.incomingOffByUser,
     required this.theme,
     this.startupEnabled,
     required this.notifyConnected,
@@ -60,6 +65,7 @@ class MachineConfig {
       version.hashCode ^
       displayName.hashCode ^
       incomingEnabled.hashCode ^
+      incomingOffByUser.hashCode ^
       theme.hashCode ^
       startupEnabled.hashCode ^
       notifyConnected.hashCode;
@@ -72,6 +78,7 @@ class MachineConfig {
           version == other.version &&
           displayName == other.displayName &&
           incomingEnabled == other.incomingEnabled &&
+          incomingOffByUser == other.incomingOffByUser &&
           theme == other.theme &&
           startupEnabled == other.startupEnabled &&
           notifyConnected == other.notifyConnected;

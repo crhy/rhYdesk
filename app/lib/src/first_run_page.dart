@@ -1,3 +1,5 @@
+import 'dart:io';
+
 import 'package:material_ui/material_ui.dart';
 
 import 'controller.dart';
@@ -18,7 +20,18 @@ class FirstRunPage extends StatefulWidget {
 }
 
 class _FirstRunPageState extends State<FirstRunPage> {
-  final TextEditingController _name = TextEditingController();
+  // The computer's own name (task rq1 step 6): the start screen offers a name
+  // already filled in, so the first run needs no typing to begin.
+  final TextEditingController _name = TextEditingController(text: _computerName());
+
+  /// The platform's own host name, or an empty string when it has none.
+  static String _computerName() {
+    try {
+      return Platform.localHostname;
+    } on Object {
+      return '';
+    }
+  }
 
   /// The sign-in startup preference (issue #7): on by default, applied once
   /// the identity exists.
@@ -39,7 +52,7 @@ class _FirstRunPageState extends State<FirstRunPage> {
 
   void _add() {
     if (widget.controller.machine == null) {
-      widget.controller.notice('Create the identity first.');
+      widget.controller.notice('Set up this computer first.');
       return;
     }
     showAddDialog(context, widget.controller);
@@ -47,7 +60,7 @@ class _FirstRunPageState extends State<FirstRunPage> {
 
   void _share() {
     if (widget.controller.machine == null) {
-      widget.controller.notice('Create the identity first.');
+      widget.controller.notice('Set up this computer first.');
       return;
     }
     showShareDialog(context, widget.controller);
@@ -78,8 +91,8 @@ class _FirstRunPageState extends State<FirstRunPage> {
                       const BrandWordmark(height: 32),
                       const SizedBox(height: 12),
                       Text(
-                        'Your identity is created locally on this machine. Incoming '
-                        'connections start disabled. Add computer connects this '
+                        'This computer is set up on its own. Incoming '
+                        'connections start off. Add computer connects this '
                         'machine to another; Share this computer lets another '
                         'machine connect here.',
                         style: Theme.of(context).textTheme.bodyMedium,
@@ -99,7 +112,7 @@ class _FirstRunPageState extends State<FirstRunPage> {
                               children: [
                                 const Text('Start at sign-in'),
                                 Text(
-                                  'Starts the daemon after you sign in; access '
+                                  'Starts rhYdesk after you sign in; access '
                                   'before sign-in is not included.',
                                   style: Theme.of(context).textTheme.bodySmall,
                                 ),
@@ -123,7 +136,7 @@ class _FirstRunPageState extends State<FirstRunPage> {
                         spacing: 8,
                         runSpacing: 8,
                         children: [
-                          FilledButton(onPressed: _create, child: const Text('Create identity')),
+                          FilledButton(onPressed: _create, child: const Text('Start')),
                           OutlinedButton(onPressed: _add, child: const Text('Add computer')),
                           OutlinedButton(onPressed: _share, child: const Text('Share this computer')),
                         ],

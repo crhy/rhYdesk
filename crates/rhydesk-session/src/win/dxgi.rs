@@ -700,6 +700,31 @@ impl DuplicationCapture {
         Ok(())
     }
 
+    /// Whether the desktop delivered a new frame since the last call: each
+    /// output is checked with a zero-wait acquisition, and a static (or
+    /// occluded) desktop answers false without copying anything into
+    /// [`DuplicationCapture::pixels`] (issue #35). A frame that did arrive is
+    /// copied here, exactly as [`DuplicationCapture::frame`] does.
+    pub fn screen_changed(&mut self) -> Result<bool> {
+        let mut changed = false;
+        for index in 0..self.outputs.len() {
+            // The handles live in `self.outputs` and the rest of the loop
+            // borrows `self` mutably, so they are copied out first.
+            let (duplication, origin_x, origin_y) = {
+                let output = &self.outputs[index];
+                (output.duplication, output.origin_x, output.origin_y)
+            };
+            if self.grab_output(index, duplication, origin_x, origin_y)? {
+                changed = true;
+            }
+        }
+        if changed {
+            self.captured += 1;
+            self.composite_cursor();
+        }
+        Ok(changed)
+    }
+
     /// Copy one monitor's frame into its part of the buffer, and report
     /// whether a new frame arrived.
     fn grab_output(

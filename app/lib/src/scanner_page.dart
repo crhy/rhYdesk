@@ -1,14 +1,17 @@
+import 'dart:convert';
+
 import 'package:camera/camera.dart';
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import 'qr_plane_decoder.dart';
 
-/// The scanner's camera resolution. The host's share QR is a dense
-/// version-11 grid shown about 200 px tall: at `medium` (720x480 on most
-/// phones) it only decoded when it filled 70 % of the frame, i.e. never from
-/// a normal distance (issue #19). `high` (1280x720) reads it from 30 %.
-const kScannerResolution = ResolutionPreset.high;
+/// The scanner's camera resolution. Task rq1 step 4: 1920x1080. The read
+/// table measured the long mesh code reading at 0.2-0.3 of a 1080p frame and
+/// surviving tilt and glare that the old 720p frame could not; `high` (1280x720)
+/// was the issue #19 fix, `veryHighResolution` is what the table says the
+/// phone actually needs.
+const kScannerResolution = ResolutionPreset.veryHigh;
 
 /// The camera scanner (task rd27, issue #3; FOSS rework rd43): point the
 /// camera at the computer's QR code. The frames are decoded in pure Dart
@@ -48,6 +51,41 @@ class QrScanner extends StatefulWidget {
 
   @override
   State<QrScanner> createState() => _QrScannerState();
+
+  // A scanned code is a rhYdesk code when it carries one of the three text
+  // prefixes, or is a raw payload: a version byte followed by at least the
+  // canonical fields and the signature (task rn2 item 6). Every version byte
+  // up to 20 passes - versions this app cannot read (a newer rhYdesk's code,
+  // or the version-4 codes the 24 December test release cannot read) reach the
+  // bridge, which answers "This rhYdesk is too old, please update" instead of
+  // the scanner's "That is not a rhYdesk code". Printable ASCII (URLs, WiFi
+  // codes) starts above 20, so it stays the scanner's denial.
+  static bool isRhYdeskCode(String text) {
+    if (text.startsWith('RHYD1:') ||
+        text.startsWith('RHYD1P:') ||
+        text.startsWith('RHYDW1:')) {
+      return true;
+    }
+    if (text.length < 100) return false;
+    final first = text.codeUnitAt(0);
+    return first >= 1 && first <= 20;
+  }
+
+  // The version-4 invite scans as raw bytes; the Rust bridge takes text, so
+  // the bytes are wrapped into the RHYD1: text form (unpadded base64, as the
+  // encoder writes). Text codes pass through unchanged.
+  static String wrapScanned(String text) {
+    if (text.startsWith('RHYD1:') ||
+        text.startsWith('RHYD1P:') ||
+        text.startsWith('RHYDW1:')) {
+      return text;
+    }
+    final encoded = base64Url.encode(text.codeUnits.map((c) => c & 0xff).toList());
+    final end = encoded.endsWith('=')
+        ? encoded.length - encoded.lastIndexOf('=')
+        : 0;
+    return 'RHYD1:${encoded.substring(0, encoded.length - end)}';
+  }
 }
 
 enum _ScannerPhase {
@@ -119,6 +157,16 @@ class _QrScannerState extends State<QrScanner> with WidgetsBindingObserver {
   // 200 ms (~5/s), and the same code that stays in view fires once.
   final Stopwatch _throttle = Stopwatch()..start();
   final ScanGate _gate = ScanGate();
+
+  // Task rq1 step 5: the scanner says what it is doing. While live and no
+  // code has been read, it shows it is looking; after eight seconds without
+  // a decode it names the way to fix it. A code that is not a rhYdesk code
+  // is named as such. The camera-free way in is always on screen.
+  final Stopwatch _liveStarted = Stopwatch();
+  bool _everDecoded = false;
+  bool _showHint = false;
+  bool _wrongCode = false;
+  bool _torchOn = false;
 
   @override
   void initState() {
@@ -192,6 +240,15 @@ class _QrScannerState extends State<QrScanner> with WidgetsBindingObserver {
       );
       await controller.initialize();
       if (!mounted) return;
+      // Continuous autofocus (task rq1 step 4): a phone camera at a near
+      // screen refocuses as the user moves; a locked focus blurs the code.
+      // Best-effort: a camera without autofocus (or no platform at all, as
+      // in a widget test) simply keeps its focus.
+      try {
+        await controller.setFocusMode(FocusMode.auto);
+      } catch (_) {
+        // Ignore: autofocus is best-effort.
+      }
       await controller.startImageStream(_onCameraImage);
       _camera = controller;
       controller = null;
@@ -199,6 +256,12 @@ class _QrScannerState extends State<QrScanner> with WidgetsBindingObserver {
       // fires again rather than staying suppressed by the last session.
       _gate.rearm();
       _throttle
+        ..reset()
+        ..start();
+      _everDecoded = false;
+      _showHint = false;
+      _wrongCode = false;
+      _liveStarted
         ..reset()
         ..start();
       setState(() => _phase = _ScannerPhase.live);
@@ -222,7 +285,10 @@ class _QrScannerState extends State<QrScanner> with WidgetsBindingObserver {
   }
 
   // One camera frame: throttled, decoded on the Y plane only. Nothing is
-  // logged, stored or sent except the decoded text itself, once.
+  // logged, stored or sent except the decoded text itself, once. A raw
+  // version-4 invite (scanned as bytes) is wrapped back into the RHYD1: text
+  // form the Rust bridge takes; a code that is not a rhYdesk code is named
+  // as such instead of being handed on.
   void _onCameraImage(CameraImage image) {
     if (_phase != _ScannerPhase.live) return;
     if (_throttle.elapsedMilliseconds < 200) return;
@@ -236,8 +302,35 @@ class _QrScannerState extends State<QrScanner> with WidgetsBindingObserver {
       image.height,
       plane.bytesPerRow,
     );
-    final emit = _gate.feed(text);
+    if (text == null) {
+      if (!_everDecoded && !_showHint &&
+          _liveStarted.elapsedMilliseconds >= 8000) {
+        setState(() => _showHint = true);
+      }
+      return;
+    }
+    if (!QrScanner.isRhYdeskCode(text)) {
+      if (!_wrongCode) setState(() => _wrongCode = true);
+      return;
+    }
+    _everDecoded = true;
+    final emit = _gate.feed(QrScanner.wrapScanned(text));
     if (emit != null) widget.onScan(emit);
+  }
+
+  // The torch (task rq1 step 4): the flashlight lights a dim room so the
+  // screen code reads without glare. Best-effort: a camera without a torch
+  // simply keeps the button dark.
+  Future<void> _toggleTorch() async {
+    final camera = _camera;
+    if (camera == null) return;
+    final next = !_torchOn;
+    try {
+      await camera.setFlashMode(next ? FlashMode.torch : FlashMode.off);
+      if (mounted) setState(() => _torchOn = next);
+    } on CameraException {
+      // Ignore: the torch is best-effort.
+    }
   }
 
   // Try the camera again: tear down whatever is left, then start. A refusal
@@ -265,31 +358,110 @@ class _QrScannerState extends State<QrScanner> with WidgetsBindingObserver {
             children: [
               // The preview keeps its own aspect (the plugin's CameraPreview
               // does that); the black around it is the scanner's backdrop.
-              Center(child: CameraPreview(_camera!)),
-              // The guidance and the one way out, above the live preview.
+              // Pinch to zoom (task rq1 step 4): the gesture drives the
+              // camera's zoom level, so a code too small to read can be
+              // brought close without moving the phone.
+              InteractiveViewer(
+                maxScale: 4,
+                onInteractionUpdate: (details) {
+                  final camera = _camera;
+                  if (camera != null) {
+                    camera.setZoomLevel(details.scale.clamp(1.0, 4.0));
+                  }
+                },
+                child: Center(child: CameraPreview(_camera!)),
+              ),
+              // The guidance, the looking indicator and the one way out,
+              // above the live preview.
               SafeArea(
                 child: Padding(
                   padding: const EdgeInsets.all(16),
-                  child: Row(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
-                      Expanded(
-                        child: Text(
-                          widget.recipient == null ? 'Point the camera at the computer’s QR code'
-                              : 'Scan the host’s Quick Share QR to send it to ${widget.recipient}',
+                      Row(
+                        children: [
+                          Expanded(
+                            child: Text(
+                              widget.recipient == null ? 'Point the camera at the computer’s QR code'
+                                  : 'Scan the host’s Quick Share QR to send it to ${widget.recipient}',
 
-                          style: TextStyle(
-                            color: Colors.white,
-                            fontSize: 16,
-                            fontWeight: FontWeight.w600,
+                              style: TextStyle(
+                                color: Colors.white,
+                                fontSize: 16,
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
                           ),
+                          IconButton(
+                            onPressed: _toggleTorch,
+                            icon: Icon(
+                              _torchOn ? Icons.flashlight_on : Icons.flashlight_off,
+                              color: Colors.white,
+                            ),
+                            tooltip: 'Torch',
+                          ),
+                          IconButton(
+                            onPressed: widget.onClose,
+                            icon: const Icon(Icons.close, color: Colors.white),
+                            tooltip: 'Close',
+                          ),
+                        ],
+                      ),
+                      if (!_everDecoded) ...[
+                        const SizedBox(height: 8),
+                        Row(
+                          children: [
+                            // A steady dot, not a spinner: the text carries
+                            // the message, and an endlessly animating widget
+                            // would keep the frame clock busy for the whole
+                            // scan.
+                            Container(
+                              width: 10,
+                              height: 10,
+                              decoration: const BoxDecoration(
+                                color: Colors.white70,
+                                shape: BoxShape.circle,
+                              ),
+                            ),
+                            const SizedBox(width: 8),
+                            Text(
+                              _showHint
+                                  ? 'Move closer. Make the code bigger on the computer.'
+                                  : 'Looking for a code…',
+                              style: const TextStyle(
+                                color: Colors.white70,
+                                fontSize: 14,
+                              ),
+                            ),
+                          ],
                         ),
-                      ),
-                      IconButton(
-                        onPressed: widget.onClose,
-                        icon: const Icon(Icons.close, color: Colors.white),
-                        tooltip: 'Close',
-                      ),
+                      ],
+                      if (_wrongCode) ...[
+                        const SizedBox(height: 8),
+                        const Text(
+                          'That is not a rhYdesk code.',
+                          style: TextStyle(color: Colors.redAccent, fontSize: 14),
+                        ),
+                      ],
                     ],
+                  ),
+                ),
+              ),
+              // The camera-free way in is always on screen (task rq1 step 5):
+              // typing the twelve words never depends on the camera.
+              SafeArea(
+                child: Align(
+                  alignment: Alignment.bottomCenter,
+                  child: Padding(
+                    padding: const EdgeInsets.all(16),
+                    child: TextButton(
+                      onPressed: widget.onManual,
+                      child: const Text(
+                        'Enter the twelve words by hand',
+                        style: TextStyle(color: Colors.white),
+                      ),
+                    ),
                   ),
                 ),
               ),

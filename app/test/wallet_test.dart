@@ -6,11 +6,15 @@ import 'package:rhydesk/src/controller.dart';
 import 'package:rhydesk/src/fake_backend.dart';
 import 'package:rhydesk/src/native/api.dart';
 import 'package:rhydesk/src/native/wallet.dart';
+import 'package:rhydesk/src/wallet_tab.dart';
 
 /// Design 08: the wallet of remote desktops — add a desktop from its QR,
 /// send one, a selection or all, and the one-time link. The fake backend
 /// records every call; the link's phases are driven by the test itself.
 const int nowSecs = 1700000000;
+
+/// The unix second a retrying row's code stops being good (issue #39 step 2).
+const int claimDeadlineSecs = nowSecs + 305;
 final DateTime now =
     DateTime.fromMillisecondsSinceEpoch(nowSecs * 1000, isUtc: true);
 
@@ -123,6 +127,102 @@ void main() {
       ['wallet-send', 'qr', 'all'],
     ]);
     expect(find.text('2 desktops sent, valid for 300s.'), findsOneWidget);
+  });
+
+  testWidgets('the send dialog says works on the same network only when the '
+      'ticket carries no mesh block', (tester) async {
+    final backend = FakeBackend(machine: machine(), wallet: twoDesktops());
+    await openWallet(tester, backend);
+
+    // A QR send: the ticket carries no known client, so no mesh block.
+    await tester.tap(find.widgetWithText(FilledButton, 'Send'));
+    await tester.pumpAndSettle();
+    await tester.tap(dialogButton('Send'));
+    await tester.pumpAndSettle();
+    expect(find.text('Works on the same network only.'), findsOneWidget);
+
+    // The linked computer delivery: the host answered the mesh request, so
+    // the ticket carries the mesh block and the phone stays quiet.
+    await tester.tap(dialogButton('Done'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.widgetWithText(FilledButton, 'Send'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Linked computer'));
+    await tester.pumpAndSettle();
+    await tester.tap(dialogButton('Send'));
+    await tester.pumpAndSettle();
+    expect(find.text('Works on the same network only.'), findsNothing);
+  });
+
+  testWidgets('wallet rows say where the background claim stands',
+      (tester) async {
+    final backend = FakeBackend(machine: machine(), wallet: [
+      testWalletRow(
+        deviceId: 'desktop-a',
+        displayName: 'Studio PC',
+        paired: true,
+        claim: WalletClaim(state: WalletClaimState.ready, deadlineSecs: BigInt.zero),
+      ),
+      testWalletRow(
+        deviceId: 'desktop-b',
+        displayName: 'Laptop',
+        claim: WalletClaim(state: WalletClaimState.pairing, deadlineSecs: BigInt.zero),
+      ),
+      testWalletRow(
+        deviceId: 'desktop-c',
+        displayName: 'Office PC',
+        claim: WalletClaim(
+          state: WalletClaimState.retrying,
+          deadlineSecs: BigInt.from(claimDeadlineSecs),
+        ),
+      ),
+      testWalletRow(
+        deviceId: 'desktop-d',
+        displayName: 'Tablet',
+        claim: WalletClaim(state: WalletClaimState.expired, deadlineSecs: BigInt.zero),
+      ),
+    ]);
+    await openWallet(tester, backend);
+
+    // Issue #39 step 2: the add never waits, so every row shows what its
+    // claim is doing until the host answers or the code's window ends.
+    expect(find.textContaining('· Ready'), findsOneWidget);
+    expect(find.textContaining('· Pairing...'), findsOneWidget);
+    expect(
+      find.textContaining('Not reachable yet. Trying again until '
+          '${claimDeadlineText(BigInt.from(claimDeadlineSecs))}'),
+      findsOneWidget,
+    );
+    expect(find.textContaining('· Scan the code again'), findsOneWidget);
+  });
+
+  test('the claim deadline reads as a 12-hour clock, never military time', () {
+    final afternoon = DateTime(2023, 1, 1, 17, 5);
+    expect(
+      claimDeadlineText(BigInt.from(afternoon.millisecondsSinceEpoch ~/ 1000)),
+      '5:05 p.m.',
+    );
+    final morning = DateTime(2023, 1, 1, 9, 5);
+    expect(
+      claimDeadlineText(BigInt.from(morning.millisecondsSinceEpoch ~/ 1000)),
+      '9:05 a.m.',
+    );
+  });
+
+  testWidgets('the linked strip counts the ready desktops of the last bundle',
+      (tester) async {
+    final backend = FakeBackend(machine: machine(), link: LinkState(
+      phase: 'linked', peerName: 'Pixel', triedAddresses: [],
+      lastDelivery: ImportInfo(
+        added: BigInt.one,
+        alreadyPresent: BigInt.zero,
+        ready: BigInt.one,
+        identityChanged: const [],
+      ),
+    ));
+    await openWallet(tester, backend);
+
+    expect(find.textContaining('last bundle: 1 added, 1 ready'), findsOneWidget);
   });
 
   testWidgets('The link shows the code and phrase, and links on approval',

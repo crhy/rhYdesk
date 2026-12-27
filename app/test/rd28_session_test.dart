@@ -1,11 +1,13 @@
 import 'package:flutter/services.dart';
+import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart'
-    show BoxFit, Icons, Key, Offset, RawImage, TextField;
+    show BoxFit, FocusManager, Icons, Key, Offset, RawImage, TextField;
 import 'package:rhydesk/src/app.dart';
 import 'package:rhydesk/src/controller.dart';
 import 'package:rhydesk/src/fake_backend.dart';
 import 'package:rhydesk/src/native/api.dart';
+import 'package:rhydesk/src/native/flows.dart';
 import 'package:rhydesk/src/native/session.dart';
 import 'package:rhydesk/src/scanner_page.dart';
 import 'package:rhydesk/src/session_overlay.dart';
@@ -57,6 +59,7 @@ SessionState viewing({bool control = true}) => SessionState(
   route: '192.168.1.20:21001',
   granted: control ? ['view', 'control'] : ['view'],
   control: control,
+  clipboard: false,
 );
 
 /// Open the app, press Connect and land on the Connecting card.
@@ -226,7 +229,7 @@ void main() {
         friendlySessionReason(
           'transport failed: peer identity is not the pinned key',
         ),
-        'This computer\'s identity changed. Remove it here and pair it again.',
+        "This computer's key changed. Remove it here and pair it again.",
       );
       // An unmapped message that carries protocol words still never surfaces.
       expect(
@@ -265,6 +268,7 @@ void main() {
       phase: 'reconnecting',
       granted: [],
       control: false,
+      clipboard: false,
     );
     await tester.pump(const Duration(seconds: 1));
     expect(find.text('Reconnecting to Studio PC'), findsOneWidget);
@@ -313,8 +317,12 @@ void main() {
       await tester.pump();
       expect(find.textContaining('F11 leaves full screen'), findsNothing);
 
-      // F11 leaves full screen and is never sent to the host.
-      await tester.tap(find.byKey(const Key('session-frame')));
+      // F11 leaves full screen and is never sent to the host. Tap the real
+      // input surface — the frame's Listener, not the painted image — and
+      // assert it holds the focus the keystroke needs (issue #21).
+      await tester.tap(find.byKey(const Key('session-input')));
+      await tester.pump();
+      expect(FocusManager.instance.primaryFocus?.debugLabel, 'session-frame');
       final before = backend.spawned.length;
       await tester.sendKeyEvent(LogicalKeyboardKey.f11);
       await tester.pump();
@@ -377,6 +385,60 @@ void main() {
       expect(find.text('Enter'), findsOneWidget);
       expect(find.text('a'), findsOneWidget);
       expect(find.text('z'), findsOneWidget);
+
+      await tester.tap(find.byTooltip('Disconnect'));
+      await tester.pump();
+      await tester.pumpAndSettle();
+    },
+  );
+
+  testWidgets(
+    'the session warning is a red banner with one Dismiss, and the tap clears it',
+    (tester) async {
+      final backend = seededBackend();
+      await openConnected(tester, backend);
+
+      final nowSecsNow = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+      backend.session = SessionState(
+        phase: 'viewing',
+        alias: 'Studio PC',
+        deviceId: 'studio',
+        route: '192.168.1.20:21001',
+        granted: ['view', 'control'],
+        control: true,
+        clipboard: false,
+        warning: WarningInfo(
+          time: BigInt.from(nowSecsNow),
+          who: 'Unknown device',
+          address: '192.168.1.77',
+          place: '',
+          reason: 'Somebody is already connected',
+          known: false,
+          mesh: false,
+          more: 2,
+        ),
+      );
+      backend.frames.add(tinyFrame());
+      await tester.pump(const Duration(seconds: 1));
+
+      // qr4b step 7: big and on top - a bold title of at least 20 px, then
+      // separate lines for who, where, when and why, the folded attempts
+      // counted as "and 2 more attempts", in local time.
+      final title = tester.widget<Text>(find.text('Someone else is trying to connect'));
+      final titleStyle = title.style!;
+      expect(titleStyle.fontSize, greaterThanOrEqualTo(20));
+      expect(titleStyle.fontWeight, FontWeight.bold);
+      expect(find.text('Unknown device'), findsOneWidget);
+      expect(find.text('192.168.1.77'), findsOneWidget);
+      expect(find.text('Somebody is already connected'), findsOneWidget);
+      expect(find.textContaining('today at'), findsOneWidget);
+      expect(find.text('and 2 more attempts'), findsOneWidget);
+      expect(find.text('Dismiss'), findsOneWidget);
+
+      await tester.tap(find.text('Dismiss'));
+      await tester.pump(const Duration(seconds: 1));
+      expect(find.text('Dismiss'), findsNothing);
+      expect(find.text('Someone else is trying to connect'), findsNothing);
 
       await tester.tap(find.byTooltip('Disconnect'));
       await tester.pump();
@@ -529,7 +591,7 @@ void main() {
   });
 
   testWidgets(
-    'the lost-route ended card offers Update address and Exchange fresh QR',
+    'the lost-route ended card offers Use a new way in and Exchange fresh QR',
     (tester) async {
       final backend = seededBackend();
       final controller = await openConnected(tester, backend);
@@ -539,19 +601,20 @@ void main() {
         error: 'invalid input: no route for Studio PC: pair it first',
         granted: [],
         control: false,
+        clipboard: false,
       );
       await tester.pump(const Duration(seconds: 1));
       expect(find.text('Ended: No direct route from here.'), findsOneWidget);
-      expect(find.text('Update address'), findsOneWidget);
+      expect(find.text('Use a new way in'), findsOneWidget);
       expect(find.text('Exchange fresh QR'), findsOneWidget);
       expect(find.text('Close'), findsOneWidget);
 
-      // Update address stores the manual route and dials again on it; the
+      // Use a new way in stores the manual route and dials again on it; the
       // device id is resolved from the list because the session never connected.
-      await tester.tap(find.text('Update address'));
+      await tester.tap(find.text('Use a new way in'));
       await tester.pumpAndSettle();
       await tester.enterText(
-        find.widgetWithText(TextField, 'Address'),
+        find.widgetWithText(TextField, 'Way in'),
         '192.168.1.30:21001',
       );
       await tester.tap(find.text('Save'));
@@ -608,6 +671,7 @@ void main() {
         error: 'I/O error: Connection refused (os error 111)',
         granted: [],
         control: false,
+        clipboard: false,
       );
       await tester.pump(const Duration(seconds: 1));
       expect(
@@ -631,13 +695,14 @@ void main() {
       error: 'protocol error: host denied: access revoked',
       granted: [],
       control: false,
+      clipboard: false,
     );
     await tester.pump(const Duration(seconds: 1));
     expect(
       find.text('Ended: The computer declined the request.'),
       findsOneWidget,
     );
-    expect(find.text('Update address'), findsNothing);
+    expect(find.text('Use a new way in'), findsNothing);
     expect(find.text('Exchange fresh QR'), findsNothing);
     expect(find.text('Close'), findsOneWidget);
 

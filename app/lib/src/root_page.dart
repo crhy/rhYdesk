@@ -10,6 +10,7 @@ import 'native/api.dart';
 import 'session_overlay.dart';
 import 'theme.dart';
 import 'wallet_tab.dart';
+import 'warning_banner.dart';
 import 'widgets.dart';
 
 /// The window: first run, or the three tabs — Computers, Access and the
@@ -26,10 +27,32 @@ class RootPage extends StatefulWidget {
 }
 
 class _RootPageState extends State<RootPage> {
+  // The auto first run (task rn1) opens the share dialog once, right after
+  // the identity is created, so a fresh install lands on the QR code with no
+  // question; a machine that already has computers keeps its own window.
+  bool _shareAutoShown = false;
+
   @override
   void initState() {
     super.initState();
     widget.controller.addListener(_onController);
+  }
+
+  void _maybeOpenShare() {
+    final controller = widget.controller;
+    if (_shareAutoShown || !controller.justCompletedFirstRun) return;
+    // The backend reports a default (empty-phase) share state before any
+    // window is opened, so "no window open" means no phase, not a null state.
+    final share = controller.share;
+    if ((share != null && share.phase.isNotEmpty) ||
+        controller.computers.isNotEmpty) {
+      return;
+    }
+    _shareAutoShown = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      showShareDialog(context, controller, title: 'Show QR code');
+    });
   }
 
   @override
@@ -55,6 +78,7 @@ class _RootPageState extends State<RootPage> {
     if (controller.firstRunNeeded) {
       return Scaffold(body: FirstRunPage(controller: controller));
     }
+    _maybeOpenShare();
     // No autofocus node here: the active tab owns the initial focus, so the
     // tab's own CallbackShortcuts (F2, Ctrl+F) receive bubbled key events.
     // Ctrl+N is bound here and still fires because this Focus is an ancestor.
@@ -74,7 +98,14 @@ class _RootPageState extends State<RootPage> {
                 _BottomStrip(controller: controller),
               ],
             ),
-            body: LayoutBuilder(
+            body: Column(
+              children: [
+                if (controller.daemonUi?.warning != null)
+                  _HostWarning(controller: controller),
+                if (controller.daemonUi?.replace != null)
+                  _HostReplace(controller: controller),
+                Expanded(
+                  child: LayoutBuilder(
           builder: (context, constraints) {
             final width = constraints.maxWidth;
             if (width >= 900) {
@@ -139,6 +170,9 @@ class _RootPageState extends State<RootPage> {
               ],
             );
           },
+                  ),
+                ),
+              ],
             ),
           ),
           if (controller.daemonUi?.consent != null)
@@ -200,7 +234,6 @@ class _ConsentOverlay extends StatelessWidget {
                         fontSize: 20, fontWeight: FontWeight.w600),
                   ),
                   const SizedBox(height: 8),
-                  Text('Fingerprint ${consent.fingerprint}'),
                   Text('Requested: ${consent.requested.join(', ')}'),
                   if (countdown != null) ...[
                     const SizedBox(height: 8),
@@ -243,6 +276,95 @@ class _ConsentOverlay extends StatelessWidget {
             ),
           ),
         ),
+      ),
+    );
+  }
+}
+
+/// The owner's answers on the red warning: a white outline, so they read as
+/// buttons on red.
+final ButtonStyle _answerButton = OutlinedButton.styleFrom(
+  foregroundColor: Colors.white,
+  side: const BorderSide(color: Colors.white),
+);
+
+/// The host's red warning (issue #40): somebody else tried to connect while a
+/// session runs, so their attempt was refused. It names who tried, from where
+/// and from what place, when and why, and offers the owner's answers -
+/// "Revoke this device" for a known device, "Block this stranger" for a
+/// stranger, "Block this device" for a mesh visitor - beside "Dismiss".
+class _HostWarning extends StatelessWidget {
+  const _HostWarning({required this.controller});
+
+  final Controller controller;
+
+  @override
+  Widget build(BuildContext context) {
+    final warning = controller.daemonUi?.warning;
+    if (warning == null) return const SizedBox.shrink();
+    // A mesh visitor's address is the loopback sentinel every mesh device
+    // shares, so the warning blocks the proven device instead; without a
+    // proven device ID there is nothing to block on (qr4b step 1), leaving
+    // only Dismiss.
+    final Widget? action = warning.mesh
+        ? (warning.device != null
+            ? OutlinedButton(
+                onPressed: () => controller.blockDaemonDevice(warning.device!),
+                style: _answerButton,
+                child: const Text('Block this device'),
+              )
+            : null)
+        : warning.known && warning.device != null
+            ? OutlinedButton(
+                onPressed: () =>
+                    controller.revokeDaemonDevice(warning.device!),
+                style: _answerButton,
+                child: const Text('Revoke this device'),
+              )
+            : OutlinedButton(
+                onPressed: () => controller.blockDaemonAddress(warning.address),
+                style: _answerButton,
+                child: const Text('Block this stranger'),
+              );
+    return SafeArea(
+      bottom: false,
+      child: WarningBanner(
+        warning: warning,
+        onDismiss: controller.dismissDaemonWarning,
+        action: action,
+      ),
+    );
+  }
+}
+
+/// The calm blue line (task qr4c step 2): one of the owner's own devices is
+/// trying to connect while another session runs. "Let it in" ends the running
+/// session and serves the newcomer; "Dismiss" keeps it.
+class _HostReplace extends StatelessWidget {
+  const _HostReplace({required this.controller});
+
+  final Controller controller;
+
+  @override
+  Widget build(BuildContext context) {
+    final replace = controller.daemonUi?.replace;
+    if (replace == null) return const SizedBox.shrink();
+    // Issue #5: the newcomer's stored record says what it runs, so the banner
+    // draws its logo rather than a generic hub.
+    final matching = controller.computers
+        .where((computer) => computer.fingerprint == replace.fingerprint)
+        .toList();
+    final row = matching.isEmpty ? null : matching.first;
+    return SafeArea(
+      bottom: false,
+      child: ReplaceBanner(
+        replace: replace,
+        platform: row?.platform ?? 'Linux',
+        system: row?.system,
+        onLetItIn: () =>
+            controller.answerDaemonReplace(id: replace.id, answer: 'let_in'),
+        onDismiss: () =>
+            controller.answerDaemonReplace(id: replace.id, answer: 'dismiss'),
       ),
     );
   }
@@ -324,12 +446,6 @@ class _BottomStrip extends StatelessWidget {
                           fontWeight: FontWeight.w600,
                         ),
                       ),
-                      Text(
-                        machine.fingerprint,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: Theme.of(context).textTheme.bodySmall,
-                      ),
                     ],
                   ),
                 ),
@@ -369,7 +485,9 @@ class _BottomStrip extends StatelessWidget {
               onSelectionChanged: (values) => controller.setTheme(values.first),
             ),
           const SizedBox(width: 8),
-          OutlinedButton(
+          // The big main button (task rq1 step 6): showing the code is the
+          // first thing a new host does, so it is filled, not outlined.
+          FilledButton(
             onPressed: () =>
                 showShareDialog(context, controller, title: 'Show QR code'),
             child: const Text('Show QR code'),
@@ -435,6 +553,9 @@ class _DetailsColumn extends StatelessWidget {
             style: const TextStyle(fontSize: 18, fontWeight: FontWeight.w600),
           ),
           const SizedBox(height: 8),
+          // The raw identity lives under the Expert label (task rn1): the
+          // names and numbers a helper asks for, nothing a newcomer needs.
+          Text('Expert', style: Theme.of(context).textTheme.bodySmall),
           Text('Fingerprint: ${machine.fingerprint}'),
           Text('Device ID: ${machine.deviceId}'),
           Text('Incoming: ${machine.incomingEnabled ? 'on' : 'off'}'),
@@ -498,6 +619,14 @@ class _DetailsColumn extends StatelessWidget {
             'Announces every session on the desktop; the indicator never turns off.',
             style: Theme.of(context).textTheme.bodySmall,
           ),
+          const SizedBox(height: 8),
+          // The warning's place comes from this database, on this computer
+          // only (issue #40 step 3); the credit belongs where the owner looks.
+          Text(
+            'Place data: DB-IP Country Lite, © DB-IP.com, CC BY 4.0. It ships '
+            'with the package and is never fetched at run time.',
+            style: Theme.of(context).textTheme.bodySmall,
+          ),
         ],
       ),
     );
@@ -512,6 +641,7 @@ class _DetailsColumn extends StatelessWidget {
           style: const TextStyle(fontSize: 18, fontWeight: FontWeight.w600),
         ),
         const SizedBox(height: 8),
+        Text('Expert', style: Theme.of(context).textTheme.bodySmall),
         Text('Advertised name: ${row.advertisedName}'),
         Text('Platform: ${row.platform}'),
         Text('Device ID: ${row.deviceId}'),

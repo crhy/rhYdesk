@@ -126,6 +126,23 @@ impl WindowsCapturer {
         self.frame_gdi()
     }
 
+    /// Whether the desktop delivered a new frame since the last call. DXGI
+    /// Desktop Duplication answers with a zero-wait acquisition (no copy when
+    /// static); the GDI fallback cannot know, so it always answers true and
+    /// the caller compares pixels (issue #35).
+    pub fn screen_changed(&mut self) -> bool {
+        match self.dxgi.as_mut() {
+            Some(dxgi) => dxgi.screen_changed().unwrap_or(true),
+            None => true,
+        }
+    }
+
+    /// The current frame timestamp in milliseconds, for a frame encoded
+    /// without a grab (issue #35's liveness frame).
+    pub fn timestamp_ms(&mut self) -> u64 {
+        self.timestamps.timestamp_ms()
+    }
+
     /// One frame through DXGI Desktop Duplication ([`super::dxgi`]).
     fn frame_dxgi(&mut self) -> Result<Frame<'_>> {
         let Some(dxgi) = self.dxgi.as_mut() else {

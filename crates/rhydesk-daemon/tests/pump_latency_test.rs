@@ -333,6 +333,10 @@ fn establish(
     let hello = Hello {
         v: HELLO_VERSION,
         public_key: hex_encode(controller.public_key().as_bytes()),
+        ticket: false,
+        name: None,
+        mesh_only: false,
+        probe: false,
     };
     rhydesk_daemon::protocol::write_bounded(
         &mut stream,

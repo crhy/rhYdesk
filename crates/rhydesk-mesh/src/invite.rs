@@ -133,12 +133,24 @@ pub(crate) fn headscale_cli(
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
-/// Read one `key: "value"` line from a configuration this crate rendered.
+/// Read one `key: value` line from an owner configuration. This crate renders
+/// the value quoted (`key: "value"`); an owner's own YAML may leave it unquoted
+/// (`key: value`, task rq1 step 7), so both are read.
 pub(crate) fn config_string_value(config: &str, key: &str) -> Option<String> {
-    config
-        .lines()
-        .find_map(|line| line.strip_prefix(&format!("{key}: \"")))
-        .map(|rest| rest.trim_end_matches('"').to_string())
+    let prefix = format!("{key}:");
+    config.lines().find_map(|line| {
+        let rest = line.strip_prefix(&prefix)?.trim();
+        // The rendered form is quoted; an owner's own line may not be.
+        let unquoted = rest
+            .strip_prefix('"')
+            .and_then(|value| value.strip_suffix('"'))
+            .unwrap_or(rest);
+        if unquoted.is_empty() {
+            None
+        } else {
+            Some(unquoted.to_string())
+        }
+    })
 }
 
 pub(crate) fn json_u64(text: &str, field: &str) -> Option<u64> {
@@ -250,6 +262,24 @@ mod tests {
             .lines()
             .map(str::to_string)
             .collect()
+    }
+
+    /// Task rq1 step 7: an owner's own YAML may leave the value unquoted; both
+    /// the rendered quoted form and an unquoted one are read.
+    #[test]
+    fn an_owner_config_with_an_unquoted_server_url_is_read_too() {
+        let quoted = "server_url: \"https://owner:8443\"\n";
+        assert_eq!(
+            config_string_value(quoted, "server_url").as_deref(),
+            Some("https://owner:8443"),
+            "the rendered quoted form is read"
+        );
+        let unquoted = "server_url: https://owner:8443\n";
+        assert_eq!(
+            config_string_value(unquoted, "server_url").as_deref(),
+            Some("https://owner:8443"),
+            "an owner's unquoted YAML is read too"
+        );
     }
 
     #[test]

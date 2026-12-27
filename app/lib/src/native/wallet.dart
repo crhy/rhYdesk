@@ -5,12 +5,14 @@
 
 import 'api.dart';
 import 'frb_generated.dart';
+import 'lib.dart';
 
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
-// These functions are ignored because they are not marked as `pub`: `attempt_join`, `cancel_join_run`, `cancel_link_run`, `default_join_dial`, `deliver_to_computer`, `deliver_to_file`, `fail_join`, `fail`, `forward_in`, `handle_claim`, `handoff_host`, `hex_decode`, `hex_encode`, `hex_to_array`, `import_delivery`, `import_info`, `join_link_in_with_mesh`, `join_over_stream`, `link_code`, `link_payload_fits`, `load_links`, `load_vault_identity`, `machine_name`, `parse_device_id`, `race_join_connects`, `read_bounded_file`, `receive_handoff`, `redeem_reason`, `refuse`, `remove_wallet_in`, `rename_wallet_in`, `resolve_invitation`, `run_join`, `run_link`, `save_link_card`, `save_linked_computer`, `save_links`, `selection_from`, `send_link_payload`, `send_outcome`, `service_route`, `set_owner_only`, `start_link_in`, `start_link_with_invitation_in`, `wait_for_answer`, `wallet_add_file_in`, `wallet_add_qr_in`, `wallet_added_from`, `wallet_import_file_in`, `wallet_import_qr_in`, `wallet_list_in`, `wallet_row`, `wallet_send_in`, `wipe_wallet_in`
-// These types are ignored because they are neither used by any `pub` functions nor (for structs and enums) marked `#[frb(unignore)]`: `ApprovalSlot`, `ClaimResult`, `DeliveryOutcome`, `JoinResult`, `JoinRun`, `LinkAnswer`, `LinkCard`, `LinkRun`, `LinksFile`, `WaitResult`
-// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `eq`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`
+// These functions are ignored because they are not marked as `pub`: `attempt_join`, `cancel_join_run`, `cancel_link_run`, `claim_of`, `claim_pair`, `default_join_dial`, `deliver_to_computer`, `deliver_to_file`, `fail_join`, `fail`, `forward_in`, `handle_claim`, `handoff_host`, `hex_decode`, `hex_encode`, `hex_to_array`, `import_delivery`, `import_info`, `join_over_stream`, `keep_open`, `link_code`, `link_payload_fits`, `live`, `load_links`, `load_vault_identity`, `machine_name`, `mesh_window`, `pair_entry`, `parse_device_id`, `race_join_connects`, `read_bounded_file`, `receive_handoff`, `redeem_reason`, `refuse`, `remove_wallet_in`, `rename_wallet_in`, `request_mesh_key_from_host`, `resolve_invitation`, `run_claim`, `run_join`, `run_link`, `save_link_card`, `save_linked_computer`, `save_links`, `selection_from`, `send_link_payload`, `send_outcome`, `service_route`, `set_owner_only`, `start_claim`, `start_link_in`, `wait_for_answer`, `wallet_add_file_in`, `wallet_add_qr_in_with`, `wallet_add_qr_in`, `wallet_added_from`, `wallet_import_file_in`, `wallet_import_qr_in`, `wallet_list_in`, `wallet_row`, `wallet_send_in`, `wipe_wallet_in`
+// These functions are ignored because they have generic arguments: `join_link_in_with_mesh`
+// These types are ignored because they are neither used by any `pub` functions nor (for structs and enums) marked `#[frb(unignore)]`: `ApprovalSlot`, `ClaimEnv`, `ClaimResult`, `ClaimRun`, `DeliveryOutcome`, `JoinResult`, `JoinRun`, `LinkAnswer`, `LinkCard`, `LinkRun`, `LinksFile`, `WaitResult`
+// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `eq`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`
 
 /// The desktops in the wallet (design section 08).
 List<WalletRow> walletList() => RustLib.instance.api.crateWalletWalletList();
@@ -37,8 +39,9 @@ void walletRemove({required String deviceId}) =>
 void walletWipe() => RustLib.instance.api.crateWalletWalletWipe();
 
 /// Send one, a selection or all desktops to any rhYdesk client (design
-/// section 08). The host still asks - a desktop the wallet sent needs the
-/// host's approval on first connect; nothing here grants access.
+/// section 08). Every entry the phone paired with carries a pairing ticket,
+/// so its client connects without the host asking (issue #39 step 2); an
+/// unpaired entry still needs the host's approval on first connect.
 SendInfo walletSend({required WalletSendRequest request}) =>
     RustLib.instance.api.crateWalletWalletSend(request: request);
 
@@ -62,6 +65,27 @@ ImportInfo walletImportFile({required String path}) =>
 LinkState walletLinkStart() =>
     RustLib.instance.api.crateWalletWalletLinkStart();
 
+/// Start a link from an invitation the test issued itself (task rd58b): the
+/// mesh-join tests drive the host side of the join race against a version-3
+/// invitation carrying the owner's mesh invite, so the book that issued it -
+/// and consumes the claim - rides along. The enrollment integration test
+/// (issue #27) drives it against a real owner.
+Future<LinkState> startLinkWithInvitationIn({
+  required PathBuf dir,
+  required TcpListener listener,
+  required ArcIdentity identity,
+  required ArcStaticKeys keys,
+  required InvitationBook book,
+  required Invitation invitation,
+}) => RustLib.instance.api.crateWalletStartLinkWithInvitationIn(
+  dir: dir,
+  listener: listener,
+  identity: identity,
+  keys: keys,
+  book: book,
+  invitation: invitation,
+);
+
 /// Join a link: the phone scans the computer's QR, proves the invitation
 /// secret inside the session and waits for the computer's approval.
 LinkState walletLinkJoin({required String qrText, String? words}) => RustLib
@@ -82,6 +106,21 @@ void walletLinkApprove({required String answer}) =>
 /// mid-handshake, so the handles are detached.
 void walletLinkCancel() => RustLib.instance.api.crateWalletWalletLinkCancel();
 
+// Rust type: RustOpaqueMoi<flutter_rust_bridge::for_generated::RustAutoOpaqueInner<Arc < Identity >>>
+abstract class ArcIdentity implements RustOpaqueInterface {}
+
+// Rust type: RustOpaqueMoi<flutter_rust_bridge::for_generated::RustAutoOpaqueInner<Arc < StaticKeys >>>
+abstract class ArcStaticKeys implements RustOpaqueInterface {}
+
+// Rust type: RustOpaqueMoi<flutter_rust_bridge::for_generated::RustAutoOpaqueInner<Invitation>>
+abstract class Invitation implements RustOpaqueInterface {}
+
+// Rust type: RustOpaqueMoi<flutter_rust_bridge::for_generated::RustAutoOpaqueInner<InvitationBook>>
+abstract class InvitationBook implements RustOpaqueInterface {}
+
+// Rust type: RustOpaqueMoi<flutter_rust_bridge::for_generated::RustAutoOpaqueInner<TcpListener>>
+abstract class TcpListener implements RustOpaqueInterface {}
+
 /// What an import did on the receiving computer.
 class ImportInfo {
   /// Desktops added as Pending - never approved.
@@ -90,12 +129,17 @@ class ImportInfo {
   /// Desktops already in the client's list.
   final BigInt alreadyPresent;
 
+  /// Desktops the bundle carried a ticket for, so they connect without the
+  /// host asking (issue #39 step 2).
+  final BigInt ready;
+
   /// Known device IDs whose key changed, reported without overwriting.
   final List<String> identityChanged;
 
   const ImportInfo({
     required this.added,
     required this.alreadyPresent,
+    required this.ready,
     required this.identityChanged,
   });
 
@@ -104,7 +148,10 @@ class ImportInfo {
 
   @override
   int get hashCode =>
-      added.hashCode ^ alreadyPresent.hashCode ^ identityChanged.hashCode;
+      added.hashCode ^
+      alreadyPresent.hashCode ^
+      ready.hashCode ^
+      identityChanged.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -113,6 +160,7 @@ class ImportInfo {
           runtimeType == other.runtimeType &&
           added == other.added &&
           alreadyPresent == other.alreadyPresent &&
+          ready == other.ready &&
           identityChanged == other.identityChanged;
 }
 
@@ -224,12 +272,19 @@ class SendInfo {
   /// Where it was delivered: "qr", "file" or "computer".
   final String deliveredTo;
 
+  /// Whether the signed tickets carry no mesh block, so a client that
+  /// imports them works on the same network only (issue #39 step 1): the
+  /// host was unreachable when the ticket was signed, or the delivery
+  /// carries no known client to ask. The phone says so.
+  final bool sameNetworkOnly;
+
   const SendInfo({
     required this.bundleId,
     required this.entryCount,
     this.qrText,
     required this.expiresInSecs,
     required this.deliveredTo,
+    required this.sameNetworkOnly,
   });
 
   @override
@@ -238,7 +293,8 @@ class SendInfo {
       entryCount.hashCode ^
       qrText.hashCode ^
       expiresInSecs.hashCode ^
-      deliveredTo.hashCode;
+      deliveredTo.hashCode ^
+      sameNetworkOnly.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -249,7 +305,8 @@ class SendInfo {
           entryCount == other.entryCount &&
           qrText == other.qrText &&
           expiresInSecs == other.expiresInSecs &&
-          deliveredTo == other.deliveredTo;
+          deliveredTo == other.deliveredTo &&
+          sameNetworkOnly == other.sameNetworkOnly;
 }
 
 /// What was added to the wallet.
@@ -263,15 +320,26 @@ class WalletAdded {
   /// The display name the desktop advertises.
   final String displayName;
 
+  /// Whether the claim against the host succeeded at add time (issue #39
+  /// step 1): `false` means the host was unreachable and the entry waits
+  /// unpaired, so a send carries no ticket for it. Issue #39 step 2: the
+  /// add never waits, so this is `false` and [`WalletRow::claim`] says where
+  /// the background claim stands.
+  final bool paired;
+
   const WalletAdded({
     required this.deviceId,
     required this.fingerprint,
     required this.displayName,
+    required this.paired,
   });
 
   @override
   int get hashCode =>
-      deviceId.hashCode ^ fingerprint.hashCode ^ displayName.hashCode;
+      deviceId.hashCode ^
+      fingerprint.hashCode ^
+      displayName.hashCode ^
+      paired.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -280,7 +348,36 @@ class WalletAdded {
           runtimeType == other.runtimeType &&
           deviceId == other.deviceId &&
           fingerprint == other.fingerprint &&
-          displayName == other.displayName;
+          displayName == other.displayName &&
+          paired == other.paired;
+}
+
+/// Where an entry's background claim stands (issue #39 step 2): the add
+/// returns at once and the row polls this, so scanning a code never freezes
+/// the window.
+class WalletClaim {
+  /// One of the `CLAIM_STATE_*` words.
+  final String state;
+
+  /// The unix second the invitation stops being good - when the row turns to
+  /// "Scan the code again" - and `0` once the entry is paired.
+  final BigInt deadlineSecs;
+
+  const WalletClaim({required this.state, required this.deadlineSecs});
+
+  static Future<WalletClaim> default_() =>
+      RustLib.instance.api.crateWalletWalletClaimDefault();
+
+  @override
+  int get hashCode => state.hashCode ^ deadlineSecs.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is WalletClaim &&
+          runtimeType == other.runtimeType &&
+          state == other.state &&
+          deadlineSecs == other.deadlineSecs;
 }
 
 /// One desktop in the wallet: its public card only (design section 08).
@@ -300,12 +397,23 @@ class WalletRow {
   /// Endpoint hints as "ip:port" strings.
   final List<String> hints;
 
+  /// Whether the phone claimed this host's invitation (issue #39 step 1):
+  /// a paired entry carries a ticket on send and connects without the
+  /// host asking.
+  final bool paired;
+
+  /// Where the entry's background claim stands (issue #39 step 2): what the
+  /// row shows while the host is being reached.
+  final WalletClaim claim;
+
   const WalletRow({
     required this.deviceId,
     required this.fingerprint,
     required this.displayName,
     required this.platform,
     required this.hints,
+    required this.paired,
+    required this.claim,
   });
 
   @override
@@ -314,7 +422,9 @@ class WalletRow {
       fingerprint.hashCode ^
       displayName.hashCode ^
       platform.hashCode ^
-      hints.hashCode;
+      hints.hashCode ^
+      paired.hashCode ^
+      claim.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -325,7 +435,9 @@ class WalletRow {
           fingerprint == other.fingerprint &&
           displayName == other.displayName &&
           platform == other.platform &&
-          hints == other.hints;
+          hints == other.hints &&
+          paired == other.paired &&
+          claim == other.claim;
 }
 
 /// What the app asks [`wallet_send`] to do.

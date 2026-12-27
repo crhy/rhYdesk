@@ -95,11 +95,20 @@ fn rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
+/// The crates whose hand-written `unsafe` sites this audit covers (task rk3n
+/// step 8): this crate and the embedded mesh client, whose Windows Winsock
+/// hand-over is the newest unsafe code.
+fn audited_src_dirs() -> Vec<PathBuf> {
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+    vec![manifest.join("src"), manifest.join("../rhydesk-tsnet/src")]
+}
+
 #[test]
 fn every_unsafe_site_has_a_safety_comment() {
-    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let mut files = Vec::new();
-    rs_files(&src, &mut files);
+    for src in audited_src_dirs() {
+        rs_files(&src, &mut files);
+    }
     let mut failures = Vec::new();
     for file in &files {
         let source = fs::read_to_string(file).expect("read source file");

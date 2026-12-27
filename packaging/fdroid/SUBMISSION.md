@@ -24,7 +24,8 @@ rhYdesk Wallet is the Android half of rhYdesk, a peer-to-peer remote desktop:
 you scan the QR code shown by a Linux (Spaced) computer running the rhYdesk
 host, the host approves the pairing with a consent dialog, and from then on
 the phone shows and controls that computer — pointer, keyboard, and video —
-over an end-to-end Noise-encrypted WireGuard-style session. There are no
+over an end-to-end encrypted session: Noise XX via the snow library, with
+ed25519/x25519/chacha20poly1305. There are no
 accounts, no relays, no rendezvous servers and no telemetry: discovery is
 LAN-only when the user enables it, and every session is a direct connection
 between two devices the user paired. Screenshots and the store listing live
@@ -40,7 +41,8 @@ must run. rhYdesk Wallet pairs by scanning the host's QR code directly — no
 server involved at all — and the host approves every new client explicitly
 and can revoke a client instantly. The crypto (Noise XX pattern with
 ed25519/x25519/chacha20poly1305) is built on established libraries (snow, dalek); it has not had an independent
-security audit yet, the
+security audit yet, and docs/RELEASE.md plans one before the invitation and
+transport formats are frozen. The
 QR stack is fully FOSS (camera plugin + pure-Dart zxing2 decoder), and the
 app builds from source with no proprietary blobs: verified with `fdroid
 scanner` and by class-listing the release APK (no com.google.*, no
@@ -168,10 +170,12 @@ com.huawei.*).
   `com.google.*`/`com.huawei.*`; the QR stack is camera (Apache-2.0) + zxing2
   (BSD); `dependenciesInfo` is disabled because AGP otherwise hides a
   Play-encrypted blob the scanner can't inspect.
-* **License `AGPL-3.0-or-later`**: the workspace `Cargo.toml` and every
-  source header say AGPL; RustDesk-derived files carry "(AGPL-3.0)" and the
-  root LICENSE is the AGPL-3.0 text. `-or-later` is declared because the
-  project does not pin a later version; fdroiddata accepts the SPDX id.
+* **License `GPL-3.0-or-later`**: the root LICENSE is the rhY License 1.0, a
+  modified GPL 3 whose point 7 offers the work under GPL-3.0-or-later, which is
+  the SPDX id fdroiddata accepts; the workspace `Cargo.toml` names
+  `LicenseRef-rhY-1.0 OR GPL-3.0-or-later`. RustDesk-derived files carry
+  "(AGPL-3.0)" headers and keep their terms, and the AGPL text ships in
+  `LICENSES/AGPL-3.0.txt`.
 
 ## Pre-submission blockers left for rhY
 

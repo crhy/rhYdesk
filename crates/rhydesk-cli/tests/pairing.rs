@@ -1,7 +1,7 @@
 //! End-to-end pairing: two `rhydesk` processes in temporary data directories
 //! on 127.0.0.1 pair over the real transport. Both ends must show the same
-//! verification phrase, the host answers the stdin prompt, and both list each
-//! other afterwards. A recording proxy proves the pairing secret never rides
+//! verification phrase, the host approves a proving claim without asking
+//! (issue #39), and both list each other afterwards. A recording proxy proves the pairing secret never rides
 //! in the clear before the Noise handshake; a denied claimant leaves the
 //! invitation usable; an approved device recovers its receipt without a new
 //! invitation; wrong words, a reused invitation and a revoked device are all
@@ -16,7 +16,15 @@ use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use rhydesk_core::messages::{SessionMessage, SessionOutcome};
+use rhydesk_core::preface::{
+    read_preface, write_preface, ClientPreface, HostPreface, PREFACE_VERSION,
+};
+use rhydesk_identity::Identity;
+use rhydesk_invite::{seal_proof, Invitation, SECRET_LEN};
+use rhydesk_transport::{connect, SessionConfig, StaticKeys};
 
 const BIN: &str = env!("CARGO_BIN_EXE_rhydesk");
 
@@ -58,10 +66,9 @@ impl Drop for TempDir {
     }
 }
 
-/// A spawned `rhydesk` process with all three pipes connected.
+/// A spawned `rhydesk` process with its output pipes connected.
 struct Proc {
     child: Child,
-    stdin: std::process::ChildStdin,
     stdout: BufReader<std::process::ChildStdout>,
     stderr: BufReader<std::process::ChildStderr>,
 }
@@ -69,7 +76,6 @@ struct Proc {
 impl Proc {
     fn new(mut child: Child) -> Self {
         Self {
-            stdin: child.stdin.take().expect("stdin is piped"),
             stdout: BufReader::new(child.stdout.take().expect("stdout is piped")),
             stderr: BufReader::new(child.stderr.take().expect("stderr is piped")),
             child,
@@ -103,11 +109,6 @@ impl Proc {
             "expected a line starting {prefix:?}; the stream ended after {seen:?}; \
              status: {status}; stderr: {stderr}"
         );
-    }
-
-    fn write_line(&mut self, text: &str) {
-        self.stdin.write_all(text.as_bytes()).unwrap();
-        self.stdin.flush().unwrap();
     }
 
     /// Collect everything the process still writes, then reap it.
@@ -225,6 +226,45 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
+/// A raw claimant that completes the preface and the handshake but seals its
+/// possession proof over a different secret: the host refuses it inside the
+/// session and the returned reason is the host's denial.
+fn claim_with_wrong_proof(host_arg: &str, invitation: &Invitation) -> String {
+    let identity = Identity::generate();
+    let keys = StaticKeys::generate();
+    let mut stream = TcpStream::connect(host_arg).expect("connect to the host");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .expect("a read timeout");
+    let preface = ClientPreface {
+        v: PREFACE_VERSION,
+        public_key: hex(identity.public_key().as_bytes()),
+        invitation: Some(invitation.id().to_hex()),
+        receipt: None,
+    };
+    write_preface(&mut stream, &preface).expect("the preface is written");
+    let bytes = read_preface(&mut stream).expect("the host answers");
+    let host_preface: HostPreface = serde_json::from_slice(&bytes).expect("a host preface");
+    assert_eq!(host_preface.invitation, Some(invitation.id().to_hex()));
+    let config = SessionConfig::new(*invitation.host_public_key())
+        .with_remote_static_key(invitation.host_static_key());
+    let mut session = connect(&identity, &keys, &config, stream).expect("the handshake");
+    let wrong_secret = [9u8; SECRET_LEN];
+    let proof = seal_proof(&wrong_secret, session.handshake_hash());
+    let message = SessionMessage {
+        r#type: "pair".to_string(),
+        name: Some("Laptop".to_string()),
+        proof: Some(hex(&proof)),
+    };
+    session
+        .send(&serde_json::to_vec(&message).expect("the message encodes"))
+        .expect("the pair message is sent");
+    let mut buffer = Vec::new();
+    session.recv(&mut buffer).expect("the host decides");
+    let outcome: SessionOutcome = serde_json::from_slice(&buffer).expect("the decision decodes");
+    outcome.reason.unwrap_or_else(|| "approved".to_string())
+}
+
 /// A recording TCP proxy between the client and the host: every byte that
 /// crosses is captured, so a test can prove what rode in the clear.
 fn start_proxy(host: SocketAddr) -> (SocketAddr, Arc<Mutex<Vec<u8>>>, JoinHandle<()>) {
@@ -316,14 +356,17 @@ fn pair_both_ends_show_the_same_phrase_and_list_each_other() {
         "both ends must show the same phrase"
     );
 
-    host.write_line("y\n");
+    // Issue #39: the host never asks. The approval stands on the proof alone.
     let approved = host.read_until("approved ");
     assert!(approved.contains("Laptop"), "{approved}");
 
     let (stdout, stderr, ok) = client.wait_output();
     assert!(ok, "the client must succeed: {stderr}");
     assert!(stdout.contains("paired with Studio"), "{stdout}");
-    assert!(stdout.contains("scope: view, control"), "{stdout}");
+    assert!(
+        stdout.contains("scope: view, control, clipboard"),
+        "{stdout}"
+    );
     host.kill();
 
     // The host saved the client and issued its grant; the client saved the host.
@@ -332,9 +375,51 @@ fn pair_both_ends_show_the_same_phrase_and_list_each_other() {
     let access = run_ok(host_dir.path(), &["access"]);
     assert!(access.contains("Laptop"), "{access}");
     assert!(access.contains("active"), "{access}");
-    assert!(access.contains("view, control"), "{access}");
+    assert!(access.contains("view, control, clipboard"), "{access}");
     let client_list = run_ok(client_dir.path(), &["list"]);
     assert!(client_list.contains("Studio"), "{client_list}");
+}
+
+/// Issue #39: a valid QR code is the permission. A claim that proves the
+/// secret is approved at once without the host waiting for an answer, and the
+/// grant carries view, control and clipboard.
+#[test]
+fn a_valid_qr_pairs_without_the_host_answering() {
+    let host_dir = TempDir::new("auto-host");
+    let client_dir = TempDir::new("auto-client");
+    run_ok(host_dir.path(), &["init"]);
+    run_ok(client_dir.path(), &["init"]);
+
+    let mut host = start_share(host_dir.path(), "Studio", false);
+    let port = listen_port(&host.read_until("listening on "));
+    let qr = qr_text(&host.read_until("qr: "));
+    let host_arg = format!("127.0.0.1:{port}");
+
+    let mut client = spawn(
+        client_dir.path(),
+        &[
+            "add",
+            qr.as_str(),
+            "--host",
+            host_arg.as_str(),
+            "--name",
+            "Laptop",
+        ],
+    );
+    host.read_until("verification phrase: ");
+    client.read_until("verification phrase: ");
+
+    // Nothing is written to the host's stdin: the proof alone approves.
+    let approved = host.read_until("approved ");
+    assert!(approved.contains("Laptop"), "{approved}");
+    let (stdout, stderr, ok) = client.wait_output();
+    assert!(ok, "the client must pair: {stderr}");
+    assert!(stdout.contains("paired with Studio"), "{stdout}");
+    assert!(
+        stdout.contains("scope: view, control, clipboard"),
+        "{stdout}"
+    );
+    host.kill();
 }
 
 #[test]
@@ -369,7 +454,6 @@ fn the_host_labels_the_claimant_with_the_name_its_machine_record_chose() {
         "both ends must show the same phrase"
     );
 
-    host.write_line("y\n");
     let approved = host.read_until("approved ");
     assert!(
         approved.contains("Road laptop"),
@@ -435,7 +519,6 @@ fn protected_words_round_trip_and_wrong_words_leave_the_invitation_usable() {
     );
     host.read_until("verification phrase: ");
     client.read_until("verification phrase: ");
-    host.write_line("y\n");
     let approved = host.read_until("approved ");
     assert!(approved.contains("Laptop"), "{approved}");
     let (stdout, stderr, ok) = client.wait_output();
@@ -485,27 +568,17 @@ fn a_denied_claimant_leaves_the_invitation_usable() {
     let port = listen_port(&host.read_until("listening on "));
     let qr = qr_text(&host.read_until("qr: "));
     let host_arg = format!("127.0.0.1:{port}");
+    let invitation = rhydesk_invite::decode_qr(&qr).expect("the QR decodes");
 
-    // The first claimant proves the secret, but the host says no.
-    let mut first = spawn(
-        client_dir.path(),
-        &[
-            "add",
-            qr.as_str(),
-            "--host",
-            host_arg.as_str(),
-            "--name",
-            "Laptop",
-        ],
+    // The first claimant proves nothing real: its proof is sealed over a
+    // different secret, so the host refuses it inside the session.
+    let reason = claim_with_wrong_proof(&host_arg, &invitation);
+    assert_eq!(reason, "possession proof does not verify");
+    let refused = host.read_until("claim refused: ");
+    assert!(
+        refused.contains("possession proof does not verify"),
+        "{refused}"
     );
-    host.read_until("verification phrase: ");
-    first.read_until("verification phrase: ");
-    host.write_line("n\n");
-    let denied = host.read_until("denied: ");
-    assert!(denied.contains("not approved"), "{denied}");
-    let (_, stderr, ok) = first.wait_output();
-    assert!(!ok, "the denied claim must fail");
-    assert!(stderr.contains("host denied: not approved"), "{stderr}");
 
     // The invitation was not consumed: a second claimant still pairs.
     let mut second = spawn(
@@ -521,7 +594,6 @@ fn a_denied_claimant_leaves_the_invitation_usable() {
     );
     host.read_until("verification phrase: ");
     second.read_until("verification phrase: ");
-    host.write_line("y\n");
     let approved = host.read_until("approved ");
     assert!(approved.contains("Laptop"), "{approved}");
     let (_, stderr, ok) = second.wait_output();
@@ -560,7 +632,6 @@ fn the_pairing_secret_never_rides_before_the_noise_handshake() {
     );
     host.read_until("verification phrase: ");
     client.read_until("verification phrase: ");
-    host.write_line("y\n");
     host.read_until("approved ");
     let (stdout, stderr, ok) = client.wait_output();
     assert!(ok, "the client must pair through the proxy: {stderr}");
@@ -607,7 +678,6 @@ fn receipt_recovery_returns_the_granted_scope_and_stops_after_revoke() {
     );
     host.read_until("verification phrase: ");
     first.read_until("verification phrase: ");
-    host.write_line("y\n");
     let approved = host.read_until("approved ");
     let client_device = device_id_from(&approved);
     assert!(!client_device.is_empty(), "{approved}");
@@ -628,7 +698,10 @@ fn receipt_recovery_returns_the_granted_scope_and_stops_after_revoke() {
         receipt.contains(&format!("receipt for {host_device}")),
         "{receipt}"
     );
-    assert!(receipt.contains("scope: view, control"), "{receipt}");
+    assert!(
+        receipt.contains("scope: view, control, clipboard"),
+        "{receipt}"
+    );
 
     // After revoke the same device can no longer recover its receipt.
     run_ok(host_dir.path(), &["revoke", client_device.as_str()]);
@@ -664,7 +737,6 @@ fn a_reused_invitation_is_rejected() {
     );
     host.read_until("verification phrase: ");
     first.read_until("verification phrase: ");
-    host.write_line("y\n");
     host.read_until("approved ");
     let (stdout, stderr, ok) = first.wait_output();
     assert!(ok, "the first claim must pair: {stderr}");
@@ -722,7 +794,6 @@ fn a_revoked_device_is_refused_even_with_a_fresh_invitation() {
     );
     host.read_until("verification phrase: ");
     first.read_until("verification phrase: ");
-    host.write_line("y\n");
     let approved = host.read_until("approved ");
     let client_device = device_id_from(&approved);
     assert!(!client_device.is_empty(), "{approved}");

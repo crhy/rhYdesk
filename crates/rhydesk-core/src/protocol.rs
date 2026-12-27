@@ -33,6 +33,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::system::System;
 use crate::CoreError;
 
 /// Version of the plaintext hello exchange this daemon writes and accepts.
@@ -75,6 +76,83 @@ pub const KIND_KEYFRAME: u8 = 0x06;
 /// payload is the text's UTF-8 bytes and nothing else. A peer that does not
 /// understand the kind ignores the record.
 pub const KIND_CLIPBOARD: u8 = 0x07;
+
+/// Kind byte: a pairing ticket, the first message of a controller whose hello
+/// said it brings one (issue #39).
+pub const KIND_TICKET: u8 = 0x08;
+
+/// Largest accepted ticket message, kind byte included: a ticket of at most 512
+/// bytes as hex, and the controller's name.
+pub const TICKET_MESSAGE_MAX_BYTES: usize = 2048;
+
+/// The body of a [`KIND_TICKET`] message.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TicketMessage {
+    /// The ticket's signed bytes, lowercase hex.
+    pub ticket: String,
+    /// What the controller calls itself. Untrusted: the host cleans it.
+    pub name: String,
+}
+
+/// Largest accepted mesh request message, kind byte included.
+pub const MESH_REQUEST_MAX_BYTES: usize = 512;
+
+/// Largest accepted mesh reply message, kind byte included.
+pub const MESH_REPLY_MAX_BYTES: usize = 512;
+
+/// The body of a [`KIND_MESH_REQUEST`] message: the controller asks the host
+/// for a single-use mesh key so it can join the owner's mesh.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MeshRequest {
+    /// The controller's device ID, so the host can name the mesh node.
+    pub client: String,
+    /// What the controller calls itself. Untrusted: the host cleans it.
+    pub name: String,
+}
+
+/// The body of a [`KIND_MESH_REPLY`] message: the mesh block the controller
+/// needs. Either the mesh fields are present, or an error string explains why
+/// the host cannot issue one (no mesh, host unreachable, etc.).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MeshReply {
+    /// The Headscale login server URL, when present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub login_server: Option<String>,
+    /// The single-use auth key for the client's mesh node, when present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_key: Option<String>,
+    /// The host's mesh address (IPv4) the client should dial, when present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_addr: Option<String>,
+    /// The error when the host cannot issue a mesh key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// Kind byte: the host's red warning that somebody else is trying to connect
+/// (issue #40). The host sends it to the running session's controller so the
+/// person already connected sees the attempt too; the payload is a bounded
+/// [`Warning`]. An older viewer that does not understand the kind ignores the
+/// record and the session carries on.
+pub const KIND_WARNING: u8 = 0x09;
+
+/// Kind byte: the controller asks the host for a single-use mesh key so it can
+/// join the owner's mesh and reach the host from any network (issue #39). The
+/// payload is a [`MeshRequest`]; the host answers with a [`MeshReply`] carrying
+/// the login server, auth key and the host's tailnet address.
+pub const KIND_MESH_REQUEST: u8 = 0x0A;
+
+/// Kind byte: the host's answer to a [`KIND_MESH_REQUEST`]: the mesh block the
+/// controller needs to join the owner's mesh. An older controller that does not
+/// understand the kind ignores the record.
+pub const KIND_MESH_REPLY: u8 = 0x0B;
+
+/// Largest warning message one [`KIND_WARNING`] carries, in bytes: the who,
+/// address, place, time and reason of one attempt, bounded before parsing.
+pub const WARNING_MAX_BYTES: usize = 2048;
 
 /// Largest clipboard text one [`KIND_CLIPBOARD`] message carries (issue #20):
 /// it fits one transport message with room for the kind byte, and larger texts
@@ -150,6 +228,36 @@ pub const HELLO_STATUS_REFUSED: &str = "refused";
 pub struct Hello {
     pub v: u8,
     pub public_key: String,
+    /// Whether the controller brings a pairing ticket a phone handed on (issue
+    /// #39). Only this word travels in the clear: the ticket itself is the
+    /// first message inside the encrypted session ([`KIND_TICKET`]), after the
+    /// handshake has proved the controller's key. A ticket on the open network
+    /// could be copied and used by whoever read it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ticket: bool,
+    /// Whether this connection only asks for a mesh key (issue #39): the phone
+    /// asks the host for a single-use mesh key for the computer it is passing
+    /// the host on to, while another computer holds the session. The host
+    /// serves that request without taking the session slot, so the hello's
+    /// busy check does not refuse it. Absent - every controller before this
+    /// field - means a session.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub mesh_only: bool,
+    /// The name the controller claims for itself (issue #40), untrusted: the
+    /// host cuts it to 40 characters, drops control and direction characters
+    /// and shows it as "says it is ... (not verified)". `None` when the controller sends no
+    /// name, as every viewer before this field does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Whether this connection is only an online check (task qr4c step 1): the
+    /// status probe sends the same hello a real controller does, but the host
+    /// answers it without recording an attempt, warning anybody, opening a
+    /// session, taking the one-controller slot or asking consent - and only when
+    /// the key belongs to a device with a live grant. A stranger who sets the
+    /// flag is treated as a real attempt. Absent (every controller before this
+    /// field) means a real attempt, as before.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub probe: bool,
 }
 
 /// The daemon's answer to a hello, sent before the handshake: `ok` starts it,
@@ -215,6 +323,31 @@ pub struct SessionRequest {
     /// with every viewer it has ever shipped.
     #[serde(default, skip_serializing_if = "is_false")]
     pub i444: bool,
+    /// The device ID this request asks a mesh key for (issue #39): the phone
+    /// passes the host on to that computer, so the host draws one single-use
+    /// mesh key for it and answers at once. Present means "mesh key only": the
+    /// host serves the key without taking the session slot, so a phone gets its
+    /// key while another computer is connected. Absent - every controller
+    /// before this field - means a session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mesh_key_for: Option<String>,
+    /// What this computer calls itself (issue #5 step 4): the display name the
+    /// controller's install chose, so a host that stored a wrong name at pairing
+    /// can correct it at the next connection. Untrusted like every in-session
+    /// value: the host cleans it and keeps it only when the owner did not rename
+    /// that computer by hand. Absent - every controller before this field - means
+    /// the host keeps the name pairing stored.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// What this computer runs (issue #5): the family, the distribution and the
+    /// families it derives from, so the host can show which system the viewer
+    /// sits on. Absent - every controller before this field - means nothing is
+    /// known, exactly as a host before this field refuses a request that carries
+    /// it (the same rule as `codecs` above: the formats are not frozen). The
+    /// value is untrusted: the receiver cleans it with
+    /// [`System::clean`](crate::system::System::clean) before use.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system: Option<System>,
 }
 
 fn is_false(value: &bool) -> bool {
@@ -232,6 +365,9 @@ impl SessionRequest {
             width: None,
             height: None,
             i444: false,
+            mesh_key_for: None,
+            name: None,
+            system: None,
         }
     }
 
@@ -245,6 +381,9 @@ impl SessionRequest {
             width: None,
             height: None,
             i444: false,
+            mesh_key_for: None,
+            name: None,
+            system: None,
         }
     }
 
@@ -278,6 +417,13 @@ pub struct ConsentResult {
     pub granted: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    /// What this host runs (issue #5), the answer to the controller's
+    /// [`SessionRequest::system`]: the family, the distribution and the families
+    /// it derives from. Absent - every host before this field - means nothing is
+    /// known. Untrusted like every in-session value: the receiver cleans it with
+    /// [`System::clean`](crate::system::System::clean) before use.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system: Option<System>,
 }
 
 impl ConsentResult {
@@ -286,6 +432,7 @@ impl ConsentResult {
         Self {
             granted: granted.to_vec(),
             reason: None,
+            system: None,
         }
     }
 
@@ -294,6 +441,7 @@ impl ConsentResult {
         Self {
             granted: Vec::new(),
             reason: Some(reason.into()),
+            system: None,
         }
     }
 
@@ -301,6 +449,47 @@ impl ConsentResult {
     pub fn is_approved(&self) -> bool {
         !self.granted.is_empty()
     }
+}
+
+/// The host's red warning that somebody else is trying to connect (issue
+/// #40), sent to the running session's controller as a [`KIND_WARNING`]
+/// message so the person already connected sees the attempt. Bounded before
+/// parsing: every field is display text the host built, never remote input.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Warning {
+    /// When the attempt happened, unix seconds.
+    pub time: u64,
+    /// Who tried: the known name for a post-handshake refusal, "says it is ...
+    /// (not verified)" for a hello's unproven claim, or "Unknown device".
+    pub who: String,
+    /// The peer's address as the host sees it.
+    pub address: String,
+    /// The offline place estimate ("approximately Dublin, Ireland"), "on your
+    /// own network", "over your mesh, <name>", or empty when no database is
+    /// present.
+    pub place: String,
+    /// Why the attempt was refused, in plain words.
+    pub reason: String,
+    /// Whether rhYdesk knows this device (a grant exists): a known device
+    /// offers "Revoke this device", an unknown one "Block this address".
+    pub known: bool,
+    /// Whether the visitor came over the mesh (the loopback sentinel the hub
+    /// hands a tsnet peer): its block names the device, not the address
+    /// (qr4b step 1).
+    #[serde(default)]
+    pub mesh: bool,
+    /// The device ID as hex, for the revoke action; `None` for a stranger.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device: Option<String>,
+    /// How many further attempts from this address were folded into this one
+    /// warning ("and 14 more"); zero shows nothing extra.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub more: u32,
+}
+
+fn is_zero(value: &u32) -> bool {
+    *value == 0
 }
 
 /// One side's copied text as a [`KIND_CLIPBOARD`] message (issue #20): the kind
@@ -911,6 +1100,7 @@ pub fn hex_decode(text: &str) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::system::{OS_LINUX, OS_MACOS, OS_WINDOWS};
 
     #[test]
     fn a_session_request_without_codecs_means_vp8_and_vp9_only() {
@@ -937,6 +1127,9 @@ mod tests {
             width: None,
             height: None,
             i444: false,
+            mesh_key_for: None,
+            name: None,
+            system: None,
         };
         assert!(!flood.accepts(CODEC_H264), "an oversized list is ignored");
         assert!(flood.accepts(CODEC_VP9));
@@ -959,6 +1152,9 @@ mod tests {
             width: Some(2560),
             height: Some(1440),
             i444: false,
+            mesh_key_for: None,
+            name: None,
+            system: None,
         };
         let json = serde_json::to_string(&request).unwrap();
         let round: SessionRequest = serde_json::from_str(&json).unwrap();
@@ -1382,5 +1578,135 @@ mod tests {
             }
         }
         assert_eq!(complete.as_deref(), Some(text.as_str()));
+    }
+
+    /// The session request exactly as main 5d58235 wrote and accepted it, with
+    /// its `deny_unknown_fields`, so a test can prove both directions of the
+    /// `system` field (issue #5).
+    #[derive(Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    struct Request5d58235 {
+        scope: Vec<String>,
+        #[serde(default)]
+        codecs: Vec<u8>,
+        #[serde(default)]
+        rate_hz: Option<u16>,
+        #[serde(default)]
+        width: Option<u32>,
+        #[serde(default)]
+        height: Option<u32>,
+        #[serde(default)]
+        i444: bool,
+        #[serde(default)]
+        mesh_key_for: Option<String>,
+    }
+
+    /// The consent decision exactly as main 5d58235 wrote and accepted it.
+    #[derive(Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    struct Consent5d58235 {
+        granted: Vec<String>,
+        #[serde(default)]
+        reason: Option<String>,
+    }
+
+    #[test]
+    fn an_old_request_reads_with_no_system() {
+        // Issue #5: a controller before the field sends exactly these bytes.
+        let old_bytes = r#"{"scope":["view","control","clipboard"],"codecs":[1,2],"rate_hz":60,"width":1920,"height":1080,"i444":true,"mesh_key_for":"abc123"}"#;
+        let request: SessionRequest = serde_json::from_str(old_bytes).unwrap();
+        assert_eq!(request.system, None);
+        assert_eq!(request.scope, vec!["view", "control", "clipboard"]);
+        assert_eq!(request.rate_hz, Some(60));
+        assert_eq!(request.mesh_key_for.as_deref(), Some("abc123"));
+        // And the plain request an older viewer sends still reads.
+        let plain: SessionRequest = serde_json::from_str(r#"{"scope":["view"]}"#).unwrap();
+        assert_eq!(plain.system, None);
+    }
+
+    #[test]
+    fn an_old_consent_reads_with_no_system() {
+        let approved: ConsentResult =
+            serde_json::from_str(r#"{"granted":["view","control"]}"#).unwrap();
+        assert_eq!(approved.system, None);
+        let denied: ConsentResult =
+            serde_json::from_str(r#"{"granted":[],"reason":"not today"}"#).unwrap();
+        assert_eq!(denied.system, None);
+        assert_eq!(denied.reason.as_deref(), Some("not today"));
+    }
+
+    #[test]
+    fn a_new_request_is_refused_by_an_old_host_the_way_codecs_is() {
+        // The formats are not frozen: a host before `system` refuses a request
+        // that carries it, exactly as it refuses one carrying `codecs`.
+        let with_system = serde_json::to_string(&SessionRequest {
+            scope: vec!["view".to_string()],
+            system: Some(System::new(OS_LINUX, "spaced", vec!["debian".to_string()])),
+            ..SessionRequest::new(&["view".to_string()])
+        })
+        .unwrap();
+        assert!(with_system.contains("\"system\""));
+        assert!(serde_json::from_str::<Request5d58235>(&with_system).is_err());
+        // Without the field the same host reads it, so old to new works.
+        let without = serde_json::to_string(&SessionRequest::new(&["view".to_string()])).unwrap();
+        let read = serde_json::from_str::<Request5d58235>(&without).unwrap();
+        assert_eq!(read.scope, vec!["view".to_string()]);
+        assert_eq!(read.mesh_key_for, None);
+    }
+
+    #[test]
+    fn a_new_consent_is_refused_by_an_old_host_too() {
+        let with_system = serde_json::to_string(&ConsentResult {
+            system: Some(System::new(OS_WINDOWS, OS_WINDOWS, Vec::new())),
+            ..ConsentResult::approved(&["view".to_string()])
+        })
+        .unwrap();
+        assert!(serde_json::from_str::<Consent5d58235>(&with_system).is_err());
+        let without =
+            serde_json::to_string(&ConsentResult::approved(&["view".to_string()])).unwrap();
+        assert!(serde_json::from_str::<Consent5d58235>(&without).is_ok());
+    }
+
+    #[test]
+    fn a_system_travels_both_ways_inside_the_session() {
+        // Issue #5: the value rides in the encrypted session only, in the
+        // request the controller sends and the decision the host answers.
+        let request = SessionRequest {
+            system: Some(System::new(OS_LINUX, "spaced", vec!["debian".to_string()])),
+            ..SessionRequest::new(&["view".to_string()])
+        };
+        let mut bytes = vec![KIND_REQUEST];
+        bytes.extend_from_slice(&serde_json::to_vec(&request).unwrap());
+        assert_eq!(message_kind(&bytes).unwrap(), KIND_REQUEST);
+        let back: SessionRequest = serde_json::from_slice(&bytes[1..]).unwrap();
+        assert_eq!(
+            back.system,
+            Some(System::new(OS_LINUX, "spaced", vec!["debian".to_string()]))
+        );
+
+        let decision = ConsentResult {
+            system: Some(System::new(OS_MACOS, OS_MACOS, Vec::new())),
+            ..ConsentResult::approved(&["view".to_string()])
+        };
+        let mut consent = vec![KIND_CONSENT];
+        consent.extend_from_slice(&serde_json::to_vec(&decision).unwrap());
+        assert_eq!(message_kind(&consent).unwrap(), KIND_CONSENT);
+        let heard: ConsentResult = serde_json::from_slice(&consent[1..]).unwrap();
+        assert_eq!(
+            heard.system,
+            Some(System::new(OS_MACOS, OS_MACOS, Vec::new()))
+        );
+
+        // And the clear hello carries no system at all (issue #5).
+        let hello = Hello {
+            v: HELLO_VERSION,
+            public_key: hex_encode(&[7u8; 32]),
+            ticket: false,
+            name: None,
+            mesh_only: false,
+            probe: false,
+        };
+        let hello_json = serde_json::to_string(&hello).unwrap();
+        assert!(!hello_json.contains("system"));
     }
 }

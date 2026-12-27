@@ -25,6 +25,7 @@ ShareState waiting() => ShareState(
       hostDeviceId: 'host-device-id',
       hostName: 'Road laptop',
       timeoutSecs: BigInt.from(300),
+      incomingOff: false,
     );
 
 ShareState waitingWithInvite() => ShareState(
@@ -33,6 +34,7 @@ ShareState waitingWithInvite() => ShareState(
       hostDeviceId: 'host-device-id',
       hostName: 'Road laptop',
       timeoutSecs: BigInt.from(300),
+      incomingOff: false,
       meshUsername: 'phone-abc123',
       meshKeyId: BigInt.from(7),
     );
@@ -52,21 +54,33 @@ Future<Controller> openShare(
 }
 
 /// The mesh consent switch: the one beside its label, not the protection's.
+/// Task rn1 moved the mesh rows under the collapsed Expert tile, so tests
+/// expand it first with [expandExpert].
 Finder meshConsentSwitch() => find.descendant(
       of: find.ancestor(
-        of: find.text('Let a phone join my mesh'),
+        of: find.text('Phones can reach this computer from anywhere'),
         matching: find.byType(Row),
       ),
       matching: find.byType(Switch),
     );
+
+/// Expands the share dialog's Expert tile so its rows are on screen.
+Future<void> expandExpert(WidgetTester tester) async {
+  await tester.ensureVisible(find.text('Expert'));
+  await tester.pumpAndSettle();
+  await tester.tap(find.text('Expert'));
+  await tester.pumpAndSettle();
+}
 
 void main() {
   testWidgets('the mesh consent is offered as an explicit switch',
       (tester) async {
     final backend = FakeBackend(machine: meshMachine(), share: waiting());
     await openShare(tester, backend);
+    await expandExpert(tester);
 
-    expect(find.text('Let a phone join my mesh'), findsOneWidget);
+    expect(find.text('Phones can reach this computer from anywhere'),
+        findsOneWidget);
     expect(meshConsentSwitch(), findsOneWidget);
     // The QR alone never carries the invite: the consent starts it off.
     expect(tester.widget<Switch>(meshConsentSwitch()).value, isFalse);
@@ -76,7 +90,12 @@ void main() {
       (tester) async {
     final backend = FakeBackend(machine: meshMachine(), share: waiting());
     await openShare(tester, backend);
+    await expandExpert(tester);
 
+    // The 420 px QR (task rq1) makes the window taller still, so the consent
+    // row sits below the scroll viewport until it is scrolled into view.
+    await tester.ensureVisible(meshConsentSwitch());
+    await tester.pumpAndSettle();
     await tester.tap(meshConsentSwitch());
     // Re-issuing lands on the "starting" phase, whose spinner animates
     // forever, so pump one frame; the state is set by the tap.
@@ -92,11 +111,15 @@ void main() {
     final backend =
         FakeBackend(machine: meshMachine(), share: waitingWithInvite());
     final controller = await openShare(tester, backend);
+    await expandExpert(tester);
 
     expect(
       find.textContaining('Phone invite pending: phone-abc123'),
       findsOneWidget,
     );
+    // The mesh rows sit below the scroll viewport until scrolled into view.
+    await tester.ensureVisible(find.text('Cancel'));
+    await tester.pumpAndSettle();
     await tester.tap(find.text('Cancel'));
     await tester.pumpAndSettle();
 
@@ -119,8 +142,12 @@ void main() {
             hostname: 'pixel'),
       ];
     await openShare(tester, backend);
+    await expandExpert(tester);
 
     expect(find.text('phone-abc123 (pixel)'), findsOneWidget);
+    // As above: the mesh rows sit below the viewport until scrolled into view.
+    await tester.ensureVisible(find.text('Revoke'));
+    await tester.pumpAndSettle();
     await tester.tap(find.text('Revoke'));
     await tester.pumpAndSettle();
 

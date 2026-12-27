@@ -82,6 +82,10 @@ pub struct ShareState {
     pub mesh_key_id: Option<u64>,
     /// Seconds the share window stays open.
     pub timeout_secs: Option<u64>,
+    /// Whether incoming connections are off (issue #39): the share window says
+    /// so before the QR is shown, because a scanned QR gets in only when the
+    /// switch is on.
+    pub incoming_off: bool,
     /// The claim waiting for the host's answer, when the prompt is open.
     pub claim: Option<ClaimInfo>,
     /// The last failure, when the flow failed.
@@ -120,6 +124,20 @@ pub struct ConsentPrompt {
     pub timeout_secs: u64,
 }
 
+/// One "wants to connect too" line from the daemon (task qr4c step 2): one of
+/// the owner's own devices is trying to connect while another session runs.
+#[derive(Clone, Debug)]
+pub struct ReplacePrompt {
+    /// The request id the answer must carry.
+    pub id: u64,
+    /// The device's name from the local inbound list.
+    pub name: String,
+    /// The short fingerprint of the device.
+    pub fingerprint: String,
+    /// The seconds the host may take before the line dismisses.
+    pub timeout_secs: u64,
+}
+
 /// The host strip: who is viewing this computer now (design 06).
 #[derive(Clone, Debug)]
 pub struct StripInfo {
@@ -129,6 +147,33 @@ pub struct StripInfo {
     pub scope: Vec<String>,
 }
 
+/// The host's red warning (issue #40): somebody else tried to connect while a
+/// session runs, so their attempt was refused.
+#[derive(Clone, Debug)]
+pub struct WarningInfo {
+    /// When the attempt happened, unix seconds.
+    pub time: u64,
+    /// Who tried: the known name for a post-handshake refusal, "says it is ...
+    /// (not verified)" for a hello's unproven claim, or "Unknown device".
+    pub who: String,
+    /// The peer's address as the host sees it.
+    pub address: String,
+    /// The offline place estimate, empty when no database is present.
+    pub place: String,
+    /// Why the attempt was refused, in plain words.
+    pub reason: String,
+    /// Whether rhYdesk knows this device: a known one offers "Revoke this
+    /// device", an unknown one "Block this address".
+    pub known: bool,
+    /// Whether the visitor came over the mesh: its block names the device,
+    /// not the sentinel address every mesh device shares (qr4b step 1).
+    pub mesh: bool,
+    /// The device ID as hex, for the revoke action; `None` for a stranger.
+    pub device: Option<String>,
+    /// How many further attempts from this address were folded into this one.
+    pub more: u32,
+}
+
 /// What the app has from the daemon right now.
 #[derive(Clone, Debug, Default)]
 pub struct UiState {
@@ -136,8 +181,13 @@ pub struct UiState {
     pub connected: bool,
     /// The consent prompt waiting for an answer, if any.
     pub consent: Option<ConsentPrompt>,
+    /// The calm "wants to connect too" line, if one of the owner's devices is
+    /// asking while another session runs (task qr4c step 2).
+    pub replace: Option<ReplacePrompt>,
     /// The host strip, when a session is running.
     pub strip: Option<StripInfo>,
+    /// The host's red warning, until the owner dismisses it or acts (issue #40).
+    pub warning: Option<WarningInfo>,
 }
 
 /// Read one newline-terminated line, bounded by [`MAX_LINE_BYTES`]; `None` at
@@ -216,6 +266,9 @@ fn apply_share_line(state: &mut ShareState, line: &str) {
         state.mesh_username = Some(rest.to_string());
     } else if let Some(rest) = line.strip_prefix("mesh-key-id: ") {
         state.mesh_key_id = rest.trim().parse().ok();
+    } else if line.starts_with("incoming off: ") {
+        // Issue #39: the CLI says so before the QR; the window shows it too.
+        state.incoming_off = true;
     } else if let Some(secs) = parse_window(line) {
         state.timeout_secs = Some(secs);
         if state.phase == PHASE_STARTING {
@@ -324,9 +377,28 @@ fn spawn_reader<T: Send + 'static>(
 /// mesh" consent (task rd58c): it asks the CLI to carry the owner's Headscale
 /// login server and a single-use preauth key in the QR, and only the mesh owner
 /// can honour it - the CLI reports why when this machine is not the owner.
+/// `clipboard` switches copy-and-paste off in the new QR's grant (issue #39).
 #[frb(sync)]
-pub fn start_sharing(protected: bool, mesh_invite: bool) -> Result<ShareState, FfiError> {
+pub fn start_sharing(
+    protected: bool,
+    mesh_invite: bool,
+    clipboard: bool,
+) -> Result<ShareState, FfiError> {
     stop_sharing()?;
+    // Task rq1 step 6, task rn2: incoming connections start disabled and stay
+    // so until the user shows a code or switches them on. Showing a code is
+    // one of those two ways: whoever shows the code wants to be reached, so
+    // issuing the window opens the way by itself - only for the holder of
+    // this code and only while it is valid. The one exception is a hand: a
+    // user who switched incoming off by hand is asked once in friendly words
+    // instead of being overridden, so the window stays off and the CLI says
+    // so before the QR. The switch remains the other way.
+    if let Ok(Some(mut config)) = machine::load_config(&machine::data_dir()?) {
+        if !config.incoming_enabled && !config.incoming_off_by_user {
+            config.incoming_enabled = true;
+            machine::save_config(&machine::data_dir()?, &config)?;
+        }
+    }
     let program = spawn::resolve_binary("rhydesk")?;
     let name = machine::data_dir()
         .ok()
@@ -339,6 +411,9 @@ pub fn start_sharing(protected: bool, mesh_invite: bool) -> Result<ShareState, F
     }
     if mesh_invite {
         args.push("--mesh-invite".to_string());
+    }
+    if !clipboard {
+        args.push("--no-clipboard".to_string());
     }
     let run = spawn::spawn_piped(program, args)?;
     let state = Arc::new(Mutex::new(ShareState {
@@ -519,7 +594,13 @@ const UI_RECONNECT_INTERVAL: Duration = Duration::from_secs(1);
 static UI_LAST_FAILED: Mutex<Option<Instant>> = Mutex::new(None);
 
 fn connect_ui(addr: SocketAddr) -> Result<UiConnection, FfiError> {
-    let stream = TcpStream::connect_timeout(&addr, UI_CONNECT_TIMEOUT).map_err(FfiError::new)?;
+    let mut stream =
+        TcpStream::connect_timeout(&addr, UI_CONNECT_TIMEOUT).map_err(FfiError::new)?;
+    // The hello proves the app is the owner's own program on this machine
+    // (task rk3o step 1): the token the daemon wrote to its data directory,
+    // app role. A missing token file means no daemon is running, and the empty
+    // hello is simply rejected by it.
+    send_control_hello(&mut stream);
     let state = Arc::new(Mutex::new(UiState {
         connected: true,
         ..Default::default()
@@ -540,6 +621,27 @@ fn connect_ui(addr: SocketAddr) -> Result<UiConnection, FfiError> {
         state,
         consent_at,
     })
+}
+
+/// Send the control-channel hello (task rk3o step 1): the machine's token and
+/// the app role. The token comes from the daemon's data directory; a missing
+/// file sends an empty token, which a running daemon rejects (so no daemon, no
+/// connection).
+fn send_control_hello(stream: &mut TcpStream) {
+    let token = machine::data_dir()
+        .ok()
+        .and_then(|dir| {
+            std::fs::read_to_string(dir.join(rhydesk_daemon::control::CONTROL_TOKEN_FILE)).ok()
+        })
+        .unwrap_or_default();
+    let hello = rhydesk_daemon::control::Hello {
+        token,
+        role: rhydesk_daemon::control::Role::App,
+    };
+    let mut line = serde_json::to_string(&hello).unwrap_or_default();
+    line.push('\n');
+    let _ = stream.write_all(line.as_bytes());
+    let _ = stream.flush();
 }
 
 /// Apply one control-channel JSON line to the UI state. A strip event means a
@@ -571,6 +673,19 @@ fn apply_ui_line(
                 timeout_secs,
             });
         }
+        rhydesk_daemon::control::UiEvent::Replace {
+            id,
+            name,
+            fingerprint,
+            timeout_secs,
+        } => {
+            state.lock().unwrap().replace = Some(ReplacePrompt {
+                id,
+                name,
+                fingerprint,
+                timeout_secs,
+            });
+        }
         rhydesk_daemon::control::UiEvent::Strip { name, scope } => {
             *consent_at.lock().unwrap() = None;
             let mut guard = state.lock().unwrap();
@@ -579,6 +694,20 @@ fn apply_ui_line(
         }
         rhydesk_daemon::control::UiEvent::StripHide => {
             state.lock().unwrap().strip = None;
+        }
+        rhydesk_daemon::control::UiEvent::Warning { warning } => {
+            let mut guard = state.lock().unwrap();
+            guard.warning = Some(WarningInfo {
+                time: warning.time,
+                who: warning.who,
+                address: warning.address,
+                place: warning.place,
+                reason: warning.reason,
+                known: warning.known,
+                mesh: warning.mesh,
+                device: warning.device,
+                more: warning.more,
+            });
         }
     }
 }
@@ -646,10 +775,77 @@ pub fn daemon_ui_answer(id: u64, answer: &str) -> Result<(), FfiError> {
     Ok(())
 }
 
+/// Answer the open "wants to connect too" line (task qr4c step 2): "let_in"
+/// ends the running session and serves the newcomer, anything else keeps the
+/// running session. The answer consumes the line, like the consent prompt.
+#[frb(sync)]
+pub fn daemon_ui_answer_replace(id: u64, answer: &str) -> Result<(), FfiError> {
+    send_ui_command(&rhydesk_daemon::control::UiCommand::ReplaceAnswer {
+        id,
+        answer: answer.to_string(),
+    })?;
+    let guard = UI_CONNECTION.lock().unwrap();
+    if let Some(connection) = guard.as_ref() {
+        connection.state.lock().unwrap().replace = None;
+    }
+    Ok(())
+}
+
 /// Press the host strip's "Stop sharing": close the active session now.
 #[frb(sync)]
 pub fn daemon_ui_stop_sharing() -> Result<(), FfiError> {
     send_ui_command(&rhydesk_daemon::control::UiCommand::StopSharing)
+}
+
+/// Press the red warning's "Revoke this device" (issue #40 step 4): the named
+/// device loses its grant now, and the warning goes with the answer.
+#[frb(sync)]
+pub fn daemon_ui_revoke_device(device: &str) -> Result<(), FfiError> {
+    send_ui_command(&rhydesk_daemon::control::UiCommand::RevokeDevice {
+        device: device.to_string(),
+    })?;
+    dismiss_warning();
+    Ok(())
+}
+
+/// Press the red warning's "Block this address" (issue #40 step 4): the address
+/// is blocked for twenty-four hours, and the warning goes with the answer.
+#[frb(sync)]
+pub fn daemon_ui_block_address(address: &str) -> Result<(), FfiError> {
+    send_ui_command(&rhydesk_daemon::control::UiCommand::BlockAddress {
+        address: address.to_string(),
+    })?;
+    dismiss_warning();
+    Ok(())
+}
+
+/// Press the red warning's "Block this device" for a mesh visitor (qr4b step
+/// 1): the device is blocked for twenty-four hours, and the warning goes with
+/// the answer. Its address is the loopback sentinel every mesh device shares,
+/// so blocking it by address would lock out the whole mesh.
+#[frb(sync)]
+pub fn daemon_ui_block_device(device: &str) -> Result<(), FfiError> {
+    send_ui_command(&rhydesk_daemon::control::UiCommand::BlockDevice {
+        device: device.to_string(),
+    })?;
+    dismiss_warning();
+    Ok(())
+}
+
+/// Dismiss the red warning without acting on it. The warning is the app's own
+/// state - the daemon raises it once and keeps no copy - so dismissing is local.
+#[frb(sync)]
+pub fn daemon_ui_dismiss_warning() -> Result<(), FfiError> {
+    dismiss_warning();
+    Ok(())
+}
+
+/// Forget the raised warning in the app's state.
+fn dismiss_warning() {
+    let guard = UI_CONNECTION.lock().unwrap();
+    if let Some(connection) = guard.as_ref() {
+        connection.state.lock().unwrap().warning = None;
+    }
 }
 
 /// Write one command to the connected app's control channel.
@@ -786,6 +982,25 @@ mod tests {
     }
 
     #[test]
+    fn the_incoming_off_line_is_said_before_the_qr() {
+        // Issue #39: with incoming connections off the CLI says so before the
+        // QR is shown; the share window carries the word so it can show the
+        // same warning next to the QR.
+        let mut state = ShareState {
+            phase: PHASE_STARTING.to_string(),
+            ..Default::default()
+        };
+        assert!(!state.incoming_off);
+        apply_share_line(
+            &mut state,
+            "incoming off: this computer is not accepting connections right now; a scanned QR gets in only when incoming connections are on",
+        );
+        assert!(state.incoming_off);
+        apply_share_line(&mut state, "qr: rhYdesk:payload");
+        assert_eq!(state.qr_text.as_deref(), Some("rhYdesk:payload"));
+    }
+
+    #[test]
     fn the_mesh_invite_lines_carry_the_phone_user_and_the_key_id_only() {
         // The CLI prints the phone's tagged mesh user and the preauth key's id;
         // the key itself never rides stdout, so the share state can hold both
@@ -919,7 +1134,7 @@ mod tests {
             },
         )));
 
-        start_sharing(true, false).unwrap();
+        start_sharing(true, false, true).unwrap();
         let args = recorded.lock().unwrap().clone();
         assert_eq!(args.len(), 1);
         assert_eq!(args[0][0], "share");
@@ -934,6 +1149,117 @@ mod tests {
         stop_sharing().unwrap();
         std::env::remove_var(spawn::BIN_DIR_VAR);
         std::fs::remove_dir_all(&bin).unwrap();
+    }
+
+    // Task rq1 step 6: incoming connections start disabled and stay so until
+    // the user shows a code or switches them on. Showing a code is one of those
+    // two ways - a QR nobody can dial through is useless - so issuing the share
+    // window turns incoming on; the first-run text and the behaviour agree.
+    #[cfg(unix)]
+    #[test]
+    fn start_sharing_turns_incoming_on_so_the_text_and_behaviour_agree() {
+        let _lock = spawn::ENV_LOCK.lock().unwrap();
+        let bin = temp_dir("share-incoming-bin");
+        write_script(&bin, "rhydesk", "exit 0");
+        std::env::set_var(spawn::BIN_DIR_VAR, &bin);
+
+        let dir = temp_dir("share-incoming-data");
+        machine::set_data_dir_override(Some(dir.clone()));
+        let config = machine::MachineConfig::first_run("Road laptop");
+        assert!(
+            !config.incoming_enabled,
+            "first run starts with incoming disabled"
+        );
+        machine::save_config(&dir, &config).unwrap();
+
+        spawn::set_piped_override(Some(Box::new(
+            move |_program: PathBuf, _args: Vec<String>| {
+                let mut child = std::process::Command::new("/bin/sh")
+                    .arg("-c")
+                    .arg("echo 'listening on 0.0.0.0:21000'; echo 'qr: rhYdesk:x'; sleep 30")
+                    .stdin(std::process::Stdio::piped())
+                    .stdout(std::process::Stdio::piped())
+                    .stderr(std::process::Stdio::piped())
+                    .spawn()
+                    .unwrap();
+                Ok(spawn::PipedChild {
+                    stdin: child.stdin.take().unwrap(),
+                    stdout: child.stdout.take().unwrap(),
+                    stderr: child.stderr.take().unwrap(),
+                    child,
+                })
+            },
+        )));
+
+        start_sharing(true, false, true).unwrap();
+        let loaded = machine::load_config(&dir).unwrap().unwrap();
+        assert!(
+            loaded.incoming_enabled,
+            "showing a code turns incoming on, so the text and behaviour agree"
+        );
+
+        spawn::set_piped_override(None);
+        stop_sharing().unwrap();
+        machine::set_data_dir_override(None);
+        std::env::remove_var(spawn::BIN_DIR_VAR);
+        std::fs::remove_dir_all(&bin).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    // Task rn2 item 2: the one exception to "showing a code opens the way by
+    // itself" is a hand. A user who switched incoming off by hand is not
+    // overridden: the window stays off and the CLI says so before the QR, and
+    // the app asks once in friendly words instead.
+    #[cfg(unix)]
+    #[test]
+    fn start_sharing_leaves_incoming_off_when_the_user_switched_it_off_by_hand() {
+        let _lock = spawn::ENV_LOCK.lock().unwrap();
+        let bin = temp_dir("share-hand-off-bin");
+        write_script(&bin, "rhydesk", "exit 0");
+        std::env::set_var(spawn::BIN_DIR_VAR, &bin);
+
+        let dir = temp_dir("share-hand-off-data");
+        machine::set_data_dir_override(Some(dir.clone()));
+        let mut config = machine::MachineConfig::first_run("Road laptop");
+        config.incoming_off_by_user = true;
+        machine::save_config(&dir, &config).unwrap();
+
+        spawn::set_piped_override(Some(Box::new(
+            move |_program: PathBuf, _args: Vec<String>| {
+                let mut child = std::process::Command::new("/bin/sh")
+                    .arg("-c")
+                    .arg("echo 'incoming off: not accepting right now'; echo 'qr: rhYdesk:x'; sleep 30")
+                    .stdin(std::process::Stdio::piped())
+                    .stdout(std::process::Stdio::piped())
+                    .stderr(std::process::Stdio::piped())
+                    .spawn()
+                    .unwrap();
+                Ok(spawn::PipedChild {
+                    stdin: child.stdin.take().unwrap(),
+                    stdout: child.stdout.take().unwrap(),
+                    stderr: child.stderr.take().unwrap(),
+                    child,
+                })
+            },
+        )));
+
+        start_sharing(true, false, true).unwrap();
+        let loaded = machine::load_config(&dir).unwrap().unwrap();
+        assert!(
+            !loaded.incoming_enabled,
+            "a hand switch off is not overridden by showing a code"
+        );
+        assert!(
+            loaded.incoming_off_by_user,
+            "the hand flag survives the share window"
+        );
+
+        spawn::set_piped_override(None);
+        stop_sharing().unwrap();
+        machine::set_data_dir_override(None);
+        std::env::remove_var(spawn::BIN_DIR_VAR);
+        std::fs::remove_dir_all(&bin).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     // The owner's "Let a phone join my mesh" consent (task rd58c) is the only
@@ -970,13 +1296,71 @@ mod tests {
             },
         )));
 
-        start_sharing(false, true).unwrap();
+        start_sharing(false, true, true).unwrap();
         let args = recorded.lock().unwrap().clone();
         assert_eq!(args.len(), 1);
         assert!(
             args[0].contains(&"--mesh-invite".to_string()),
             "the owner's consent must reach the CLI: {:?}",
             args[0]
+        );
+        spawn::set_piped_override(None);
+        stop_sharing().unwrap();
+        std::env::remove_var(spawn::BIN_DIR_VAR);
+        std::fs::remove_dir_all(&bin).unwrap();
+    }
+
+    // Issue #39 step 4: the share window's clipboard switch decides whether the
+    // new QR grants clipboard text. Off puts --no-clipboard on the CLI, which
+    // is what drops clipboard from the invitation's permissions; on leaves it
+    // out, so clipboard is in the QR by default.
+    #[cfg(unix)]
+    #[test]
+    fn start_sharing_passes_no_clipboard_only_when_the_switch_is_off() {
+        let _lock = spawn::ENV_LOCK.lock().unwrap();
+        let bin = temp_dir("share-clipboard-bin");
+        write_script(&bin, "rhydesk", "exit 0");
+        std::env::set_var(spawn::BIN_DIR_VAR, &bin);
+
+        let recorded: Arc<Mutex<Vec<Vec<String>>>> = Arc::new(Mutex::new(Vec::new()));
+        let recorder = Arc::clone(&recorded);
+        spawn::set_piped_override(Some(Box::new(
+            move |_program: PathBuf, args: Vec<String>| {
+                recorder.lock().unwrap().push(args);
+                let mut child = std::process::Command::new("/bin/sh")
+                    .arg("-c")
+                    .arg("echo 'listening on 0.0.0.0:21000'; echo 'qr: rhYdesk:x'; sleep 30")
+                    .stdin(std::process::Stdio::piped())
+                    .stdout(std::process::Stdio::piped())
+                    .stderr(std::process::Stdio::piped())
+                    .spawn()
+                    .unwrap();
+                Ok(spawn::PipedChild {
+                    stdin: child.stdin.take().unwrap(),
+                    stdout: child.stdout.take().unwrap(),
+                    stderr: child.stderr.take().unwrap(),
+                    child,
+                })
+            },
+        )));
+
+        start_sharing(false, false, false).unwrap();
+        let args = recorded.lock().unwrap().clone();
+        assert_eq!(args.len(), 1);
+        assert!(
+            args[0].contains(&"--no-clipboard".to_string()),
+            "the switch off must reach the CLI: {:?}",
+            args[0]
+        );
+        stop_sharing().unwrap();
+
+        start_sharing(false, false, true).unwrap();
+        let args = recorded.lock().unwrap().clone();
+        assert_eq!(args.len(), 2);
+        assert!(
+            !args[1].contains(&"--no-clipboard".to_string()),
+            "clipboard is in the QR by default: {:?}",
+            args[1]
         );
         spawn::set_piped_override(None);
         stop_sharing().unwrap();
@@ -1013,7 +1397,7 @@ mod tests {
             })
         })));
 
-        start_sharing(false, false).unwrap();
+        start_sharing(false, false, true).unwrap();
         spin_until("the share lines", || {
             let current = share_status().unwrap();
             current.phase == PHASE_WAITING && current.qr_text.is_some()
@@ -1061,7 +1445,7 @@ mod tests {
             })
         })));
 
-        start_sharing(false, true).unwrap();
+        start_sharing(false, true, true).unwrap();
         spin_until("the phone invite lines", || {
             let current = share_status().unwrap();
             current.mesh_username.is_some() && current.mesh_key_id.is_some()
@@ -1085,6 +1469,9 @@ mod tests {
         let server = std::thread::spawn(move || {
             let (stream, _) = listener.accept().unwrap();
             let mut writer = stream.try_clone().unwrap();
+            // The real daemon reads the hello. Closing a socket with unread
+            // bytes resets it on Windows, and the events are lost with it.
+            read_bounded_line(&mut std::io::BufReader::new(stream)).expect("the hello");
             let consent = serde_json::json!({
                 "kind": "consent",
                 "id": 7,
@@ -1126,6 +1513,9 @@ mod tests {
         let server = std::thread::spawn(move || {
             let (stream, _) = listener.accept().unwrap();
             let mut writer = stream.try_clone().unwrap();
+            // The real daemon reads the hello. Closing a socket with unread
+            // bytes resets it on Windows, and the events are lost with it.
+            read_bounded_line(&mut std::io::BufReader::new(stream)).expect("the hello");
             let consent = serde_json::json!({
                 "kind": "consent",
                 "id": 7,

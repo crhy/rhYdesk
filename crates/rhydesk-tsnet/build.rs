@@ -1,8 +1,9 @@
-//! build.rs (task rd58a): link the prebuilt libtailscale the crate's safe API
-//! wraps. scripts/build-tsnet.sh builds one .so per target into
-//! <workspace>/build/tsnet/<abi>/ from the pinned commit in
+//! build.rs (task rd58a, Windows in task rk3m): link the prebuilt libtailscale
+//! the crate's safe API wraps. scripts/build-tsnet.sh builds one library per
+//! target into <workspace>/build/tsnet/<abi>/ from the pinned commit in
 //! crates/rhydesk-tsnet/libtailscale.pin; this script points the linker at the
-//! one for the target being compiled.
+//! one for the target being compiled - a `libtailscale.so` on the Unix targets
+//! and a `tailscale.dll` (with its `tailscale.lib` import library) on Windows.
 //!
 //! A missing .so is a cargo:warning, never a failure: cross-target
 //! `cargo check` (scripts/check-platforms.sh) does not link, and the Android
@@ -23,6 +24,10 @@ fn main() {
         ("android", "aarch64") => Some("aarch64-linux-android"),
         ("android", "arm") => Some("armv7-linux-androideabi"),
         ("android", "x86_64") => Some("x86_64-linux-android"),
+        // The Windows ABI (task rk3m): the installer ships tailscale.dll next
+        // to the app and the daemon, and the link uses its import library.
+        ("windows", "x86_64") => Some("x86_64-windows"),
+        ("windows", "x86") => Some("i686-windows"),
         _ => None,
     };
     let Some(abi) = abi else {
@@ -35,11 +40,15 @@ fn main() {
 
     let manifest_dir = std::env::var("CARGO_MANIFEST_DIR").unwrap_or_default();
     let dir = Path::new(&manifest_dir).join("../../build/tsnet").join(abi);
-    let so = dir.join("libtailscale.so");
-    println!("cargo:rerun-if-changed={}", so.display());
+    let library = if target_os == "windows" {
+        dir.join("tailscale.dll")
+    } else {
+        dir.join("libtailscale.so")
+    };
+    println!("cargo:rerun-if-changed={}", library.display());
     // Desktop builds can use the OS mesh interface without the Go library.
     // Android must always link the real backend, even on a cold build.
-    if !so.is_file() && target_os != "android" {
+    if !library.is_file() && target_os != "android" {
         println!(
             "cargo:warning=rhydesk-tsnet: {} is missing; run scripts/build-tsnet.sh first",
             dir.display()
@@ -49,9 +58,11 @@ fn main() {
     println!("cargo:rustc-cfg=has_libtailscale");
     println!("cargo:rustc-link-search=native={}", dir.display());
     println!("cargo:rustc-link-lib=dylib=tailscale");
-    // The host test binary loads the .so from where the build script put it;
-    // the Android build packages the .so next to the app's own libraries, so
-    // no rpath is needed there (the linker ignores -rpath entries it does not
-    // use).
-    println!("cargo:rustc-link-arg=-Wl,-rpath,{}", dir.display());
+    // The host test binary loads the library from where the build script put
+    // it; the Android and Windows builds package it next to the app's own
+    // libraries, so no rpath is needed there (the linker ignores -rpath
+    // entries it does not use, and Windows has no rpath at all).
+    if target_os != "windows" {
+        println!("cargo:rustc-link-arg=-Wl,-rpath,{}", dir.display());
+    }
 }

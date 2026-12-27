@@ -108,9 +108,11 @@ install -m 0755 target/release/rhydeskd "$stage/usr/bin/rhydeskd"
 install -m 0755 target/release/rhydesk-meshd "$stage/usr/bin/rhydesk-meshd"
 # The mesh owner service scripts (issue #30): the owner PC runs the pinned
 # Headscale through rhydesk-meshd, and its own client stays enrolled across
-# reboots. Both are opt-in; nothing starts them automatically.
-install -m 0755 packaging/sysvinit/headscale "$stage/etc/init.d/headscale"
-install -m 0755 packaging/sysvinit/tailscaled "$stage/etc/init.d/tailscaled"
+# reboots. Both are opt-in and ship as examples, never in /etc/init.d: a
+# computer with its own Headscale or Tailscale has scripts under those very
+# names, and the package would replace them and cut it off at the next boot.
+install -D -m 0755 packaging/sysvinit/headscale "$stage/usr/share/rhydesk/init.d/headscale"
+install -D -m 0755 packaging/sysvinit/tailscaled "$stage/usr/share/rhydesk/init.d/tailscaled"
 install -m 0755 "$bundle/rhydesk" "$stage/usr/lib/rhydesk/rhydesk"
 # The payload carries the libvpx the binaries actually link, beside them in
 # lib/ (issue #30): the builder's SONAME is no longer a hard dependency.
@@ -120,6 +122,16 @@ if [ -z "$vpx_lib" ] || [ ! -f "$vpx_lib" ]; then
     exit 1
 fi
 install -m 0644 "$vpx_lib" "$bundle/lib/"
+# The embedded mesh client (task rk3m): rhydeskd, the CLI and the app's bridge
+# link libtailscale.so, so the payload carries it beside them. The /usr/bin
+# binaries find it through their $ORIGIN/../lib/rhydesk/lib rpath and the app
+# through $ORIGIN/lib; both land in the one lib/ directory copied below.
+tsnet_so="build/tsnet/x86_64-linux/libtailscale.so"
+if [ ! -f "$tsnet_so" ]; then
+    echo "error: $tsnet_so missing; run scripts/build-tsnet.sh --only x86_64-linux first" >&2
+    exit 1
+fi
+install -m 0644 "$tsnet_so" "$bundle/lib/"
 cp -r "$bundle/lib" "$stage/usr/lib/rhydesk/lib"
 if [ -d "$bundle/data" ]; then
     cp -r "$bundle/data" "$stage/usr/lib/rhydesk/data"
@@ -135,6 +147,14 @@ for icon in packaging/icons/hicolor/*/apps/*; do
     install -D -m 0644 "$icon" \
         "$stage/usr/share/icons/hicolor/${icon#packaging/icons/hicolor/}"
 done
+# The red warning's place (issue #40 step 3): the pinned DB-IP Country Lite
+# database, fetched and sha256-verified here at build time and installed
+# system-wide, where the daemon finds it offline. The repository carries no
+# database file, and the daemon never asks a website at run time.
+bash scripts/fetch-geolite.sh "build/geolite/dbip-country-lite.mmdb"
+mkdir -p "$stage/usr/share/rhydesk"
+install -m 0644 build/geolite/dbip-country-lite.mmdb \
+    "$stage/usr/share/rhydesk/dbip-country-lite.mmdb"
 
 echo "== building the .deb =="
 mkdir -p "$stage/DEBIAN"
@@ -150,7 +170,8 @@ Architecture: amd64
 Maintainer: rhYdesk <crhy@users.noreply.github.com>
 Section: utils
 Priority: optional
-Depends: libc6, libgcc-s1, libstdc++6, libgtk-3-0t64, libx11-6, libxext6, libxtst6
+License: LicenseRef-rhY-1.0 OR GPL-3.0-or-later
+Depends: libc6, libgcc-s1, libstdc++6, libgtk-3-0t64, libx11-6, libxext6, libxtst6, libxdamage1
 Recommends: zenity
 Description: Remote desktop between your own computers, with no servers
  rhYdesk pairs your own machines with a single-use QR code or twelve words,
@@ -159,8 +180,31 @@ Description: Remote desktop between your own computers, with no servers
  autostart entry inside a desktop session, or from /etc/init.d/rhydeskd for
  a headless boot. Spaced Linux is sysvinit-only; nothing here needs systemd.
 EOF
+# Files under /etc belong to the administrator: dpkg keeps their changes.
+printf '%s\n' /etc/init.d/rhydeskd /etc/xdg/autostart/rhydeskd.desktop \
+    > "$stage/DEBIAN/conffiles"
+# Test builds up to 0.1.0-10 owned the two mesh scripts in /etc/init.d. dpkg
+# deletes them on the upgrade that drops them, so they are put aside and back:
+# a computer that starts its mesh with them must still start it.
+cat > "$stage/DEBIAN/preinst" <<'EOF'
+#!/bin/sh
+if [ "$1" = upgrade ]; then
+    for name in headscale tailscaled; do
+        script="${DPKG_ROOT:-}/etc/init.d/$name"
+        [ ! -f "$script" ] || cp -p "$script" "$script.rhydesk-keep"
+    done
+fi
+exit 0
+EOF
+chmod 0755 "$stage/DEBIAN/preinst"
 cat > "$stage/DEBIAN/postinst" <<'EOF'
 #!/bin/sh
+for name in headscale tailscaled; do
+    script="${DPKG_ROOT:-}/etc/init.d/$name"
+    [ -f "$script.rhydesk-keep" ] || continue
+    [ -e "$script" ] || cp -p "$script.rhydesk-keep" "$script"
+    rm -f "$script.rhydesk-keep"
+done
 # Attended desktop use runs the daemon from the XDG autostart entry (installed
 # with the package), as the logged-in user. The sysvinit script is for a
 # headless boot and is deliberately NOT enabled automatically: two daemons on
@@ -171,7 +215,7 @@ echo "  Desktop session: the host daemon starts from the XDG autostart entry."
 echo "  Headless boot (not enabled automatically):"
 echo "    update-rc.d rhydeskd defaults && /etc/init.d/rhydeskd start"
 echo "  Mesh owner (optional, off by default): rhydesk-meshd check lists the"
-echo "    prerequisites; /etc/init.d/headscale runs the owner at boot."
+echo "    prerequisites; /usr/share/rhydesk/init.d/ has the boot scripts."
 exit 0
 EOF
 chmod 0755 "$stage/DEBIAN/postinst"
@@ -197,11 +241,12 @@ cat > "$out/INSTALL" <<EOF
 rhYdesk $version - Linux x86_64
 
 This tree is exactly what rhydesk_${deb_version}_amd64.deb installs.
-It bundles its own libvpx (usr/lib/rhydesk/lib/), so it does not depend on
-the system's libvpx SONAME; GTK3 and the X11 libraries still come from the
-system. If a library is missing, install it: on Spaced/Devuan
+It bundles its own libvpx and the embedded mesh client libtailscale.so
+(usr/lib/rhydesk/lib/), so it depends on neither the system's libvpx SONAME
+nor a separate Tailscale install; GTK3 and the X11 libraries still come from
+the system. If a library is missing, install it: on Spaced/Devuan
 
-    apt install libgtk-3-0t64 libx11-6 libxext6 libxtst6
+    apt install libgtk-3-0t64 libx11-6 libxext6 libxtst6 libxdamage1
 
 on Mint/Ubuntu the GTK3 package is libgtk-3-0. The package and this tree are
 x86-64 only; on another architecture dpkg reports the architecture mismatch.
@@ -215,7 +260,7 @@ Or install this tree by hand:
     cp -a usr /
     install -m 0644 etc/xdg/autostart/rhydeskd.desktop /etc/xdg/autostart/
     install -m 0755 etc/init.d/rhydeskd /etc/init.d/rhydeskd   # headless only
-    install -m 0755 etc/init.d/headscale /etc/init.d/headscale   # mesh owner only
+    install -m 0755 usr/share/rhydesk/init.d/headscale /etc/init.d/headscale   # mesh owner only
 
 Then:
   - the app: /usr/lib/rhydesk/rhydesk (menu entry "rhYdesk"),
@@ -225,6 +270,9 @@ Then:
   - the mesh owner (optional, off by default): rhydesk-meshd (on PATH).
     rhydesk-meshd check lists its prerequisites with their fixes; the owner
     setup and the create-vs-join distinction are in docs/MESH.md.
+  - joining a mesh (optional): the daemon and app carry the mesh client, so a
+    member needs no Tailscale install - rhydesk mesh join <server> <key> with
+    the owner's single-use invite enrols this machine (docs/MESH.md).
 
 Running straight from the unpacked tree (no install):
 

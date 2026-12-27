@@ -31,12 +31,12 @@ use std::os::unix::process::ExitStatusExt;
 #[cfg(unix)]
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
 use std::time::Duration;
 
 use rhydesk_directory::{Clock, SystemClock};
 
-use crate::DaemonError;
+use crate::{DaemonError, NO_IDENTITY_EXIT_CODE};
 
 /// The pause between restarts, in seconds (the interim script's `sleep 3`).
 pub const RESTART_DELAY_SECS: u64 = 3;
@@ -54,6 +54,17 @@ pub const LOCK_FILE_NAME: &str = "rhydeskd-supervise.lock";
 static STOP: AtomicBool = AtomicBool::new(false);
 /// The child's pid while it runs, for the handler to forward SIGTERM to.
 static CHILD_PID: AtomicU32 = AtomicU32::new(0);
+/// The code the supervisor ends with: 0 for a normal stop, or
+/// [`NO_IDENTITY_EXIT_CODE`] when the child ended because no identity exists
+/// (task rq1 step 6). [`last_exit_code`] reads it after the loop.
+static SUPERVISOR_EXIT_CODE: AtomicI32 = AtomicI32::new(0);
+
+/// The code the supervised run ended with, for the binary's exit: 0 unless the
+/// child ended with [`NO_IDENTITY_EXIT_CODE`], which stops the restart loop so
+/// a host with no identity ends with its error instead of waiting quietly.
+pub fn last_exit_code() -> i32 {
+    SUPERVISOR_EXIT_CODE.load(Ordering::SeqCst)
+}
 
 /// `rhydeskd --supervise`: hold the single-instance lock and restart the
 /// daemon after every exit. The exit code is 0 in every case the supervisor
@@ -72,6 +83,7 @@ pub fn supervise(args: &[String]) -> Result<(), DaemonError> {
     install_sigterm_handler()?;
     STOP.store(false, Ordering::SeqCst);
     CHILD_PID.store(0, Ordering::SeqCst);
+    SUPERVISOR_EXIT_CODE.store(0, Ordering::SeqCst);
     let program = std::env::current_exe()?;
     let child_args: Vec<String> = args
         .iter()
@@ -138,6 +150,19 @@ pub fn supervise_loop(
         CHILD_PID.store(0, Ordering::SeqCst);
         if stop.load(Ordering::SeqCst) {
             // SIGTERM ended the child; the loop ends with it, silently.
+            return Ok(());
+        }
+        // Task rq1 step 6: the child ended because no identity exists. That is
+        // a plain error, not a state to wait in: stop the restart loop and end
+        // with the child's code so the "run `rhydesk init` first" error reaches
+        // whoever started the host, instead of restarting a host with nothing
+        // to serve every three seconds.
+        if status.code() == Some(NO_IDENTITY_EXIT_CODE) {
+            log(&format!(
+                "rhydeskd ended with status {NO_IDENTITY_EXIT_CODE} (no identity yet); \
+                 not restarting"
+            ));
+            SUPERVISOR_EXIT_CODE.store(NO_IDENTITY_EXIT_CODE, Ordering::SeqCst);
             return Ok(());
         }
         let now = clock.now_unix_secs();
@@ -446,12 +471,17 @@ mod tests {
     use std::sync::Mutex;
 
     /// The fake child the restart tests spawn: this test binary run with
-    /// `--exact` and the env var, exiting at once. In the ordinary suite run
+    /// `--exact` and the env var, exiting at once with the code in
+    /// `RHYDESKD_FAKE_CHILD_EXIT` (0 by default). In the ordinary suite run
     /// it does nothing.
     #[test]
     fn fake_child_exits_at_once() {
         if std::env::var_os("RHYDESKD_FAKE_CHILD").is_some() {
-            std::process::exit(0);
+            let code = std::env::var("RHYDESKD_FAKE_CHILD_EXIT")
+                .ok()
+                .and_then(|value| value.parse().ok())
+                .unwrap_or(0);
+            std::process::exit(code);
         }
     }
 
@@ -461,6 +491,61 @@ mod tests {
             .arg("supervisor::tests::fake_child_exits_at_once")
             .env("RHYDESKD_FAKE_CHILD", "1")
             .spawn()
+    }
+
+    /// A fake child that ends with the no-identity code (task rq1 step 6).
+    fn spawn_no_identity_child() -> io::Result<Child> {
+        Command::new(std::env::current_exe()?)
+            .arg("--exact")
+            .arg("supervisor::tests::fake_child_exits_at_once")
+            .env("RHYDESKD_FAKE_CHILD", "1")
+            .env(
+                "RHYDESKD_FAKE_CHILD_EXIT",
+                NO_IDENTITY_EXIT_CODE.to_string(),
+            )
+            .spawn()
+    }
+
+    /// Task rq1 step 6: a child that ends with the no-identity code stops the
+    /// supervisor instead of restarting; the loop ends at once and the code
+    /// the binary reads back is the no-identity code.
+    #[test]
+    fn a_child_that_ends_with_the_no_identity_code_stops_the_supervisor() {
+        let clock = FixedClock::new(1_000_000);
+        let stop = AtomicBool::new(false);
+        let pauses = AtomicUsize::new(0);
+        let logs: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+        let result = supervise_loop(
+            &mut spawn_no_identity_child,
+            &clock,
+            &|_delay| {
+                pauses.fetch_add(1, Ordering::SeqCst);
+            },
+            &mut |line| logs.lock().unwrap().push(line.to_string()),
+            &stop,
+        );
+
+        assert!(
+            result.is_ok(),
+            "the loop ends when the child has no identity"
+        );
+        assert_eq!(
+            pauses.load(Ordering::SeqCst),
+            0,
+            "no restart pause for a missing identity"
+        );
+        assert_eq!(
+            last_exit_code(),
+            NO_IDENTITY_EXIT_CODE,
+            "the binary ends with the no-identity code"
+        );
+        let logs = logs.lock().unwrap();
+        assert!(
+            logs.iter()
+                .any(|line| line.contains("no identity yet") && line.contains("not restarting")),
+            "the stop is logged in the interim script's form: {logs:?}"
+        );
     }
 
     /// Issue #14: a child that exits at once is restarted, and every exit is

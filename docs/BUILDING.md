@@ -5,9 +5,9 @@ What it takes to build and test the workspace on Spaced Linux (Devuan, X11, sysv
 
 ## System packages
 
-One apt line (all six are already installed on the dev machine):
+One apt line (all seven are already installed on the dev machine):
 
-    apt install libvpx-dev libx11-dev libxext-dev libxtst-dev libxrandr-dev xvfb
+    apt install libvpx-dev libx11-dev libxext-dev libxtst-dev libxrandr-dev libxdamage-dev xvfb
 
 | Package | Needed for |
 |---|---|
@@ -16,6 +16,7 @@ One apt line (all six are already installed on the dev machine):
 | `libxext-dev` (1.3.4) | MIT-SHM screen capture (`libXext`, `X11/extensions/XShm.h`) |
 | `libxtst-dev` | XTest input injection (`libXtst`) |
 | `libxrandr-dev` | XRandr refresh-rate probe that caps the host's capture rate (issue #33, `libXrandr`) |
+| `libxdamage-dev` | DAMAGE change tracking that lets an idle host skip the grab (issue #35, `libXdamage`) |
 | `xvfb` | Test-only X server (also provides `xvfb-run`); tests that need it skip when it is absent |
 
 `RHYDESK_REQUIRE_XVFB=1` turns the skip into a failure: with it set, every X11
@@ -51,5 +52,7 @@ Two things worth knowing:
   end (BGRA conversion + libvpx). The workspace test profile runs at `opt-level = 2`
   (root `Cargo.toml`, `[profile.test]`) so unoptimized harness arithmetic does not dominate the
   measurement; production builds use release.
-- Code adapted from RustDesk is AGPL-3.0 (see LICENSE); every adapted file keeps its copyright notice
-  and an `Adapted from RustDesk <path> @ <commit>` header.
+- The project is under the rhY License 1.0 (see LICENSE); code adapted from RustDesk is AGPL-3.0 (see
+  LICENSES/AGPL-3.0.txt) and every adapted file keeps its copyright notice
+  and an `Adapted from RustDesk <path> @ <commit>` header. The borrowed files are listed in
+  [LICENSING.md](LICENSING.md).

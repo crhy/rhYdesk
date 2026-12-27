@@ -27,7 +27,7 @@ library over tsnet. It is the closest maintained option and it is current:
   trusted through `SSL_CERT_FILE` (tsnet exposes no public root-CA field).
 - **Licence.** BSD-3-Clause (Tailscale Inc & AUTHORS). The tarball ships the
   LICENSE; it is recorded in `crates/rhydesk-tsnet/libtailscale.pin`. Dynamic
-  linking keeps it compatible with rhYdesk's AGPL-3.0-or-later.
+  linking keeps it compatible with rhYdesk's rhY License 1.0, whose point 7 offers GPL-3.0-or-later.
 - **A C API that maps onto Rust.** The surface is small and fd-based:
   `tailscale_dial`/`tailscale_listen`/`tailscale_accept` hand back socketpair
   fds that wrap cleanly as `std::net::TcpStream`, so the app gets ordinary

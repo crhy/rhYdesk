@@ -113,6 +113,10 @@ class FfiBackend implements Backend {
       api.revokeAccess(deviceId: deviceId);
 
   @override
+  List<String> revokePhoneAccess(String deviceId) =>
+      api.revokePhoneAccess(deviceId: deviceId);
+
+  @override
   List<String> revokeAllAccess() => api.revokeAllAccess();
 
   @override
@@ -139,6 +143,9 @@ class FfiBackend implements Backend {
 
   @override
   SessionState sessionStatus() => session.sessionStatus();
+
+  @override
+  void sessionDismissWarning() => session.sessionDismissWarning();
 
   @override
   SessionFrame? sessionFrame() {
@@ -204,8 +211,8 @@ class FfiBackend implements Backend {
   void stopDaemon() => api.stopDaemon();
 
   @override
-  ShareState startSharing({required bool protected, required bool meshInvite}) =>
-      flows.startSharing(protected: protected, meshInvite: meshInvite);
+  ShareState startSharing({required bool protected, required bool meshInvite, bool clipboard = true}) =>
+      flows.startSharing(protected: protected, meshInvite: meshInvite, clipboard: clipboard);
 
   @override
   ShareState shareStatus() => flows.shareStatus();
@@ -247,6 +254,25 @@ class FfiBackend implements Backend {
 
   @override
   void daemonUiStopSharing() => flows.daemonUiStopSharing();
+
+  @override
+  void daemonUiRevokeDevice({required String device}) =>
+      flows.daemonUiRevokeDevice(device: device);
+
+  @override
+  void daemonUiBlockAddress({required String address}) =>
+      flows.daemonUiBlockAddress(address: address);
+
+  @override
+  void daemonUiBlockDevice({required String device}) =>
+      flows.daemonUiBlockDevice(device: device);
+
+  @override
+  void daemonUiDismissWarning() => flows.daemonUiDismissWarning();
+
+  @override
+  void daemonUiAnswerReplace({required BigInt id, required String answer}) =>
+      flows.daemonUiAnswerReplace(id: id, answer: answer);
 
   @override
   List<WalletRow> walletList() => wallet.walletList();

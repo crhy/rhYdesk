@@ -19,12 +19,21 @@
 //! - **Userspace only.** [`Node::dial_tcp`] and [`Node::listen_tcp`] hand
 //!   back ordinary `std::net` types over socketpair fds, so the app needs no
 //!   permission the system VPN would demand.
+//!
+//! Windows is served by the same pinned library (task rk3m): libtailscale's
+//! fd hand-off is a Unix socketpair, so `crates/rhydesk-tsnet/windows/` adds
+//! three exports that hand rhYdesk a real Winsock socket over a loopback pair
+//! inside the process, and this crate wraps those instead.
 
+#[cfg(all(has_libtailscale, windows))]
+use std::ffi::c_longlong;
 #[cfg(has_libtailscale)]
 use std::ffi::{c_int, CStr, CString};
 use std::net::{Ipv4Addr, TcpStream};
-#[cfg(has_libtailscale)]
+#[cfg(all(has_libtailscale, unix))]
 use std::os::fd::FromRawFd;
+#[cfg(all(has_libtailscale, windows))]
+use std::os::windows::io::FromRawSocket;
 use std::path::Path;
 
 use thiserror::Error;
@@ -35,14 +44,14 @@ use thiserror::Error;
 /// source documents the same surface under `tailscale_*` names, but the
 /// compiled library exports the `Tsnet*` ones.
 ///
-/// The whole module is unix-only (task rd58b): libtailscale's socketpair fds
-/// are a `std::os::fd` concept, which does not exist on windows, and no
-/// libtailscale ABI is built for it yet (`scripts/build-tsnet.sh` maps the
-/// four unix ABIs). On every other platform the crate compiles against
-/// honest stubs that report the gap plainly - the owner rule's home is the
-/// Android app, and a desktop build never phones a mesh it does not have.
+/// The `Rhydesk*` ones come from `crates/rhydesk-tsnet/windows/`, copied into
+/// the pinned tree by scripts/build-tsnet.sh for GOOS=windows: the Unix
+/// socketpair hand-off does not exist there, so those three return a real
+/// Winsock socket over a loopback pair instead (task rk3m).
 #[cfg(has_libtailscale)]
 mod ffi {
+    #[cfg(windows)]
+    use std::ffi::c_longlong;
     use std::ffi::{c_char, c_int};
 
     extern "C" {
@@ -69,7 +78,23 @@ mod ffi {
         pub fn TsnetSetAuthKey(sd: c_int, authkey: *const c_char) -> c_int;
         pub fn TsnetSetControlURL(sd: c_int, url: *const c_char) -> c_int;
         pub fn TsnetSetLogFD(sd: c_int, fd: c_int) -> c_int;
+        #[cfg(unix)]
         pub fn close(fd: c_int) -> c_int;
+        // The Winsock handles cross as 64-bit integers: a Windows SOCKET is
+        // wider than a C int, so a c_int would truncate it (task rk3n step 1).
+        // -1 (INVALID_SOCKET) means failure and is never handed over.
+        #[cfg(windows)]
+        pub fn RhydeskTsnetDialSocket(
+            sd: c_int,
+            network: *const c_char,
+            addr: *const c_char,
+        ) -> c_longlong;
+        #[cfg(windows)]
+        pub fn RhydeskTsnetListenSocket(sd: c_int, port: c_int) -> c_longlong;
+        #[cfg(windows)]
+        pub fn RhydeskTsnetAcceptSocket(listener: c_longlong, conn_out: *mut c_longlong) -> c_int;
+        #[cfg(windows)]
+        pub fn RhydeskTsnetCloseListener(listener: c_longlong) -> c_int;
     }
 }
 
@@ -77,6 +102,9 @@ mod ffi {
 /// the network name as a C string.
 #[cfg(has_libtailscale)]
 const TCP: &CStr = c"tcp";
+
+/// Whether this build carries the embedded mesh client.
+pub const AVAILABLE: bool = cfg!(has_libtailscale);
 
 /// A libtailscale failure. The message comes from libtailscale's own error
 /// record (`TsnetErrmsg`), which never contains the auth key.
@@ -105,15 +133,30 @@ fn cstring(value: &str, what: &str) -> Result<CString, TsnetError> {
     CString::new(value).map_err(|_| TsnetError(format!("the {what} contains a NUL byte")))
 }
 
-/// A joined tsnet node: the handle libtailscale's C API works on.
+/// A joined tsnet node: the handle libtailscale's C API works on. `closed` is
+/// atomic so [`Node::shutdown`] and [`Drop`] agree on who closes the handle
+/// (task rk3o step 2): the handle exists before the blocking [`up`], and a
+/// timeout closes it exactly once.
 #[cfg(has_libtailscale)]
 pub struct Node {
     sd: c_int,
-    closed: bool,
+    closed: std::sync::atomic::AtomicBool,
 }
 
-/// A joined tsnet node (task rd58b): on a platform without a unix socket
-/// hand-off [`start`] never succeeds, so the stub carries no handle - it only
+/// How many tsnet handles are open right now (task rk3o step 2): the counter
+/// proves the supervisor never holds two handles on one state directory at
+/// once. Incremented by [`node`], decremented by [`Node::shutdown`].
+#[cfg(has_libtailscale)]
+static OPEN_HANDLES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// The number of open tsnet handles, for the one-node-per-state test.
+#[cfg(has_libtailscale)]
+pub fn open_handles() -> usize {
+    OPEN_HANDLES.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// A joined tsnet node (task rd58b): on a platform without libtailscale built
+/// for it [`start`] never succeeds, so the stub carries no handle - it only
 /// exists so the app's embedded-mesh client compiles everywhere.
 #[cfg(not(has_libtailscale))]
 pub struct Node;
@@ -133,6 +176,22 @@ pub fn start(
     control_url: &str,
     auth_key: &str,
 ) -> Result<Node, TsnetError> {
+    let node = node(state_dir, hostname, control_url, auth_key)?;
+    up(&node)?;
+    Ok(node)
+}
+
+/// Create the node handle and point it at its state directory, the owner's
+/// control plane and the member's key - without the blocking [`up`] (task
+/// rk3o step 2). The handle exists before Up, so a caller that gives up on a
+/// hung bring-up can close it (cancelling Up) and retry with one handle.
+#[cfg(has_libtailscale)]
+pub fn node(
+    state_dir: &Path,
+    hostname: &str,
+    control_url: &str,
+    auth_key: &str,
+) -> Result<Node, TsnetError> {
     let dir = cstring(&state_dir.to_string_lossy(), "state directory")?;
     let hostname = cstring(hostname, "hostname")?;
     let control_url = cstring(control_url, "control URL")?;
@@ -144,29 +203,36 @@ pub fn start(
     if sd <= 0 {
         return Err(TsnetError(format!("tsnet_new_server returned {sd}")));
     }
-    let node = Node { sd, closed: false };
+    OPEN_HANDLES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let node = Node {
+        sd,
+        closed: std::sync::atomic::AtomicBool::new(false),
+    };
     if let Err(error) = node.configure(&dir, &hostname, &control_url, &auth_key) {
-        let _ = node.close();
-        return Err(error);
-    }
-    // Up blocks until the node is registered and has its tailnet address;
-    // cancellation is via close (libtailscale's TODO in TsnetUp).
-    // SAFETY: sd is this node's live handle; Up does not borrow anything the
-    // caller holds.
-    let rc = unsafe { ffi::TsnetUp(sd) };
-    if rc != 0 {
-        let error = TsnetError(errmsg(sd));
-        let _ = node.close();
+        node.shutdown();
         return Err(error);
     }
     Ok(node)
 }
 
-/// Start an embedded tailnet node (task rd58b): on a platform without a unix
-/// socket hand-off there is no embedded mesh to join - libtailscale's fds are
-/// a `std::os::fd` concept - so this reports the gap plainly rather than
-/// faking a node. The owner rule's home is the Android app; a desktop build
-/// still compiles, it just has no mesh here.
+/// Bring the node up: blocks until it is registered and has its tailnet
+/// address (task rk3o step 2). Cancellation is via [`Node::shutdown`] (which
+/// closes the handle, cancelling Up); a caller that gives up on a hung bring-up
+/// shuts the node down and retries.
+#[cfg(has_libtailscale)]
+pub fn up(node: &Node) -> Result<(), TsnetError> {
+    // SAFETY: node.sd is this node's live handle; Up does not borrow anything
+    // the caller holds.
+    let rc = unsafe { ffi::TsnetUp(node.sd) };
+    if rc != 0 {
+        return Err(TsnetError(errmsg(node.sd)));
+    }
+    Ok(())
+}
+
+/// Start an embedded tailnet node (task rd58b, Windows in task rk3m): on a
+/// platform with no libtailscale built for it there is no embedded mesh to
+/// join, so this reports the gap plainly rather than faking a node.
 #[cfg(not(has_libtailscale))]
 pub fn start(
     _state_dir: &Path,
@@ -175,8 +241,33 @@ pub fn start(
     _auth_key: &str,
 ) -> Result<Node, TsnetError> {
     Err(TsnetError(
-        "this platform has no embedded mesh; the app joins the owner's mesh on Android".to_string(),
+        "this build has no embedded mesh client; build libtailscale for this platform".to_string(),
     ))
+}
+
+/// As [`start`]: no embedded mesh in this build, so there is no handle.
+#[cfg(not(has_libtailscale))]
+pub fn node(
+    state_dir: &Path,
+    hostname: &str,
+    control_url: &str,
+    auth_key: &str,
+) -> Result<Node, TsnetError> {
+    start(state_dir, hostname, control_url, auth_key)
+}
+
+/// As [`start`]: nothing to bring up in this build.
+#[cfg(not(has_libtailscale))]
+pub fn up(_node: &Node) -> Result<(), TsnetError> {
+    Err(TsnetError(
+        "this build has no embedded mesh client".to_string(),
+    ))
+}
+
+/// No handle is ever open in this build.
+#[cfg(not(has_libtailscale))]
+pub fn open_handles() -> usize {
+    0
 }
 
 #[cfg(has_libtailscale)]
@@ -191,14 +282,19 @@ impl Node {
         control_url: &CStr,
         auth_key: &CStr,
     ) -> Result<(), TsnetError> {
-        // SAFETY: sd is this node's live handle and each CStr outlives its
-        // call; the setters only copy the strings into the server.
-        for rc in [
-            unsafe { ffi::TsnetSetDir(self.sd, dir.as_ptr()) },
-            unsafe { ffi::TsnetSetHostname(self.sd, hostname.as_ptr()) },
-            unsafe { ffi::TsnetSetControlURL(self.sd, control_url.as_ptr()) },
-            unsafe { ffi::TsnetSetAuthKey(self.sd, auth_key.as_ptr()) },
-        ] {
+        // SAFETY: self.sd is this node's live handle and dir outlives the call;
+        // TsnetSetDir only copies the string into the server.
+        let dir_rc = unsafe { ffi::TsnetSetDir(self.sd, dir.as_ptr()) };
+        // SAFETY: self.sd is live and hostname outlives the call; the setter only
+        // copies the string into the server.
+        let hostname_rc = unsafe { ffi::TsnetSetHostname(self.sd, hostname.as_ptr()) };
+        // SAFETY: self.sd is live and control_url outlives the call; the setter
+        // only copies the string into the server.
+        let control_rc = unsafe { ffi::TsnetSetControlURL(self.sd, control_url.as_ptr()) };
+        // SAFETY: self.sd is live and auth_key outlives the call; the setter only
+        // copies the string into the server and no log carries it (fd -1 above).
+        let auth_rc = unsafe { ffi::TsnetSetAuthKey(self.sd, auth_key.as_ptr()) };
+        for rc in [dir_rc, hostname_rc, control_rc, auth_rc] {
             if rc != 0 {
                 return Err(TsnetError(errmsg(self.sd)));
             }
@@ -229,73 +325,121 @@ impl Node {
     }
 
     /// Connect to a tailnet address, `ip:port` on the owner's mesh. The
-    /// connection is an ordinary `TcpStream` over a socketpair fd: no TUN, no
-    /// VPN permission.
+    /// connection is an ordinary `TcpStream`: on Unix over a socketpair fd, on
+    /// Windows over the loopback pair the Go side hands back (task rk3m). No
+    /// TUN, no VPN permission.
     pub fn dial_tcp(&self, addr: &str) -> Result<TcpStream, TsnetError> {
         let addr = cstring(addr, "address")?;
-        let mut fd: c_int = 0;
-        // SAFETY: self.sd is a live handle, TCP and addr outlive the call and
-        // fd receives the connection libtailscale allocates.
-        let rc = unsafe { ffi::TsnetDial(self.sd, TCP.as_ptr(), addr.as_ptr(), &mut fd) };
-        if rc != 0 {
-            return Err(TsnetError(errmsg(self.sd)));
+        #[cfg(unix)]
+        {
+            let mut fd: c_int = 0;
+            // SAFETY: self.sd is a live handle, TCP and addr outlive the call and
+            // fd receives the connection libtailscale allocates.
+            let rc = unsafe { ffi::TsnetDial(self.sd, TCP.as_ptr(), addr.as_ptr(), &mut fd) };
+            if rc != 0 {
+                return Err(TsnetError(errmsg(self.sd)));
+            }
+            // SAFETY: TsnetDial transfers ownership of fd to the caller; it is a
+            // socket fd (a socketpair end), so TcpStream takes it over and closes
+            // it on drop.
+            Ok(unsafe { TcpStream::from_raw_fd(fd) })
         }
-        // SAFETY: TsnetDial transfers ownership of fd to the caller; it is a
-        // socket fd (a socketpair end), so TcpStream takes it over and closes
-        // it on drop.
-        Ok(unsafe { TcpStream::from_raw_fd(fd) })
+        #[cfg(windows)]
+        {
+            // SAFETY: self.sd is this node's live handle and TCP and addr outlive
+            // the call; the Go side returns a Winsock SOCKET the tailnet end of the
+            // connection owns, and negatives are errors.
+            let fd = unsafe { ffi::RhydeskTsnetDialSocket(self.sd, TCP.as_ptr(), addr.as_ptr()) };
+            if fd < 0 {
+                return Err(TsnetError(errmsg(self.sd)));
+            }
+            // SAFETY: the Go side keeps the tailnet end alive and forgets the
+            // handle when the copy ends; fd is a full 64-bit Winsock SOCKET
+            // (INVALID_SOCKET already rejected above), so TcpStream takes the
+            // socket over and closes it on drop.
+            Ok(unsafe { TcpStream::from_raw_socket(fd as u64) })
+        }
     }
 
     /// Listen for tailnet connections on `port` (the port-only form tsnet's
     /// listen takes, like the echo server in libtailscale's examples).
     pub fn listen_tcp(&self, port: u16) -> Result<Listener, TsnetError> {
-        let addr = cstring(&format!(":{port}"), "listen address")?;
-        let mut fd: c_int = 0;
-        // SAFETY: self.sd is a live handle, TCP and addr outlive the call and
-        // fd receives the listener libtailscale allocates.
-        let rc = unsafe { ffi::TsnetListen(self.sd, TCP.as_ptr(), addr.as_ptr(), &mut fd) };
-        if rc != 0 {
-            return Err(TsnetError(errmsg(self.sd)));
+        #[cfg(unix)]
+        {
+            let addr = cstring(&format!(":{port}"), "listen address")?;
+            let mut fd: c_int = 0;
+            // SAFETY: self.sd is a live handle, TCP and addr outlive the call and
+            // fd receives the listener libtailscale allocates.
+            let rc = unsafe { ffi::TsnetListen(self.sd, TCP.as_ptr(), addr.as_ptr(), &mut fd) };
+            if rc != 0 {
+                return Err(TsnetError(errmsg(self.sd)));
+            }
+            Ok(Listener { fd })
         }
-        Ok(Listener { fd })
+        #[cfg(windows)]
+        {
+            // SAFETY: self.sd is this node's live handle and the port is a u16 that
+            // i32::from cannot overflow; the Go side returns a Winsock SOCKET this
+            // Listener owns until accept or close, and negatives are errors.
+            let fd = unsafe { ffi::RhydeskTsnetListenSocket(self.sd, i32::from(port)) };
+            if fd < 0 {
+                return Err(TsnetError(errmsg(self.sd)));
+            }
+            Ok(Listener { fd })
+        }
     }
 
-    /// Shut the node down. Closing twice is harmless: the second close sees
-    /// an invalid handle and reports it as an error, and [`Drop`] only closes
-    /// when this has not run.
-    pub fn close(mut self) -> Result<(), TsnetError> {
-        self.closed = true;
-        // SAFETY: sd is this node's handle; TsnetClose removes it from
-        // libtailscale's table and shuts the node down.
-        let rc = unsafe { ffi::TsnetClose(self.sd) };
-        if rc == 0 {
-            Ok(())
-        } else {
-            Err(TsnetError(format!("tsnet_close returned {rc}")))
+    /// Shut the node down through a shared reference (task rk3o step 2): closes
+    /// the handle exactly once (the atomic `closed` flag guards it, so [`Drop`]
+    /// does not close it again) and decrements the open-handle counter. Closing
+    /// a hung node cancels its blocking [`up`].
+    pub fn shutdown(&self) {
+        if !self.closed.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            // SAFETY: sd is this node's handle; TsnetClose removes it from
+            // libtailscale's table and shuts the node down, cancelling a hung Up.
+            let _ = unsafe { ffi::TsnetClose(self.sd) };
+            OPEN_HANDLES.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
         }
+    }
+
+    /// Shut the node down, consuming it. Closing twice is harmless: the second
+    /// close sees the closed flag and does nothing, and [`Drop`] only closes
+    /// when [`shutdown`] has not run.
+    pub fn close(self) -> Result<(), TsnetError> {
+        self.shutdown();
+        Ok(())
     }
 }
 
 #[cfg(not(has_libtailscale))]
 impl Node {
-    /// The node's tailnet IPv4 address: never, on a platform with no embedded
+    /// The node's tailnet IPv4 address: never, on a build with no embedded
     /// mesh ([`start`] fails before a node exists).
     pub fn ip4(&self) -> Result<Ipv4Addr, TsnetError> {
-        Err(TsnetError("this platform has no embedded mesh".to_string()))
+        Err(TsnetError(
+            "this build has no embedded mesh client".to_string(),
+        ))
     }
 
-    /// Connect to a tailnet address: the socketpair fd hand-off is a unix
-    /// concept, so this platform reports the gap plainly (task rd58b).
+    /// Connect to a tailnet address: no libtailscale is linked here, so this
+    /// reports the gap plainly (task rd58b).
     pub fn dial_tcp(&self, _addr: &str) -> Result<TcpStream, TsnetError> {
-        Err(TsnetError("this platform has no embedded mesh".to_string()))
+        Err(TsnetError(
+            "this build has no embedded mesh client".to_string(),
+        ))
     }
 
-    /// Listen for tailnet connections: as above, no fd hand-off here.
+    /// Listen for tailnet connections: as above, no node here.
     pub fn listen_tcp(&self, _port: u16) -> Result<Listener, TsnetError> {
-        Err(TsnetError("this platform has no embedded mesh".to_string()))
+        Err(TsnetError(
+            "this build has no embedded mesh client".to_string(),
+        ))
     }
 
     /// Shut the node down: there is nothing to shut on this platform.
+    pub fn shutdown(&self) {}
+
+    /// Shut the node down: as above, nothing to shut here.
     pub fn close(self) -> Result<(), TsnetError> {
         Ok(())
     }
@@ -304,54 +448,95 @@ impl Node {
 #[cfg(has_libtailscale)]
 impl Drop for Node {
     fn drop(&mut self) {
-        if !self.closed {
-            // SAFETY: sd is still this node's handle; closing an already-
-            // removed handle is a no-op error, never a double free.
-            let _ = unsafe { ffi::TsnetClose(self.sd) };
-        }
+        // shutdown() guards the atomic flag, so a node already closed by
+        // shutdown() or close() is not closed twice here.
+        self.shutdown();
     }
 }
 
-/// A tailnet listener: one side of libtailscale's socketpair, closed by
-/// closing the fd (which tells libtailscale to tear the listener down).
+/// A tailnet listener: on Unix one side of libtailscale's socketpair, closed
+/// by closing the fd (which tells libtailscale to tear the listener down); on
+/// Windows the handle of the loopback listener the Go side pairs with the
+/// tailnet one (task rk3m). The handle is a full Winsock SOCKET on Windows -
+/// wider than a C int, so it is kept as a 64-bit integer there (task rk3n).
 #[cfg(has_libtailscale)]
 pub struct Listener {
+    #[cfg(unix)]
     fd: c_int,
+    #[cfg(windows)]
+    fd: c_longlong,
 }
 
-/// A tailnet listener (task rd58b): the socketpair fd hand-off is a unix
-/// concept, so on every other platform the listener never comes up
-/// ([`Node::listen_tcp`] fails) and the stub only exists so the app's
-/// embedded-mesh client compiles everywhere.
+/// A tailnet listener (task rd58b): on a platform with no libtailscale the
+/// listener never comes up ([`Node::listen_tcp`] fails) and the stub only
+/// exists so the app's embedded-mesh client compiles everywhere.
 #[cfg(not(has_libtailscale))]
 pub struct Listener;
+
+#[cfg(not(has_libtailscale))]
+impl Listener {
+    /// Accept the next tailnet connection: never, in this build.
+    pub fn accept(&self) -> Result<TcpStream, TsnetError> {
+        Err(TsnetError(
+            "this build has no embedded mesh client".to_string(),
+        ))
+    }
+}
 
 #[cfg(has_libtailscale)]
 impl Listener {
     /// Accept the next tailnet connection as an ordinary `TcpStream`. The
     /// call blocks until one arrives.
     pub fn accept(&self) -> Result<TcpStream, TsnetError> {
-        let mut fd: c_int = 0;
-        // SAFETY: self.fd is this listener's socketpair fd and fd receives
-        // the connection libtailscale allocates.
-        let rc = unsafe { ffi::TsnetAccept(self.fd, &mut fd) };
-        if rc != 0 {
-            return Err(TsnetError(format!(
-                "tsnet_accept returned {rc} (the listener is gone)"
-            )));
+        #[cfg(unix)]
+        {
+            let mut fd: c_int = 0;
+            // SAFETY: self.fd is this listener's socketpair fd and fd receives
+            // the connection libtailscale allocates.
+            let rc = unsafe { ffi::TsnetAccept(self.fd, &mut fd) };
+            if rc != 0 {
+                return Err(TsnetError(format!(
+                    "tsnet_accept returned {rc} (the listener is gone)"
+                )));
+            }
+            // SAFETY: TsnetAccept transfers ownership of fd to the caller; it is
+            // a socket fd, so TcpStream takes it over and closes it on drop.
+            Ok(unsafe { TcpStream::from_raw_fd(fd) })
         }
-        // SAFETY: TsnetAccept transfers ownership of fd to the caller; it is
-        // a socket fd, so TcpStream takes it over and closes it on drop.
-        Ok(unsafe { TcpStream::from_raw_fd(fd) })
+        #[cfg(windows)]
+        {
+            let mut fd: c_longlong = 0;
+            // SAFETY: self.fd is this listener's handle and fd receives the
+            // connection the Go side paired with the next tailnet one.
+            let rc = unsafe { ffi::RhydeskTsnetAcceptSocket(self.fd, &mut fd) };
+            if rc != 0 {
+                return Err(TsnetError(
+                    "the listener is gone (no tailnet connection arrived)".to_string(),
+                ));
+            }
+            // SAFETY: the socket belongs to this call; it is a full 64-bit
+            // Winsock SOCKET (the Go side rejects INVALID_SOCKET), so TcpStream
+            // takes it over and closes it on drop.
+            Ok(unsafe { TcpStream::from_raw_socket(fd as u64) })
+        }
     }
 }
 
 #[cfg(has_libtailscale)]
 impl Drop for Listener {
     fn drop(&mut self) {
+        #[cfg(unix)]
         // SAFETY: self.fd is this listener's socketpair fd, owned by the
         // struct; close(2) on it is libtailscale's teardown signal.
-        let _ = unsafe { ffi::close(self.fd) };
+        unsafe {
+            let _ = ffi::close(self.fd);
+        }
+        #[cfg(windows)]
+        // SAFETY: self.fd is this listener's handle; the Go side closes the
+        // tailnet and loopback listeners it owns.
+        unsafe {
+            let _ = ffi::RhydeskTsnetCloseListener(self.fd);
+        }
     }
 }
 

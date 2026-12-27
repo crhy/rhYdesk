@@ -279,12 +279,14 @@ real hardware ([docs/WINDOWS.md](WINDOWS.md)).
 
 ## Licences
 
-- **rhYdesk is AGPL-3.0-or-later** ([LICENSE](../LICENSE)). Code adapted from
+- **rhYdesk is under the rhY License 1.0** ([LICENSE](../LICENSE)), a modified GPL 3. Code adapted from
   [RustDesk](https://github.com/rustdesk/rustdesk) (AGPL-3.0) keeps its copyright notice and an
   `Adapted from RustDesk <path> @ <commit>` header; the adapted files in 0.1.0 are
-  `crates/rhydesk-session/src/capture.rs`, `encode.rs`, `input/keysym.rs` and `vpx.rs`. Distributing rhYdesk
+  `crates/rhydesk-session/src/capture.rs`, `encode.rs`, `input/keysym.rs` and `vpx.rs`. Point 7 of the rhY
+  License offers the same work under the GNU GPL version 3 or later, which satisfies the AGPL for a program
+  that contains those files; the AGPL text ships in `LICENSES/AGPL-3.0.txt`. Distributing rhYdesk
   binaries (the .deb, the tar.gz, the APK) carries the AGPL obligation to offer the corresponding source -
-  this repository is that source.
+  this repository is that source. The borrowed files are listed in [LICENSING.md](LICENSING.md).
 - **Headscale is BSD-3-Clause** (Copyright (c) 2020, Juan Font). It is run as a separate, version-pinned
   program (v0.29.8, sha256 recorded in `crates/rhydesk-mesh/headscale.pin`), never linked into rhYdesk; its
   licence ships beside it in `crates/rhydesk-mesh/LICENSE.headscale`, and `scripts/fetch-headscale.sh` plus

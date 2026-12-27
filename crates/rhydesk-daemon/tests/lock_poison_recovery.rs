@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 use rhydesk_daemon::consent::{ConsentDecision, ConsentRequest};
 use rhydesk_daemon::control::{spawn, AppHostUi, UiCommand};
 use rhydesk_daemon::hub::DaemonHub;
+use rhydesk_daemon::mesh::MeshControl;
 use rhydesk_daemon::protocol::Frame;
 use rhydesk_daemon::source::{FrameQueue, FrameSource};
 use rhydesk_daemon::ui::HostUi;
@@ -84,7 +85,7 @@ fn cleanup(dir: &Path) {
 fn a_panicking_holder_poisons_the_control_channel_locks_and_the_next_ask_recovers() {
     let dir = temp_dir("lock-poison-control");
     let hub = DaemonHub::new(Identity::generate(), StaticKeys::generate(), dir.clone());
-    let server = spawn(0, hub).unwrap();
+    let server = spawn(0, hub, MeshControl::inert()).unwrap();
     let fallback = Arc::new(RecordingFallback {
         asked: AtomicUsize::new(0),
         decision: ConsentDecision::denied("fallback"),
@@ -95,8 +96,17 @@ fn a_panicking_holder_poisons_the_control_channel_locks_and_the_next_ask_recover
         Duration::from_secs(5),
     );
 
-    // Connect as the app and wait for the serve thread to take the slot.
+    // Connect as the app, open with the hello (task rk3o step 1), and wait for
+    // the serve thread to take the slot.
     let mut app = TcpStream::connect(server.addr).unwrap();
+    let hello = rhydesk_daemon::control::Hello {
+        token: server.token.clone(),
+        role: rhydesk_daemon::control::Role::App,
+    };
+    let mut hello_line = serde_json::to_string(&hello).unwrap();
+    hello_line.push('\n');
+    app.write_all(hello_line.as_bytes()).unwrap();
+    app.flush().unwrap();
     let deadline = Instant::now() + Duration::from_secs(5);
     while server.channel.client.lock().unwrap().is_none() {
         assert!(
@@ -184,6 +194,9 @@ fn a_panicking_holder_poisons_the_zenity_strip_lock_and_hiding_kills_the_child()
     let ui = ZenityHostUi::with_binary(
         "/bin/sh",
         Arc::new(|| {}) as Arc<dyn Fn() + Send + Sync>,
+        Arc::new(|_: String| {}) as Arc<dyn Fn(String) + Send + Sync>,
+        Arc::new(|_: String| {}) as Arc<dyn Fn(String) + Send + Sync>,
+        Arc::new(|_: String| {}) as Arc<dyn Fn(String) + Send + Sync>,
         Duration::from_secs(5),
     );
     let child = std::process::Command::new("/bin/sh")

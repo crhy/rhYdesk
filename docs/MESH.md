@@ -24,6 +24,10 @@ until the owner is started). To reach the owner from anywhere, see
   pinned release (`service.rs`: a tampered binary is refused before the
   process spawns).
 - **Members**: each runs a Tailscale client that enrolls against the owner PC.
+  The rhYdesk package carries the client built in (`libtailscale`, 25,696,080
+  bytes for x86_64-linux; `tailscale.dll`, 21,685,760 bytes for Windows): the
+  host daemon joins in-process with `rhydesk mesh join <server> <key>`, and a
+  machine without rhYdesk can still run `tailscale up` by hand.
 - **Policy**: a default-deny ACL generated from the rhYdesk directory, and
   **no public DERP**: the generated configuration enables the embedded DERP
   server on the owner PC only (loopback STUN, its key inside the data
@@ -51,7 +55,7 @@ fails with the command that resolves it instead of a raw headscale error
 (issue #30). The data directory is not one of them: the owner setup creates the
 directory it writes its configuration into, so a fresh install names nothing
 there. The Linux package ships `rhydesk-meshd` and the
-`/etc/init.d/headscale` service script; the owner stays off until you run it.
+boot script `/usr/share/rhydesk/init.d/headscale` (copy it to `/etc/init.d` to use it); the owner stays off until you run it.
 
 **Creating a new mesh** is the owner setup above on your own PC. **Joining an
 existing mesh** needs no setup on the joining machine: take the owner's server
@@ -118,7 +122,13 @@ talks to the running server over its unix socket):
     headscale -c /var/lib/rhydesk-mesh/config.yaml preauthkeys create \
         --user <user id> --expiration 24h
 
-On each member:
+On each member with rhYdesk installed, the built-in client joins in-process:
+
+    rhydesk mesh join https://owner.example:8443 <key>
+
+The daemon comes up on its stored server after that first join, and sessions
+the member dials arrive on the same hub as the LAN ones. On a machine without
+rhYdesk, the system client does the same job:
 
     tailscale up --login-server https://owner.example:8443 --authkey <key>
 

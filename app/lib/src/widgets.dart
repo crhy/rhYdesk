@@ -9,7 +9,7 @@ export 'device_art.dart';
 class StatusChip extends StatelessWidget {
   const StatusChip({super.key, required this.status});
 
-  /// The status word: Online, Unreachable, Checking, Identity changed.
+  /// The status word: Online, Unreachable, Checking, Ready, Identity changed.
   final String status;
 
   @override
@@ -68,6 +68,10 @@ Color statusColor(BuildContext context, String status) {
       return Color(dark ? 0xFF90A4AE : 0xFF455A64);
     case 'Checking':
       return Color(dark ? 0xFFFFB74D : 0xFF725400);
+    case 'Ready':
+      // Carries a pairing ticket: the client connects without the host
+      // asking (issue #39).
+      return Color(dark ? 0xFF4FC3F7 : 0xFF01579B);
     default:
       // Identity changed: the record blocks reconnection (design 04).
       return Color(dark ? 0xFFFF9994 : 0xFFB3261E);

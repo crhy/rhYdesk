@@ -5,6 +5,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:qr_flutter/qr_flutter.dart';
 
 import 'controller.dart';
+import 'device_art.dart';
 import 'native/flows.dart';
 import 'native/wallet.dart';
 import 'theme.dart';
@@ -134,9 +135,8 @@ class _AddDialogState extends State<_AddDialog> {
       children: [
         Text(
           'Add computer connects this machine to another. Paste the invitation '
-          'from the other computer; it never changes trust. The host sees this '
-          'machine under its display name; on the CLI, `add --name` labels the '
-          'claimant — this machine — as the host will see it.',
+          'from the other computer; the host approves it under its display '
+          'name.',
           style: Theme.of(context).textTheme.bodyMedium,
         ),
         const SizedBox(height: 16),
@@ -201,11 +201,25 @@ class _AddDialogState extends State<_AddDialog> {
 
   Widget _pairedContent(PairState pair) {
     final id = pair.deviceId == null ? '' : ' (${pair.deviceId})';
+    // Issue #5: the paired computer is in the list now, and its record says
+    // what it runs, so the dialog shows its logo.
+    final matching = widget.controller.computers
+        .where((computer) => computer.deviceId == pair.deviceId)
+        .toList();
+    final row = matching.isEmpty ? null : matching.first;
     return Column(
       mainAxisSize: MainAxisSize.min,
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        Text('Paired with ${pair.alias ?? ''}$id.'),
+        Row(
+          children: [
+            if (row != null) ...[
+              DeviceArtwork(platform: row.platform, system: row.system),
+              const SizedBox(width: 10),
+            ],
+            Expanded(child: Text('Paired with ${pair.alias ?? ''}$id.')),
+          ],
+        ),
         if (pair.scope.isNotEmpty) ...[
           const SizedBox(height: 8),
           Text(
@@ -276,10 +290,18 @@ class _ShareDialog extends StatefulWidget {
 
 class _ShareDialogState extends State<_ShareDialog> {
   late bool _protected = widget.protected;
+  // Task rn2 item 2: the hand-off question is asked once. "Not now" hides it
+  // for this window without nagging; "Yes" turns the switch on, which makes
+  // the question go away because the window follows the switch (item 3).
+  bool _incomingAsked = false;
   // The owner's "Let a phone join my mesh" consent (task rd58c): a toggle like
   // the protection, because turning it on re-issues the window so the QR
   // carries the owner's login server and the single-use preauth key.
   bool _meshInvite = false;
+  // Copy and paste in the new QR (issue #39 step 4): on by default, and a
+  // switch like the others because turning it off re-issues the window, so the
+  // grant the paired computer receives carries view and control only.
+  bool _clipboard = true;
 
   @override
   void initState() {
@@ -302,7 +324,8 @@ class _ShareDialogState extends State<_ShareDialog> {
   // consent rides along: the re-issued QR carries or drops the phone invite.
   void _toggleProtected(bool value) {
     setState(() => _protected = value);
-    widget.controller.reissueShare(protected: value, meshInvite: _meshInvite);
+    widget.controller.reissueShare(
+        protected: value, meshInvite: _meshInvite, clipboard: _clipboard);
   }
 
   // Toggling the mesh consent (task rd58c) re-issues the window too: the QR
@@ -310,7 +333,17 @@ class _ShareDialogState extends State<_ShareDialog> {
   // agreed here, so the toggle decides whether the invite exists at all.
   void _toggleMeshInvite(bool value) {
     setState(() => _meshInvite = value);
-    widget.controller.reissueShare(protected: _protected, meshInvite: value);
+    widget.controller.reissueShare(
+        protected: _protected, meshInvite: value, clipboard: _clipboard);
+  }
+
+  // Turning copy and paste off re-issues the window: the grant written when a
+  // phone claims this QR is the invitation's permissions, so the switch
+  // decides whether clipboard text is in it at all.
+  void _toggleClipboard(bool value) {
+    setState(() => _clipboard = value);
+    widget.controller.reissueShare(
+        protected: _protected, meshInvite: _meshInvite, clipboard: value);
   }
 
   void _revokeAndNew() {
@@ -330,7 +363,7 @@ class _ShareDialogState extends State<_ShareDialog> {
             onPressed: () {
               Navigator.of(context).pop();
               widget.controller.reissueShare(
-                  protected: _protected, meshInvite: _meshInvite);
+                  protected: _protected, meshInvite: _meshInvite, clipboard: _clipboard);
             },
             child: const Text('Revoke and new QR'),
           ),
@@ -345,7 +378,7 @@ class _ShareDialogState extends State<_ShareDialog> {
   // acts; the error stays on screen, it is not a snackbar that vanishes.
   void _tryAgain() {
     widget.controller.openShareWindow(
-        protected: _protected, meshInvite: _meshInvite);
+        protected: _protected, meshInvite: _meshInvite, clipboard: _clipboard);
   }
 
   void _copy(String text) {
@@ -364,6 +397,9 @@ class _ShareDialogState extends State<_ShareDialog> {
         phase != SharePhase.failed &&
         phase != SharePhase.approved;
     return AlertDialog(
+      // The QR is the window's main element at 420 px beside the host details
+      // (task rq1 step 3); the default AlertDialog width would overflow it.
+      constraints: const BoxConstraints(maxWidth: 640),
       title: Text(widget.title),
       content: _content(share, phase),
       actions: [
@@ -419,10 +455,12 @@ class _ShareDialogState extends State<_ShareDialog> {
     }
   }
 
-  // The QR sits beside the host details so the whole window fits a 600 px-tall
-  // window even with the twelve words (design asks for condensed rows in small
-  // windows); the 8 px base spacing is kept throughout. The scroll view keeps
-  // the dialog inside the window once the mesh section adds its rows.
+  // The QR is the window's main element (task rq1 step 3): the 420 px white
+  // card sits beside the host name; the scroll view keeps the dialog inside
+  // the window once the Expert section adds its rows. Tapping the QR opens
+  // it full screen. Everything protocol-shaped - the device ID, the words,
+  // the switches, the phone network - sits under the collapsed Expert tile
+  // (task rn1), so the plain screen is the QR and one sentence.
   Widget _windowContent(ShareState share) {
     final countdown = widget.controller.shareCountdown;
     return SingleChildScrollView(
@@ -431,17 +469,57 @@ class _ShareDialogState extends State<_ShareDialog> {
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           Text(
-            'Share this computer lets another computer connect here; the host '
-            'approves this peer.',
+            'The other computer connects to this one with this code. You '
+            'approve it here.',
             style: Theme.of(context).textTheme.bodyMedium,
           ),
+          // Task rn2 item 2: showing the code opens the way by itself (the
+          // bridge turns incoming on when the switch was never touched), so
+          // the red warning is gone. The one case it stays off is a hand: the
+          // user switched incoming off. The window asks once, in friendly
+          // words, and "Not now" is an answer, not a failure. One compact row:
+          // the question and the two answers, so even a 360 px tall window
+          // keeps the whole code on screen (task rn2 item 1).
+          if (share.incomingOff && !_incomingAsked) ...[
+            const SizedBox(height: 8),
+            Row(
+              children: [
+                Expanded(
+                  child: Text(
+                    'Can the other computer connect with this code?',
+                    style: Theme.of(context).textTheme.bodyMedium,
+                  ),
+                ),
+                const SizedBox(width: 8),
+                FilledButton.tonal(
+                  key: const ValueKey<String>('share-incoming-yes'),
+                  onPressed: () => widget.controller.setIncomingEnabled(true),
+                  child: const Text('Yes'),
+                ),
+                const SizedBox(width: 8),
+                TextButton(
+                  key: const ValueKey<String>('share-incoming-not-now'),
+                  onPressed: () => setState(() => _incomingAsked = true),
+                  child: const Text('Not now'),
+                ),
+              ],
+            ),
+          ],
           const SizedBox(height: 8),
           Row(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
               RepaintBoundary(
                 key: const ValueKey('shareQrBoundary'),
-                child: _qr(share.qrText ?? ''),
+                // Task rn2 item 1: the whole code with its quiet zone fits
+                // without scrolling. The dialog's content area shrinks with
+                // the window (measured: about 335 px at 1280x800), so the QR
+                // box follows the window height in whole pixels instead of a
+                // fixed 420 that ran off the bottom at 720 and 768.
+                child: _qr(
+                  share.qrText ?? '',
+                  box: _shareQrBox(context, share),
+                ),
               ),
               const SizedBox(width: 12),
               Expanded(
@@ -451,8 +529,6 @@ class _ShareDialogState extends State<_ShareDialog> {
                   children: [
                     if (share.hostName != null)
                       Text('Host: ${share.hostName}'),
-                    if (share.hostDeviceId != null)
-                      Text('Device ID: ${share.hostDeviceId}'),
                     if (countdown != null) ...[
                       const SizedBox(height: 8),
                       Text(countdown,
@@ -466,47 +542,73 @@ class _ShareDialogState extends State<_ShareDialog> {
                             color: Theme.of(context).colorScheme.error),
                       ),
                     ],
-                    // rd57: a host with no mesh address only advertises its LAN
-                    // route, so a phone off this network can never reach it.
-                    // Say so while the QR is on screen, not after a failed join.
-                    if (!widget.controller.backend.deviceOnMesh()) ...[
-                      const SizedBox(height: 8),
-                      Text(
-                        'This computer has no rhYdesk mesh address: the QR '
-                        'carries LAN routes only, so a phone off this network '
-                        'will not find it.',
-                        style: Theme.of(context).textTheme.bodySmall,
-                      ),
-                    ],
                   ],
                 ),
               ),
             ],
           ),
-          if (share.words != null) ...[
-            const SizedBox(height: 8),
-            const Text('Twelve words (protected):'),
-            SelectableText(
-              share.words!,
-              style: const TextStyle(fontFamily: 'monospace', fontSize: 13),
-            ),
-          ],
-          const SizedBox(height: 8),
-          Row(
+          const SizedBox(height: 12),
+          ExpansionTile(
+            title: const Text('Expert'),
+            tilePadding: EdgeInsets.zero,
+            childrenPadding: EdgeInsets.zero,
             children: [
-              Switch(value: _protected, onChanged: _toggleProtected),
-              const SizedBox(width: 8),
-              const Text('Protected invitation (twelve words)'),
+              if (share.hostDeviceId != null)
+                Text('Device ID: ${share.hostDeviceId}'),
+              // rd57: a host with no mesh address only advertises its LAN
+              // route, so a phone off this network can never reach it. Say so
+              // while the QR is on screen, not after a failed join.
+              if (!widget.controller.backend.deviceOnMesh()) ...[
+                const SizedBox(height: 8),
+                Text(
+                  'This computer works from its own network only; a phone away '
+                  'from home will not find it.',
+                  style: Theme.of(context).textTheme.bodySmall,
+                ),
+              ],
+              if (share.words != null) ...[
+                const SizedBox(height: 8),
+                const Text('Twelve words (protected):'),
+                SelectableText(
+                  share.words!,
+                  style: const TextStyle(fontFamily: 'monospace', fontSize: 13),
+                ),
+              ],
+              const SizedBox(height: 8),
+              Row(
+                children: [
+                  Switch(value: _protected, onChanged: _toggleProtected),
+                  const SizedBox(width: 8),
+                  const Text('Protected invitation (twelve words)'),
+                ],
+              ),
+              Row(
+                key: const ValueKey<String>('share-clipboard'),
+                children: [
+                  Switch(value: _clipboard, onChanged: _toggleClipboard),
+                  const SizedBox(width: 8),
+                  const Text('Copy and paste (clipboard)'),
+                ],
+              ),
+              // Task rq1 step 7: the phone-network consent only works on the
+              // mesh owner, so it is offered there and nowhere else; a
+              // non-owner's copy fails with "this machine is not the mesh
+              // owner" and is hidden instead.
+              if (widget.controller.isMeshOwner()) ...[
+                const SizedBox(height: 4),
+                Row(
+                  children: [
+                    Switch(value: _meshInvite, onChanged: _toggleMeshInvite),
+                    const SizedBox(width: 8),
+                    const Expanded(
+                      child: Text('Phones can reach this computer from anywhere'),
+                    ),
+                  ],
+                ),
+              ],
+              _meshSection(share),
             ],
           ),
-          Row(
-            children: [
-              Switch(value: _meshInvite, onChanged: _toggleMeshInvite),
-              const SizedBox(width: 8),
-              const Text('Let a phone join my mesh'),
-            ],
-          ),
-          _meshSection(share),
         ],
       ),
     );
@@ -561,27 +663,87 @@ class _ShareDialogState extends State<_ShareDialog> {
     );
   }
 
-  // The QR is inverted in dark mode as rhY asked: light modules on the dark
-  // surface; in light mode, dark modules on white. The fixed box keeps the
+  // Task rn2 item 1: the QR box that fits the share window without scrolling.
+  // The measured content area of the dialog is about 0.42 of the window height
+  // (335 px at 1280x800); the intro sentence, the Expert tile and the spacings
+  // take the rest. The hand-off question costs about 64 px more when it is
+  // shown. Whole pixels, clamped so the code stays on screen even in a 360 px
+  // tall window and the big 420 px card stays on tall windows.
+  static double _shareQrBox(BuildContext context, ShareState share) {
+    final windowHeight = MediaQuery.sizeOf(context).height;
+    final budget = windowHeight * 0.42 - (share.incomingOff ? 64.0 : 0.0);
+    return budget.floorToDouble().clamp(96.0, 420.0);
+  }
+
+  // Task rq1 step 3: the share QR is the window's main element - an integer
+  // number of pixels per module and a 4-module white quiet zone. The read
+  // table measured light-on-dark measurably worse than the white card (mesh:
+  // 0.2 vs 0.3 of the frame at 1080p), so the card is white even in the dark
+  // window. Tapping it opens it full screen. The box is passed in (task rn2
+  // item 1) so the whole card fits the window; the fixed box keeps the
   // AlertDialog's IntrinsicWidth from asking the QR's LayoutBuilder for
   // intrinsic dimensions, which a LayoutBuilder cannot compute.
-  Widget _qr(String data) {
-    final dark = Theme.of(context).brightness == Brightness.dark;
-    final background = dark ? kDarkSurface : Colors.white;
-    final modules = dark ? kDarkText : Colors.black;
-    return SizedBox(
-      width: 200,
-      height: 200,
-      child: QrImageView(
-        data: data,
-        size: 200,
-        padding: const EdgeInsets.all(10),
-        errorCorrectionLevel: QrErrorCorrectLevel.M,
-        backgroundColor: background,
-        eyeStyle: QrEyeStyle(eyeShape: QrEyeShape.square, color: modules),
-        dataModuleStyle: QrDataModuleStyle(
-            dataModuleShape: QrDataModuleShape.square, color: modules),
-        semanticsLabel: 'Share invitation QR code',
+  Widget _qr(String data, {double box = 420}) {
+    final code = _shareQrCode(data);
+    if (code == null) {
+      return SizedBox(width: box, height: box);
+    }
+    final modulePx = (box / (code.moduleCount + 8)).floor();
+    final content = modulePx * code.moduleCount.toDouble();
+    final pad = modulePx * 4.0;
+    return GestureDetector(
+      onTap: () => _showFullScreenQr(data),
+      child: Container(
+        color: Colors.white,
+        padding: EdgeInsets.all(pad),
+        child: SizedBox(
+          width: content,
+          height: content,
+          child: QrImageView.withQr(
+            qr: code,
+            size: content,
+            padding: EdgeInsets.zero,
+            errorCorrectionLevel: QrErrorCorrectLevel.M,
+            backgroundColor: Colors.white,
+            eyeStyle: const QrEyeStyle(
+                eyeShape: QrEyeShape.square, color: Colors.black),
+            dataModuleStyle: const QrDataModuleStyle(
+                dataModuleShape: QrDataModuleShape.square,
+                color: Colors.black),
+            semanticsLabel: 'Share invitation QR code',
+          ),
+        ),
+      ),
+    );
+  }
+
+  // The share QR carries the RHYD1: text form - what the CLI prints and what
+  // the phone scans back. The phone's own decoder (zxing2) reads byte-mode high
+  // bytes as UTF-8 and turns each into U+FFFD, so the raw-bytes image rq1 drew
+  // cannot be read on the phone; the ASCII base64url text form is what zxing2
+  // decodes byte-exact, and wrapScanned passes a prefixed text through as-is.
+  static QrCode? _shareQrCode(String data) {
+    if (data.isEmpty) return null;
+    return QrCode.fromData(data: data, errorCorrectLevel: QrErrorCorrectLevel.M);
+  }
+
+  // Tapping the QR opens it full screen: the biggest square the window has,
+  // integer pixels per module, on the dark surface around the white card.
+  void _showFullScreenQr(String data) {
+    showDialog<void>(
+      context: context,
+      builder: (context) => Dialog(
+        backgroundColor: kDarkSurface,
+        child: LayoutBuilder(
+          builder: (context, constraints) {
+            final side = constraints.maxWidth < constraints.maxHeight
+                ? constraints.maxWidth
+                : constraints.maxHeight;
+            return SingleChildScrollView(
+              child: Center(child: _qr(data, box: (side * 0.92).floorToDouble())),
+            );
+          },
+        ),
       ),
     );
   }
@@ -706,8 +868,8 @@ class _WalletAddDialogState extends State<_WalletAddDialog> {
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           Text(
-            'The wallet keeps the desktop\'s public card only: its device ID, '
-            'keys, name and address hints. It never grants access.',
+            'The wallet keeps the desktop\'s public card only: its name and '
+            'how to reach it. It never lets it connect.',
             style: Theme.of(context).textTheme.bodyMedium,
           ),
           const SizedBox(height: 16),
@@ -872,6 +1034,13 @@ class _WalletSendDialogState extends State<_WalletSendDialog> {
                   ),
                 ),
         },
+        // Issue #39 step 1: the ticket carries no mesh block (the host was
+        // unreachable when it was signed), so the client works on the same
+        // network only.
+        if (result.sameNetworkOnly) ...[
+          const SizedBox(height: 8),
+          const Text('Works on the same network only.'),
+        ],
       ],
     );
   }
@@ -959,8 +1128,8 @@ class _WalletJoinDialogState extends State<_WalletJoinDialog> {
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
         Text(
-          'Paste the computer\'s link QR text. The link delivers bundles '
-          'only; it grants nothing.',
+          'Paste the computer\'s link QR text. The link delivers desktops '
+          'only; it never lets either control the other.',
           style: Theme.of(context).textTheme.bodyMedium,
         ),
         const SizedBox(height: 16),

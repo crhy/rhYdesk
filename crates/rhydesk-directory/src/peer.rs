@@ -3,6 +3,8 @@ use std::fmt;
 use rhydesk_identity::DeviceId;
 use serde::{Deserialize, Serialize};
 
+use crate::system::System;
+
 /// The verified platform of a paired computer (design section 01: cards show
 /// the platform; the value is what the pairing verified, never a guess).
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -59,6 +61,23 @@ pub struct PeerRecord {
     pub(crate) last_authenticated: Option<u64>,
     pub(crate) grant_ref: Option<DeviceId>,
     pub(crate) identity_changed: bool,
+    /// The pairing ticket the phone passed on with this computer (issue #39
+    /// step 3): the client presents it on connect, so the host lets it in on
+    /// the grant the ticket's own use issued. Older computer files read as
+    /// ticketless.
+    #[serde(default)]
+    pub(crate) ticket: Option<Vec<u8>>,
+    /// Whether the owner renamed this computer by hand (issue #5 step 4): a
+    /// renamed record keeps the name the owner chose, and the name a device says
+    /// it goes by never overwrites it. Older computer files read as not renamed.
+    #[serde(default)]
+    pub(crate) renamed: bool,
+    /// What this computer runs (issue #5), learned from its last connection: the
+    /// family, the distribution and the families it derives from. `None` for a
+    /// computer that has not said yet, or one from before the field: the list
+    /// shows the plain monitor then. Refreshed at every connection.
+    #[serde(default)]
+    pub(crate) system: Option<System>,
 }
 
 impl PeerRecord {
@@ -88,6 +107,9 @@ impl PeerRecord {
             last_authenticated: None,
             grant_ref: None,
             identity_changed: false,
+            ticket: None,
+            renamed: false,
+            system: None,
         }
     }
 
@@ -156,5 +178,23 @@ impl PeerRecord {
     /// a flagged record is blocked until explicitly replaced.
     pub fn is_identity_changed(&self) -> bool {
         self.identity_changed
+    }
+
+    /// The pairing ticket passed on with this computer (issue #39 step 3),
+    /// when the wallet bundle carried one for it.
+    pub fn ticket(&self) -> Option<&[u8]> {
+        self.ticket.as_deref()
+    }
+
+    /// Whether the owner renamed this computer by hand (issue #5 step 4): a
+    /// renamed record keeps that name when the device says a different one.
+    pub fn is_renamed(&self) -> bool {
+        self.renamed
+    }
+
+    /// What this computer runs, learned from its last connection (issue #5).
+    /// `None` when it has not said yet: the list shows the plain monitor.
+    pub fn system(&self) -> Option<&System> {
+        self.system.as_ref()
     }
 }

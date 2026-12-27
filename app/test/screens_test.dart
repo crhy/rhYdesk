@@ -11,6 +11,8 @@ import 'package:rhydesk/src/controller.dart';
 import 'package:rhydesk/src/fake_backend.dart';
 import 'package:rhydesk/src/native/api.dart';
 
+import 'golden_fonts.dart';
+
 /// Screenshots of both themes at 1x and 2x (task rd14 step 4): the golden
 /// images live in docs/screens and are regenerated with --update-goldens.
 const int nowSecs = 1700000000;
@@ -26,12 +28,15 @@ Controller screenshot(String theme) {
       theme: theme,
       notifyConnected: true,
     ),
+    // Issue #5: one computer per logo shape, so the store screenshot shows the
+    // Spaced mark, Windows, Mint, an unknown Linux (Tux) and a phone.
     computers: [
       testRow(
         deviceId: 'studio',
         alias: 'Studio PC',
         advertisedName: 'studio.local',
-        platform: 'Windows',
+        platform: 'Linux',
+        system: 'linux:spaced:debian',
         pinned: true,
         status: 'Online',
         routes: ['192.168.1.20:21001'],
@@ -41,6 +46,7 @@ Controller screenshot(String theme) {
         deviceId: 'annex',
         alias: 'Road annex',
         advertisedName: 'road-annex.local',
+        system: 'windows:windows:',
         status: 'Unreachable',
         statusHint: 'No direct route from here.',
         lastAuthenticatedSecs: nowSecs - 7200,
@@ -49,6 +55,22 @@ Controller screenshot(String theme) {
         deviceId: 'work',
         alias: 'Work laptop',
         advertisedName: 'work.local',
+        system: 'linux:linuxmint:ubuntu,debian',
+      ),
+      testRow(
+        deviceId: 'atelier',
+        alias: 'Atelier box',
+        advertisedName: 'atelier.local',
+        system: 'linux:unknown:',
+        status: 'Online',
+      ),
+      testRow(
+        deviceId: 'pocket',
+        alias: 'Pocket phone',
+        advertisedName: 'pocket.local',
+        platform: 'Android',
+        system: 'android:unknown:',
+        status: 'Online',
       ),
     ],
   );
@@ -56,6 +78,9 @@ Controller screenshot(String theme) {
 }
 
 void main() {
+  // The real fonts the goldens must show (task rd45b); without this every
+  // glyph is an Ahem box.
+  setUpAll(loadGoldenFonts);
   for (final theme in ['light', 'dark']) {
     for (final scale in ['1x', '2x']) {
       final dpr = scale == '2x' ? 2.0 : 1.0;

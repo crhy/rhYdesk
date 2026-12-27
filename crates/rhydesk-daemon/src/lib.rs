@@ -22,6 +22,14 @@
 //! the display cannot be opened, [`source::NullFrameSource`] and
 //! [`source::NoopInputSink`] keep the loop honest.
 
+// The seven-day record of refused connection attempts and the red warning they
+// raise (issue #40): one warning per address per minute, attempts counted, a
+// bounded persisted list, and the offline place estimate it shows.
+pub mod attempts;
+// The addresses the host blocked from the red warning's "Block this address"
+// button (issue #40 step 4): twenty-four hours, persisted in the data
+// directory, checked before the hello is read.
+pub mod block;
 pub mod consent;
 pub mod control;
 // The X11 desktop backends exist on the computer; Android is a controller
@@ -29,12 +37,21 @@ pub mod control;
 #[cfg(not(target_os = "android"))]
 pub mod desktop;
 pub mod hub;
+// The host's embedded mesh membership (task rk3m): joining the owner's
+// Headscale in-process and serving the sessions its members dial.
+pub mod mesh;
+// The mesh bookkeeping a revoke needs (issue #39 step 3): which mesh user each
+// client's key created, and the node removals still owed when the mesh was down.
+pub mod mesh_clients;
 // The daemon's state-lock helper (issue #9): one place recovers a poisoned
 // mutex with a diagnostic, shared by hub, control, desktop, zenity and source.
 mod lock;
 // The host's "someone is connected" announcements (task rd44): the session
 // D-Bus backend is Unix desktop only; the seams themselves are pure std.
 pub mod notify;
+// The offline place of an address (issue #40 step 3): a database file on this
+// computer, never a request to a website.
+pub mod place;
 pub mod session;
 pub mod source;
 // The supervisor (task rd37): the restart loop runs on every platform since
@@ -96,10 +113,21 @@ pub enum DaemonError {
     /// The identity vault could not be read.
     #[error("vault error: {0}")]
     Vault(#[from] VaultError),
+    /// No identity exists yet: the daemon ends with [`NO_IDENTITY_EXIT_CODE`]
+    /// so the supervisor stops the restart loop instead of waiting quietly
+    /// (task rq1 step 6).
+    #[error("no identity yet: run `rhydesk init` first")]
+    NoIdentity,
     /// The session backend (capture, encode or input) failed.
     #[error("session backend: {0}")]
     Session(#[from] rhydesk_session::SessionError),
 }
+
+/// The exit code the daemon ends with when no identity exists. The supervisor
+/// watches for it and stops the restart loop: a host with no identity has
+/// nothing to wait for, so restarting it every three seconds only hides the
+/// "run `rhydesk init` first" error.
+pub const NO_IDENTITY_EXIT_CODE: i32 = 3;
 
 /// The portable core's failures map onto the daemon's: a moved protocol module
 /// keeps its own error type, and `?` lifts it into [`DaemonError`] unchanged.
@@ -145,9 +173,7 @@ pub fn load_identity(data_dir: &Path) -> Result<(Identity, [u8; 32]), DaemonErro
     let vault = Vault::new(data_dir);
     match vault.load() {
         Ok((identity, static_secret)) => Ok((identity, static_secret)),
-        Err(VaultError::Missing) => Err(DaemonError::Argument(
-            "no identity yet: run `rhydesk init` first".into(),
-        )),
+        Err(VaultError::Missing) => Err(DaemonError::NoIdentity),
         Err(other) => Err(DaemonError::Vault(other)),
     }
 }
@@ -180,11 +206,23 @@ pub(crate) mod testutil {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testutil;
 
     #[test]
     fn data_dir_ends_with_rhydesk() {
         let dir = data_dir();
         assert!(dir.is_ok());
         assert!(dir.unwrap().ends_with("rhydesk"));
+    }
+
+    /// Task rq1 step 6: a host with no identity ends with the no-identity
+    /// error, not a generic vault failure - the message tells the user to run
+    /// `rhydesk init` first.
+    #[test]
+    fn a_host_with_no_identity_ends_with_the_no_identity_error() {
+        let dir = testutil::temp_dir("no-identity");
+        let result = load_identity(&dir);
+        assert!(matches!(result, Err(DaemonError::NoIdentity)), "{result:?}");
+        testutil::cleanup(&dir);
     }
 }

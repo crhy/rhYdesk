@@ -9,8 +9,9 @@ import 'widgets.dart';
 
 /// The Wallet tab (design 08): the desktops this device can reach, their
 /// public cards only, the ticked selection for a send, and the one-time link
-/// to a phone or a computer. Nothing here grants access: the host still
-/// asks on first connect.
+/// to a phone or a computer. A desktop the phone paired with carries a
+/// ticket on send, so its client connects without the host asking (issue
+/// #39); an unpaired one still needs the host's approval on first connect.
 class WalletTab extends StatefulWidget {
   const WalletTab({super.key, required this.controller});
 
@@ -73,7 +74,7 @@ class _WalletTabState extends State<WalletTab> {
         title: Text('Remove ${row.displayName}?'),
         content: const Text(
           'The desktop leaves the wallet. Its host still asks on first '
-          'connect; nothing here granted access.',
+          'connect; nothing here lets it connect.',
         ),
         actions: [
           TextButton(
@@ -169,8 +170,9 @@ class _WalletTabState extends State<WalletTab> {
                   ),
                 ),
                 Text(
-                  '${row.platform} · ${row.fingerprint}'
-                  '${row.hints.isEmpty ? '' : ' · ${row.hints.join(', ')}'}',
+                  '${row.platform}'
+                  '${row.hints.isEmpty ? '' : ' · ${row.hints.join(', ')}'}'
+                  '${_claimLine(row)}',
                   overflow: TextOverflow.ellipsis,
                   style: Theme.of(context).textTheme.bodySmall,
                 ),
@@ -193,6 +195,17 @@ class _WalletTabState extends State<WalletTab> {
       ),
     );
   }
+
+  /// What the row says about its background claim (issue #39 step 2): the add
+  /// returns at once, so the row carries the claim's state until the host
+  /// answers or the code's window ends.
+  String _claimLine(WalletRow row) => switch (row.claim.state) {
+        WalletClaimState.ready => ' · Ready',
+        WalletClaimState.expired => ' · Scan the code again',
+        WalletClaimState.retrying =>
+          ' · Not reachable yet. Trying again until ${claimDeadlineText(row.claim.deadlineSecs)}',
+        _ => ' · Pairing...',
+      };
 
   // The one-time link strip (design 08): idle offers both directions; the
   // computer side shows its code and QR and answers the prompt; the phone
@@ -227,7 +240,8 @@ class _WalletTabState extends State<WalletTab> {
         const SizedBox(width: 8),
         Expanded(
           child: Text(
-            'Link once to deliver bundles; it grants nothing.',
+            'Link once to deliver desktops; it never lets either control the '
+            'other.',
             style: Theme.of(context).textTheme.bodySmall,
           ),
         ),
@@ -356,7 +370,10 @@ class _WalletTabState extends State<WalletTab> {
           child: Text(
             'Linked'
             '${link.peerName == null ? '' : ' with ${link.peerName}'}'
-            '${delivery == null ? '' : ' · last bundle: ${delivery.added} added'}',
+            '${delivery == null
+                ? ''
+                : ' · last bundle: ${delivery.added} added'
+                      '${delivery.ready > BigInt.zero ? ', ${delivery.ready} ready' : ''}'}',
           ),
         ),
         const SizedBox(width: 8),
@@ -391,4 +408,14 @@ class _WalletTabState extends State<WalletTab> {
       ],
     );
   }
+}
+
+/// The claim deadline as the row shows it: a 12-hour clock, never military
+/// time (issue #39 step 2). `deadlineSecs` is the unix second the code stops
+/// being good, which is when the row asks for a new one.
+String claimDeadlineText(BigInt deadlineSecs) {
+  final when = DateTime.fromMillisecondsSinceEpoch(deadlineSecs.toInt() * 1000);
+  final hour = when.hour % 12 == 0 ? 12 : when.hour % 12;
+  return '$hour:${when.minute.toString().padLeft(2, '0')} '
+      '${when.hour < 12 ? 'a.m.' : 'p.m.'}';
 }

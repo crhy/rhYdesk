@@ -24,6 +24,8 @@ import 'package:rhydesk/src/mobile_root.dart';
 import 'package:rhydesk/src/native/api.dart';
 import 'package:rhydesk/src/native/session.dart';
 
+import 'golden_fonts.dart';
+
 const int nowSecs = 1700000000;
 final DateTime now = DateTime.fromMillisecondsSinceEpoch(
   nowSecs * 1000,
@@ -139,6 +141,7 @@ Future<Controller> desktopSession(
     route: '192.168.1.20:21001',
     granted: ['view', 'control'],
     control: true,
+    clipboard: false,
   );
   backend.frames.add(solidFrame(1280, 800, 24, 42, 66));
   controller.refresh();
@@ -152,6 +155,9 @@ Future<Controller> desktopSession(
 }
 
 void main() {
+  // The real fonts the capture harness must show (task rd45b); without this
+  // every glyph is an Ahem box and every icon an empty square.
+  setUpAll(loadGoldenFonts);
   for (final size in [const Size(1366, 768), const Size(1920, 1080)]) {
     final tag = '${size.width.toInt()}x${size.height.toInt()}';
     for (final theme in ['light', 'dark']) {
@@ -259,6 +265,7 @@ void main() {
         route: '192.168.1.20:21001',
         granted: ['view', 'control'],
         control: true,
+        clipboard: false,
       );
       backend.frames.add(solidFrame(1280, 800, 24, 42, 66));
       controller.refresh();

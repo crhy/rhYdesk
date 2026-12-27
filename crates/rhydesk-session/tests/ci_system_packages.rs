@@ -1,15 +1,17 @@
 //! The CI and release jobs install every system package the workspace links,
 //! and docs/BUILDING.md documents the same list. The session crate links
-//! libX11, libXext, libXtst, libXrandr (issue #33's refresh-rate probe) and
-//! libvpx; a workflow that omits one turns the `cargo test` link step red on
-//! every main push - what happened when the XRandr link landed without the
-//! package (the rust-lld "unable to find library -lXrandr" failure on main).
+//! libX11, libXext, libXtst, libXrandr (issue #33's refresh-rate probe),
+//! libXdamage (issue #35's change tracking) and libvpx; a workflow that omits
+//! one turns the `cargo test` link step red on every main push - what happened
+//! when the XRandr link landed without the package (the rust-lld "unable to
+//! find library -lXrandr" failure on main).
 
 use std::fs;
 use std::path::{Path, PathBuf};
 
 const LINUX_PACKAGES: &[(&str, &str)] = &[
     ("X11", "libx11-dev"),
+    ("Xdamage", "libxdamage-dev"),
     ("Xext", "libxext-dev"),
     ("Xrandr", "libxrandr-dev"),
     ("Xtst", "libxtst-dev"),
@@ -118,6 +120,7 @@ fn ci_and_release_install_every_linked_system_package() {
         vec![
             "libvpx-dev".to_string(),
             "libx11-dev".to_string(),
+            "libxdamage-dev".to_string(),
             "libxext-dev".to_string(),
             "libxrandr-dev".to_string(),
             "libxtst-dev".to_string(),

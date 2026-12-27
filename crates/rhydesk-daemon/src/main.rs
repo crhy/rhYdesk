@@ -38,19 +38,48 @@ use rhydesk_daemon::{
     },
     win_ui::WindowsHostUi,
     zenity_ui::ZenityHostUi,
-    DaemonError,
+    DaemonError, NO_IDENTITY_EXIT_CODE,
 };
 use rhydesk_transport::StaticKeys;
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    match run(&args) {
-        Ok(()) => ExitCode::SUCCESS,
+    let code = match run(&args) {
+        // The supervised path records its own end code (the no-identity stop);
+        // the plain path ends at 0.
+        Ok(()) => rhydesk_daemon::supervisor::last_exit_code(),
+        // Task rq1 step 6: no identity is a plain error the host ends with,
+        // not a state to wait in. The supervisor watches for this code and
+        // stops its restart loop instead of restarting a host that has
+        // nothing to serve.
+        Err(DaemonError::NoIdentity) => {
+            let error = DaemonError::NoIdentity;
+            eprintln!("error: {error}");
+            NO_IDENTITY_EXIT_CODE
+        }
         Err(error) => {
             eprintln!("error: {error}");
-            ExitCode::FAILURE
+            1
         }
-    }
+    };
+    leave(code)
+}
+
+/// End the process now that the hub has stopped and released everything. Not
+/// through `exit()`: after a session NVIDIA's libnvcuvid can deadlock in its
+/// own exit handler, and a host that never ends is never started again.
+#[cfg(unix)]
+fn leave(code: i32) -> ExitCode {
+    use std::io::Write;
+    let _ = std::io::stdout().flush();
+    let _ = std::io::stderr().flush();
+    // SAFETY: `_exit` only ends the process; nothing is left to clean up.
+    unsafe { libc::_exit(code) }
+}
+
+#[cfg(not(unix))]
+fn leave(code: i32) -> ExitCode {
+    ExitCode::from(code as u8)
 }
 
 fn run(args: &[String]) -> Result<(), DaemonError> {
@@ -115,6 +144,7 @@ fn run(args: &[String]) -> Result<(), DaemonError> {
     // so it keeps its own copy of the path (task rd44).
     #[cfg(any(all(unix, not(target_os = "android")), target_os = "windows"))]
     let notify_dir = dir.clone();
+    let mesh_dir = dir.clone();
     let (identity, static_secret) = load_identity(&dir)?;
     // The vault's static key is the one invitations and directory records
     // pin; the daemon presents it on every session (task rd20).
@@ -149,7 +179,19 @@ fn run(args: &[String]) -> Result<(), DaemonError> {
     // The control channel (task rd15): the desktop app connects here to answer
     // consent prompts and press Stop sharing. When the port cannot be bound the
     // daemon still serves sessions through the local UI alone.
-    let control = match spawn(ui_port, hub.clone()) {
+    // The embedded mesh (task rk3m, issue #5): an invite joins this machine to
+    // the owner's own Headscale once; after that the daemon resumes on its
+    // stored server with no key, and the sessions its members dial arrive on
+    // this same hub, with the same consent. Nothing runs without a record.
+    // Boot never waits for it (task rk3n step 2): the mesh runs on its own
+    // thread and a failed attempt is retried with growing pauses. The invite no
+    // longer rides on the command line (task rk3n step 6): the app or the CLI
+    // sends it to the daemon over the control channel (step 4), so the daemon
+    // starts with no pending invite and resumes from its record when there is one.
+    let mesh =
+        rhydesk_daemon::mesh::spawn(hub.clone(), mesh_dir.clone(), port, mesh_hostname(), None);
+
+    let control = match spawn(ui_port, hub.clone(), mesh) {
         Ok(server) => Some(server),
         Err(error) => {
             eprintln!("cannot open the app control port {ui_port} ({error}); using the local UI");
@@ -202,7 +244,28 @@ fn run(args: &[String]) -> Result<(), DaemonError> {
                 let hub = hub.clone();
                 Arc::new(move || hub.stop_active())
             };
-            Some(Arc::new(rhydesk_daemon::gtk_ui::GtkHostUi::new(stop)) as Arc<dyn HostUi>)
+            let revoke = {
+                let hub = hub.clone();
+                Arc::new(move |device: String| {
+                    let _ = hub.revoke_device_hex(&device);
+                })
+            };
+            let block = {
+                let hub = hub.clone();
+                Arc::new(move |address: String| hub.block_ip(&address))
+            };
+            let block_device = {
+                let hub = hub.clone();
+                Arc::new(move |device: String| {
+                    let _ = hub.block_device(&device);
+                })
+            };
+            Some(Arc::new(rhydesk_daemon::gtk_ui::GtkHostUi::new(
+                stop,
+                revoke,
+                block,
+                block_device,
+            )) as Arc<dyn HostUi>)
         }
         Err(error) => {
             eprintln!("the GTK4 consent prompt did not start ({error})");
@@ -237,9 +300,43 @@ fn run(args: &[String]) -> Result<(), DaemonError> {
                 let hub = hub.clone();
                 Arc::new(move || hub.stop_active())
             };
-            Arc::new(ZenityHostUi::new(stop))
+            let revoke = {
+                let hub = hub.clone();
+                Arc::new(move |device: String| {
+                    let _ = hub.revoke_device_hex(&device);
+                })
+            };
+            let block = {
+                let hub = hub.clone();
+                Arc::new(move |address: String| hub.block_ip(&address))
+            };
+            let block_device = {
+                let hub = hub.clone();
+                Arc::new(move |device: String| {
+                    let _ = hub.block_device(&device);
+                })
+            };
+            Arc::new(ZenityHostUi::new(stop, revoke, block, block_device))
         }
-        FallbackUi::WindowsDialog => Arc::new(WindowsHostUi::new()),
+        FallbackUi::WindowsDialog => {
+            let revoke = {
+                let hub = hub.clone();
+                Arc::new(move |device: String| {
+                    let _ = hub.revoke_device_hex(&device);
+                })
+            };
+            let block = {
+                let hub = hub.clone();
+                Arc::new(move |address: String| hub.block_ip(&address))
+            };
+            let block_device = {
+                let hub = hub.clone();
+                Arc::new(move |device: String| {
+                    let _ = hub.block_device(&device);
+                })
+            };
+            Arc::new(WindowsHostUi::new(revoke, block, block_device))
+        }
         FallbackUi::Stdio => Arc::new(StdioHostUi::new()),
     };
     // The connected app drives the prompts and the strip (task rd15); the
@@ -265,6 +362,19 @@ fn run(args: &[String]) -> Result<(), DaemonError> {
         return Ok(());
     }
     hub.run(listener, ui, source, sink)
+}
+
+/// The name this machine shows on the owner's mesh: the platform's own host
+/// name, else a plain fallback. Never a key, never an address.
+fn mesh_hostname() -> String {
+    for var in ["COMPUTERNAME", "HOSTNAME"] {
+        if let Ok(name) = std::env::var(var) {
+            if !name.trim().is_empty() {
+                return name;
+            }
+        }
+    }
+    "rhydesk-host".to_string()
 }
 
 /// Read the value that follows a flag, advancing the index past it.

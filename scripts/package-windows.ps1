@@ -20,6 +20,9 @@
 #                          which the FRB loader opens by name)
 #   bin\rhydesk.exe        the CLI
 #   bin\rhydeskd.exe       the host daemon
+#   tailscale.dll          the embedded mesh client (task rk3m), app-local
+#                          beside the app and the daemon: the mesh node runs
+#                          in the daemon's process, user space, no driver
 #   VCRUNTIME140.dll,      the VC++ runtime, app-local next to every exe
 #   VCRUNTIME140_1.dll,    (issue #4: the MSVC-built binaries import them
 #   MSVCP140.dll           and a clean PC has none of them; the CI runner
@@ -62,6 +65,16 @@ Remove-Item -Recurse -Force $out -ErrorAction SilentlyContinue
 New-Item -ItemType Directory -Force -Path $out | Out-Null
 
 Write-Host "== building the Rust release binaries =="
+# The embedded mesh client (task rk3m): the daemon and the bridge link
+# tailscale.dll (its import library comes from the pinned-source build,
+# scripts/build-tsnet.sh --only x86_64-windows; the workflow stages it into
+# build\tsnet\x86_64-windows before this runs). The DLL itself ships app-local
+# below, next to every exe that loads it.
+$tsnetDir = Join-Path $repoRoot "build\tsnet\x86_64-windows"
+$tsnetDll = Join-Path $tsnetDir "tailscale.dll"
+if (-not (Test-Path $tsnetDll)) {
+    throw "build\tsnet\x86_64-windows\tailscale.dll missing; run scripts/build-tsnet.sh --only x86_64-windows first (the workflow stages it here)"
+}
 cargo build --release --bin rhydesk --bin rhydeskd
 cargo build --release -p rhydesk-ffi
 foreach ($f in @("target\release\rhydesk.exe", "target\release\rhydeskd.exe", "target\release\rhydesk_ffi.dll")) {
@@ -89,6 +102,37 @@ Copy-Item "target\release\rhydesk.exe" (Join-Path $stage "bin\rhydesk.exe")
 Copy-Item "target\release\rhydeskd.exe" (Join-Path $stage "bin\rhydeskd.exe")
 New-Item -ItemType Directory -Force -Path (Join-Path $stage "app") | Out-Null
 Copy-Item (Join-Path $bundle "*") (Join-Path $stage "app") -Recurse -Force
+
+# The embedded mesh client ships app-local (task rk3m): rhydeskd.exe in bin\
+# and the bridge rhydesk_ffi.dll in app\ load tailscale.dll from their own
+# directory, so both carry it. No Tailscale install, no driver, no admin rights
+# at run time: the node runs in the daemon's own process (tsnet, user space).
+Copy-Item $tsnetDll (Join-Path $stage "app") -Force
+Copy-Item $tsnetDll (Join-Path $stage "bin") -Force
+Write-Host "  tailscale.dll -> app\ and bin\ (embedded mesh client)"
+
+# The red warning's place (issue #40 step 3): the pinned DB-IP Country Lite
+# database, fetched and sha256-verified here at build time and shipped
+# app-local. The daemon reads it offline and never asks a website; the
+# installer points RHYDESK_GEOLITE at it (packaging/windows/rhydesk.iss).
+$pin = Get-Content "crates\rhydesk-daemon\geolite.pin"
+$geoUrl = ($pin | Where-Object { $_ -like 'url = *' }) -replace '^url = ', ''
+$geoSha = ($pin | Where-Object { $_ -like 'sha256 = *' }) -replace '^sha256 = ', ''
+if (-not $geoUrl -or -not $geoSha) { throw "crates\rhydesk-daemon\geolite.pin is incomplete" }
+$geoGz = Join-Path $stage "app\dbip-country-lite.mmdb.gz"
+Write-Host "  fetching $geoUrl"
+Invoke-WebRequest -Uri $geoUrl -OutFile $geoGz -UseBasicParsing
+$geoActual = (Get-FileHash $geoGz -Algorithm SHA256).Hash.ToLower()
+if ($geoActual -ne $geoSha) { throw "geolite sha256 mismatch: $geoActual" }
+$geoMmdb = Join-Path $stage "app\dbip-country-lite.mmdb"
+# .NET resolves relative paths against the process, not PowerShell's location.
+$inFs = [IO.File]::OpenRead((Resolve-Path $geoGz).ProviderPath)
+$gunzip = New-Object IO.Compression.GzipStream($inFs, [IO.Compression.CompressionMode]::Decompress)
+$outFs = [IO.File]::Create((Join-Path (Resolve-Path (Split-Path $geoMmdb)).ProviderPath (Split-Path $geoMmdb -Leaf)))
+try { $gunzip.CopyTo($outFs) } finally { $outFs.Close(); $gunzip.Close(); $inFs.Close() }
+if ((Get-Item $geoMmdb).Length -lt 1MB) { throw "the unpacked place database is too small" }
+Remove-Item $geoGz -Force
+Write-Host "  dbip-country-lite.mmdb -> app\ (the warning's place, CC BY 4.0)"
 
 # The VC++ runtime ships app-local (issue #4, task rd46c). The MSVC-built
 # binaries in this bundle - the Flutter runner rhydesk.exe, the CLI, the
@@ -142,10 +186,21 @@ Layout:
   rhydesk.exe        the app (the bridge rhydesk_ffi.dll sits beside it)
   bin\rhydesk.exe    the CLI
   bin\rhydeskd.exe   the host daemon
+  tailscale.dll      the embedded mesh client, beside the app and the daemon
 
 The VC++ runtime (VCRUNTIME140.dll, VCRUNTIME140_1.dll, MSVCP140.dll)
 ships app-local next to the programs (issue #4), so the bundle runs on
 a clean PC with no Visual Studio runtime installed.
+
+The mesh client is built in (task rk3m): the daemon's mesh node runs in
+its own process - no Tailscale install, no driver, no admin rights. To
+join a mesh, give the machine the owner's single-use invite:
+
+    bin\rhydesk.exe mesh join <server-url> <key>
+
+The daemon then answers mesh members beside the LAN; with no invite it
+works on the local network alone. Joining a new machine still needs the
+owner's approval, as always.
 
 Run the app, then either use it or the CLI. The app finds the CLI and the
 daemon through RHYDESK_BIN_DIR or PATH; unpacked, point it at the bin folder:

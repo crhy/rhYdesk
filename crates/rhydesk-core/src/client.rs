@@ -14,19 +14,20 @@
 use std::net::{IpAddr, SocketAddr, TcpStream};
 use std::time::{Duration, Instant};
 
-use rhydesk_directory::{Computers, PeerRecord};
+use rhydesk_directory::{Computers, PeerRecord, Ticket};
 use rhydesk_identity::{DeviceId, Identity, VerifyingKey};
 use rhydesk_transport::{connect, Session, SessionConfig, StaticKeys, TransportError};
 
 use crate::protocol::{
     message_kind, read_bounded, write_bounded, ConsentResult, EndpointList, Hello, HelloAck,
-    SessionRequest, CONSENT_TIMEOUT_SECS, ENDPOINTS_MAX_BYTES, HELLO_MAX_BYTES, HELLO_VERSION,
-    KIND_CONSENT, KIND_ENDPOINTS, KIND_REQUEST,
+    SessionRequest, TicketMessage, CONSENT_TIMEOUT_SECS, ENDPOINTS_MAX_BYTES, HELLO_MAX_BYTES,
+    HELLO_VERSION, KIND_CONSENT, KIND_ENDPOINTS, KIND_REQUEST, KIND_TICKET,
 };
 use crate::routes::{
     connect_bounded, interface_addresses, manual_route_candidates, RouteResolver,
     CONNECT_TIMEOUT_SECS,
 };
+use crate::system::System;
 use crate::{hex_encode, CoreError};
 
 /// How long one stream wait blocks before the loop checks for a close. The same
@@ -34,12 +35,32 @@ use crate::{hex_encode, CoreError};
 /// than held.
 const POLL: Duration = Duration::from_millis(500);
 
+/// How long one connect may search in all when it has to join the mesh first.
+const MESH_JOIN_LIMIT_SECS: u64 = 60;
+
 /// Grace past the host's consent window before giving up on a decision.
 const CONSENT_GRACE_SECS: u64 = 5;
 
+/// A mesh join callback: join the owner's mesh with the ticket's key and return
+/// the node's dial function. The callback is called when all known addresses
+/// fail within the 3 s race window.
+pub type MeshJoinCallback = std::sync::Arc<
+    dyn Fn(
+            &str,
+            &str,
+            &str,
+        ) -> Result<
+            std::sync::Arc<
+                dyn Fn(std::net::SocketAddr) -> std::io::Result<TcpStream> + Send + Sync,
+            >,
+            CoreError,
+        > + Send
+        + Sync,
+>;
+
 /// What [`establish`] was asked to do: the peer to reach and, optionally, the
 /// address and port overrides the caller supplies.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ClientOptions {
     /// The peer's alias or device ID.
     pub name: String,
@@ -55,6 +76,19 @@ pub struct ClientOptions {
     pub height: Option<u32>,
     /// The viewer decodes VP9 I444 (full-resolution chroma, issue #38).
     pub i444: bool,
+    /// The phone's pairing ticket, its signed bytes (issue #39): when present
+    /// the hello says the controller brings a ticket, and the signed ticket is
+    /// the first message inside the encrypted session, after the handshake has
+    /// proved this controller's key.
+    pub ticket: Option<Vec<u8>>,
+    /// What the controller calls itself in the ticket message (issue #39):
+    /// untrusted, the host cleans it; empty lets the host name the device by
+    /// its fingerprint.
+    pub self_name: String,
+    /// The mesh join callback: called when all known addresses fail within 3 s.
+    /// The callback joins the owner's mesh with the ticket's key and returns a
+    /// dial function for the host's mesh address.
+    pub mesh_join: Option<MeshJoinCallback>,
 }
 
 /// What [`establish`] is doing right now, so the caller can show progress while
@@ -89,6 +123,10 @@ pub struct Established {
     /// Whether the session shares clipboard text (issue #20): the host granted
     /// it, the viewer asked for it and the host's decision approved it.
     pub clipboard: bool,
+    /// What the host runs (issue #5), when the host answered: the family, the
+    /// distribution and the families it derives from. `None` from a host before
+    /// that field, and never trusted raw - callers clean it before use.
+    pub host_system: Option<System>,
 }
 
 /// The peer record for `name`: a device ID, else a unique alias match. Shared
@@ -131,12 +169,83 @@ pub fn establish(
     computers: &mut Computers,
     identity: &Identity,
     keys: &StaticKeys,
-    options: &ClientOptions,
+    options: ClientOptions,
     progress: &mut dyn FnMut(ConnectPhase),
 ) -> Result<Established, CoreError> {
-    establish_with_dial(computers, identity, keys, options, progress, &|addr| {
+    let dial = std::sync::Arc::new(|addr| {
         connect_bounded(addr, Duration::from_secs(CONNECT_TIMEOUT_SECS))
-    })
+    });
+    establish_with_dial(computers, identity, keys, options, progress, dial)
+}
+
+/// Join the owner's mesh with the ticket's single-use key and run the session
+/// over the host's tailnet address (issue #39 step 2): the same bounded
+/// plaintext hello every candidate sends, the ticket inside the verified
+/// session, and the host's mesh address as the route.
+#[allow(clippy::too_many_arguments)]
+fn join_mesh_with_ticket(
+    login_server: String,
+    auth_key: String,
+    host_addr: std::net::Ipv4Addr,
+    mesh_join: MeshJoinCallback,
+    identity: Identity,
+    secret_bytes: [u8; 32],
+    pinned_key: VerifyingKey,
+    pinned_static: [u8; 32],
+    ticket: Option<Vec<u8>>,
+    self_name: String,
+    alias: String,
+) -> Result<(Session<TcpStream>, TcpStream, SocketAddr), CoreError> {
+    let dial_fn = mesh_join(&login_server, &auth_key, &alias)
+        .map_err(|e| CoreError::Protocol(format!("mesh join failed: {e}")))?;
+    let mesh_addr = SocketAddr::from((host_addr, crate::DEFAULT_PORT));
+    let mut stream =
+        dial_fn(mesh_addr).map_err(|e| CoreError::Protocol(format!("mesh dial failed: {e}")))?;
+    stream
+        .set_read_timeout(Some(POLL))
+        .map_err(CoreError::from)?;
+    // The same bounded plaintext hello as every other candidate: the host reads
+    // it to learn this controller's key before the handshake (the daemon's pump
+    // expects it on every connection).
+    let hello = Hello {
+        v: HELLO_VERSION,
+        public_key: hex_encode(identity.public_key().as_bytes()),
+        ticket: ticket.is_some(),
+        name: None,
+        mesh_only: false,
+        probe: false,
+    };
+    write_bounded(&mut stream, &serde_json::to_vec(&hello)?, HELLO_MAX_BYTES)?;
+    let ack_bytes = read_bounded(&mut stream, HELLO_MAX_BYTES)?;
+    let ack: HelloAck = serde_json::from_slice(&ack_bytes)
+        .map_err(|_| CoreError::Protocol("malformed hello ack".into()))?;
+    if !ack.is_ok() {
+        return Err(CoreError::Protocol(format!(
+            "host refused over the mesh: {}",
+            ack.reason.unwrap_or_else(|| "refused".into())
+        )));
+    }
+    let viewer_stream = stream.try_clone().map_err(CoreError::from)?;
+    let config = SessionConfig::new(pinned_key).with_remote_static_key(&pinned_static);
+    let mut session = connect(
+        &identity,
+        &StaticKeys::from_secret_bytes(secret_bytes),
+        &config,
+        stream,
+    )
+    .map_err(CoreError::from)?;
+
+    // Send the ticket as the first message inside the session.
+    if let Some(raw) = ticket.as_deref() {
+        let message = TicketMessage {
+            ticket: hex_encode(raw),
+            name: self_name,
+        };
+        let mut bytes = vec![KIND_TICKET];
+        bytes.extend_from_slice(&serde_json::to_vec(&message)?);
+        session.send(&bytes)?;
+    }
+    Ok((session, viewer_stream, mesh_addr))
 }
 
 /// Use an application-owned mesh socket for selected routes. All routes
@@ -145,9 +254,9 @@ pub fn establish_with_dial(
     computers: &mut Computers,
     identity: &Identity,
     keys: &StaticKeys,
-    options: &ClientOptions,
+    mut options: ClientOptions,
     progress: &mut dyn FnMut(ConnectPhase),
-    dial: &dyn Fn(SocketAddr) -> std::io::Result<TcpStream>,
+    dial: std::sync::Arc<dyn Fn(SocketAddr) -> std::io::Result<TcpStream> + Send + Sync>,
 ) -> Result<Established, CoreError> {
     progress(ConnectPhase::Connecting);
     let record = select_peer(computers, &options.name)?;
@@ -160,31 +269,147 @@ pub fn establish_with_dial(
     let pinned_key = VerifyingKey::from_bytes(record.public_key())
         .map_err(|_| CoreError::Protocol("stored public key is invalid".into()))?;
 
-    // Race the candidate routes: the remembered last working route first, then
-    // the manual endpoint. The first candidate that authenticates wins, and its
-    // address is remembered so the next connect tries it first (design 04).
-    let candidates = connect_candidates(&record, options)?;
+    // Parse the ticket's mesh block (issue #39 step 2): the client's single-use
+    // mesh key and the host's tailnet address, so the client can join the owner's
+    // mesh when none of the known addresses answers within 3 s.
+    let mesh_block = options.ticket.as_deref().and_then(|raw| {
+        Ticket::parse(raw).ok().and_then(|ticket| {
+            ticket
+                .mesh()
+                .map(|m| (m.login_server.clone(), m.auth_key.clone(), m.host_addr))
+        })
+    });
+
+    // Race the candidate routes concurrently: the remembered last working route
+    // first, then the manual endpoint. The first candidate that authenticates wins
+    // within 3 s, and its address is remembered so the next connect tries it first
+    // (design 04, issue #39 step 2).
+    let candidates = connect_candidates(&record, &options)?;
+    let race_start = Instant::now();
+    let race_deadline = race_start + Duration::from_secs(3);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut handles = Vec::new();
+    let secret_bytes = *keys.secret();
+    for addr in candidates {
+        let tx = tx.clone();
+        let identity_c = identity.clone();
+        let keys_c = StaticKeys::from_secret_bytes(secret_bytes);
+        let pinned_key_c = pinned_key;
+        let static_key_c = *record.static_key();
+        let ticket_c = options.ticket.clone();
+        let self_name_c = options.self_name.clone();
+        let dial_c = dial.clone();
+        handles.push(std::thread::spawn(move || {
+            let result = handshake_candidate(
+                addr,
+                &identity_c,
+                &keys_c,
+                &pinned_key_c,
+                &static_key_c,
+                ticket_c.as_deref(),
+                &self_name_c,
+                false,
+                &*dial_c,
+            );
+            let _ = tx.send((addr, result));
+        }));
+    }
+    drop(tx);
+
+    // Wait for the first candidate that succeeds within 3 s.
     let mut established = None;
     let mut last_error = None;
-    for addr in &candidates {
-        match handshake_candidate(
-            *addr,
-            identity,
-            keys,
-            &pinned_key,
-            record.static_key(),
-            dial,
-        ) {
-            Ok((session, viewer_stream)) => {
-                established = Some((session, viewer_stream, *addr));
+    while Instant::now() < race_deadline {
+        match rx.recv_timeout(Duration::from_millis(100)) {
+            Ok((addr, Ok((session, viewer_stream)))) => {
+                established = Some((session, viewer_stream, addr));
                 break;
             }
-            Err(error) => last_error = Some(error),
+            Ok((_, Err(error))) => last_error = Some(error),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
         }
     }
+
+    // Issue #39 step 2: at the 3 s give-up a ticket's mesh block starts the join
+    // on its own thread, and the other candidates keep racing until their own
+    // limits. A first join takes many seconds (key, login, peers), a handshake
+    // over a slow relay takes some: neither is cut short, only bounded.
+    let search_deadline = race_start + Duration::from_secs(MESH_JOIN_LIMIT_SECS);
+    let mut candidates_done = false;
+    let mut mesh_rx = None;
+    let mut mesh_error = None;
+    if established.is_none() {
+        if let Some((login_server, auth_key, host_addr)) = mesh_block {
+            if let Some(mesh_join) = options.mesh_join.take() {
+                let (tx, rx) = std::sync::mpsc::channel();
+                let tx_c = tx.clone();
+                let identity_c = identity.clone();
+                let secret_bytes = *keys.secret();
+                let pinned_key_c = pinned_key;
+                let static_key_c = *record.static_key();
+                let ticket_c = options.ticket.clone();
+                let self_name_c = options.self_name.clone();
+                let alias_c = record.alias().to_string();
+                std::thread::spawn(move || {
+                    let _ = tx_c.send(join_mesh_with_ticket(
+                        login_server,
+                        auth_key,
+                        host_addr,
+                        mesh_join,
+                        identity_c,
+                        secret_bytes,
+                        pinned_key_c,
+                        static_key_c,
+                        ticket_c,
+                        self_name_c,
+                        alias_c,
+                    ));
+                });
+                drop(tx);
+                mesh_rx = Some(rx);
+            }
+        }
+    }
+
+    // The first that authenticates wins, whether it is the mesh join or one of
+    // the candidates, and the losers are closed by dropping their sessions.
+    while established.is_none()
+        && !(candidates_done && mesh_rx.is_none())
+        && Instant::now() < search_deadline
+    {
+        let mesh_result = mesh_rx
+            .as_ref()
+            .map(|rx| rx.recv_timeout(Duration::from_millis(50)));
+        if let Some(result) = mesh_result {
+            match result {
+                Ok(Ok((session, viewer_stream, addr))) => {
+                    established = Some((session, viewer_stream, addr));
+                    break;
+                }
+                Ok(Err(error)) => mesh_error = Some(error),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                // The join thread is done: its answer, good or bad, has been
+                // collected, so stop asking it.
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => mesh_rx = None,
+            }
+        }
+        match rx.recv_timeout(Duration::from_millis(50)) {
+            Ok((addr, Ok((session, viewer_stream)))) => {
+                established = Some((session, viewer_stream, addr));
+                break;
+            }
+            Ok((_, Err(error))) => last_error = Some(error),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => candidates_done = true,
+        }
+    }
+
     let (mut session, viewer_stream, addr) = established.ok_or_else(|| {
-        last_error.unwrap_or_else(|| {
-            CoreError::Argument(format!("no route for {}: pair it first", record.alias()))
+        mesh_error.unwrap_or_else(|| {
+            last_error.unwrap_or_else(|| {
+                CoreError::Argument(format!("no route for {}: pair it first", record.alias()))
+            })
         })
     })?;
     computers.add_route(&record.device_id(), &addr.to_string())?;
@@ -207,6 +432,16 @@ pub fn establish_with_dial(
     request_json.width = options.width;
     request_json.height = options.height;
     request_json.i444 = options.i444;
+    // Issue #5 step 4: say what this computer is called, inside the session, so
+    // a host that stored a wrong name at pairing can correct it at this
+    // connection. Empty means the install has no name to give.
+    let self_name = options.self_name.trim();
+    if !self_name.is_empty() {
+        request_json.name = Some(self_name.to_string());
+    }
+    // Issue #5: say what this computer runs, so the host can show which system
+    // the viewer sits on.
+    request_json.system = Some(System::local());
     let mut request = vec![KIND_REQUEST];
     request.extend_from_slice(&serde_json::to_vec(&request_json)?);
     session.send(&request)?;
@@ -258,6 +493,13 @@ pub fn establish_with_dial(
     }
     let result: ConsentResult = serde_json::from_slice(&buffer[1..])
         .map_err(|_| CoreError::Protocol("malformed consent result".into()))?;
+    // Issue #5: remember what the host runs, cleaned because it came from the
+    // other side, so the computer list can draw its logo. Refreshed at every
+    // connection; a host before that field answers nothing and the record keeps
+    // what it had.
+    if let Some(system) = result.system.as_ref() {
+        computers.set_system(&record.device_id(), &system.clean())?;
+    }
     if !result.is_approved() {
         let reason = result.reason.unwrap_or_else(|| "denied".to_string());
         return Err(CoreError::Protocol(format!("host denied: {reason}")));
@@ -275,6 +517,7 @@ pub fn establish_with_dial(
         granted,
         control,
         clipboard,
+        host_system: result.system.map(|system| system.clean()),
     })
 }
 
@@ -286,10 +529,14 @@ fn connect_candidates(
     record: &PeerRecord,
     options: &ClientOptions,
 ) -> Result<Vec<SocketAddr>, CoreError> {
+    // A loopback pairing answered on the daemon itself, so the remembered
+    // route's port is the service port; dialling DEFAULT_PORT on a loopback IP
+    // would reach a port nothing there listens on. LAN pairings keep the
+    // daemon-port candidate (the share listener that answered is one-use).
     let port = options
         .port
         .or_else(|| options.host.map(|host| host.port()))
-        .unwrap_or(crate::DEFAULT_PORT);
+        .unwrap_or_else(|| loopback_service_port(record.routes()).unwrap_or(crate::DEFAULT_PORT));
     let mut resolver = RouteResolver::new();
     resolver.remember(record.routes());
     if let Some(host) = options.host {
@@ -306,6 +553,16 @@ fn connect_candidates(
         )));
     }
     Ok(candidates)
+}
+
+/// The port of the first loopback remembered route, if any: a loopback pairing
+/// answered on the daemon itself, so that port is the service port.
+fn loopback_service_port(routes: &[String]) -> Option<u16> {
+    routes
+        .iter()
+        .filter_map(|route| route.parse::<SocketAddr>().ok())
+        .find(|addr| addr.ip().is_loopback())
+        .map(|addr| addr.port())
 }
 
 /// Collect the host's endpoint hints from one KIND_ENDPOINTS message (design
@@ -353,15 +610,25 @@ fn remember_hints(
 
 /// Introduce and authenticate against one candidate route: the bounded
 /// plaintext hello, then the Noise XK handshake pinning exactly the stored host
-/// static key (task rd20). Returns the session plus a duplicate of the stream
-/// for the viewer's poll loop. Any failure here means this candidate lost the
-/// race; the caller moves to the next candidate.
-fn handshake_candidate(
+/// static key (task rd20). A ticket the controller brings (issue #39) rides as
+/// the first message inside the encrypted session, right after the handshake
+/// has proved the controller's key. Returns the session plus a duplicate of the
+/// stream for the viewer's poll loop. Any failure here means this candidate
+/// lost the race; the caller moves to the next candidate.
+///
+/// `mesh_only` says in the clear that this connection only asks for a mesh key
+/// (issue #39): the host serves it without taking the session slot, so a phone
+/// paired by QR gets a key although another computer is connected.
+#[allow(clippy::too_many_arguments)]
+pub fn handshake_candidate(
     addr: SocketAddr,
     identity: &Identity,
     keys: &StaticKeys,
     pinned_key: &VerifyingKey,
     pinned_static: &[u8; 32],
+    ticket: Option<&[u8]>,
+    self_name: &str,
+    mesh_only: bool,
     dial: &dyn Fn(SocketAddr) -> std::io::Result<TcpStream>,
 ) -> Result<(Session<TcpStream>, TcpStream), CoreError> {
     let mut stream = dial(addr)?;
@@ -370,10 +637,15 @@ fn handshake_candidate(
     // the original; the duplicate's descriptor is only polled, never read.
     let viewer_stream = stream.try_clone()?;
 
-    // The bounded plaintext hello: claim this machine's identity key.
+    // The bounded plaintext hello: claim this machine's identity key, and say
+    // whether a pairing ticket follows inside the session (issue #39).
     let hello = Hello {
         v: HELLO_VERSION,
         public_key: hex_encode(identity.public_key().as_bytes()),
+        ticket: ticket.is_some(),
+        name: None,
+        mesh_only,
+        probe: false,
     };
     write_bounded(&mut stream, &serde_json::to_vec(&hello)?, HELLO_MAX_BYTES)?;
     let ack_bytes = read_bounded(&mut stream, HELLO_MAX_BYTES)?;
@@ -387,7 +659,20 @@ fn handshake_candidate(
     // Handshake over Noise XK, pinning exactly the stored host static key:
     // the handshake authenticates that exact host and a different one fails.
     let config = SessionConfig::new(*pinned_key).with_remote_static_key(pinned_static);
-    let session = connect(identity, keys, &config, stream)?;
+    let mut session = connect(identity, keys, &config, stream)?;
+
+    // The ticket itself is the first message inside the encrypted session: the
+    // handshake proved the controller's key, so the ticket can no longer be
+    // copied off the open network.
+    if let Some(raw) = ticket {
+        let message = TicketMessage {
+            ticket: hex_encode(raw),
+            name: self_name.to_string(),
+        };
+        let mut bytes = vec![KIND_TICKET];
+        bytes.extend_from_slice(&serde_json::to_vec(&message)?);
+        session.send(&bytes)?;
+    }
     Ok((session, viewer_stream))
 }
 
@@ -403,6 +688,7 @@ mod tests {
     use std::fs;
     use std::net::TcpListener;
     use std::path::Path;
+    use std::sync::{Arc, Mutex};
     use std::thread;
 
     fn temp_dir(name: &str) -> std::path::PathBuf {
@@ -506,6 +792,9 @@ mod tests {
             width: None,
             height: None,
             i444: false,
+            ticket: None,
+            self_name: String::new(),
+            mesh_join: None,
         };
         assert_eq!(
             connect_candidates(&record, &options).unwrap(),
@@ -525,6 +814,9 @@ mod tests {
             width: None,
             height: None,
             i444: false,
+            ticket: None,
+            self_name: String::new(),
+            mesh_join: None,
         };
         let candidates = connect_candidates(&record, &options).unwrap();
         assert!(candidates.contains(&addr("10.0.0.5:3000")));
@@ -539,6 +831,9 @@ mod tests {
             width: None,
             height: None,
             i444: false,
+            ticket: None,
+            self_name: String::new(),
+            mesh_join: None,
         };
         assert_eq!(
             connect_candidates(&record, &options).unwrap(),
@@ -580,6 +875,9 @@ mod tests {
             width: None,
             height: None,
             i444: false,
+            ticket: None,
+            self_name: String::new(),
+            mesh_join: None,
         };
         assert_eq!(
             connect_candidates(&record, &options).unwrap(),
@@ -595,6 +893,9 @@ mod tests {
             width: None,
             height: None,
             i444: false,
+            ticket: None,
+            self_name: String::new(),
+            mesh_join: None,
         };
         assert_eq!(
             connect_candidates(&record, &options).unwrap(),
@@ -679,6 +980,9 @@ mod tests {
             width: None,
             height: None,
             i444: false,
+            ticket: None,
+            self_name: String::new(),
+            mesh_join: None,
         };
         assert!(matches!(
             connect_candidates(&record, &options),
@@ -789,7 +1093,7 @@ mod tests {
             &mut computers,
             &client_identity,
             &client_keys,
-            &ClientOptions {
+            ClientOptions {
                 name: "Road".into(),
                 host: None,
                 port: None,
@@ -797,6 +1101,9 @@ mod tests {
                 width: None,
                 height: None,
                 i444: false,
+                ticket: None,
+                self_name: String::new(),
+                mesh_join: None,
             },
             &mut |phase| phases.push(phase),
         )
@@ -808,6 +1115,389 @@ mod tests {
         assert!(established.control);
         assert_eq!(established.route, host_addr);
         host.join().unwrap();
+        cleanup(&dir);
+    }
+
+    /// Issue #5: the controller says what it is called and what it runs inside
+    /// the session, and remembers what the host answered.
+    #[test]
+    fn a_controller_says_its_name_and_system_and_remembers_the_hosts() {
+        let host_identity = Identity::generate();
+        let host_keys = StaticKeys::generate();
+        let host_public = *host_identity.public_key().as_bytes();
+        let host_static = *host_keys.public();
+        let host_device = DeviceId::from_public_key(&host_public);
+        let client_identity = Identity::generate();
+        let client_keys = StaticKeys::generate();
+
+        // A host that reads the request and answers with a system of its own.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let host_system = System::new("windows", "windows", Vec::new());
+        let announced = host_system.clone();
+        let seen: Arc<Mutex<Option<SessionRequest>>> = Arc::new(Mutex::new(None));
+        let seen_clone = Arc::clone(&seen);
+        let host = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let hello_bytes = read_bounded(&mut stream, HELLO_MAX_BYTES).unwrap();
+            let hello: Hello = serde_json::from_slice(&hello_bytes).unwrap();
+            let key_bytes: [u8; 32] = hex_decode(&hello.public_key).unwrap().try_into().unwrap();
+            write_bounded(
+                &mut stream,
+                &serde_json::to_vec(&HelloAck::ok()).unwrap(),
+                HELLO_MAX_BYTES,
+            )
+            .unwrap();
+            let mut session = accept(
+                &host_identity,
+                &host_keys,
+                &SessionConfig::new(VerifyingKey::from_bytes(&key_bytes).unwrap()),
+                stream,
+            )
+            .unwrap();
+            let mut buffer = Vec::new();
+            session.recv(&mut buffer).unwrap();
+            let request: SessionRequest = serde_json::from_slice(&buffer[1..]).unwrap();
+            *seen_clone.lock().unwrap() = Some(request);
+            let mut decision = ConsentResult::approved(&["view".to_string()]);
+            decision.system = Some(announced);
+            let mut message = vec![KIND_CONSENT];
+            message.extend_from_slice(&serde_json::to_vec(&decision).unwrap());
+            session.send(&message).unwrap();
+        });
+
+        let dir = temp_dir("system-and-name");
+        let mut computers = Computers::open(&dir).unwrap();
+        host_record(
+            &mut computers,
+            host_device,
+            host_public,
+            host_static,
+            addr(&format!("127.0.0.1:{port}")),
+        );
+        let established = establish(
+            &mut computers,
+            &client_identity,
+            &client_keys,
+            ClientOptions {
+                name: "Road".into(),
+                host: None,
+                port: None,
+                rate_hz: None,
+                width: None,
+                height: None,
+                i444: false,
+                ticket: None,
+                self_name: "Road laptop".into(),
+                mesh_join: None,
+            },
+            &mut |_| {},
+        )
+        .unwrap();
+
+        let request = seen
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("the host read the request");
+        assert_eq!(request.name.as_deref(), Some("Road laptop"));
+        assert!(request.system.is_some(), "the controller says what it runs");
+        assert_eq!(established.host_system, Some(host_system.clone()));
+        // The host's system is stored, cleaned, for the computer list to draw.
+        let record = computers.get(&host_device).unwrap();
+        assert_eq!(record.system(), Some(&host_system.clean()));
+        host.join().unwrap();
+        cleanup(&dir);
+    }
+
+    /// Issue #39 step 2: when none of the remembered addresses answers within
+    /// the 3 s race, a ticket carrying a mesh block joins the owner's mesh with
+    /// the ticket's key and dials the host's mesh address; the session runs
+    /// there, and the join callback is given the login server, the key and the
+    /// host's alias.
+    #[test]
+    fn a_dead_lan_race_falls_to_the_mesh_with_the_tickets_key() {
+        let host_identity = Identity::generate();
+        let host_keys = StaticKeys::generate();
+        let host_public = *host_identity.public_key().as_bytes();
+        let host_static = *host_keys.public();
+        let host_device = DeviceId::from_public_key(&host_public);
+        let client_identity = Identity::generate();
+        let client_keys = StaticKeys::generate();
+        let client_device = DeviceId::from_public_key(client_identity.public_key().as_bytes());
+
+        // The host the mesh dial lands on: it answers the ticket and the request
+        // inside the session, like the daemon's pump does.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let host_addr = listener.local_addr().unwrap();
+        let host = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let hello_bytes = read_bounded(&mut stream, HELLO_MAX_BYTES).unwrap();
+            let hello: Hello = serde_json::from_slice(&hello_bytes).unwrap();
+            assert_eq!(hello.v, HELLO_VERSION);
+            let key_bytes: [u8; 32] = hex_decode(&hello.public_key).unwrap().try_into().unwrap();
+            let verifying_key = VerifyingKey::from_bytes(&key_bytes).unwrap();
+            write_bounded(
+                &mut stream,
+                &serde_json::to_vec(&HelloAck::ok()).unwrap(),
+                HELLO_MAX_BYTES,
+            )
+            .unwrap();
+            let mut session = accept(
+                &host_identity,
+                &host_keys,
+                &SessionConfig::new(verifying_key),
+                stream,
+            )
+            .unwrap();
+            let mut buffer = Vec::new();
+            session.recv(&mut buffer).unwrap();
+            assert_eq!(message_kind(&buffer).unwrap(), KIND_TICKET);
+            session.recv(&mut buffer).unwrap();
+            assert_eq!(message_kind(&buffer).unwrap(), KIND_REQUEST);
+            let mut message = vec![KIND_CONSENT];
+            let decision = serde_json::to_vec(&ConsentResult::approved(&[
+                "view".to_string(),
+                "control".to_string(),
+            ]))
+            .unwrap();
+            message.extend_from_slice(&decision);
+            session.send(&message).unwrap();
+        });
+
+        let dir = temp_dir("mesh-race");
+        let mut computers = Computers::open(&dir).unwrap();
+        // The only remembered route is dead, so the race fails fast.
+        computers
+            .add(PeerRecord::new(
+                host_device,
+                host_public,
+                host_static,
+                "Road",
+                "Road",
+                Platform::Linux,
+            ))
+            .unwrap();
+        computers.add_route(&host_device, "127.0.0.1:1").unwrap();
+
+        // The ticket carries the mesh block: the login server, the single-use
+        // key and the host's tailnet address.
+        let ticket = Ticket::issue(
+            rhydesk_directory::TicketId::from_bytes([9u8; rhydesk_directory::TICKET_ID_LEN]),
+            &client_identity,
+            host_device,
+            rhydesk_directory::ScopeFlags::from_flags([
+                rhydesk_directory::ScopeFlag::View,
+                rhydesk_directory::ScopeFlag::Control,
+            ]),
+            Some(client_device),
+            1_000_000,
+            Some(rhydesk_directory::MeshTicket {
+                login_server: "https://owner.example:443".into(),
+                auth_key: "nodekey-xyz".into(),
+                host_addr: "100.64.0.7".parse().unwrap(),
+            }),
+        );
+
+        // The join callback records what it was given and returns a dial fn
+        // that lands on the fake host whatever mesh address it is asked for.
+        let calls: Arc<Mutex<Vec<(String, String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+        let calls_c = Arc::clone(&calls);
+        let mesh_join: MeshJoinCallback =
+            Arc::new(move |login_server: &str, auth_key: &str, alias: &str| {
+                // A first join takes its time: longer than any one candidate
+                // may take, and still in time.
+                std::thread::sleep(Duration::from_secs(4));
+                calls_c.lock().unwrap().push((
+                    login_server.to_string(),
+                    auth_key.to_string(),
+                    alias.to_string(),
+                ));
+                let dial_fn: Arc<dyn Fn(SocketAddr) -> std::io::Result<TcpStream> + Send + Sync> =
+                    Arc::new(move |_addr: SocketAddr| TcpStream::connect(host_addr));
+                Ok(dial_fn)
+            });
+
+        let established = establish(
+            &mut computers,
+            &client_identity,
+            &client_keys,
+            ClientOptions {
+                name: "Road".into(),
+                host: None,
+                port: None,
+                rate_hz: None,
+                width: None,
+                height: None,
+                i444: false,
+                ticket: Some(ticket.signed_bytes().to_vec()),
+                self_name: String::new(),
+                mesh_join: Some(mesh_join),
+            },
+            &mut |_| {},
+        )
+        .unwrap();
+
+        // The session ran over the host's mesh address at the service port, and
+        // the callback got the ticket's key and the host's alias.
+        assert_eq!(
+            established.route,
+            SocketAddr::from((
+                "100.64.0.7".parse::<std::net::Ipv4Addr>().unwrap(),
+                crate::DEFAULT_PORT
+            ))
+        );
+        assert_eq!(
+            *calls.lock().unwrap(),
+            vec![(
+                "https://owner.example:443".to_string(),
+                "nodekey-xyz".to_string(),
+                "Road".to_string()
+            )]
+        );
+        host.join().unwrap();
+        cleanup(&dir);
+    }
+
+    /// Issue #39 step 2: the 3 s give-up no longer ends the search when the
+    /// ticket carries a mesh block. The join starts at 3 s on its own thread and
+    /// the other candidates keep racing until their own limit, so a candidate
+    /// that answers after the give-up still connects even though the mesh join
+    /// was already started and failed.
+    #[test]
+    fn a_candidate_that_answers_after_five_seconds_still_connects() {
+        let host_identity = Identity::generate();
+        let host_keys = StaticKeys::generate();
+        let host_public = *host_identity.public_key().as_bytes();
+        let host_static = *host_keys.public();
+        let host_device = DeviceId::from_public_key(&host_public);
+        let client_identity = Identity::generate();
+        let client_keys = StaticKeys::generate();
+        let client_device = DeviceId::from_public_key(client_identity.public_key().as_bytes());
+
+        // The slow candidate: a relay that answers well past the 3 s give-up,
+        // then runs the whole flow the daemon's pump does.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let slow_addr = listener.local_addr().unwrap();
+        let slow = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let hello_bytes = read_bounded(&mut stream, HELLO_MAX_BYTES).unwrap();
+            let hello: Hello = serde_json::from_slice(&hello_bytes).unwrap();
+            let key_bytes: [u8; 32] = hex_decode(&hello.public_key).unwrap().try_into().unwrap();
+            let verifying_key = VerifyingKey::from_bytes(&key_bytes).unwrap();
+            write_bounded(
+                &mut stream,
+                &serde_json::to_vec(&HelloAck::ok()).unwrap(),
+                HELLO_MAX_BYTES,
+            )
+            .unwrap();
+            let mut session = accept(
+                &host_identity,
+                &host_keys,
+                &SessionConfig::new(verifying_key),
+                stream,
+            )
+            .unwrap();
+            let mut buffer = Vec::new();
+            session.recv(&mut buffer).unwrap();
+            assert_eq!(message_kind(&buffer).unwrap(), KIND_TICKET);
+            session.recv(&mut buffer).unwrap();
+            assert_eq!(message_kind(&buffer).unwrap(), KIND_REQUEST);
+            let mut message = vec![KIND_CONSENT];
+            let decision = serde_json::to_vec(&ConsentResult::approved(&[
+                "view".to_string(),
+                "control".to_string(),
+            ]))
+            .unwrap();
+            message.extend_from_slice(&decision);
+            session.send(&message).unwrap();
+        });
+
+        let dir = temp_dir("slow-candidate");
+        let mut computers = Computers::open(&dir).unwrap();
+        // The only remembered route is dead, so the race finds nothing at 3 s.
+        computers
+            .add(PeerRecord::new(
+                host_device,
+                host_public,
+                host_static,
+                "Road",
+                "Road",
+                Platform::Linux,
+            ))
+            .unwrap();
+        computers.add_route(&host_device, "127.0.0.1:1").unwrap();
+
+        let ticket = Ticket::issue(
+            rhydesk_directory::TicketId::from_bytes([9u8; rhydesk_directory::TICKET_ID_LEN]),
+            &client_identity,
+            host_device,
+            rhydesk_directory::ScopeFlags::from_flags([
+                rhydesk_directory::ScopeFlag::View,
+                rhydesk_directory::ScopeFlag::Control,
+            ]),
+            Some(client_device),
+            1_000_000,
+            Some(rhydesk_directory::MeshTicket {
+                login_server: "https://owner.example:443".into(),
+                auth_key: "nodekey-xyz".into(),
+                host_addr: "100.64.0.7".parse().unwrap(),
+            }),
+        );
+
+        // The mesh join runs at 3 s and fails: its address is dead, so the slow
+        // candidate must still win the race.
+        let mesh_join: MeshJoinCallback =
+            Arc::new(move |_login_server: &str, _auth_key: &str, _alias: &str| {
+                let dial_fn: Arc<dyn Fn(SocketAddr) -> std::io::Result<TcpStream> + Send + Sync> =
+                    Arc::new(move |_addr: SocketAddr| TcpStream::connect("127.0.0.1:2"));
+                Ok(dial_fn)
+            });
+
+        // The dial that makes the candidate slow: the relay takes 4.4 s to
+        // answer, past the 3 s give-up and inside the candidate's own limit.
+        let slow_addr_c = slow_addr;
+        let dial: Arc<dyn Fn(SocketAddr) -> std::io::Result<TcpStream> + Send + Sync> =
+            Arc::new(move |addr: SocketAddr| {
+                if addr == slow_addr_c {
+                    thread::sleep(Duration::from_millis(4400));
+                }
+                connect_bounded(addr, Duration::from_secs(CONNECT_TIMEOUT_SECS))
+            });
+
+        let established = establish_with_dial(
+            &mut computers,
+            &client_identity,
+            &client_keys,
+            ClientOptions {
+                name: "Road".into(),
+                host: Some(slow_addr),
+                port: Some(slow_addr.port()),
+                rate_hz: None,
+                width: None,
+                height: None,
+                i444: false,
+                ticket: Some(ticket.signed_bytes().to_vec()),
+                self_name: String::new(),
+                mesh_join: Some(mesh_join),
+            },
+            &mut |_| {},
+            dial,
+        )
+        .unwrap();
+
+        // The slow candidate's route is the one the session ran on.
+        assert_eq!(established.route, slow_addr);
+        slow.join().unwrap();
         cleanup(&dir);
     }
 
@@ -841,7 +1531,7 @@ mod tests {
             &mut computers,
             &client_identity,
             &client_keys,
-            &ClientOptions {
+            ClientOptions {
                 name: "Road".into(),
                 host: None,
                 port: None,
@@ -849,6 +1539,9 @@ mod tests {
                 width: None,
                 height: None,
                 i444: false,
+                ticket: None,
+                self_name: String::new(),
+                mesh_join: None,
             },
             &mut |phase| phases.push(phase),
         ) {

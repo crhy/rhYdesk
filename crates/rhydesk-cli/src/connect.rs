@@ -61,7 +61,7 @@ pub fn run_connect(
         &keys,
         // Issue #33: advertise this machine's display rate and size so the
         // host can pace its capture; best effort, absent when it does not say.
-        &{
+        {
             #[cfg(all(unix, not(target_os = "android")))]
             let display = rhydesk_session::display_info(None);
             #[cfg(not(all(unix, not(target_os = "android"))))]
@@ -74,6 +74,14 @@ pub fn run_connect(
                 width: display.map(|(_, width, _)| width),
                 height: display.map(|(_, _, height)| height),
                 i444: true,
+                // Issue #39: the CLI has no ticket of its own; the host names
+                // the device by its fingerprint when the name is empty.
+                ticket: None,
+                // Issue #5 step 4: say what this install is called inside the
+                // session, so a host that stored a wrong name at pairing corrects
+                // it at this connection.
+                self_name: crate::claimant_name(data_dir),
+                mesh_join: None,
             }
         },
         // The CLI prints nothing while connecting; the phases are for the

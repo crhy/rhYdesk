@@ -1,10 +1,12 @@
 import 'dart:async';
+import 'dart:io';
 import 'dart:ui' as ui;
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/scheduler.dart';
 
 import 'backend.dart';
+import 'lock.dart';
 import 'native/api.dart';
 import 'native/flows.dart';
 import 'native/session.dart';
@@ -71,6 +73,24 @@ abstract final class LinkPhase {
   static const String failed = 'failed';
 }
 
+/// The wallet claim states the Rust FFI reports (wallet.rs `CLAIM_STATE_*`
+/// words), issue #39 step 2: adding a desktop never waits for the host, so the
+/// row shows where its background claim stands until the host answers or the
+/// code's window ends.
+abstract final class WalletClaimState {
+  /// The claim is running; the row says "Pairing...".
+  static const String pairing = 'pairing';
+
+  /// The host answered; the entry carries a ticket and the row is Ready.
+  static const String ready = 'ready';
+
+  /// The host did not answer; the claim tries again while the code is good.
+  static const String retrying = 'retrying';
+
+  /// The code's window ended; the row says "Scan the code again".
+  static const String expired = 'expired';
+}
+
 /// The session phases the Rust FFI reports (session.rs `SESSION_PHASE_*`
 /// words): the Tailremote-style single flow (task rd26).
 abstract final class SessionPhase {
@@ -105,11 +125,17 @@ class Controller extends ChangeNotifier {
     DateTime Function()? clock,
     double Function()? refreshRate,
     PhoneClipboard? phoneClipboard,
+    ScreenLock? screenLock,
   }) : _clock = clock ?? DateTime.now,
        _phoneClipboard =
            phoneClipboard ??
            (defaultTargetPlatform == TargetPlatform.android
                ? PhoneClipboard()
+               : null),
+       _screenLock =
+           screenLock ??
+           (defaultTargetPlatform == TargetPlatform.android
+               ? PlatformScreenLock()
                : null) {
     _refreshRate = refreshRate;
   }
@@ -120,6 +146,11 @@ class Controller extends ChangeNotifier {
 
   /// The phone's clipboard; null on a computer.
   final PhoneClipboard? _phoneClipboard;
+
+  /// The phone's screen lock in front of the wallet (issue #39 step 4); null
+  /// on a computer, where there is no lock to ask for.
+  ScreenLock? get screenLock => _screenLock;
+  final ScreenLock? _screenLock;
 
   /// The display's refresh rate, injected for tests (issue #32); null reads it
   /// from the scheduler's platform dispatcher at each pace change.
@@ -138,6 +169,14 @@ class Controller extends ChangeNotifier {
   bool _accessTab = false;
   bool _walletTab = false;
   bool _firstRun = true;
+  // The auto first run (task rn1): the identity is created at the first
+  // refresh with the machine's own name, so a fresh install opens the main
+  // window with no question. One attempt per session; a failure leaves the
+  // first-run card as the fallback.
+  bool _autoIdentityTried = false;
+  bool _autoIdentityDone = false;
+  // Whether a phone's forwarded invitation has been redeemed by itself.
+  bool _autoRedeemedInvitation = false;
 
   // The rd16 wallet: the desktop cards, the ticked rows for a selection
   // send, and the one-time phone link (design 08).
@@ -156,6 +195,9 @@ class Controller extends ChangeNotifier {
   // window and after a revoke, so the once-a-second poll never re-runs the
   // headscale CLI; null until the first read.
   List<MeshPhoneRow>? _meshPhones;
+  // Whether this machine is the mesh owner (task rq1 step 7), read together
+  // with the phone list; null until the first read.
+  bool? _meshOwner;
 
   // The rd26 in-app session: the state the session screen reads, the newest
   // frame, the name being connected to, and the poll period (a live session
@@ -226,6 +268,22 @@ class Controller extends ChangeNotifier {
   /// True until first run has created the identity.
   bool get firstRunNeeded => _firstRun;
 
+  /// True once the automatic first run (task rn1) created this machine's
+  /// identity; the main window opens the share dialog once on that frame.
+  bool get justCompletedFirstRun => _autoIdentityDone;
+
+  /// The name the automatic first run gives a fresh machine: its own hostname,
+  /// or a plain fallback when the platform has none.
+  static String _machineName() {
+    try {
+      final name = Platform.localHostname;
+      if (name.isNotEmpty) return name;
+    } on Object {
+      // A platform without a hostname falls through to the plain name.
+    }
+    return 'this computer';
+  }
+
   /// The share window's state, null before it has been opened (design 03).
   ShareState? get share => _share;
 
@@ -274,8 +332,25 @@ class Controller extends ChangeNotifier {
     return 'Denies in $remaining s';
   }
 
-  /// Reload every screen from the backend.
-  void refresh() => _apply(() {});
+  /// Reload every screen from the backend. A fresh install creates its
+  /// identity at the first refresh with the machine's own name (task rn1), so
+  /// the main window opens with no question; one attempt per session, and a
+  /// failure leaves the first-run card as the fallback.
+  void refresh() => _apply(() {
+    if (backend.firstRunNeeded() && !_autoIdentityTried) {
+      _autoIdentityTried = true;
+      _machine = backend.completeFirstRun(_machineName());
+      _autoIdentityDone = true;
+      // Task rn2 item 4: on a fresh install the sign-in startup entry has not
+      // run yet, so the first app start brings the host up itself - app and
+      // host run without signing out and in (the Linux package rule; the
+      // Windows installer's last page launches the app, which lands here).
+      if (!backend.daemonStatus().running &&
+          !backend.daemonUiState().connected) {
+        backend.startDaemon();
+      }
+    }
+  });
 
   /// Ctrl+F: search across alias and advertised name (design 01).
   void search(String query) {
@@ -294,7 +369,9 @@ class Controller extends ChangeNotifier {
     _machine = backend.machineInfo();
   });
 
-  /// The incoming policy of the bottom strip.
+  /// The incoming policy of the bottom strip. The share window follows it
+  /// through [_reload] (task rn2 item 3): the open window reads the live
+  /// switch, not the state at issue time.
   void setIncomingEnabled(bool enabled) => _apply(() {
     backend.setIncomingEnabled(enabled);
     // On a fresh install the sign-in startup entry has not run yet.
@@ -393,6 +470,11 @@ class Controller extends ChangeNotifier {
     backend.revokeAllAccess();
   });
 
+  /// Revoke the phone and every client it passed on (issue #39 step 5).
+  void revokePhoneAccess(String deviceId) => _apply(() {
+    backend.revokePhoneAccess(deviceId);
+  });
+
   /// Allow or withdraw unattended access for one controller (design 06,
   /// issue #16): `days` null asks again for every session, otherwise the
   /// window is 1-366 days. The caller has already confirmed with the user.
@@ -422,14 +504,14 @@ class Controller extends ChangeNotifier {
   /// window; it expires on its own. A failed start stays as a failed share
   /// state with its message (issue #4), so the dialog shows the error and a
   /// "Try again" button; it is never a spinner that runs forever.
-  void openShareWindow({required bool protected, bool meshInvite = false}) {
+  void openShareWindow({required bool protected, bool meshInvite = false, bool clipboard = true}) {
     final phase = _share?.phase ?? '';
     final spent = phase.isEmpty ||
         phase == SharePhase.closed ||
         phase == SharePhase.failed ||
         phase == SharePhase.approved;
     if (spent) {
-      _share = _startShare(protected: protected, meshInvite: meshInvite);
+      _share = _startShare(protected: protected, meshInvite: meshInvite, clipboard: clipboard);
       _shareDeadline = null;
     }
     _refreshMeshPhones();
@@ -441,8 +523,8 @@ class Controller extends ChangeNotifier {
   /// which cancels every outstanding invitation at once, and opens a fresh
   /// window. Used by the dialog's protected toggle too. A failed start
   /// stays as a failed share state with its message, like [openShareWindow].
-  void reissueShare({required bool protected, required bool meshInvite}) {
-    _share = _startShare(protected: protected, meshInvite: meshInvite);
+  void reissueShare({required bool protected, required bool meshInvite, required bool clipboard}) {
+    _share = _startShare(protected: protected, meshInvite: meshInvite, clipboard: clipboard);
     _shareDeadline = null;
     _refreshMeshPhones();
     _syncPolling();
@@ -455,11 +537,13 @@ class Controller extends ChangeNotifier {
   /// `meshInvite` is the owner's "Let a phone join my mesh" consent (task
   /// rd58c); only the mesh owner's CLI can honour it, and a machine that is
   /// not the owner fails here with the CLI's plain reason.
-  ShareState _startShare({required bool protected, required bool meshInvite}) {
+  ShareState _startShare({required bool protected, required bool meshInvite, required bool clipboard}) {
     try {
-      return backend.startSharing(protected: protected, meshInvite: meshInvite);
+      return backend.startSharing(protected: protected, meshInvite: meshInvite, clipboard: clipboard);
     } on FfiError catch (error) {
-      return ShareState(phase: SharePhase.failed, error: error.message);
+      return ShareState(
+          phase: SharePhase.failed, error: error.message, incomingOff: false
+        );
     }
   }
 
@@ -472,11 +556,24 @@ class Controller extends ChangeNotifier {
     return _meshPhones!;
   }
 
+  /// Whether this machine is the mesh owner (task rq1 step 7): the share dialog
+  /// offers "Let a phone join my mesh" only where it can work. Derived from the
+  /// bridge's plain refusal - a non-owner's phone list throws - so no new FFI
+  /// function is needed.
+  bool isMeshOwner() {
+    if (_meshPhones == null) _refreshMeshPhones();
+    return _meshOwner ?? false;
+  }
+
   void _refreshMeshPhones() {
     try {
       _meshPhones = backend.listMeshPhones();
-    } on FfiError {
+      _meshOwner = true;
+    } on FfiError catch (error) {
       _meshPhones = const [];
+      // The bridge's plain refusal names a non-owner; any other failure is a
+      // transient one on a machine that is still the owner.
+      _meshOwner = !error.message.contains('not the mesh owner');
     }
   }
 
@@ -491,7 +588,9 @@ class Controller extends ChangeNotifier {
     try {
       backend.cancelMeshInvite(keyId: keyId);
     } on FfiError catch (error) {
-      _share = ShareState(phase: SharePhase.failed, error: error.message);
+      _share = ShareState(
+        phase: SharePhase.failed, error: error.message, incomingOff: false
+      );
       notifyListeners();
       return;
     }
@@ -504,6 +603,7 @@ class Controller extends ChangeNotifier {
         hostDeviceId: current.hostDeviceId,
         hostName: current.hostName,
         timeoutSecs: current.timeoutSecs,
+        incomingOff: current.incomingOff,
         claim: current.claim,
         error: current.error,
       );
@@ -563,6 +663,38 @@ class Controller extends ChangeNotifier {
     backend.daemonUiStopSharing();
   });
 
+  /// The red warning's "Revoke this device" (issue #40): the named device
+  /// loses its grant now, and the warning goes with the answer.
+  void revokeDaemonDevice(String device) => _apply(() {
+    backend.daemonUiRevokeDevice(device: device);
+  });
+
+  /// The red warning's "Block this address" (issue #40): the address is
+  /// blocked for twenty-four hours.
+  void blockDaemonAddress(String address) => _apply(() {
+    backend.daemonUiBlockAddress(address: address);
+  });
+
+  /// The red warning's "Block this device" for a mesh visitor (qr4b step 1):
+  /// the device is blocked for twenty-four hours, not the loopback sentinel
+  /// address every mesh device shares.
+  void blockDaemonDevice(String device) => _apply(() {
+    backend.daemonUiBlockDevice(device: device);
+  });
+
+  /// Dismiss the red warning without acting on it.
+  void dismissDaemonWarning() => _apply(() {
+    backend.daemonUiDismissWarning();
+  });
+
+  /// Answer the calm "wants to connect too" line (task qr4c step 2): "let_in"
+  /// ends the running session and lets the owner's other device in, anything
+  /// else keeps the running session.
+  void answerDaemonReplace({required BigInt id, required String answer}) =>
+      _apply(() {
+        backend.daemonUiAnswerReplace(id: id, answer: answer);
+      });
+
   /// Double-click or Connect (task rd26): open the in-app session screen for
   /// `name` instead of spawning the CLI's X11 viewer. The session runs in
   /// process; the app polls its state for the flow.
@@ -572,6 +704,12 @@ class Controller extends ChangeNotifier {
     _phoneClipboard?.reset();
     _sessionTarget = name;
     _session = backend.connectComputer(name);
+  });
+
+  /// The session's red warning (qr4b step 5): one tap clears it; the
+  /// next poll carries the cleared state.
+  void dismissSessionWarning() => _apply(() {
+    backend.sessionDismissWarning();
   });
 
   /// One clear Disconnect (task rd26): end the session now; the screen
@@ -737,9 +875,11 @@ class Controller extends ChangeNotifier {
     notifyListeners();
   }
 
-  /// "path or last contact" under the status word (design 01).
+  /// "path or last contact" under the status word (design 01). A reachable
+  /// computer says "On your network" (task rn1); the raw address lives in the
+  /// Expert details.
   String describeContact(ComputerRow row) {
-    if (row.status == 'Online' && row.routes.isNotEmpty) return row.routes.first;
+    if (row.status == 'Online' && row.routes.isNotEmpty) return 'On your network';
     if (row.statusHint != null) return row.statusHint!;
     final last = row.lastAuthenticatedSecs;
     if (last == null) return 'Never contacted';
@@ -796,6 +936,34 @@ class Controller extends ChangeNotifier {
     notifyListeners();
   }
 
+  /// Task rn2 item 3: the share window follows the incoming switch. The
+  /// backend's share state carries the CLI's "incoming off" line from when the
+  /// window was issued; the live switch decides what the window shows, so a
+  /// turn of the switch lands in the open window at once (item 3's screenshot
+  /// showed the switch ON with the warning still OFF). Both the reload and the
+  /// once-a-second poll go through here, so the window never shows a setting
+  /// older than the switch.
+  ShareState? _followingSwitch(ShareState? share) {
+    final machine = _machine;
+    if (share == null || machine == null || share.phase.isEmpty ||
+        share.incomingOff == !machine.incomingEnabled) {
+      return share;
+    }
+    return ShareState(
+      phase: share.phase,
+      qrText: share.qrText,
+      words: share.words,
+      hostDeviceId: share.hostDeviceId,
+      hostName: share.hostName,
+      meshUsername: share.meshUsername,
+      meshKeyId: share.meshKeyId,
+      timeoutSecs: share.timeoutSecs,
+      incomingOff: !machine.incomingEnabled,
+      claim: share.claim,
+      error: share.error,
+    );
+  }
+
   void _reload() {
     _firstRun = backend.firstRunNeeded();
     _machine = backend.machineInfo();
@@ -805,7 +973,7 @@ class Controller extends ChangeNotifier {
         : backend.searchComputers(_query);
     _access = backend.listAccess();
     _daemon = backend.daemonStatus();
-    _share = backend.shareStatus();
+    _share = _followingSwitch(backend.shareStatus());
     _pair = backend.pairStatus();
     _daemonUi = backend.daemonUiState();
     _wallet = backend.walletList();
@@ -928,6 +1096,16 @@ class Controller extends ChangeNotifier {
     );
   }
 
+  /// Whether a wallet row's claim is still running (issue #39 step 2): the
+  /// add returns at once and the row is read again while its claim pairs or
+  /// retries, so the poll keeps running until the host answers or the code's
+  /// window ends.
+  bool get _walletClaimLive => _wallet.any(
+      (row) =>
+          row.claim.state == WalletClaimState.pairing ||
+          row.claim.state == WalletClaimState.retrying,
+  );
+
   bool _flowActive() {
     final share = _share?.phase ?? '';
     final pair = _pair?.phase ?? '';
@@ -949,6 +1127,7 @@ class Controller extends ChangeNotifier {
         pairLive ||
         linkLive ||
         sessionLive ||
+        _walletClaimLive ||
         _daemonUi?.consent != null ||
         (_machine?.incomingEnabled == true && _daemonUi?.connected == true) ||
         (_daemon?.running ?? false);
@@ -958,10 +1137,15 @@ class Controller extends ChangeNotifier {
     // The once-a-second poll reads the share, pairing, daemon and link states
     // and the session; while Viewing the display-paced timer takes the frames
     // between these ticks, so a still screen costs a few bridge calls a second.
-    final share = backend.shareStatus();
+    final share = _followingSwitch(backend.shareStatus());
     final pair = backend.pairStatus();
     final ui = backend.daemonUiState();
     final link = backend.walletLinkStatus();
+    // Issue #39 step 2: a wallet row's claim runs on its own thread, so the
+    // rows are read again while one is still pairing or retrying; a row that
+    // is Ready or expired needs no poll, and a row the app has not added yet
+    // carries no claim to watch.
+    final wallet = _walletClaimLive ? backend.walletList() : _wallet;
     // The bridge saves the linked computer when the join finishes (the Rust
     // run_join -> save_linked_computer), so the remembered list goes stale the
     // moment the link lands. Refresh it on that transition so the Computers tab
@@ -984,6 +1168,7 @@ class Controller extends ChangeNotifier {
         _pair != pair ||
         _daemonUi != ui ||
         _link != link ||
+        _wallet != wallet ||
         _session != session ||
         _frame != frame;
     _joiningPhase = joiningPhase;
@@ -992,8 +1177,22 @@ class Controller extends ChangeNotifier {
     _pair = pair;
     _daemonUi = ui;
     _link = link;
+    _wallet = wallet;
     _session = session;
     _frame = frame;
+    // A phone's forwarded invitation is redeemed by itself (task rn1): the
+    // client machine gave the yes through its own consent, so the host
+    // starts pairing at once instead of waiting for "Review invitation";
+    // that button stays as a manual retry. One redemption per link.
+    if (!_autoRedeemedInvitation &&
+        link.phase == LinkPhase.linked &&
+        link.pendingInvitation != null) {
+      _autoRedeemedInvitation = true;
+      backend.walletLinkCancel();
+      _pair = backend.startPairing(invitation: link.pendingInvitation!);
+      _error = 'Setting up ${link.pendingHost ?? 'the computer'}; it joins '
+          'your Computers list once its computer agrees.';
+    }
     _trackShareDeadline();
     _trackConsent();
     final shareRemaining = _shareRemainingSecs();
@@ -1207,7 +1406,7 @@ String friendlySessionReason(String? error) {
     return 'The computer declined the request.';
   }
   if (text.contains('pinned key') || text.contains('identity proof')) {
-    return 'This computer\'s identity changed. Remove it here and pair it again.';
+    return 'This computer\'s key changed. Remove it here and pair it again.';
   }
   if (text.contains('noise')) {
     return 'The computers could not secure the connection. '

@@ -58,6 +58,7 @@ SessionState viewing({bool control = true}) => SessionState(
   route: '192.168.1.20:21001',
   granted: control ? ['view', 'control'] : ['view'],
   control: control,
+  clipboard: false,
 );
 
 /// The one continuous bar and the controls inside it.
@@ -455,5 +456,85 @@ void main() {
 
       await endSession(tester, controller);
     });
+  });
+
+  // qr3c: a session whose grant has no clipboard cannot paste, and the chip
+  // must not change the inbound grant on the viewer's own computer - the
+  // wrong machine. A tap shows the short message: turning clipboard on is a
+  // setting on the host computer itself.
+  testWidgets('the clipboard chip on a grant without it changes no permission and says where to turn it on',
+      (tester) async {
+    tester.view.physicalSize = const Size(1200, 800);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final backend = FakeBackend(
+      machine: MachineInfo(
+        deviceId: 'fake-machine-device-id',
+        fingerprint: 'FAKE01',
+        displayName: 'Road laptop',
+        incomingEnabled: false,
+        theme: 'system',
+        notifyConnected: true,
+      ),
+      computers: [
+        testRow(
+          deviceId: 'studio',
+          alias: 'Studio PC',
+          advertisedName: 'studio.local',
+          platform: 'Linux',
+          status: 'Online',
+          routes: ['192.168.1.20:21001'],
+        ),
+      ],
+      access: [
+        AccessRow(
+          subject: 'studio',
+          subjectName: 'Studio PC',
+          fingerprint: 'FAKE01',
+          scopes: ['view', 'control'],
+          expiresAtSecs: null,
+          revoked: false,
+          unattendedUntilSecs: null,
+        ),
+      ],
+    );
+    final controller = Controller(backend: backend, clock: () => now);
+    // A session with view and control but no clipboard.
+    backend.session = viewing();
+    controller.refresh();
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: ListenableBuilder(
+          listenable: controller,
+          builder: (context, _) =>
+              SessionOverlay(controller: controller, phone: false),
+        ),
+      ),
+    );
+    await tester.pump();
+    expect(barKey, findsOneWidget, reason: 'the bar is up in a live session');
+
+    await tester.tap(find.byIcon(Icons.content_paste_go));
+    await tester.pumpAndSettle();
+
+    // qr3b step 8: the chip shows a message instead of changing the inbound
+    // grant on the viewer's own computer.
+    expect(
+      backend.listAccess().single.scopes,
+      ['view', 'control'],
+      reason: 'the tap changes no permission on any computer',
+    );
+    expect(
+      find.text(
+        'Copy and paste is off for this computer. Turn it on on Studio PC: rhYdesk, Access, Clipboard.',
+      ),
+      findsOneWidget,
+      reason: 'the tap shows the short message',
+    );
+
+    await endSession(tester, controller);
   });
 }

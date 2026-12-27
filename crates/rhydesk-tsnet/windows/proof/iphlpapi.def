@@ -1,0 +1,20 @@
+LIBRARY iphlpapi
+EXPORTS
+    CancelMibChangeNotify2
+    FreeMibTable
+    GetBestInterfaceEx
+    GetIpForwardEntry2
+    GetIpForwardTable2
+    GetIpInterfaceTable
+    GetUnicastIpAddressEntry
+    GetUnicastIpAddressTable
+    GetAdaptersAddresses
+    NotifyAddrChange
+    GetIfEntry
+    GetIfEntry2
+    GetIpInterfaceEntry
+    InitializeIpInterfaceEntry
+    NotifyIpInterfaceChange
+    NotifyRouteChange2
+    NotifyUnicastIpAddressChange
+    UninitializeIpInterfaceEntry

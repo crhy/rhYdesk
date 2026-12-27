@@ -15,21 +15,25 @@
 //! or a disconnect cancels the previous one, and its thread exits on its own.
 
 use std::collections::VecDeque;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use flutter_rust_bridge::frb;
-use rhydesk_core::client::{establish_with_dial, ClientOptions, ConnectPhase, Established};
+use rhydesk_core::client::{
+    establish_with_dial, select_peer, ClientOptions, ConnectPhase, Established, MeshJoinCallback,
+};
 use rhydesk_core::protocol::{
     clipboard_messages, clipboard_payload, message_kind, ClipboardReassembler, FrameAssembler,
-    InputEvent, MouseButton, CLIPBOARD_TOTAL_MAX_BYTES, CODEC_H264, CODEC_VP8, CODEC_VP9,
-    INPUT_TEXT_MAX_BYTES, KIND_CLIPBOARD, KIND_FRAME, KIND_INPUT, KIND_KEYFRAME,
+    InputEvent, MouseButton, Warning, CLIPBOARD_TOTAL_MAX_BYTES, CODEC_H264, CODEC_VP8, CODEC_VP9,
+    INPUT_TEXT_MAX_BYTES, KIND_CLIPBOARD, KIND_FRAME, KIND_INPUT, KIND_KEYFRAME, KIND_WARNING,
+    WARNING_MAX_BYTES,
 };
 use rhydesk_core::CoreError;
-use rhydesk_directory::Computers;
+use rhydesk_daemon::attempts::sanitize_name;
+use rhydesk_directory::{Computers, Ticket};
 use rhydesk_identity::{Identity, Vault, VaultError};
 #[cfg(any(target_os = "windows", all(unix, not(target_os = "android"))))]
 use rhydesk_session::ClipboardSync;
@@ -38,6 +42,7 @@ use rhydesk_transport::{StaticKeys, TransportError};
 use zeroize::Zeroize;
 
 use crate::api::FfiError;
+use crate::flows::WarningInfo;
 
 /// The short note the session bar shows when a copy is too large to sync (task
 /// rk3b step 6): text over [`CLIPBOARD_TOTAL_MAX_BYTES`] rides several chunked
@@ -92,8 +97,16 @@ pub struct SessionState {
     /// A short note for the session bar (task rk3b step 6): set when a local
     /// copy is too large to sync, so the text does not vanish silently.
     pub clipboard_note: Option<String>,
+    /// The host's red warning for a refused attempt that reached this session
+    /// (qr4b step 5): the session page shows it as a red banner with one
+    /// Dismiss; [`session_dismiss_warning`] clears it.
+    pub warning: Option<WarningInfo>,
     /// The last failure, when the flow failed.
     pub error: Option<String>,
+    /// What the peer runs (issue #5): the same `os:distro:like,like` word the
+    /// computers list carries, so the session bar draws the peer's logo. `None`
+    /// from a peer before that field.
+    pub system: Option<String>,
 }
 
 impl Default for SessionState {
@@ -107,7 +120,9 @@ impl Default for SessionState {
             control: false,
             clipboard: false,
             clipboard_note: None,
+            warning: None,
             error: None,
+            system: None,
         }
     }
 }
@@ -318,6 +333,12 @@ pub(crate) fn start_session_in(dir: &Path, name: &str) -> Result<SessionState, F
     );
     let prepared = SessionInputs {
         name: name.to_string(),
+        // Issue #39: what this computer calls itself in a pairing ticket; the
+        // host cleans it, so the display name rides as it is.
+        self_name: crate::machine::load_config(dir)?
+            .map(|config| config.display_name)
+            .unwrap_or_default(),
+        dir: dir.to_path_buf(),
         identity,
         keys,
         computers,
@@ -357,6 +378,11 @@ pub(crate) fn start_session_in(dir: &Path, name: &str) -> Result<SessionState, F
 /// The prepared inputs for the session thread.
 struct SessionInputs {
     name: String,
+    /// What this computer calls itself in a pairing ticket (issue #39).
+    self_name: String,
+    /// This device's private directory: the mesh join keeps its membership
+    /// record here, so a joined mesh survives a restart (issue #39 step 2).
+    dir: PathBuf,
     identity: Identity,
     keys: StaticKeys,
     computers: Computers,
@@ -376,6 +402,8 @@ fn run_session(
 ) {
     let SessionInputs {
         name,
+        self_name,
+        dir,
         identity,
         keys,
         mut computers,
@@ -386,6 +414,43 @@ fn run_session(
     let display = rhydesk_session::display_info(None);
     #[cfg(not(all(unix, not(target_os = "android"))))]
     let display = None;
+    // Issue #39: a computer that imported a wallet bundle carries the ticket
+    // for its host; the connect presents it and the host admits the phone's
+    // standing grant without asking. A record without a ticket carries none,
+    // and the host asks as before.
+    let peer = select_peer(&computers, &name).ok();
+    let ticket = peer
+        .as_ref()
+        .and_then(|record| record.ticket().map(|bytes| bytes.to_vec()));
+    // Issue #39 step 2: when every remembered address fails, the ticket's mesh
+    // block joins the owner's mesh with its single-use key and dials the host's
+    // tailnet address. The membership is the daemon's when its daemon runs, the
+    // app's own otherwise; the record lives beside the vault, so a joined mesh
+    // survives a restart. The key is spent here and never stored.
+    let hostname = self_name.clone();
+    // Issue #39 step 4: whether the join ran, so the stored ticket can lose its
+    // spent mesh key as soon as the computer is on the mesh.
+    let joined = Arc::new(AtomicBool::new(false));
+    let joined_c = Arc::clone(&joined);
+    let mesh_join: MeshJoinCallback =
+        Arc::new(move |login_server: &str, auth_key: &str, _alias: &str| {
+            let mesh: Arc<dyn crate::meshjoin::MeshClient> = if crate::meshjoin::daemon_running() {
+                Arc::new(crate::meshjoin::DaemonMeshClient::new(&dir))
+            } else {
+                Arc::new(crate::meshjoin::TsnetMeshClient::new(&dir))
+            };
+            crate::meshjoin::ensure_mesh_joined(&dir, &mesh, login_server, auth_key, &hostname)
+                .map_err(|error| CoreError::Protocol(error.message()))?;
+            joined_c.store(true, Ordering::Relaxed);
+            Ok(
+                Arc::new(move |addr: std::net::SocketAddr| mesh.dial_tcp(addr))
+                    as Arc<
+                        dyn Fn(std::net::SocketAddr) -> std::io::Result<std::net::TcpStream>
+                            + Send
+                            + Sync,
+                    >,
+            )
+        });
     let options = ClientOptions {
         name,
         host: None,
@@ -397,6 +462,9 @@ fn run_session(
         // whose VP9 decoder reads I444 streams on Linux, Windows and Android;
         // an older host ignores the flag and sends I420.
         i444: true,
+        ticket,
+        self_name,
+        mesh_join: Some(mesh_join),
     };
     let mut progress = |phase: ConnectPhase| {
         let mut current = state.lock().unwrap();
@@ -409,13 +477,14 @@ fn run_session(
             ConnectPhase::WaitingForApproval => SESSION_PHASE_WAITING_FOR_APPROVAL.to_string(),
         };
     };
+    let dial = std::sync::Arc::new(crate::meshjoin::dial_saved);
     let mut established = match establish_with_dial(
         &mut computers,
         &identity,
         &keys,
-        &options,
+        options.clone(),
         &mut progress,
-        &crate::meshjoin::dial_saved,
+        dial,
     ) {
         Ok(established) => established,
         Err(error) => {
@@ -429,6 +498,22 @@ fn run_session(
         // Disconnected while connecting: drop the session quietly.
         let _ = established.session.close();
         return;
+    }
+    // Issue #39 step 4: the mesh key has been spent, so the ticket this client
+    // keeps loses its mesh block as soon as it has joined.
+    if joined.load(Ordering::Relaxed) {
+        if let Some(record) = peer.as_ref() {
+            let host_device = record.device_id();
+            if let Some(raw) = record.ticket().map(|bytes| bytes.to_vec()) {
+                if let Ok(ticket) = Ticket::parse(&raw) {
+                    if ticket.mesh().is_some() {
+                        let stripped = ticket.without_mesh(&identity);
+                        let _ =
+                            computers.set_ticket(&host_device, stripped.signed_bytes().to_vec());
+                    }
+                }
+            }
+        }
     }
     set_viewing(&state, &established, &clipboard);
     // A short read budget wakes the loop while the host is quiet so queued
@@ -543,9 +628,9 @@ fn reconnect(
             computers,
             identity,
             keys,
-            options,
+            options.clone(),
             &mut |_| {},
-            &crate::meshjoin::dial_saved,
+            std::sync::Arc::new(crate::meshjoin::dial_saved),
         ) {
             Ok(mut established) => {
                 if established
@@ -614,6 +699,12 @@ fn set_viewing(
     current.granted = established.granted.clone();
     current.control = established.control;
     current.clipboard = established.clipboard;
+    // Issue #5: the peer's system, cleaned when it answered, so the session bar
+    // draws its logo. A peer before that field leaves it none.
+    current.system = established
+        .host_system
+        .as_ref()
+        .map(crate::api::system_word);
     drop(current);
     let mut handle = clipboard.lock().unwrap();
     handle
@@ -760,6 +851,17 @@ fn pump(
                     }
                     continue;
                 }
+                if kind == KIND_WARNING {
+                    // qr4b step 5: the host's red warning for a refused attempt
+                    // reached the running session. Bounded by
+                    // WARNING_MAX_BYTES; bad JSON is ignored, never fatal.
+                    if buffer.len() <= 1 + WARNING_MAX_BYTES {
+                        if let Ok(warning) = serde_json::from_slice::<Warning>(&buffer[1..]) {
+                            state.lock().unwrap().warning = Some(session_warning(&warning));
+                        }
+                    }
+                    continue;
+                }
                 if kind != KIND_FRAME {
                     // Endpoint hints and other in-session messages are not frames.
                     continue;
@@ -900,6 +1002,35 @@ pub fn session_status() -> Result<SessionState, FfiError> {
     match SESSION_RUN.lock().unwrap().as_ref() {
         Some(run) => Ok(run.state.lock().unwrap().clone()),
         None => Ok(SessionState::default()),
+    }
+}
+
+/// The host's warning as the session state carries it (qr4b step 5): the
+/// names are cleaned again here, so a hostile host's words stay display-safe.
+fn session_warning(warning: &Warning) -> WarningInfo {
+    WarningInfo {
+        time: warning.time,
+        who: sanitize_name(&warning.who),
+        address: warning.address.clone(),
+        place: sanitize_name(&warning.place),
+        reason: warning.reason.clone(),
+        known: warning.known,
+        mesh: warning.mesh,
+        device: warning.device.clone(),
+        more: warning.more,
+    }
+}
+
+/// Clear the session's red warning (qr4b step 5): the banner's one Dismiss.
+/// The warning is the session's own state, so dismissing needs no round trip.
+#[frb(sync)]
+pub fn session_dismiss_warning() -> Result<(), FfiError> {
+    match SESSION_RUN.lock().unwrap().as_ref() {
+        Some(run) => {
+            run.state.lock().unwrap().warning = None;
+            Ok(())
+        }
+        None => Ok(()),
     }
 }
 
@@ -1086,9 +1217,12 @@ mod tests {
     use super::*;
     use rhydesk_core::protocol::{
         hex_decode, read_bounded, write_bounded, ConsentResult, Frame, Hello, HelloAck,
-        HELLO_MAX_BYTES, HELLO_VERSION, KIND_CONSENT, KIND_REQUEST,
+        HELLO_MAX_BYTES, HELLO_VERSION, KIND_CONSENT, KIND_REQUEST, KIND_TICKET,
     };
-    use rhydesk_directory::{PeerRecord, Platform};
+    use rhydesk_daemon::control::{Hello as DaemonHello, MeshReply, UiCommand, CONTROL_TOKEN_FILE};
+    use rhydesk_directory::{
+        MeshTicket, PeerRecord, Platform, ScopeFlag, ScopeFlags, Ticket, TicketId, TICKET_ID_LEN,
+    };
     use rhydesk_identity::{DeviceId, VerifyingKey};
     use rhydesk_session::Encoder;
     use rhydesk_transport::{accept, Session, SessionConfig};
@@ -1327,6 +1461,19 @@ mod tests {
         Frame::with_codec(CODEC_VP8, seq, 0, 64, 48, packets[0].data.clone()).encode()
     }
 
+    /// The fake view host's parameters: the granted scopes, the frame it ends
+    /// with, the input channel, whether it waits for the controller's input,
+    /// extra messages sent after the consent, and a gap slept before the last
+    /// frame so a test can observe the extras first (qr4b step 6).
+    struct FakeViewHost {
+        scopes: Vec<String>,
+        frame: Vec<u8>,
+        input_seen: mpsc::Sender<InputEvent>,
+        expect_input: bool,
+        after_consent: Vec<Vec<u8>>,
+        gap: Duration,
+    }
+
     /// A fake host on 127.0.0.1 mirroring the daemon's side: the bounded
     /// hello, the ack, Noise XK pinning the claimed identity key, the consent
     /// decision with `scopes`, and one encoded frame. With `expect_input` it
@@ -1335,11 +1482,16 @@ mod tests {
     fn fake_view_host(
         host_identity: Identity,
         host_keys: StaticKeys,
-        scopes: Vec<String>,
-        frame: Vec<u8>,
-        input_seen: mpsc::Sender<InputEvent>,
-        expect_input: bool,
+        setup: FakeViewHost,
     ) -> (std::net::SocketAddr, std::thread::JoinHandle<()>) {
+        let FakeViewHost {
+            scopes,
+            frame,
+            input_seen,
+            expect_input,
+            after_consent,
+            gap,
+        } = setup;
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let handle = std::thread::spawn(move || {
@@ -1386,6 +1538,14 @@ mod tests {
             message
                 .extend_from_slice(&serde_json::to_vec(&ConsentResult::approved(&scopes)).unwrap());
             session.send(&message).unwrap();
+            for extra in &after_consent {
+                session.send(extra).unwrap();
+            }
+            // The gap paces the last frame after the extras, so a test can
+            // observe them before the frame slot moves on (qr4b step 6).
+            if !gap.is_zero() {
+                std::thread::sleep(gap);
+            }
             session.send(&frame).unwrap();
 
             if expect_input {
@@ -1483,6 +1643,9 @@ mod tests {
     }
 
     /// The fake host's parameters for the reconnect tests (task rd28).
+    /// `second_gate` holds the host's second connection until the test sends
+    /// on it (qr4b step 8): the reconnecting state then lasts as long as the
+    /// test needs to see it, instead of racing the 500 ms reconnect window.
     struct FakeReconnectHost {
         identity: Identity,
         keys: StaticKeys,
@@ -1492,6 +1655,7 @@ mod tests {
         second_frame: Option<Vec<u8>>,
         input_seen: Option<mpsc::Sender<InputEvent>>,
         connections: Arc<AtomicUsize>,
+        second_gate: mpsc::Receiver<()>,
     }
 
     /// A fake host that takes two connections on one listener (task rd28):
@@ -1512,11 +1676,20 @@ mod tests {
             second_frame,
             input_seen,
             connections,
+            second_gate,
         } = setup;
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let handle = std::thread::spawn(move || {
             for connection in 0..2 {
+                if connection == 1 {
+                    // qr4b step 8: hold the second connection until the test
+                    // has seen the reconnecting state, so the test never races
+                    // the short reconnect window.
+                    second_gate
+                        .recv()
+                        .expect("the test releases the second connection");
+                }
                 let mut session =
                     fake_host_connection(&listener, &host_identity, &host_keys, &connections);
                 let mut buffer = Vec::new();
@@ -1615,7 +1788,7 @@ mod tests {
         // and one clear Disconnect.
         let _lock = run_lock();
         let dir = temp_dir("lifecycle");
-        crate::api::complete_first_run_in(&dir, "Phone").unwrap();
+        crate::api::complete_first_run_in(dir.to_path_buf(), "Phone").unwrap();
 
         let host_identity = Identity::generate();
         let host_keys = StaticKeys::generate();
@@ -1626,10 +1799,14 @@ mod tests {
         let (host_addr, host) = fake_view_host(
             host_identity,
             host_keys,
-            vec!["view".to_string(), "control".to_string()],
-            test_frame(7),
-            input_tx,
-            true,
+            FakeViewHost {
+                scopes: vec!["view".to_string(), "control".to_string()],
+                frame: test_frame(7),
+                input_seen: input_tx,
+                expect_input: true,
+                after_consent: vec![],
+                gap: Duration::ZERO,
+            },
         );
         pair_host(&dir, host_device, host_public, host_static, host_addr);
 
@@ -1666,6 +1843,347 @@ mod tests {
         cleanup(&dir);
     }
 
+    /// Issue #39 step 2 on the real app path: a computer whose only remembered
+    /// address is dead, with a ticket that carries a mesh block, joins the
+    /// owner's mesh through its running daemon with the ticket's key and runs
+    /// the session over the host's tailnet address.
+    #[test]
+    fn a_dead_lan_session_joins_the_mesh_through_the_daemon() {
+        use std::io::{BufRead, Write};
+
+        let _lock = run_lock();
+        let dir = temp_dir("mesh-session");
+        crate::api::complete_first_run_in(dir.to_path_buf(), "Phone").unwrap();
+        std::fs::write(dir.join(CONTROL_TOKEN_FILE), "00").unwrap();
+        crate::machine::set_data_dir_override(Some(dir.clone()));
+
+        let host_identity = Identity::generate();
+        let host_keys = StaticKeys::generate();
+        let host_public = *host_identity.public_key().as_bytes();
+        let host_static = *host_keys.public();
+        let host_device = DeviceId::from_public_key(&host_public);
+        let client_identity = Identity::generate();
+        let client_device = DeviceId::from_public_key(client_identity.public_key().as_bytes());
+
+        // The fake daemon answers the join with the host's tailnet address, then
+        // takes the dial and becomes the host on that very stream: the bounded
+        // hello, the ack, Noise XK, the ticket, the request, the consent.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let daemon_addr = listener.local_addr().unwrap();
+        crate::meshjoin::set_daemon_control_override(Some(daemon_addr));
+        let host = std::thread::spawn(move || {
+            // The join: the daemon spends the ticket's key and answers its
+            // address. `daemon_running()` first probes the control channel with
+            // a connection it closes at once, so skip any connection that
+            // arrives without a hello line.
+            let (mut stream, hello_buf, buf) = loop {
+                let (stream, _) = listener.accept().unwrap();
+                let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
+                let mut hello_buf = Vec::new();
+                reader.read_until(b'\n', &mut hello_buf).unwrap();
+                if hello_buf.is_empty() {
+                    continue;
+                }
+                let mut buf = Vec::new();
+                reader.read_until(b'\n', &mut buf).unwrap();
+                break (stream, hello_buf, buf);
+            };
+            let _hello: DaemonHello = serde_json::from_slice(&hello_buf).unwrap();
+            match serde_json::from_slice::<UiCommand>(&buf).unwrap() {
+                UiCommand::MeshJoin { server, key } => {
+                    assert_eq!(server, "https://owner.example:443");
+                    assert_eq!(key, "nodekey-xyz");
+                    let reply = MeshReply::ok(Some("100.64.0.7".to_string()));
+                    let mut line = serde_json::to_string(&reply).unwrap();
+                    line.push('\n');
+                    stream.write_all(line.as_bytes()).unwrap();
+                    stream.flush().unwrap();
+                }
+                other => panic!("unexpected command: {other:?}"),
+            }
+            // The dial: the daemon answers ok and the stream is the host.
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
+            let mut hello_buf = Vec::new();
+            reader.read_until(b'\n', &mut hello_buf).unwrap();
+            let _hello: DaemonHello = serde_json::from_slice(&hello_buf).unwrap();
+            let mut buf = Vec::new();
+            reader.read_until(b'\n', &mut buf).unwrap();
+            match serde_json::from_slice::<UiCommand>(&buf).unwrap() {
+                UiCommand::MeshDial { addr } => assert_eq!(addr, "100.64.0.7:21001"),
+                other => panic!("unexpected command: {other:?}"),
+            }
+            let reply = MeshReply::ok(None);
+            let mut line = serde_json::to_string(&reply).unwrap();
+            line.push('\n');
+            stream.write_all(line.as_bytes()).unwrap();
+            stream.flush().unwrap();
+            // The host session on this stream.
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let hello_bytes = read_bounded(&mut stream, HELLO_MAX_BYTES).unwrap();
+            let hello: Hello = serde_json::from_slice(&hello_bytes).unwrap();
+            assert_eq!(hello.v, HELLO_VERSION);
+            let key_bytes: [u8; 32] = hex_decode(&hello.public_key).unwrap().try_into().unwrap();
+            let verifying_key = VerifyingKey::from_bytes(&key_bytes).unwrap();
+            write_bounded(
+                &mut stream,
+                &serde_json::to_vec(&HelloAck::ok()).unwrap(),
+                HELLO_MAX_BYTES,
+            )
+            .unwrap();
+            let mut session = accept(
+                &host_identity,
+                &host_keys,
+                &SessionConfig::new(verifying_key),
+                stream,
+            )
+            .unwrap();
+            let mut buffer = Vec::new();
+            session.recv(&mut buffer).unwrap();
+            assert_eq!(message_kind(&buffer).unwrap(), KIND_TICKET);
+            session.recv(&mut buffer).unwrap();
+            assert_eq!(message_kind(&buffer).unwrap(), KIND_REQUEST);
+            let mut message = vec![KIND_CONSENT];
+            let decision = serde_json::to_vec(&ConsentResult::approved(&[
+                "view".to_string(),
+                "control".to_string(),
+            ]))
+            .unwrap();
+            message.extend_from_slice(&decision);
+            session.send(&message).unwrap();
+        });
+
+        // The peer's only remembered route is dead; the ticket carries the mesh
+        // block, so the join callback gets the login server and the key.
+        let mut computers = Computers::open(&dir).unwrap();
+        computers
+            .add(PeerRecord::new(
+                host_device,
+                host_public,
+                host_static,
+                "Road",
+                "Road",
+                Platform::Linux,
+            ))
+            .unwrap();
+        computers.add_route(&host_device, "127.0.0.1:1").unwrap();
+        let ticket = Ticket::issue(
+            TicketId::from_bytes([9u8; TICKET_ID_LEN]),
+            &client_identity,
+            host_device,
+            ScopeFlags::from_flags([ScopeFlag::View, ScopeFlag::Control]),
+            Some(client_device),
+            1_000_000,
+            Some(MeshTicket {
+                login_server: "https://owner.example:443".into(),
+                auth_key: "nodekey-xyz".into(),
+                host_addr: "100.64.0.7".parse().unwrap(),
+            }),
+        );
+        computers
+            .set_ticket(&host_device, ticket.signed_bytes().to_vec())
+            .unwrap();
+
+        start_session_in(&dir, "Road").unwrap();
+        spin_until("the session joins the mesh and reaches viewing", || {
+            session_status().unwrap().phase == SESSION_PHASE_VIEWING
+        });
+        let viewing = session_status().unwrap();
+        assert_eq!(viewing.route.as_deref(), Some("100.64.0.7:21001"));
+
+        // Issue #39 step 4: the key has been spent, so the ticket the client
+        // keeps no longer carries it.
+        let stored = Computers::open(&dir)
+            .unwrap()
+            .get(&host_device)
+            .unwrap()
+            .ticket()
+            .unwrap()
+            .to_vec();
+        let parsed = Ticket::parse(&stored).expect("the stored ticket parses");
+        assert!(parsed.mesh().is_none());
+        assert!(!stored
+            .windows(b"nodekey-xyz".len())
+            .any(|window| window == b"nodekey-xyz"));
+
+        disconnect_session().unwrap();
+        host.join().unwrap();
+        crate::meshjoin::set_daemon_control_override(None);
+        crate::machine::set_data_dir_override(None);
+        cleanup(&dir);
+    }
+
+    /// qr4b step 5: the host's red warning reaches the running session as its
+    /// state, names cleaned again, and the one Dismiss clears it.
+    #[test]
+    fn the_host_warning_reaches_the_session_state_with_cleaned_names() {
+        let _lock = run_lock();
+        let dir = temp_dir("session-warning");
+        crate::api::complete_first_run_in(dir.to_path_buf(), "Phone").unwrap();
+
+        let host_identity = Identity::generate();
+        let host_keys = StaticKeys::generate();
+        let host_public = *host_identity.public_key().as_bytes();
+        let host_static = *host_keys.public();
+        let host_device = DeviceId::from_public_key(&host_public);
+        let (input_tx, _input_rx) = mpsc::channel();
+        let mut message = vec![KIND_WARNING];
+        let warning = Warning {
+            time: 1_700_000_000,
+            who: "Dad's\u{202E} phone".to_string(),
+            address: "203.0.113.9:51234".to_string(),
+            place: "Dublin\u{2066}".to_string(),
+            reason: "somebody is already connected".to_string(),
+            known: false,
+            mesh: false,
+            device: None,
+            more: 2,
+        };
+        message.extend_from_slice(&serde_json::to_vec(&warning).unwrap());
+        let (host_addr, host) = fake_view_host(
+            host_identity,
+            host_keys,
+            FakeViewHost {
+                scopes: vec!["view".to_string()],
+                frame: test_frame(7),
+                input_seen: input_tx,
+                expect_input: false,
+                after_consent: vec![message],
+                gap: Duration::ZERO,
+            },
+        );
+        pair_host(&dir, host_device, host_public, host_static, host_addr);
+
+        start_session_in(&dir, "Road").unwrap();
+        spin_until("the session reaches viewing", || {
+            session_status().unwrap().phase == SESSION_PHASE_VIEWING
+        });
+        // The warning rides after the consent, so the pump needs one more pass.
+        spin_until("the warning reaches the state", || {
+            session_status().unwrap().warning.is_some()
+        });
+        let viewing = session_status().unwrap();
+        let reached = viewing
+            .warning
+            .expect("the warning reached the session state");
+        assert_eq!(reached.who, "Dad's phone", "the name is cleaned");
+        assert_eq!(reached.place, "Dublin", "the place is cleaned");
+        assert_eq!(reached.reason, "somebody is already connected");
+        assert_eq!(reached.more, 2);
+
+        session_dismiss_warning().unwrap();
+        assert!(
+            session_status().unwrap().warning.is_none(),
+            "Dismiss clears it"
+        );
+
+        disconnect_session().unwrap();
+        host.join().unwrap();
+        cleanup(&dir);
+    }
+
+    /// qr4b step 5: a malformed or over-bound warning is ignored, never fatal;
+    /// the session keeps running and carries no warning.
+    #[test]
+    fn a_bad_or_over_bound_warning_is_ignored() {
+        let _lock = run_lock();
+        let dir = temp_dir("session-warning-bad");
+        crate::api::complete_first_run_in(dir.to_path_buf(), "Phone").unwrap();
+
+        let host_identity = Identity::generate();
+        let host_keys = StaticKeys::generate();
+        let host_public = *host_identity.public_key().as_bytes();
+        let host_static = *host_keys.public();
+        let host_device = DeviceId::from_public_key(&host_public);
+        let (input_tx, _input_rx) = mpsc::channel();
+        let mut bad = vec![KIND_WARNING];
+        bad.extend_from_slice(b"not json at all");
+        let mut over = vec![KIND_WARNING];
+        over.extend_from_slice(&vec![b'x'; WARNING_MAX_BYTES + 1]);
+        let (host_addr, host) = fake_view_host(
+            host_identity,
+            host_keys,
+            FakeViewHost {
+                scopes: vec!["view".to_string()],
+                frame: test_frame(7),
+                input_seen: input_tx,
+                expect_input: false,
+                after_consent: vec![bad, over],
+                gap: Duration::ZERO,
+            },
+        );
+        pair_host(&dir, host_device, host_public, host_static, host_addr);
+
+        start_session_in(&dir, "Road").unwrap();
+        spin_until("the session reaches viewing", || {
+            session_status().unwrap().phase == SESSION_PHASE_VIEWING
+        });
+        assert!(
+            session_status().unwrap().warning.is_none(),
+            "bad and over-bound warnings are ignored"
+        );
+
+        disconnect_session().unwrap();
+        host.join().unwrap();
+        cleanup(&dir);
+    }
+
+    /// qr4b step 6: an older viewer ignores a message kind it does not know.
+    /// The host sends kind 0x7F with 100 bytes between two frames; the session
+    /// goes on and both frames arrive, in order.
+    #[test]
+    fn an_unknown_kind_between_frames_is_ignored_and_both_frames_arrive() {
+        let _lock = run_lock();
+        let dir = temp_dir("session-unknown-kind");
+        crate::api::complete_first_run_in(dir.to_path_buf(), "Phone").unwrap();
+
+        let host_identity = Identity::generate();
+        let host_keys = StaticKeys::generate();
+        let host_public = *host_identity.public_key().as_bytes();
+        let host_static = *host_keys.public();
+        let host_device = DeviceId::from_public_key(&host_public);
+        let (input_tx, _input_rx) = mpsc::channel();
+
+        // A frame brighter than the first, so the second differs and is
+        // delivered: the slot keeps only the newest picture.
+        let brighter = |seq: u32| {
+            let mut encoder = Encoder::vp8(64, 48, 500).unwrap();
+            let packets = encoder.encode(0, &vec![200u8; 64 * 48 * 4]).unwrap();
+            Frame::with_codec(CODEC_VP8, seq, 0, 64, 48, packets[0].data.clone()).encode()
+        };
+        let mut unknown = vec![0x7Fu8];
+        unknown.extend_from_slice(&[b'q'; 100]);
+
+        let (host_addr, host) = fake_view_host(
+            host_identity,
+            host_keys,
+            FakeViewHost {
+                scopes: vec!["view".to_string()],
+                frame: brighter(8),
+                input_seen: input_tx,
+                expect_input: false,
+                after_consent: vec![test_frame(7), unknown],
+                gap: Duration::from_millis(300),
+            },
+        );
+        pair_host(&dir, host_device, host_public, host_static, host_addr);
+
+        start_session_in(&dir, "Road").unwrap();
+        spin_until("the session reaches viewing", || {
+            session_status().unwrap().phase == SESSION_PHASE_VIEWING
+        });
+        let first = spin_until_value("the first frame", || session_frame().unwrap());
+        assert_eq!(first.seq, 7, "the frame before the unknown kind arrives");
+        let second = spin_until_value("the second frame", || session_frame().unwrap());
+        assert_eq!(second.seq, 8, "the frame after the unknown kind arrives");
+
+        disconnect_session().unwrap();
+        host.join().unwrap();
+        cleanup(&dir);
+    }
+
     #[test]
     fn input_is_refused_when_the_host_granted_no_control() {
         // design 06 / task rd26: remote-control authorization stays separate
@@ -1673,7 +2191,7 @@ mod tests {
         // still arrive.
         let _lock = run_lock();
         let dir = temp_dir("view-only");
-        crate::api::complete_first_run_in(&dir, "Phone").unwrap();
+        crate::api::complete_first_run_in(dir.to_path_buf(), "Phone").unwrap();
 
         let host_identity = Identity::generate();
         let host_keys = StaticKeys::generate();
@@ -1684,10 +2202,14 @@ mod tests {
         let (host_addr, host) = fake_view_host(
             host_identity,
             host_keys,
-            vec!["view".to_string()],
-            test_frame(1),
-            input_tx,
-            false,
+            FakeViewHost {
+                scopes: vec!["view".to_string()],
+                frame: test_frame(1),
+                input_seen: input_tx,
+                expect_input: false,
+                after_consent: vec![],
+                gap: Duration::ZERO,
+            },
         );
         pair_host(&dir, host_device, host_public, host_static, host_addr);
 
@@ -1755,7 +2277,7 @@ mod tests {
         // fresh frame, and input flows again.
         let _lock = run_lock();
         let dir = temp_dir("reconnect");
-        crate::api::complete_first_run_in(&dir, "Phone").unwrap();
+        crate::api::complete_first_run_in(dir.to_path_buf(), "Phone").unwrap();
 
         let host_identity = Identity::generate();
         let host_keys = StaticKeys::generate();
@@ -1764,6 +2286,7 @@ mod tests {
         let host_device = DeviceId::from_public_key(&host_public);
         let connections = Arc::new(AtomicUsize::new(0));
         let (input_tx, input_rx) = mpsc::channel();
+        let (gate_tx, gate_rx) = mpsc::channel();
         let (host_addr, host) = fake_two_connection_host(FakeReconnectHost {
             identity: host_identity,
             keys: host_keys,
@@ -1773,6 +2296,7 @@ mod tests {
             second_frame: Some(test_frame(22)),
             input_seen: Some(input_tx),
             connections: Arc::clone(&connections),
+            second_gate: gate_rx,
         });
         pair_host(&dir, host_device, host_public, host_static, host_addr);
 
@@ -1798,6 +2322,10 @@ mod tests {
             ))
         });
         assert!(refused);
+
+        // qr4b step 8: the host held the second connection; release it now so
+        // the reconnecting state was seen before the reconnect completed.
+        gate_tx.send(()).unwrap();
 
         // The second connection re-consents and delivers a fresh frame.
         spin_until("the session is viewing again", || {
@@ -1829,7 +2357,7 @@ mod tests {
         // input on the ended session is refused.
         let _lock = run_lock();
         let dir = temp_dir("revoked");
-        crate::api::complete_first_run_in(&dir, "Phone").unwrap();
+        crate::api::complete_first_run_in(dir.to_path_buf(), "Phone").unwrap();
 
         let host_identity = Identity::generate();
         let host_keys = StaticKeys::generate();
@@ -1838,6 +2366,7 @@ mod tests {
         let host_device = DeviceId::from_public_key(&host_public);
         let connections = Arc::new(AtomicUsize::new(0));
         let (input_tx, _input_rx) = mpsc::channel();
+        let (gate_tx, gate_rx) = mpsc::channel();
         let (host_addr, host) = fake_two_connection_host(FakeReconnectHost {
             identity: host_identity,
             keys: host_keys,
@@ -1847,6 +2376,7 @@ mod tests {
             second_frame: None,
             input_seen: Some(input_tx),
             connections: Arc::clone(&connections),
+            second_gate: gate_rx,
         });
         pair_host(&dir, host_device, host_public, host_static, host_addr);
 
@@ -1855,6 +2385,10 @@ mod tests {
             session_status().unwrap().phase == SESSION_PHASE_VIEWING
         });
         spin_until_value("the frame", || session_frame().unwrap());
+
+        // qr4b step 8: release the host's second connection so the refusal
+        // arrives; the host held it until now.
+        gate_tx.send(()).unwrap();
 
         // The reconnect is refused: the session ends with the host's reason.
         spin_until("the session fails", || {
@@ -1991,7 +2525,7 @@ mod tests {
         // The app's clipboard worker polls `$DISPLAY`; point it at the app Xvfb.
         std::env::set_var("DISPLAY", &app_xvfb.display);
         let dir = temp_dir("clipboard-e2e");
-        crate::api::complete_first_run_in(&dir, "Phone").unwrap();
+        crate::api::complete_first_run_in(dir.to_path_buf(), "Phone").unwrap();
 
         let host_identity = Identity::generate();
         let host_keys = StaticKeys::generate();

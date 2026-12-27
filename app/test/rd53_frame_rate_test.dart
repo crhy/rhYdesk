@@ -94,6 +94,7 @@ SessionState viewing() => SessionState(
   route: '192.168.1.20:21001',
   granted: const ['view', 'control'],
   control: true,
+  clipboard: false,
 );
 
 /// Open the app, press Connect and land on the Connecting card.
@@ -210,6 +211,7 @@ void main() {
         error: 'the host ended the session',
         granted: [],
         control: false,
+        clipboard: false,
       );
       // Drop whatever is still queued and re-fill: nothing may be taken.
       backend.frames

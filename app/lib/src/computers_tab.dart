@@ -172,7 +172,7 @@ class _ComputersTabState extends State<ComputersTab> {
   /// line, and one clear action - Add computer.
   Widget _emptyState(BuildContext context) {
     return Center(
-      child: Column(
+      child: SingleChildScrollView(child: Column(
         mainAxisSize: MainAxisSize.min,
         children: [
           const BrandConnectionArt(height: 120),
@@ -193,7 +193,7 @@ class _ComputersTabState extends State<ComputersTab> {
             label: const Text('Add computer'),
           ),
         ],
-      ),
+      )),
     );
   }
 
@@ -242,7 +242,11 @@ class _ComputersTabState extends State<ComputersTab> {
     final accent = Theme.of(context).colorScheme.primary;
     final identity = Row(
       children: [
-        DeviceArtwork(platform: row.platform, width: compact ? 48 : 86),
+        DeviceArtwork(
+          platform: row.platform,
+          system: row.system,
+          width: compact ? 48 : 86,
+        ),
         const SizedBox(width: 12),
         Expanded(
           child: renaming

@@ -20,31 +20,47 @@
 //! each one as Pending - never approved. Both devices show the same
 //! verification phrase.
 
+use std::collections::HashMap;
 use std::io::Read;
-use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::path::{Path, PathBuf};
+use std::net::{SocketAddr, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::LazyLock;
 use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
+// The bridge's generated code reaches these through `crate::wallet::*`, so the
+// types an exported function carries must be public here (task rd58b).
+pub use rhydesk_identity::Identity;
+pub use rhydesk_invite::{Invitation, InvitationBook};
+pub use rhydesk_transport::StaticKeys;
+pub use std::net::TcpListener;
+pub use std::path::{Path, PathBuf};
+
 use flutter_rust_bridge::frb;
+use rand_core::{OsRng, RngCore};
 use rhydesk_cli::messages::{SessionMessage, SessionOutcome};
 use rhydesk_cli::preface::{
     parse_client_preface, read_preface, write_preface, ClientPreface, HostError, HostPreface,
     PREFACE_VERSION,
 };
 #[cfg(test)]
-use rhydesk_cli::{connect_bounded, CONNECT_TIMEOUT_SECS};
-use rhydesk_cli::{interface_addresses, RouteResolver};
-use rhydesk_directory::{validate_name, Computers, PeerRecord, Platform, SystemClock};
-use rhydesk_identity::{DeviceId, Identity, Vault, VaultError, VerifyingKey};
+use rhydesk_cli::CONNECT_TIMEOUT_SECS;
+use rhydesk_cli::{connect_bounded, interface_addresses, RouteResolver};
+use rhydesk_core::protocol::{
+    MeshReply, SessionRequest, KIND_ENDPOINTS, KIND_MESH_REPLY, KIND_REQUEST,
+};
+use rhydesk_directory::{
+    validate_name, Clock, Computers, MeshTicket, PeerRecord, Platform, ScopeFlag, ScopeFlags,
+    SystemClock, Ticket, TicketId, TICKET_ID_LEN,
+};
+use rhydesk_identity::{DeviceId, Vault, VaultError, VerifyingKey};
 use rhydesk_invite::{
     decode_qr, encode_qr, open_envelope_qr, open_proof, parse_signed, parse_words, seal_proof,
-    EndpointHint, Invitation, InvitationBook, IssueSpec, Mode, MonotonicClock, Permissions,
-    RedeemError, ENVELOPE_QR_PREFIX, MAX_ENVELOPE_QR_TEXT, MAX_EXPIRY_SECS,
+    EndpointHint, IssueSpec, Mode, MonotonicClock, Permissions, RedeemError, ENVELOPE_QR_PREFIX,
+    MAX_ENVELOPE_QR_TEXT, MAX_EXPIRY_SECS,
 };
 use rhydesk_transport::{
-    accept, connect, Session, SessionConfig, StaticKeys, TransportError, MAX_PAYLOAD_BYTES,
+    accept, connect, Session, SessionConfig, TransportError, MAX_PAYLOAD_BYTES,
 };
 use rhydesk_wallet::{
     import as import_bundle, import_qr_text, ImportSummary, Selection, Wallet, WalletBundle,
@@ -97,6 +113,13 @@ pub struct WalletRow {
     pub platform: String,
     /// Endpoint hints as "ip:port" strings.
     pub hints: Vec<String>,
+    /// Whether the phone claimed this host's invitation (issue #39 step 1):
+    /// a paired entry carries a ticket on send and connects without the
+    /// host asking.
+    pub paired: bool,
+    /// Where the entry's background claim stands (issue #39 step 2): what the
+    /// row shows while the host is being reached.
+    pub claim: WalletClaim,
 }
 
 /// What was added to the wallet.
@@ -108,7 +131,44 @@ pub struct WalletAdded {
     pub fingerprint: String,
     /// The display name the desktop advertises.
     pub display_name: String,
+    /// Whether the claim against the host succeeded at add time (issue #39
+    /// step 1): `false` means the host was unreachable and the entry waits
+    /// unpaired, so a send carries no ticket for it. Issue #39 step 2: the
+    /// add never waits, so this is `false` and [`WalletRow::claim`] says where
+    /// the background claim stands.
+    pub paired: bool,
 }
+
+/// Where an entry's background claim stands (issue #39 step 2): the add
+/// returns at once and the row polls this, so scanning a code never freezes
+/// the window.
+#[derive(Clone, Debug)]
+pub struct WalletClaim {
+    /// One of the `CLAIM_STATE_*` words.
+    pub state: String,
+    /// The unix second the invitation stops being good - when the row turns to
+    /// "Scan the code again" - and `0` once the entry is paired.
+    pub deadline_secs: u64,
+}
+
+impl Default for WalletClaim {
+    fn default() -> Self {
+        Self {
+            state: CLAIM_STATE_PAIRING.to_string(),
+            deadline_secs: 0,
+        }
+    }
+}
+
+/// The claim is running; the row says "Pairing...".
+pub const CLAIM_STATE_PAIRING: &str = "pairing";
+/// The host answered: the entry carries a ticket and the row is Ready.
+pub const CLAIM_STATE_READY: &str = "ready";
+/// The host did not answer. The claim tries again every
+/// [`CLAIM_RETRY_SECS`] while the invitation is good.
+pub const CLAIM_STATE_RETRYING: &str = "retrying";
+/// The invitation's window ended; the row says "Scan the code again".
+pub const CLAIM_STATE_EXPIRED: &str = "expired";
 
 /// What one send produced (design section 08).
 #[derive(Clone, Debug)]
@@ -123,6 +183,11 @@ pub struct SendInfo {
     pub expires_in_secs: u64,
     /// Where it was delivered: "qr", "file" or "computer".
     pub delivered_to: String,
+    /// Whether the signed tickets carry no mesh block, so a client that
+    /// imports them works on the same network only (issue #39 step 1): the
+    /// host was unreachable when the ticket was signed, or the delivery
+    /// carries no known client to ask. The phone says so.
+    pub same_network_only: bool,
 }
 
 /// What an import did on the receiving computer.
@@ -132,6 +197,9 @@ pub struct ImportInfo {
     pub added: u64,
     /// Desktops already in the client's list.
     pub already_present: u64,
+    /// Desktops the bundle carried a ticket for, so they connect without the
+    /// host asking (issue #39 step 2).
+    pub ready: u64,
     /// Known device IDs whose key changed, reported without overwriting.
     pub identity_changed: Vec<String>,
 }
@@ -263,6 +331,7 @@ struct DeliveryOutcome {
     r#type: String,
     added: usize,
     already_present: usize,
+    ready: usize,
     identity_changed: Vec<String>,
     detail: Option<String>,
 }
@@ -282,6 +351,19 @@ struct JoinRun {
     cancel: Arc<AtomicBool>,
     handle: Option<std::thread::JoinHandle<()>>,
 }
+
+/// A spawned wallet claim: its state, the cancel flag and the thread handle
+/// (issue #39 step 2).
+struct ClaimRun {
+    state: Arc<Mutex<WalletClaim>>,
+    cancel: Arc<AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+/// One entry's claim, by device ID, so a row can be added twice and the newer
+/// claim replaces the older one.
+static CLAIM_RUNS: LazyLock<Mutex<HashMap<String, ClaimRun>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
 
 static LINK_RUN: Mutex<Option<LinkRun>> = Mutex::new(None);
 static JOIN_RUN: Mutex<Option<JoinRun>> = Mutex::new(None);
@@ -359,16 +441,19 @@ fn wallet_row(entry: &WalletEntry) -> WalletRow {
             .iter()
             .map(|hint| format!("{}:{}", hint.addr(), hint.port()))
             .collect(),
+        paired: entry.is_paired(),
+        claim: claim_of(entry),
     }
 }
 
 /// What a decoded invitation added to the wallet.
-fn wallet_added_from(invitation: &Invitation) -> WalletAdded {
+fn wallet_added_from(invitation: &Invitation, paired: bool) -> WalletAdded {
     let device_id = DeviceId::from_public_key(invitation.host_public_key().as_bytes());
     WalletAdded {
         device_id: device_id.to_string(),
         fingerprint: device_id.short_fingerprint(),
         display_name: invitation.display_name().to_string(),
+        paired,
     }
 }
 
@@ -382,6 +467,7 @@ fn import_info(summary: &ImportSummary) -> ImportInfo {
     ImportInfo {
         added: summary.added() as u64,
         already_present: summary.already_present() as u64,
+        ready: summary.ready() as u64,
         identity_changed: summary
             .identity_changed()
             .iter()
@@ -578,10 +664,12 @@ fn save_linked_computer(
 }
 
 /// The address a session dials: the linked computer's IP at the session
-/// service port. The link answered on a temporary listener port that is gone
-/// once the link ends; the host daemon answers on [`DEFAULT_PORT`].
+/// service port. A LAN link answered on a temporary listener port that is gone
+/// once the link ends; the host daemon answers on [`DEFAULT_PORT`]. A loopback
+/// link is the daemon itself, so the answering port is the service port.
 fn service_route(addr: &str) -> String {
     match addr.parse::<SocketAddr>() {
+        Ok(parsed) if parsed.ip().is_loopback() => parsed.to_string(),
         Ok(parsed) => SocketAddr::from((parsed.ip(), rhydesk_core::DEFAULT_PORT)).to_string(),
         Err(_) => addr.to_string(),
     }
@@ -598,6 +686,23 @@ pub(crate) fn wallet_list_in(dir: &Path) -> Result<Vec<WalletRow>, FfiError> {
     Ok(wallet.list().iter().map(wallet_row).collect())
 }
 
+/// Where one entry's claim stands (issue #39 step 2): a paired entry is ready,
+/// a running claim reports its own state, and a row with no run - after a
+/// restart, say - reads as pairing until it is added again.
+fn claim_of(entry: &WalletEntry) -> WalletClaim {
+    if entry.is_paired() {
+        return WalletClaim {
+            state: CLAIM_STATE_READY.to_string(),
+            deadline_secs: 0,
+        };
+    }
+    let id = entry.device_id().to_string();
+    if let Some(run) = CLAIM_RUNS.lock().unwrap().get(&id) {
+        return run.state.lock().unwrap().clone();
+    }
+    WalletClaim::default()
+}
+
 /// Add a desktop from its Show QR, a transfer QR or a protected envelope.
 #[frb(sync)]
 pub fn wallet_add_qr(qr_text: &str, words: Option<String>) -> Result<WalletAdded, FfiError> {
@@ -610,12 +715,209 @@ pub(crate) fn wallet_add_qr_in(
     qr_text: &str,
     words: Option<&str>,
 ) -> Result<WalletAdded, FfiError> {
+    wallet_add_qr_in_with(dir, qr_text, words, ClaimEnv::live())
+}
+
+/// Add from a QR with an injected claim environment (tests, issue #39 step 2):
+/// the clock, the wait between attempts and the dial come from the caller, so a
+/// test drives the retry window without sleeping.
+pub(crate) fn wallet_add_qr_in_with(
+    dir: &Path,
+    qr_text: &str,
+    words: Option<&str>,
+    env: ClaimEnv,
+) -> Result<WalletAdded, FfiError> {
     let invitation = resolve_invitation(qr_text, words)?;
     let mut wallet = Wallet::open(dir).map_err(FfiError::new)?;
     wallet
         .add_from_invitation(&invitation)
         .map_err(FfiError::new)?;
-    Ok(wallet_added_from(&invitation))
+    // Issue #39 step 2: the add never dials, so the window never freezes. The
+    // entry is stored unpaired and a claim runs on its own thread (issue #39
+    // step 1): a successful claim marks it paired and a send carries its
+    // ticket; an unreachable host leaves it waiting, and the row says so.
+    let device_id = DeviceId::from_public_key(invitation.host_public_key().as_bytes());
+    start_claim(dir, &invitation, &device_id, env);
+    Ok(wallet_added_from(&invitation, false))
+}
+
+/// How long a claim waits between attempts while the invitation is good, in
+/// seconds (issue #39 step 2). The app polls the row, so the wait is the
+/// thread's, not the window's.
+const CLAIM_RETRY_SECS: u64 = 10;
+
+/// What one claim uses: the clock, the wait between attempts and the dial.
+/// Production dials and waits for real; the tests inject a clock the wait
+/// moves, so no test sleeps (design rule).
+#[derive(Clone)]
+pub(crate) struct ClaimEnv {
+    now: Arc<dyn Fn() -> u64 + Send + Sync>,
+    wait: Arc<dyn Fn(Duration) + Send + Sync>,
+    dial: Arc<JoinDial>,
+}
+
+impl ClaimEnv {
+    /// The production environment: the system clock, a real wait and the
+    /// bounded connect the join race uses.
+    fn live() -> Self {
+        Self {
+            now: Arc::new(|| SystemClock.now_unix_secs()),
+            wait: Arc::new(|duration: Duration| std::thread::sleep(duration)),
+            dial: Arc::new(|addr: SocketAddr| {
+                connect_bounded(addr, Duration::from_secs(CLAIM_TIMEOUT_SECS))
+            }),
+        }
+    }
+
+    /// An environment from the three pieces (tests).
+    #[cfg(test)]
+    fn new(
+        now: Arc<dyn Fn() -> u64 + Send + Sync>,
+        wait: Arc<dyn Fn(Duration) + Send + Sync>,
+        dial: Arc<JoinDial>,
+    ) -> Self {
+        Self { now, wait, dial }
+    }
+}
+
+/// Start one entry's claim (issue #39 step 2): the thread dials the
+/// invitation's hints, marks the entry paired when the host answers and retries
+/// every [`CLAIM_RETRY_SECS`] until the invitation's window ends - the app in
+/// the background or the host asleep changes nothing here. Adding the same
+/// desktop twice replaces its earlier claim.
+fn start_claim(dir: &Path, invitation: &Invitation, device_id: &DeviceId, env: ClaimEnv) {
+    let id = device_id.to_string();
+    let state = Arc::new(Mutex::new(WalletClaim::default()));
+    let cancel = Arc::new(AtomicBool::new(false));
+    let mut runs = CLAIM_RUNS.lock().unwrap();
+    if let Some(previous) = runs.insert(
+        id.clone(),
+        ClaimRun {
+            state: Arc::clone(&state),
+            cancel: Arc::clone(&cancel),
+            handle: None,
+        },
+    ) {
+        previous.cancel.store(true, Ordering::Relaxed);
+    }
+    let deadline_secs = (env.now)().saturating_add(u64::from(invitation.expires_in_secs()));
+    let dir_owned = dir.to_path_buf();
+    let invitation_owned = invitation.clone();
+    let name = machine_name(dir);
+    let (thread_state, thread_cancel, thread_env) =
+        (Arc::clone(&state), Arc::clone(&cancel), env.clone());
+    let handle = std::thread::spawn(move || {
+        run_claim(
+            dir_owned,
+            invitation_owned,
+            name,
+            deadline_secs,
+            thread_state,
+            thread_cancel,
+            thread_env,
+        )
+    });
+    if let Some(run) = runs.get_mut(&id) {
+        run.handle = Some(handle);
+    }
+}
+
+/// One entry's claim thread: try the hints, mark the entry paired when the
+/// host answers, and retry while the invitation is good. When the window ends
+/// the state says so and the row asks for a new code.
+fn run_claim(
+    dir: PathBuf,
+    invitation: Invitation,
+    name: String,
+    deadline_secs: u64,
+    state: Arc<Mutex<WalletClaim>>,
+    cancel: Arc<AtomicBool>,
+    env: ClaimEnv,
+) {
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            return;
+        }
+        if (env.now)() >= deadline_secs {
+            *state.lock().unwrap() = WalletClaim {
+                state: CLAIM_STATE_EXPIRED.to_string(),
+                deadline_secs,
+            };
+            return;
+        }
+        let paired =
+            claim_pair(&dir, &invitation, &name, &env).is_ok() && pair_entry(&dir, &invitation);
+        *state.lock().unwrap() = WalletClaim {
+            state: if paired {
+                CLAIM_STATE_READY.to_string()
+            } else {
+                CLAIM_STATE_RETRYING.to_string()
+            },
+            deadline_secs,
+        };
+        if paired {
+            return;
+        }
+        (env.wait)(Duration::from_secs(CLAIM_RETRY_SECS));
+    }
+}
+
+/// Mark one wallet entry paired once its host answered (issue #39 step 2).
+fn pair_entry(dir: &Path, invitation: &Invitation) -> bool {
+    let device_id = DeviceId::from_public_key(invitation.host_public_key().as_bytes());
+    Wallet::open(dir)
+        .map_err(FfiError::new)
+        .and_then(|mut wallet| wallet.mark_paired(&device_id).map_err(FfiError::new))
+        .is_ok()
+}
+
+/// How long the add-time claim waits on one candidate, in seconds. The link
+/// flow waits the whole window; the add must not hang the camera.
+const CLAIM_TIMEOUT_SECS: u64 = 5;
+
+/// Claim the invitation against the host (issue #39 step 1): dial each hint
+/// with a short budget, prove possession of the pairing secret inside the
+/// session and take the host's decision. The host's share listener approves a
+/// proving claim at once and issues the phone's standing grant; an unreachable
+/// host is the error the caller turns into "not reachable yet". One pass per
+/// attempt: the claim thread repeats it while the invitation is good
+/// (issue #39 step 2), so a host that missed a pass gets the next one.
+fn claim_pair(
+    dir: &Path,
+    invitation: &Invitation,
+    name: &str,
+    env: &ClaimEnv,
+) -> Result<(), FfiError> {
+    let (identity, mut secret) = load_vault_identity(dir)?;
+    let keys = StaticKeys::from_secret_bytes(secret);
+    secret.zeroize();
+    let mut last = String::from("the host did not answer");
+    for hint in invitation.hints() {
+        let addr = SocketAddr::from((hint.addr(), hint.port()));
+        let stream = match (env.dial)(addr) {
+            Ok(stream) => stream,
+            Err(error) => {
+                last = format!("cannot reach {addr}: {error}");
+                continue;
+            }
+        };
+        let state = Arc::new(Mutex::new(LinkState::default()));
+        match join_over_stream(
+            stream,
+            addr,
+            &identity,
+            &keys,
+            invitation,
+            name,
+            &state,
+            Duration::from_secs(CLAIM_TIMEOUT_SECS),
+        ) {
+            JoinResult::Linked(_) => return Ok(()),
+            JoinResult::Decided(reason) => return Err(FfiError::new(reason)),
+            JoinResult::Failed(reason) => last = reason,
+        }
+    }
+    Err(FfiError::new(last))
 }
 
 /// Add a desktop from an invitation file (design section 08).
@@ -675,8 +977,9 @@ pub(crate) fn wipe_wallet_in(dir: &Path) -> Result<(), FfiError> {
 }
 
 /// Send one, a selection or all desktops to any rhYdesk client (design
-/// section 08). The host still asks - a desktop the wallet sent needs the
-/// host's approval on first connect; nothing here grants access.
+/// section 08). Every entry the phone paired with carries a pairing ticket,
+/// so its client connects without the host asking (issue #39 step 2); an
+/// unpaired entry still needs the host's approval on first connect.
 #[frb(sync)]
 pub fn wallet_send(request: &WalletSendRequest) -> Result<SendInfo, FfiError> {
     wallet_send_in(&machine::data_dir()?, request)
@@ -692,8 +995,60 @@ pub(crate) fn wallet_send_in(
     static_secret.zeroize();
     let wallet = Wallet::open(dir).map_err(FfiError::new)?;
     let selection = selection_from(request)?;
+    // Issue #39 step 2: one ticket per paired entry, parallel to the resolved
+    // entries; the rest carry none. A ticket binds the phone's identity, the
+    // host, every scope a QR can give and - for a linked-computer delivery -
+    // the linked computer as the client. The host narrows it to the phone's
+    // current grant, so clipboard passes on when the phone holds it.
+    let ids = wallet.resolve_ids(&selection).map_err(FfiError::new)?;
+    let client = match request.target_kind.as_str() {
+        TARGET_COMPUTER => request
+            .target_device_id
+            .as_deref()
+            .map(parse_device_id)
+            .transpose()?,
+        _ => None,
+    };
+    let entries = wallet.list();
+    let mut tickets: Vec<Option<Vec<u8>>> = Vec::with_capacity(ids.len());
+    // Issue #39 step 1: a ticket signed without a mesh block means the client
+    // works on the same network only; the phone says so.
+    let mut same_network_only = false;
+    for id in &ids {
+        let paired = entries
+            .iter()
+            .any(|entry| entry.device_id() == id && entry.is_paired());
+        if !paired {
+            tickets.push(None);
+            continue;
+        }
+        // Issue #39 step 1: before signing a ticket for a known client, ask the
+        // host for a single-use mesh key over the phone's own session. The host
+        // creates a tagged mesh user and returns the login server, auth key and
+        // its tailnet address. None when the host is unreachable or has no mesh;
+        // the ticket goes without the mesh block and the phone says "Works on the
+        // same network only".
+        let mesh = if let Some(client_id) = client {
+            request_mesh_key_from_host(dir, &identity, &keys, *id, client_id)
+        } else {
+            None
+        };
+        same_network_only |= mesh.is_none();
+        let mut ticket_id = [0u8; TICKET_ID_LEN];
+        OsRng.fill_bytes(&mut ticket_id);
+        let ticket = Ticket::issue(
+            TicketId::from_bytes(ticket_id),
+            &identity,
+            *id,
+            ScopeFlags::from_flags([ScopeFlag::View, ScopeFlag::Control, ScopeFlag::Clipboard]),
+            client,
+            SystemClock.now_unix_secs(),
+            mesh,
+        );
+        tickets.push(Some(ticket.signed_bytes().to_vec()));
+    }
     let bundle = wallet
-        .bundle(selection, &identity, &SystemClock)
+        .bundle(selection, tickets, &identity, &SystemClock)
         .map_err(FfiError::new)?;
     let delivered_to = match request.target_kind.as_str() {
         TARGET_FILE => {
@@ -720,6 +1075,7 @@ pub(crate) fn wallet_send_in(
         qr_text: bundle.qr_text(),
         expires_in_secs: bundle.expires_secs().saturating_sub(bundle.issued_secs()),
         delivered_to: delivered_to.to_string(),
+        same_network_only,
     })
 }
 
@@ -820,6 +1176,7 @@ fn receive_handoff(state: &Mutex<LinkState>, bytes: &[u8]) -> DeliveryOutcome {
         .to_string(),
         added: 0,
         already_present: 0,
+        ready: 0,
         identity_changed: Vec::new(),
         detail: result.err().map(|e| e.message),
     }
@@ -876,6 +1233,106 @@ fn send_link_payload(
         return Err(FfiError::new(detail));
     }
     Ok(())
+}
+
+/// Request a single-use mesh key from the host for a known client (issue #39
+/// step 1). The host is a wallet entry - a desktop the phone paired with by QR -
+/// so every one of its addresses is tried, the mesh one too, and the session is
+/// the one `rhydesk-core` runs: the bounded plaintext hello and its ack, the
+/// Noise handshake pinning the entry's static key, then a request that says
+/// "mesh key only". The host serves that without taking the session slot, so
+/// the key arrives although another computer is connected. None when the host
+/// is unreachable or has no mesh; the ticket goes without the mesh block and
+/// the phone says "Works on the same network only".
+fn request_mesh_key_from_host(
+    dir: &Path,
+    identity: &Identity,
+    keys: &StaticKeys,
+    host_device_id: DeviceId,
+    client: DeviceId,
+) -> Option<MeshTicket> {
+    let wallet = Wallet::open(dir).ok()?;
+    let entry = wallet
+        .list()
+        .into_iter()
+        .find(|entry| entry.device_id() == &host_device_id)?;
+    let host_key = VerifyingKey::from_bytes(entry.public_key()).ok()?;
+    let pinned_static = *entry.static_key();
+    let dial = |addr: SocketAddr| crate::meshjoin::dial_saved(addr);
+    let request = SessionRequest {
+        mesh_key_for: Some(client.to_string()),
+        ..SessionRequest::new(&[])
+    };
+    let mut message = vec![KIND_REQUEST];
+    message.extend_from_slice(&serde_json::to_vec(&request).ok()?);
+
+    for hint in entry.hints() {
+        let addr = SocketAddr::from((hint.addr(), hint.port()));
+        let (mut session, _viewer) = match rhydesk_core::client::handshake_candidate(
+            addr,
+            identity,
+            keys,
+            &host_key,
+            &pinned_static,
+            None,
+            "",
+            true,
+            &dial,
+        ) {
+            Ok(session) => session,
+            Err(_) => continue,
+        };
+        if session.send(&message).is_err() {
+            let _ = session.close();
+            continue;
+        }
+        let reply = match recv_mesh_reply(&mut session) {
+            Some(reply) => reply,
+            None => {
+                let _ = session.close();
+                continue;
+            }
+        };
+        let _ = session.close();
+        let host_addr: std::net::Ipv4Addr = reply.host_addr?.parse().ok()?;
+        return Some(MeshTicket {
+            login_server: reply.login_server?,
+            auth_key: reply.auth_key?,
+            host_addr,
+        });
+    }
+    None
+}
+
+/// How long the phone waits for the host's mesh key: the headscale command runs
+/// on the host's own thread, and a slow owner is still answered.
+const MESH_KEY_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Wait for the host's KIND_MESH_REPLY, skipping the endpoint hints it offers
+/// first. The session's read timeout is short, so a wait that blocks is checked
+/// against the deadline; any other message ends the attempt.
+fn recv_mesh_reply(session: &mut Session<TcpStream>) -> Option<MeshReply> {
+    let deadline = Instant::now() + MESH_KEY_TIMEOUT;
+    let mut buffer = Vec::new();
+    loop {
+        match session.recv(&mut buffer) {
+            Ok(()) => {
+                let kind = *buffer.first()?;
+                if kind == KIND_MESH_REPLY {
+                    return serde_json::from_slice(&buffer[1..]).ok();
+                }
+                if kind != KIND_ENDPOINTS {
+                    return None;
+                }
+            }
+            Err(TransportError::Io(error)) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                if Instant::now() >= deadline {
+                    return None;
+                }
+            }
+            Err(_) => return None,
+        }
+    }
 }
 
 /// Import a bundle QR on this machine (design section 08): every desktop is
@@ -950,7 +1407,7 @@ pub(crate) fn start_link_in(
         )
         .map_err(FfiError::new)?;
     start_link_with_invitation_in(
-        dir,
+        dir.to_path_buf(),
         listener,
         Arc::new(identity),
         Arc::new(keys),
@@ -965,7 +1422,7 @@ pub(crate) fn start_link_in(
 /// and consumes the claim - rides along. The enrollment integration test
 /// (issue #27) drives it against a real owner.
 pub fn start_link_with_invitation_in(
-    dir: &Path,
+    dir: PathBuf,
     listener: TcpListener,
     identity: Arc<Identity>,
     keys: Arc<StaticKeys>,
@@ -978,7 +1435,7 @@ pub fn start_link_with_invitation_in(
         code: Some(link_code(&invitation)),
         qr_text: Some(encode_qr(&invitation, &identity)),
         host_device_id: Some(identity.device_id().to_string()),
-        host_name: Some(machine_name(dir)),
+        host_name: Some(machine_name(&dir)),
         ..Default::default()
     }));
     let approval = Arc::new(ApprovalSlot {
@@ -1021,10 +1478,15 @@ pub fn start_link_with_invitation_in(
 pub fn wallet_link_join(qr_text: &str, words: Option<String>) -> Result<LinkState, FfiError> {
     let dir = machine::data_dir()?;
     // Task rd58b: a version-3 share QR joins the owner's mesh in-process, so
-    // the join carries the phone's embedded mesh client. A plain invitation
-    // never touches it.
-    let mesh: Arc<dyn crate::meshjoin::MeshClient> =
-        Arc::new(crate::meshjoin::TsnetMeshClient::new(&dir));
+    // the join carries an embedded mesh client. A plain invitation never
+    // touches it. On a computer whose daemon runs (task rk3n step 5) the one
+    // membership is the daemon's: the app asks the daemon to join and dials over
+    // the same membership. The phone, with no daemon, keeps its own node.
+    let mesh: Arc<dyn crate::meshjoin::MeshClient> = if crate::meshjoin::daemon_running() {
+        Arc::new(crate::meshjoin::DaemonMeshClient::new(&dir))
+    } else {
+        Arc::new(crate::meshjoin::TsnetMeshClient::new(&dir))
+    };
     join_link_in_with_mesh(
         &dir,
         qr_text,
@@ -1341,6 +1803,7 @@ fn run_link(
                         guard.last_delivery = Some(ImportInfo {
                             added: outcome.added as u64,
                             already_present: outcome.already_present as u64,
+                            ready: outcome.ready as u64,
                             identity_changed: outcome.identity_changed.clone(),
                         });
                     }
@@ -1614,6 +2077,7 @@ fn run_join(
         &invitation,
         &name,
         &state,
+        Duration::from_secs(LINK_WINDOW_SECS),
     ) {
         JoinResult::Linked(card) => {
             if let Err(error) = finish(card, winner_addr) {
@@ -1710,7 +2174,16 @@ fn attempt_join(
         Ok(stream) => stream,
         Err(error) => return JoinResult::Failed(format!("cannot reach {addr}: {error}")),
     };
-    join_over_stream(stream, addr, identity, keys, invitation, name, state)
+    join_over_stream(
+        stream,
+        addr,
+        identity,
+        keys,
+        invitation,
+        name,
+        state,
+        Duration::from_secs(LINK_WINDOW_SECS),
+    )
 }
 
 /// The pairing flow over one connected candidate's stream: preface, pinned
@@ -1726,10 +2199,9 @@ fn join_over_stream(
     invitation: &Invitation,
     name: &str,
     state: &Arc<Mutex<LinkState>>,
+    timeout: Duration,
 ) -> JoinResult {
-    stream
-        .set_read_timeout(Some(Duration::from_secs(LINK_WINDOW_SECS)))
-        .ok();
+    stream.set_read_timeout(Some(timeout)).ok();
     let preface = ClientPreface {
         v: PREFACE_VERSION,
         public_key: hex_encode(identity.public_key().as_bytes()),
@@ -1861,6 +2333,7 @@ fn import_delivery(dir: &Path, raw: &[u8]) -> DeliveryOutcome {
                 r#type: "rejected".to_string(),
                 added: 0,
                 already_present: 0,
+                ready: 0,
                 identity_changed: Vec::new(),
                 detail: Some(error.to_string()),
             };
@@ -1871,6 +2344,7 @@ fn import_delivery(dir: &Path, raw: &[u8]) -> DeliveryOutcome {
             r#type: "imported".to_string(),
             added: summary.added(),
             already_present: summary.already_present(),
+            ready: summary.ready(),
             identity_changed: summary
                 .identity_changed()
                 .iter()
@@ -1882,6 +2356,7 @@ fn import_delivery(dir: &Path, raw: &[u8]) -> DeliveryOutcome {
             r#type: "rejected".to_string(),
             added: 0,
             already_present: 0,
+            ready: 0,
             identity_changed: Vec::new(),
             detail: Some(error.to_string()),
         },
@@ -1892,11 +2367,25 @@ fn import_delivery(dir: &Path, raw: &[u8]) -> DeliveryOutcome {
 mod tests {
     use super::*;
     use rhydesk_core::iface::route_addresses;
-    use rhydesk_directory::Access;
+    #[cfg(unix)]
+    use rhydesk_core::protocol::{
+        read_bounded, write_bounded, Hello, HelloAck, HELLO_MAX_BYTES, HELLO_VERSION, KIND_CONSENT,
+    };
+    #[cfg(unix)]
+    use rhydesk_daemon::hub::DaemonHub;
+    #[cfg(unix)]
+    use rhydesk_directory::GrantStore;
+    use rhydesk_directory::{Access, FixedClock};
     use std::net::{IpAddr, Ipv4Addr};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     static COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+    /// The clock's reading at the start of the claim tests, so the deadline is
+    /// a readable number and not the machine's time (issue #39 step 2).
+    const BASE_SECS: u64 = 1_000_000;
+    /// When the late host starts answering, in clock seconds.
+    const LATE_HOST_SECS: u64 = 15;
 
     /// How long the tests wait for a link thread, bounded; never sleeps.
     const TEST_DEADLINE: Duration = Duration::from_secs(10);
@@ -1938,7 +2427,7 @@ mod tests {
         name: &str,
         hints: Vec<EndpointHint>,
     ) -> (Identity, Invitation) {
-        crate::api::complete_first_run_in(dir, name).unwrap();
+        crate::api::complete_first_run_in(dir.to_path_buf(), name).unwrap();
         let (identity, mut static_secret) = Vault::new(dir).load().unwrap();
         let keys = StaticKeys::from_secret_bytes(static_secret);
         static_secret.zeroize();
@@ -1967,6 +2456,204 @@ mod tests {
             target_device_id: None,
             target_path: Some(path.to_string_lossy().into_owned()),
         }
+    }
+
+    /// First-run a host directory, bind nothing and issue a Quick invitation
+    /// whose hint is `addr`: the host the wallet's claim dials, with the book
+    /// that holds it and the keys the host side needs (issue #39 step 2).
+    fn issue_host_at(
+        dir: &Path,
+        name: &str,
+        addr: SocketAddr,
+    ) -> (Identity, StaticKeys, Invitation, InvitationBook) {
+        crate::api::complete_first_run_in(dir.to_path_buf(), name).unwrap();
+        let (identity, mut static_secret) = Vault::new(dir).load().unwrap();
+        let keys = StaticKeys::from_secret_bytes(static_secret);
+        static_secret.zeroize();
+        let book = InvitationBook::new();
+        let invitation = book
+            .issue(
+                &identity,
+                keys.public(),
+                &MonotonicClock::new(),
+                &IssueSpec {
+                    mode: Mode::Quick,
+                    display_name: name.to_string(),
+                    hints: vec![EndpointHint::new(
+                        IpAddr::from(Ipv4Addr::LOCALHOST),
+                        addr.port(),
+                    )],
+                    expires_in_secs: MAX_EXPIRY_SECS,
+                    permissions: Permissions::VIEW | Permissions::CONTROL,
+                    mesh_invite: None,
+                },
+            )
+            .unwrap();
+        (identity, keys, invitation, book)
+    }
+
+    /// One row's claim state, by device ID (issue #39 step 2).
+    fn row_claim_state(dir: &Path, device_id: &str) -> String {
+        wallet_list_in(dir)
+            .unwrap()
+            .into_iter()
+            .find(|row| row.device_id == device_id)
+            .map(|row| row.claim.state)
+            .unwrap_or_default()
+    }
+
+    /// Issue #39 step 2: scanning a code never freezes the window. The add
+    /// returns at once with the entry unpaired, and the row's claim says the
+    /// host is not reachable yet.
+    #[test]
+    fn the_add_returns_at_once_when_the_host_never_answers() {
+        let host_dir = temp_dir("quick-add-host");
+        let phone_dir = temp_dir("quick-add-phone");
+        crate::api::complete_first_run_in(phone_dir.to_path_buf(), "Pixel").unwrap();
+        let (host_identity, invitation) = issue_host_invitation(
+            &host_dir,
+            "Studio PC",
+            vec![EndpointHint::new(IpAddr::from(Ipv4Addr::LOCALHOST), 1)],
+        );
+        let qr_text = encode_qr(&invitation, &host_identity);
+
+        // Nothing answers port 1, so every dial is refused at once and the
+        // wait between attempts is a real one: the thread sleeps, it does not
+        // spin while the test measures the add.
+        let env = ClaimEnv::new(
+            Arc::new(|| SystemClock.now_unix_secs()),
+            Arc::new(|duration: Duration| std::thread::sleep(duration)),
+            Arc::new(|_addr: SocketAddr| -> std::io::Result<TcpStream> {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::ConnectionRefused,
+                    "nothing answers",
+                ))
+            }),
+        );
+
+        let started = Instant::now();
+        let added = wallet_add_qr_in_with(&phone_dir, &qr_text, None, env).unwrap();
+        let elapsed = started.elapsed();
+        assert!(!added.paired, "the add never waits for the host");
+        assert!(
+            elapsed < Duration::from_millis(200),
+            "the add took {elapsed:?}; the window froze on the host"
+        );
+
+        let rows = wallet_list_in(&phone_dir).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].display_name, "Studio PC");
+        // The claim's first attempt has failed, so the row asks for patience
+        // and carries the invitation's window end as its deadline.
+        spin_until("the row says the host is not reachable", || {
+            row_claim_state(&phone_dir, &added.device_id) == CLAIM_STATE_RETRYING
+        });
+        let rows = wallet_list_in(&phone_dir).unwrap();
+        assert_eq!(rows[0].claim.state, CLAIM_STATE_RETRYING);
+        assert!(
+            rows[0].claim.deadline_secs > SystemClock.now_unix_secs(),
+            "the row carries no deadline for the app to count down"
+        );
+
+        cleanup(&host_dir);
+        cleanup(&phone_dir);
+    }
+
+    /// Issue #39 step 2: the claim keeps trying while the invitation is good,
+    /// so a host that appears later is paired without another scan. The clock
+    /// moves only when the claim waits, so nothing sleeps here.
+    #[test]
+    fn a_host_that_appears_after_the_first_attempts_is_paired_without_another_scan() {
+        let _lock = run_lock();
+        let host_dir = temp_dir("late-host");
+        let phone_dir = temp_dir("late-phone");
+        crate::api::complete_first_run_in(phone_dir.to_path_buf(), "Pixel").unwrap();
+
+        // The host listens on loopback and approves the proving claim at once.
+        // Its dial is refused until the clock passes 15 s: the attempts at 0 s
+        // and 10 s fail and the one at 20 s lands on it.
+        let host = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = host.local_addr().unwrap();
+        let (host_identity, host_keys, invitation, book) =
+            issue_host_at(&host_dir, "Studio PC", addr);
+        let qr_text = encode_qr(&invitation, &host_identity);
+
+        let approval = Arc::new(ApprovalSlot {
+            answer: Mutex::new(Some(LinkAnswer::Approved)),
+            cv: Condvar::new(),
+        });
+        let host_state = Arc::new(Mutex::new(LinkState::default()));
+        let host_cancel = Arc::new(AtomicBool::new(false));
+        let host_dir_owned = host_dir.clone();
+        std::thread::spawn(move || {
+            for accepted in host.incoming() {
+                let stream = match accepted {
+                    Ok(stream) => stream,
+                    Err(_) => return,
+                };
+                let peer = stream.peer_addr().unwrap_or(addr);
+                stream.set_read_timeout(Some(Duration::from_secs(30))).ok();
+                let result = handle_claim(
+                    stream,
+                    peer,
+                    &host_identity,
+                    &host_keys,
+                    &book,
+                    &MonotonicClock::new(),
+                    &host_dir_owned,
+                    &host_state,
+                    &approval,
+                    &host_cancel,
+                    Instant::now() + Duration::from_secs(LINK_WINDOW_SECS),
+                );
+                if matches!(result, ClaimResult::Linked(_, _)) {
+                    return;
+                }
+            }
+        });
+
+        let clock = Arc::new(FixedClock::new(BASE_SECS));
+        let ticking = Arc::clone(&clock);
+        let waiting = Arc::clone(&clock);
+        let dialing = Arc::clone(&clock);
+        let env = ClaimEnv::new(
+            Arc::new(move || ticking.get()),
+            Arc::new(move |duration: Duration| waiting.advance(duration.as_secs().max(1))),
+            Arc::new(move |target: SocketAddr| -> std::io::Result<TcpStream> {
+                if dialing.get() < BASE_SECS + LATE_HOST_SECS {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::HostUnreachable,
+                        "the host is not up yet",
+                    ));
+                }
+                connect_bounded(target, Duration::from_secs(CLAIM_TIMEOUT_SECS))
+            }),
+        );
+
+        let added = wallet_add_qr_in_with(&phone_dir, &qr_text, None, env).unwrap();
+        assert!(!added.paired, "the add never waits for the host");
+
+        spin_until("the late host is paired", || {
+            row_claim_state(&phone_dir, &added.device_id) == CLAIM_STATE_READY
+        });
+        let rows = wallet_list_in(&phone_dir).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].claim.state, CLAIM_STATE_READY);
+        assert_eq!(
+            rows[0].claim.deadline_secs, 0,
+            "a paired row shows no deadline"
+        );
+        assert!(
+            Wallet::open(&phone_dir).unwrap().list()[0].is_paired(),
+            "the entry carries a ticket without another scan"
+        );
+        assert!(
+            clock.get() >= BASE_SECS + LATE_HOST_SECS,
+            "the clock moved only through the claim's own waits"
+        );
+
+        cleanup(&host_dir);
+        cleanup(&phone_dir);
     }
 
     #[test]
@@ -2035,7 +2722,7 @@ mod tests {
         let host_b = temp_dir("send-host-b");
         let phone_dir = temp_dir("send-phone");
         let bundle_dir = temp_dir("send-bundle");
-        crate::api::complete_first_run_in(&phone_dir, "Pixel").unwrap();
+        crate::api::complete_first_run_in(phone_dir.to_path_buf(), "Pixel").unwrap();
         let bundle_path = bundle_dir.join("bundle.bin");
         let (identity_a, invitation_a) = issue_host_invitation(&host_a, "Studio PC", vec![]);
         let (identity_b, invitation_b) = issue_host_invitation(&host_b, "Laptop", vec![]);
@@ -2078,10 +2765,423 @@ mod tests {
     }
 
     #[test]
+    fn a_paired_entry_carries_a_ticket_and_the_import_counts_it_ready() {
+        let host_dir = temp_dir("ticket-host");
+        let phone_dir = temp_dir("ticket-phone");
+        let computer_dir = temp_dir("ticket-computer");
+        let bundle_dir = temp_dir("ticket-bundle");
+        crate::api::complete_first_run_in(phone_dir.to_path_buf(), "Pixel").unwrap();
+        let bundle_path = bundle_dir.join("bundle.bin");
+        let (host_identity, invitation) = issue_host_invitation(&host_dir, "Studio PC", vec![]);
+        let added =
+            wallet_add_qr_in(&phone_dir, &encode_qr(&invitation, &host_identity), None).unwrap();
+        assert!(!added.paired, "the invitation carries no reachable address");
+
+        // Pair the entry directly, as the successful add-time claim would.
+        let id = parse_device_id(&added.device_id).unwrap();
+        Wallet::open(&phone_dir).unwrap().mark_paired(&id).unwrap();
+
+        let sent = wallet_send_in(
+            &phone_dir,
+            &file_request(&bundle_path, Some(vec![added.device_id.clone()])),
+        )
+        .unwrap();
+        assert_eq!(sent.entry_count, 1);
+
+        let raw = std::fs::read(&bundle_path).unwrap();
+        let mut computers = Computers::open(&computer_dir).unwrap();
+        let summary = import_bundle(&raw, &mut computers, &SystemClock).unwrap();
+        assert_eq!(summary.added(), 1);
+        assert_eq!(summary.ready(), 1, "the paired entry carries a ticket");
+        assert!(computers.get(&id).unwrap().ticket().is_some());
+
+        cleanup(&host_dir);
+        cleanup(&phone_dir);
+        cleanup(&computer_dir);
+        cleanup(&bundle_dir);
+    }
+
+    /// Issue #39 step 1: the host is unreachable when the ticket is signed, so
+    /// the ticket carries no mesh block and the phone says the bundle works on
+    /// the same network only.
+    #[test]
+    fn an_unreachable_host_sends_the_bundle_without_a_mesh_block() {
+        let host_dir = temp_dir("nomesh-host");
+        let phone_dir = temp_dir("nomesh-phone");
+        let computer_dir = temp_dir("nomesh-computer");
+        let bundle_dir = temp_dir("nomesh-bundle");
+        crate::api::complete_first_run_in(phone_dir.to_path_buf(), "Pixel").unwrap();
+        let bundle_path = bundle_dir.join("bundle.bin");
+        let (host_identity, invitation) = issue_host_invitation(&host_dir, "Studio PC", vec![]);
+        let added =
+            wallet_add_qr_in(&phone_dir, &encode_qr(&invitation, &host_identity), None).unwrap();
+        let id = parse_device_id(&added.device_id).unwrap();
+        Wallet::open(&phone_dir).unwrap().mark_paired(&id).unwrap();
+
+        let sent = wallet_send_in(
+            &phone_dir,
+            &file_request(&bundle_path, Some(vec![added.device_id.clone()])),
+        )
+        .unwrap();
+        assert!(
+            sent.same_network_only,
+            "the host is unreachable, so the ticket carries no mesh block"
+        );
+
+        let raw = std::fs::read(&bundle_path).unwrap();
+        let mut computers = Computers::open(&computer_dir).unwrap();
+        import_bundle(&raw, &mut computers, &SystemClock).unwrap();
+        let ticket = computers.get(&id).unwrap().ticket().unwrap().to_vec();
+        assert!(
+            Ticket::parse(&ticket).unwrap().mesh().is_none(),
+            "the ticket carries a mesh block although the host never answered"
+        );
+
+        cleanup(&host_dir);
+        cleanup(&phone_dir);
+        cleanup(&computer_dir);
+        cleanup(&bundle_dir);
+    }
+
+    /// The host UI the test's daemon uses: it approves every consent and keeps
+    /// the strip, so a test reads the host's state instead of watching a screen.
+    #[cfg(unix)]
+    struct ApproveUi;
+
+    #[cfg(unix)]
+    impl rhydesk_daemon::ui::HostUi for ApproveUi {
+        fn ask_consent(
+            &self,
+            _request: &rhydesk_daemon::consent::ConsentRequest,
+        ) -> rhydesk_daemon::consent::ConsentDecision {
+            rhydesk_daemon::consent::ConsentDecision::approved(ScopeFlags::from_flags([
+                ScopeFlag::View,
+                ScopeFlag::Control,
+            ]))
+        }
+
+        fn show_strip(&self, _name: &str, _scope: &[String]) {}
+
+        fn hide_strip(&self) {}
+    }
+
+    /// The owner's mesh the host's headscale commands run against (issue #39):
+    /// a fake CLI that answers `users create` and `preauthkeys create` with a
+    /// single-use key, the owner config, the host's mesh membership and the
+    /// pointer the hub reads to find them.
+    #[cfg(unix)]
+    fn fake_headscale_owner(dir: &Path) -> PathBuf {
+        use std::io::Write;
+        use std::os::unix::fs::PermissionsExt;
+
+        let owner = dir.join("owner");
+        std::fs::create_dir_all(&owner).unwrap();
+        std::fs::write(
+            owner.join("config.yaml"),
+            "server_url: \"https://owner.example:443\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            owner.join("mesh.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "enabled": true,
+                "server_url": "https://owner.example:443",
+                "listen_addr": "0.0.0.0:8080",
+                "headscale_version": rhydesk_mesh::HEADSCALE_VERSION,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let binary = dir.join("fake-headscale");
+        let mut file = std::fs::File::create(&binary).unwrap();
+        file.write_all(
+            b"#!/bin/sh\ncase \"$*\" in\n  *\"users create\"*) echo '{\"id\": 7, \"name\": \"phone\"}' ;;\n  *preauthkeys*) echo '{\"id\": 3, \"key\": \"nodekey-xyz\", \"reusable\": false}' ;;\nesac\n",
+        )
+        .unwrap();
+        file.flush().unwrap();
+        drop(file);
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        rhydesk_daemon::mesh::save(
+            dir,
+            &rhydesk_daemon::mesh::MeshMember {
+                version: rhydesk_daemon::mesh::MESH_MEMBER_VERSION,
+                login_server: "https://owner.example".to_string(),
+                address: "100.64.0.7".to_string(),
+                hostname: "Studio PC".to_string(),
+            },
+        )
+        .unwrap();
+        rhydesk_mesh::MeshOwnerPointer::save(
+            dir,
+            &rhydesk_mesh::MeshOwnerPointer {
+                binary: binary.clone(),
+                data_dir: owner,
+            },
+        )
+        .unwrap();
+        binary
+    }
+
+    /// Issue #39 step 1: the host is a real daemon on loopback, the phone is a
+    /// wallet entry from its QR, and another computer holds the session. The
+    /// phone still gets its mesh key - its request says "mesh key only", which
+    /// the host serves without taking the session slot - so the ticket carries
+    /// the mesh block and the phone does not say "works on the same network
+    /// only", and the running session is untouched.
+    #[cfg(unix)]
+    #[test]
+    fn a_reachable_host_answers_the_mesh_request_and_the_ticket_carries_the_key() {
+        let host_dir = temp_dir("meshreq-host");
+        let phone_dir = temp_dir("meshreq-phone");
+        let computer_dir = temp_dir("meshreq-computer");
+        let receive_dir = temp_dir("meshreq-receive");
+        crate::api::complete_first_run_in(phone_dir.to_path_buf(), "Pixel").unwrap();
+        crate::api::complete_first_run_in(computer_dir.to_path_buf(), "Office PC").unwrap();
+        crate::api::complete_first_run_in(host_dir.to_path_buf(), "Studio PC").unwrap();
+        // Online mode: the host accepts connections, so a controller gets in.
+        crate::api::set_incoming_enabled_in(&host_dir, true).unwrap();
+
+        let (host_identity, mut host_secret) = Vault::new(&host_dir).load().unwrap();
+        let host_keys = StaticKeys::from_secret_bytes(host_secret);
+        host_secret.zeroize();
+        let host_key = VerifyingKey::from_bytes(host_identity.public_key().as_bytes()).unwrap();
+
+        // The real daemon, listening where the invitation says.
+        let listener = DaemonHub::bind(0).unwrap();
+        let host_addr = listener.local_addr().unwrap();
+        let binary = fake_headscale_owner(&host_dir);
+        let hub = DaemonHub::new_with_clock(
+            host_identity.clone(),
+            StaticKeys::from_secret_bytes(*host_keys.secret()),
+            host_dir.clone(),
+            Arc::new(SystemClock),
+        )
+        .with_mesh_pin(rhydesk_mesh::sha256_of(&binary).unwrap());
+        let hub_for_thread = hub.clone();
+        std::thread::spawn(move || {
+            let source: Arc<dyn rhydesk_daemon::source::FrameSource> =
+                Arc::new(rhydesk_daemon::source::NullFrameSource);
+            let _ = hub_for_thread.run(
+                listener,
+                Arc::new(ApproveUi),
+                source,
+                Arc::new(rhydesk_daemon::source::NoopInputSink),
+            );
+        });
+
+        // The invitation the phone scans carries the daemon's address, so the
+        // wallet entry's hint is a route the phone can really dial.
+        let invitation = InvitationBook::new()
+            .issue(
+                &host_identity,
+                host_keys.public(),
+                &MonotonicClock::new(),
+                &IssueSpec {
+                    mode: Mode::Quick,
+                    display_name: "Studio PC".to_string(),
+                    hints: vec![EndpointHint::new(
+                        IpAddr::from([127, 0, 0, 1]),
+                        host_addr.port(),
+                    )],
+                    expires_in_secs: MAX_EXPIRY_SECS,
+                    permissions: Permissions::VIEW | Permissions::CONTROL,
+                    mesh_invite: None,
+                },
+            )
+            .unwrap();
+
+        // The phone's own standing grant: a device paired directly by QR is
+        // who may ask for a mesh key.
+        let (phone_identity, mut phone_secret) = load_vault_identity(&phone_dir).unwrap();
+        phone_secret.zeroize();
+        let phone_key = VerifyingKey::from_bytes(phone_identity.public_key().as_bytes()).unwrap();
+        GrantStore::open(&host_dir)
+            .unwrap()
+            .issue_standing(
+                *host_identity.device_id(),
+                *phone_identity.device_id(),
+                "Pixel",
+                ScopeFlags::from_flags([ScopeFlag::View, ScopeFlag::Control]),
+                None,
+                None,
+            )
+            .unwrap();
+
+        // Another computer is connected and holds the one session slot.
+        let (other_identity, mut other_secret) = load_vault_identity(&computer_dir).unwrap();
+        let other_keys = StaticKeys::from_secret_bytes(other_secret);
+        other_secret.zeroize();
+        GrantStore::open(&host_dir)
+            .unwrap()
+            .issue_standing(
+                *host_identity.device_id(),
+                *other_identity.device_id(),
+                "Office PC",
+                ScopeFlags::from_flags([ScopeFlag::View, ScopeFlag::Control]),
+                None,
+                None,
+            )
+            .unwrap();
+        let mut other_stream = TcpStream::connect(host_addr).unwrap();
+        other_stream
+            .set_read_timeout(Some(Duration::from_secs(30)))
+            .unwrap();
+        let hello = Hello {
+            v: HELLO_VERSION,
+            public_key: hex_encode(other_identity.public_key().as_bytes()),
+            ticket: false,
+            name: None,
+            mesh_only: false,
+            probe: false,
+        };
+        write_bounded(
+            &mut other_stream,
+            &serde_json::to_vec(&hello).unwrap(),
+            HELLO_MAX_BYTES,
+        )
+        .unwrap();
+        let ack: HelloAck =
+            serde_json::from_slice(&read_bounded(&mut other_stream, HELLO_MAX_BYTES).unwrap())
+                .unwrap();
+        assert!(ack.is_ok(), "the running computer must get in");
+        let mut other_session = connect(
+            &other_identity,
+            &other_keys,
+            &SessionConfig::new(host_key).with_remote_static_key(host_keys.public()),
+            other_stream,
+        )
+        .unwrap();
+        let mut request_message = vec![KIND_REQUEST];
+        request_message.extend_from_slice(
+            &serde_json::to_vec(&SessionRequest::new(&[
+                "view".to_string(),
+                "control".to_string(),
+            ]))
+            .unwrap(),
+        );
+        other_session.send(&request_message).unwrap();
+        let mut buffer = Vec::new();
+        let mut consented = false;
+        while !consented {
+            other_session.recv(&mut buffer).unwrap();
+            match buffer[0] {
+                KIND_CONSENT => consented = true,
+                KIND_ENDPOINTS => {}
+                other => panic!("the running computer must be approved, got {other}"),
+            }
+        }
+        assert!(consented, "the running computer is approved");
+        assert_eq!(
+            hub.active_device(),
+            Some(*other_identity.device_id()),
+            "the computer holds the session"
+        );
+
+        // The phone scans the host's QR and claims it.
+        let added =
+            wallet_add_qr_in(&phone_dir, &encode_qr(&invitation, &host_identity), None).unwrap();
+        let host_id = parse_device_id(&added.device_id).unwrap();
+        Wallet::open(&phone_dir)
+            .unwrap()
+            .mark_paired(&host_id)
+            .unwrap();
+
+        // The computer that receives the bundle, and its keys.
+        let computer_id = DeviceId::from_public_key(other_identity.public_key().as_bytes());
+        let computer_public_hex = hex_encode(other_identity.public_key().as_bytes());
+        let computer_static_hex = hex_encode(other_keys.public());
+        let computer_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let computer_addr = computer_listener.local_addr().unwrap();
+        let received = Arc::new(Mutex::new(Vec::new()));
+        let received_clone = Arc::clone(&received);
+        let other_for_delivery = other_identity.clone();
+        let computer_thread = std::thread::spawn(move || {
+            let (stream, _) = computer_listener.accept().unwrap();
+            let mut session = accept(
+                &other_for_delivery,
+                &other_keys,
+                &SessionConfig::new(phone_key),
+                stream,
+            )
+            .unwrap();
+            let mut buffer = Vec::new();
+            session.recv(&mut buffer).unwrap();
+            received_clone.lock().unwrap().extend_from_slice(&buffer);
+            let outcome = DeliveryOutcome {
+                r#type: "imported".to_string(),
+                added: 1,
+                already_present: 0,
+                ready: 1,
+                identity_changed: Vec::new(),
+                detail: None,
+            };
+            session
+                .send(&serde_json::to_vec(&outcome).unwrap())
+                .unwrap();
+            let _ = session.close();
+        });
+
+        save_link_card(
+            &phone_dir,
+            LinkCard {
+                device_id: computer_id.to_string(),
+                public_key: computer_public_hex,
+                static_key: computer_static_hex,
+                name: "Office PC".to_string(),
+                addr: computer_addr.to_string(),
+            },
+        )
+        .unwrap();
+
+        let sent = wallet_send_in(
+            &phone_dir,
+            &WalletSendRequest {
+                device_ids: Some(vec![added.device_id.clone()]),
+                target_kind: TARGET_COMPUTER.to_string(),
+                target_device_id: Some(computer_id.to_string()),
+                target_path: None,
+            },
+        )
+        .unwrap();
+        assert!(
+            !sent.same_network_only,
+            "the host answered the mesh request, so the ticket carries the mesh block"
+        );
+        assert_eq!(sent.delivered_to, TARGET_COMPUTER);
+        assert_eq!(
+            hub.active_device(),
+            Some(*other_identity.device_id()),
+            "the phone's key request did not take the session slot"
+        );
+
+        computer_thread.join().unwrap();
+
+        // The delivered bundle's ticket carries the mesh block the host's own
+        // headscale issued.
+        let raw = received.lock().unwrap().clone();
+        let mut computers = Computers::open(&receive_dir).unwrap();
+        import_bundle(&raw, &mut computers, &SystemClock).unwrap();
+        let ticket = computers.get(&host_id).unwrap().ticket().unwrap().to_vec();
+        let parsed = Ticket::parse(&ticket).unwrap();
+        let mesh = parsed.mesh().expect("the ticket carries a mesh block");
+        assert_eq!(mesh.login_server, "https://owner.example");
+        assert_eq!(mesh.auth_key, "nodekey-xyz");
+        assert_eq!(mesh.host_addr.to_string(), "100.64.0.7");
+
+        drop(other_session);
+        cleanup(&host_dir);
+        cleanup(&phone_dir);
+        cleanup(&computer_dir);
+        cleanup(&receive_dir);
+    }
+
+    #[test]
     fn importing_a_delivered_bundle_adds_pending_desktops_with_no_grant() {
         let host_dir = temp_dir("import-host");
         let phone_dir = temp_dir("import-phone");
-        crate::api::complete_first_run_in(&phone_dir, "Pixel").unwrap();
+        crate::api::complete_first_run_in(phone_dir.to_path_buf(), "Pixel").unwrap();
         let computer_dir = temp_dir("import-computer");
         let bundle_dir = temp_dir("import-bundle");
         let bundle_path = bundle_dir.join("bundle.bin");
@@ -2126,7 +3226,7 @@ mod tests {
     fn the_link_invitation_carries_no_permissions_and_a_derived_code() {
         let _lock = run_lock();
         let dir = temp_dir("link-invite");
-        crate::api::complete_first_run_in(&dir, "Studio PC").unwrap();
+        crate::api::complete_first_run_in(dir.to_path_buf(), "Studio PC").unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let hints = vec![EndpointHint::new(
@@ -2159,8 +3259,8 @@ mod tests {
         let desktop_dir = temp_dir("link-desktop");
         let computer_dir = temp_dir("link-computer");
         let phone_dir = temp_dir("link-phone");
-        crate::api::complete_first_run_in(&computer_dir, "Office PC").unwrap();
-        crate::api::complete_first_run_in(&phone_dir, "Pixel").unwrap();
+        crate::api::complete_first_run_in(computer_dir.to_path_buf(), "Office PC").unwrap();
+        crate::api::complete_first_run_in(phone_dir.to_path_buf(), "Pixel").unwrap();
 
         // The phone's wallet holds the desktop's public card.
         let (desktop_identity, invitation) = issue_host_invitation(
@@ -2256,8 +3356,8 @@ mod tests {
         let _lock = run_lock();
         let desktop_dir = temp_dir("link-directory-desktop");
         let phone_dir = temp_dir("link-directory-phone");
-        crate::api::complete_first_run_in(&desktop_dir, "Studio PC").unwrap();
-        crate::api::complete_first_run_in(&phone_dir, "Pixel").unwrap();
+        crate::api::complete_first_run_in(desktop_dir.to_path_buf(), "Studio PC").unwrap();
+        crate::api::complete_first_run_in(phone_dir.to_path_buf(), "Pixel").unwrap();
 
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
@@ -2284,10 +3384,9 @@ mod tests {
         let computers = Computers::open(&phone_dir).unwrap();
         let record = computers.get(device_id).unwrap();
         assert_eq!(record.alias(), "Studio PC");
-        // The route is the computer's address at the session service port,
-        // not the link's temporary listener.
-        let service = SocketAddr::from((addr.ip(), rhydesk_core::DEFAULT_PORT));
-        assert_eq!(record.routes(), [service.to_string()].as_slice());
+        // A loopback link answered on the daemon itself, so the route is the
+        // computer's address at the port that answered, not DEFAULT_PORT.
+        assert_eq!(record.routes(), [addr.to_string()].as_slice());
         assert!(record.last_authenticated().is_some());
         assert!(computers.connectable(device_id).is_ok());
 
@@ -2333,8 +3432,8 @@ mod tests {
         let _lock = run_lock();
         let desktop_dir = temp_dir("race-desktop");
         let phone_dir = temp_dir("race-phone");
-        crate::api::complete_first_run_in(&desktop_dir, "Studio PC").unwrap();
-        crate::api::complete_first_run_in(&phone_dir, "Pixel").unwrap();
+        crate::api::complete_first_run_in(desktop_dir.to_path_buf(), "Studio PC").unwrap();
+        crate::api::complete_first_run_in(phone_dir.to_path_buf(), "Pixel").unwrap();
 
         // The host listens on every interface, so the phone can reach it on
         // the mesh address as well as on loopback.
@@ -2394,8 +3493,8 @@ mod tests {
         let _lock = run_lock();
         let desktop_dir = temp_dir("mesh-dial-desktop");
         let phone_dir = temp_dir("mesh-dial-phone");
-        crate::api::complete_first_run_in(&desktop_dir, "Studio PC").unwrap();
-        crate::api::complete_first_run_in(&phone_dir, "Pixel").unwrap();
+        crate::api::complete_first_run_in(desktop_dir.to_path_buf(), "Studio PC").unwrap();
+        crate::api::complete_first_run_in(phone_dir.to_path_buf(), "Pixel").unwrap();
 
         let listener = TcpListener::bind("0.0.0.0:0").unwrap();
         let addr = listener.local_addr().unwrap();
@@ -2457,8 +3556,8 @@ mod tests {
         let _lock = run_lock();
         let desktop_dir = temp_dir("fallback-desktop");
         let phone_dir = temp_dir("fallback-phone");
-        crate::api::complete_first_run_in(&desktop_dir, "Studio PC").unwrap();
-        crate::api::complete_first_run_in(&phone_dir, "Pixel").unwrap();
+        crate::api::complete_first_run_in(desktop_dir.to_path_buf(), "Studio PC").unwrap();
+        crate::api::complete_first_run_in(phone_dir.to_path_buf(), "Pixel").unwrap();
 
         // The real host the phone must end up linked to.
         let host = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -2515,8 +3614,8 @@ mod tests {
         let _lock = run_lock();
         let desktop_dir = temp_dir("routes-desktop");
         let phone_dir = temp_dir("routes-phone");
-        crate::api::complete_first_run_in(&desktop_dir, "Studio PC").unwrap();
-        crate::api::complete_first_run_in(&phone_dir, "Pixel").unwrap();
+        crate::api::complete_first_run_in(desktop_dir.to_path_buf(), "Studio PC").unwrap();
+        crate::api::complete_first_run_in(phone_dir.to_path_buf(), "Pixel").unwrap();
 
         let listener = TcpListener::bind("0.0.0.0:0").unwrap();
         let addr = listener.local_addr().unwrap();
@@ -2539,19 +3638,17 @@ mod tests {
             link_status().phase == LINK_PHASE_LINKED && join_status().phase == LINK_PHASE_LINKED
         });
 
-        // The phone's directory holds both addresses at the session service
-        // port, the one that answered first.
+        // The phone's directory holds both addresses, the one that answered
+        // first: the loopback one at the port that answered, the LAN one at the
+        // session service port.
         let (desktop_identity, _) = load_vault_identity(&desktop_dir).unwrap();
         let computers = Computers::open(&phone_dir).unwrap();
         let record = computers.get(desktop_identity.device_id()).unwrap();
-        let service = |ip: IpAddr| SocketAddr::from((ip, rhydesk_core::DEFAULT_PORT));
-        assert_eq!(
-            record.routes()[0],
-            service(IpAddr::from(Ipv4Addr::LOCALHOST)).to_string()
-        );
-        assert!(record
-            .routes()
-            .contains(&service(IpAddr::from(Ipv4Addr::new(192, 0, 2, 1))).to_string()));
+        let loopback_service = SocketAddr::from((Ipv4Addr::LOCALHOST, addr.port()));
+        let lan_service =
+            SocketAddr::from((Ipv4Addr::new(192, 0, 2, 1), rhydesk_core::DEFAULT_PORT));
+        assert_eq!(record.routes()[0], loopback_service.to_string());
+        assert!(record.routes().contains(&lan_service.to_string()));
         wallet_link_cancel().unwrap();
         cleanup(&desktop_dir);
         cleanup(&phone_dir);

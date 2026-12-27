@@ -3,13 +3,15 @@
 
 // ignore_for_file: invalid_use_of_internal_member, unused_import, unnecessary_import
 
+import 'flows.dart';
 import 'frb_generated.dart';
+import 'lib.dart';
 
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
 import 'session.dart';
 
-// These functions are ignored because they are not marked as `pub`: `access_row_from`, `cancel_mesh_invite_in`, `complete_first_run_in`, `computer_row_from`, `forget_computer_in`, `is_local_address`, `issue_invitation_in`, `list_access_in`, `list_computers_in`, `list_mesh_phones_in`, `machine_info_for`, `machine_info_in`, `mesh_owner_for_phone`, `now_unix_secs`, `parse_device_id`, `rename_computer_in`, `require_config`, `revoke_access_in`, `revoke_all_access_in`, `revoke_mesh_phone_in`, `route_path`, `scope_word`, `search_computers_in`, `set_incoming_enabled_in`, `set_notify_connected_in`, `set_pinned_in`, `set_theme_in`, `set_unattended_in`, `status_for`, `update_computer_route_in`
+// These functions are ignored because they are not marked as `pub`: `access_row_from`, `cancel_mesh_invite_in`, `computer_row_from`, `forget_computer_in`, `is_local_address`, `issue_invitation_in`, `list_access_in`, `list_computers_in`, `list_mesh_phones_in`, `machine_info_for`, `machine_info_in`, `mesh_owner_for_phone`, `now_unix_secs`, `parse_device_id`, `rename_computer_in`, `require_config`, `revoke_access_in`, `revoke_all_access_in`, `revoke_mesh_phone_in`, `revoke_phone_access_in`, `route_path`, `scope_word`, `search_computers_in`, `set_clipboard_in`, `set_incoming_enabled_in`, `set_notify_connected_in`, `set_pinned_in`, `set_theme_in`, `set_unattended_in`, `status_for`, `update_computer_route_in`
 // These functions are ignored because they have generic arguments: `new`
 // These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`
 
@@ -60,6 +62,15 @@ void setAndroidDataDir({required String path}) =>
 MachineInfo completeFirstRun({required String displayName}) =>
     RustLib.instance.api.crateApiCompleteFirstRun(displayName: displayName);
 
+/// First run against an explicit directory (tests).
+Future<MachineInfo> completeFirstRunIn({
+  required PathBuf dir,
+  required String displayName,
+}) => RustLib.instance.api.crateApiCompleteFirstRunIn(
+  dir: dir,
+  displayName: displayName,
+);
+
 /// This machine's record, `None` before first run.
 MachineInfo? machineInfo() => RustLib.instance.api.crateApiMachineInfo();
 
@@ -101,6 +112,14 @@ List<AccessRow> listAccess() => RustLib.instance.api.crateApiListAccess();
 List<String> revokeAccess({required String deviceId}) =>
     RustLib.instance.api.crateApiRevokeAccess(deviceId: deviceId);
 
+/// Revoke a phone and everything it passed on now (issue #39): the phone's own
+/// grant, every grant it passed on, and its ticket epoch, so the tickets it
+/// issued before now stay void. Returns the device IDs whose sessions must
+/// close. The app's revoke offers this for a phone that passed grants on; the
+/// Flutter binding regeneration wires it (as meshjoin's pending exports do).
+List<String> revokePhoneAccess({required String deviceId}) =>
+    RustLib.instance.api.crateApiRevokePhoneAccess(deviceId: deviceId);
+
 /// Revoke every client now; returns the device IDs whose sessions must close.
 List<String> revokeAllAccess() =>
     RustLib.instance.api.crateApiRevokeAllAccess();
@@ -113,11 +132,14 @@ List<String> revokeAllAccess() =>
 void setUnattended({required String deviceId, int? days}) =>
     RustLib.instance.api.crateApiSetUnattended(deviceId: deviceId, days: days);
 
-/// Switch clipboard text sharing on or off for one already-approved controller
-/// (issue #20). The owner can grant clipboard to a device approved for
-/// view/control without re-prompting.
-void setClipboard({required String deviceId, required bool enabled}) =>
-    RustLib.instance.api.crateApiSetClipboard(deviceId: deviceId, enabled: enabled);
+/// Switch clipboard text on or off for one already-approved controller
+/// (issue #20): the owner can allow clipboard for a device approved for
+/// view/control without re-prompting. The app's Access tab offers this as a
+/// switch; a denied or missing grant is refused by the store.
+void setClipboard({required String deviceId, required bool enabled}) => RustLib
+    .instance
+    .api
+    .crateApiSetClipboard(deviceId: deviceId, enabled: enabled);
 
 /// "Share this computer": issue a fresh invitation (design 03). `protected`
 /// seals it into an envelope and returns the twelve words separately.
@@ -189,6 +211,10 @@ class AccessRow {
   /// is asked for every session (design 06, issue #16).
   final int? unattendedUntilSecs;
 
+  /// The phone that passed this grant on (issue #39): its device ID when
+  /// the grant came from the phone's wallet, `None` for a direct pairing.
+  final String? via;
+
   const AccessRow({
     required this.subject,
     required this.subjectName,
@@ -197,6 +223,7 @@ class AccessRow {
     this.expiresAtSecs,
     required this.revoked,
     this.unattendedUntilSecs,
+    this.via,
   });
 
   @override
@@ -207,7 +234,8 @@ class AccessRow {
       scopes.hashCode ^
       expiresAtSecs.hashCode ^
       revoked.hashCode ^
-      unattendedUntilSecs.hashCode;
+      unattendedUntilSecs.hashCode ^
+      via.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -220,7 +248,8 @@ class AccessRow {
           scopes == other.scopes &&
           expiresAtSecs == other.expiresAtSecs &&
           revoked == other.revoked &&
-          unattendedUntilSecs == other.unattendedUntilSecs;
+          unattendedUntilSecs == other.unattendedUntilSecs &&
+          via == other.via;
 }
 
 /// One row of the Computers list (design 01).
@@ -258,6 +287,11 @@ class ComputerRow {
   /// The hint under the word ("No direct route from here.").
   final String? statusHint;
 
+  /// What this computer runs (issue #5), one word per field:
+  /// `os:distro:like,like` ("linux:spaced:debian"). `null` for a computer that
+  /// has not said yet: the list shows the plain monitor.
+  final String? system;
+
   const ComputerRow({
     required this.deviceId,
     required this.fingerprint,
@@ -270,6 +304,7 @@ class ComputerRow {
     required this.identityChanged,
     required this.status,
     this.statusHint,
+    this.system,
   });
 
   @override
@@ -284,7 +319,8 @@ class ComputerRow {
       lastAuthenticatedSecs.hashCode ^
       identityChanged.hashCode ^
       status.hashCode ^
-      statusHint.hashCode;
+      statusHint.hashCode ^
+      system.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -301,7 +337,8 @@ class ComputerRow {
           lastAuthenticatedSecs == other.lastAuthenticatedSecs &&
           identityChanged == other.identityChanged &&
           status == other.status &&
-          statusHint == other.statusHint;
+          statusHint == other.statusHint &&
+          system == other.system;
 }
 
 /// Whether the host daemon this app started is alive.
@@ -399,6 +436,11 @@ class MachineInfo {
   /// The incoming policy: connections start disabled.
   final bool incomingEnabled;
 
+  /// Whether the user switched incoming off by hand (task rn2): showing a
+  /// code opens the way by itself unless the hand was deliberate, in which
+  /// case the share window asks once in friendly words.
+  final bool incomingOffByUser;
+
   /// The theme word: "system", "light" or "dark".
   final String theme;
 
@@ -411,6 +453,7 @@ class MachineInfo {
     required this.fingerprint,
     required this.displayName,
     required this.incomingEnabled,
+    this.incomingOffByUser = false,
     required this.theme,
     required this.notifyConnected,
   });
@@ -421,6 +464,7 @@ class MachineInfo {
       fingerprint.hashCode ^
       displayName.hashCode ^
       incomingEnabled.hashCode ^
+      incomingOffByUser.hashCode ^
       theme.hashCode ^
       notifyConnected.hashCode;
 
@@ -433,6 +477,7 @@ class MachineInfo {
           fingerprint == other.fingerprint &&
           displayName == other.displayName &&
           incomingEnabled == other.incomingEnabled &&
+          incomingOffByUser == other.incomingOffByUser &&
           theme == other.theme &&
           notifyConnected == other.notifyConnected;
 }
