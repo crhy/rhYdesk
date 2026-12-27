@@ -45,8 +45,9 @@ the next real step (§5, task rz3).
 
 ## 3. What happens today, per router type — the table
 
-From real `rhydesk` runs (`scripts/netlab.sh --table`, RC=0). "Pairing" is the
-claim/approve on the host's share listener; "connect" is the full session.
+From real `rhydesk` runs (`scripts/netlab.sh --table`, RC=0), measured again
+after the task rz2b repairs on 2026-12-26 — the results are unchanged. "Pairing"
+is the claim/approve on the host's share listener; "connect" is the full session.
 
 The honest case: **no home router forwards anything.** No port mapping, no UPnP,
 nothing set up. This is what a stranger meets on a real home network.
