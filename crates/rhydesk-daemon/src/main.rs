@@ -132,6 +132,20 @@ fn run(args: &[String]) -> Result<(), DaemonError> {
         return rhydesk_daemon::supervisor::supervise(args);
     }
 
+    // Task rk9 step 4: one rhydeskd per user. The plain path takes the same
+    // flock the supervisor does, on rhydeskd.lock in $XDG_RUNTIME_DIR; a
+    // second instance for the same user finds it held and exits with a clear
+    // line. The supervisor's child takes this lock too, so a manual start
+    // contends with the supervised daemon exactly once.
+    #[cfg(unix)]
+    let _plain_lock = match rhydesk_daemon::supervisor::try_plain_lock()? {
+        Some(lock) => lock,
+        None => {
+            eprintln!("another rhydeskd is already running for this user; exiting");
+            return Ok(());
+        }
+    };
+
     // The identity vault is sealed by this platform's secure store (task rd29):
     // DPAPI on Windows, the app's key store on Android, the plain file
     // elsewhere. Nothing touches the vault before this, and an installed sealer

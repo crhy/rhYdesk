@@ -48,6 +48,10 @@ pub const BACKOFF_WINDOW_SECS: u64 = 60;
 pub const BACKOFF_WAIT_SECS: u64 = 60;
 /// The lock file's name in `$XDG_RUNTIME_DIR` (the interim script's).
 pub const LOCK_FILE_NAME: &str = "rhydeskd-supervise.lock";
+/// The plain daemon's lock file (task rk9 step 4): one `rhydeskd` per user,
+/// the same flock shape as the supervisor's, on a file of its own so the
+/// supervisor's child and a manual start contend exactly once.
+pub const PLAIN_LOCK_FILE_NAME: &str = "rhydeskd.lock";
 
 /// Set by the SIGTERM handler; the loop checks it before every start and the
 /// pause ends early when it is set, so the signal is answered at once.
@@ -289,20 +293,33 @@ pub fn try_lock() -> io::Result<Option<std::fs::File>> {
     let dir = std::env::var_os("XDG_RUNTIME_DIR")
         .filter(|value| !value.is_empty())
         .unwrap_or_else(|| OsString::from("/tmp"));
-    lock_in(&PathBuf::from(dir))
+    lock_in(&PathBuf::from(dir), LOCK_FILE_NAME)
 }
 
-/// The lock on `dir/rhydeskd-supervise.lock`, split out so the tests hold it
-/// in a throwaway directory.
+/// The plain daemon's lock (task rk9 step 4): the same flock on
+/// `$XDG_RUNTIME_DIR/rhydeskd.lock`, so one `rhydeskd` runs per user. A
+/// second one finds it held and exits with a clear line; `None` means it is
+/// held. The supervisor's child takes this lock too, so a manual start
+/// contends with the supervised daemon exactly once.
 #[cfg(unix)]
-fn lock_in(dir: &Path) -> io::Result<Option<std::fs::File>> {
+pub fn try_plain_lock() -> io::Result<Option<std::fs::File>> {
+    let dir = std::env::var_os("XDG_RUNTIME_DIR")
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| OsString::from("/tmp"));
+    lock_in(&PathBuf::from(dir), PLAIN_LOCK_FILE_NAME)
+}
+
+/// The lock on `dir/<name>`, split out so the tests hold it in a throwaway
+/// directory.
+#[cfg(unix)]
+fn lock_in(dir: &Path, name: &str) -> io::Result<Option<std::fs::File>> {
     let file = std::fs::OpenOptions::new()
         .create(true)
         .write(true)
         // The child must not inherit the lock: the interim script closed its
         // lock descriptor in the daemon for the same reason.
         .custom_flags(libc::O_CLOEXEC)
-        .open(dir.join(LOCK_FILE_NAME))?;
+        .open(dir.join(name))?;
     // SAFETY: the fd belongs to this File for as long as it lives.
     let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
     if rc == 0 {
@@ -646,9 +663,9 @@ mod tests {
     #[test]
     fn the_supervisor_lock_admits_one_supervisor_and_refuses_a_second() {
         let dir = testutil::temp_dir("supervise-lock");
-        let first = lock_in(&dir).unwrap();
+        let first = lock_in(&dir, LOCK_FILE_NAME).unwrap();
         assert!(first.is_some(), "the first supervisor takes the lock");
-        let second = lock_in(&dir).unwrap();
+        let second = lock_in(&dir, LOCK_FILE_NAME).unwrap();
         assert!(second.is_none(), "a second supervisor finds it held");
         drop(first);
         // The release is not instantaneous while a parallel test's fork is in
@@ -657,7 +674,31 @@ mod tests {
         // probing it, never sleeping (AGENTS.md: never sleep in tests).
         let mut third = None;
         for _ in 0..LOCK_RELEASE_PROBES {
-            third = lock_in(&dir).unwrap();
+            third = lock_in(&dir, LOCK_FILE_NAME).unwrap();
+            if third.is_some() {
+                break;
+            }
+            std::hint::spin_loop();
+        }
+        assert!(third.is_some(), "the lock frees with the holder");
+        testutil::cleanup(&dir);
+    }
+
+    /// Task rk9 step 4: the plain daemon's lock admits one rhydeskd per user,
+    /// and a second finds it held - the shape rhY's laptop hit, two daemons
+    /// running for one user. It frees with the holder, like the supervisor's.
+    #[cfg(unix)]
+    #[test]
+    fn the_plain_lock_admits_one_daemon_and_refuses_a_second() {
+        let dir = testutil::temp_dir("plain-lock");
+        let first = lock_in(&dir, PLAIN_LOCK_FILE_NAME).unwrap();
+        assert!(first.is_some(), "the first daemon takes the lock");
+        let second = lock_in(&dir, PLAIN_LOCK_FILE_NAME).unwrap();
+        assert!(second.is_none(), "a second daemon finds it held");
+        drop(first);
+        let mut third = None;
+        for _ in 0..LOCK_RELEASE_PROBES {
+            third = lock_in(&dir, PLAIN_LOCK_FILE_NAME).unwrap();
             if third.is_some() {
                 break;
             }
