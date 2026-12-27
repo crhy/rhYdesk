@@ -53,15 +53,20 @@ pub fn seal_preface(
 ) -> Vec<u8> {
     let mut material = [0u8; EXPAND_LEN];
     let hkdf = Hkdf::<Sha256>::new(Some(id.as_bytes()), secret);
-    hkdf
-        .expand(SEALED_INFO, &mut material)
+    hkdf.expand(SEALED_INFO, &mut material)
         .expect("56 bytes is a valid HKDF-SHA-256 output length");
     let (key_bytes, nonce_bytes) = material.split_at(32);
     let cipher = XChaCha20Poly1305::new(&Key::clone_from_slice(key_bytes));
     let nonce = XNonce::clone_from_slice(nonce_bytes);
     let aad = aad(id);
     let sealed = cipher
-        .encrypt(&nonce, Payload { msg: public_key, aad: &aad })
+        .encrypt(
+            &nonce,
+            Payload {
+                msg: public_key,
+                aad: &aad,
+            },
+        )
         .expect("encrypting a bounded message with XChaCha20-Poly1305 cannot fail");
     let mut frame = Vec::with_capacity(SEALED_PREFACE_LEN);
     frame.push(SEALED_PREFACE_VERSION);
@@ -91,8 +96,7 @@ pub fn open_preface(
     }
     let mut material = [0u8; EXPAND_LEN];
     let hkdf = Hkdf::<Sha256>::new(Some(id.as_bytes()), secret);
-    hkdf
-        .expand(SEALED_INFO, &mut material)
+    hkdf.expand(SEALED_INFO, &mut material)
         .expect("56 bytes is a valid HKDF-SHA-256 output length");
     let (key_bytes, nonce_bytes) = material.split_at(32);
     let cipher = XChaCha20Poly1305::new(&Key::clone_from_slice(key_bytes));

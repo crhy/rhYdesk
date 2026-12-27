@@ -108,9 +108,8 @@ mod tests {
         use std::time::Duration;
         let listeners = Listeners::bind(0).unwrap();
         let addr = listeners.local_addr().unwrap();
-        let dialer = std::thread::spawn(move || {
-            TcpStream::connect(("127.0.0.1", addr.port())).unwrap()
-        });
+        let dialer =
+            std::thread::spawn(move || TcpStream::connect(("127.0.0.1", addr.port())).unwrap());
         // The listener is non-blocking, so wait for the dial to land.
         let (mut stream, peer) = loop {
             match listeners.accept() {

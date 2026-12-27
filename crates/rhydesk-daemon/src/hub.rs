@@ -1430,7 +1430,10 @@ mod tests {
         // port, all proceed, none is counted against the limit.
         for port in 50_000..50_010 {
             let peer: SocketAddr = format!("10.0.0.5:{port}").parse().unwrap();
-            assert!(hub.connection_allowed(peer, true), "paired reconnect {port} proceeds");
+            assert!(
+                hub.connection_allowed(peer, true),
+                "paired reconnect {port} proceeds"
+            );
         }
         // A flood of strangers from the same address: six proceed, the rest are
         // dropped. The paired reconnects above did not use up this budget.
@@ -1441,7 +1444,10 @@ mod tests {
                 allowed += 1;
             }
         }
-        assert_eq!(allowed, 6, "the flood is limited to six per minute per address");
+        assert_eq!(
+            allowed, 6,
+            "the flood is limited to six per minute per address"
+        );
         // Loopback and the mesh sentinel are never counted, so they always
         // proceed.
         assert!(hub.connection_allowed("127.0.0.1:40000".parse().unwrap(), false));
@@ -6071,7 +6077,10 @@ mod tests {
         assert!(warned("127.0.0.1:0"), "a mesh visitor");
         // Task rz2b step 2: a stranger from the internet is quiet - kept in the
         // record, nothing on the owner's screen.
-        assert!(!warned("203.0.113.9:51234"), "an internet stranger is quiet");
+        assert!(
+            !warned("203.0.113.9:51234"),
+            "an internet stranger is quiet"
+        );
         assert_eq!(hub.attempts().len(), 3, "all three stay in the record");
         testutil::cleanup(&dir);
     }
