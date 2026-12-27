@@ -234,8 +234,19 @@ move /Y C:\rd47\OpenSSH-Win64 "C:\Program Files\OpenSSH"
 >COM1 echo RD47_STEP_OSSH_OK
 cd /d "C:\Program Files\OpenSSH"
 ssh-keygen.exe -A
-if not exist C:\ProgramData\ssh\sshd_config copy /Y sshd_config_default C:\ProgramData\ssh\sshd_config >nul
->>C:\ProgramData\ssh\sshd_config echo PasswordAuthentication yes
+rem Write a minimal sshd_config using Match user rd47 instead of the default's
+rem Match Group administrators. The group SID lookup fails on this fresh eval
+rem install (ERROR_NONE_MAPPED), killing sshd during auth setup; a user-based
+rem Match rule avoids the group SID entirely.
+(
+echo Port 22
+echo PermitRootLogin yes
+echo PasswordAuthentication yes
+echo PubkeyAuthentication yes
+echo Match user rd47
+echo     AuthorizedKeysFile __PROGRAMDATA__/ssh/rd47_authorized_keys
+echo     PasswordAuthentication yes
+) > C:\ProgramData\ssh\sshd_config
 for %%f in (C:\ProgramData\ssh\ssh_host_*_key) do icacls "%%f" /setowner "NT AUTHORITY\SYSTEM" >nul
 netsh advfirewall firewall delete rule name=sshd >nul 2>&1
 netsh advfirewall firewall add rule name=RD47sshd dir=in action=allow program="C:\Program Files\OpenSSH\sshd.exe" profile=any >nul
