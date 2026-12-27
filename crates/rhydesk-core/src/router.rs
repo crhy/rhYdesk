@@ -127,8 +127,10 @@ fn pcp_request(nonce: [u8; 8], lifetime: u32, protocol: u8, internal: u16) -> [u
 }
 
 /// The PCP answer: version 2, opcode 1 (success), nonce echo, lifetime, epoch,
-/// millis, external address, reserved, mapped port — 40 bytes.
-fn pcp_parse(answer: &[u8]) -> Result<Mapping, RouterError> {
+/// millis, external address, reserved, mapped port — 40 bytes. The answer is
+/// input from the router (task rz2b step 6), so the length checks come first
+/// and every index is inside them.
+pub fn pcp_parse(answer: &[u8]) -> Result<Mapping, RouterError> {
     if answer.len() < 40 || answer[0] != 2 || answer[1] != 1 {
         return Err(RouterError::Malformed);
     }
@@ -191,6 +193,13 @@ pub fn natpmp_open_at(
     request.extend_from_slice(&internal.to_be_bytes());
     let _ = lifetime;
     let answer = udp_exchange(gw, port, &request)?;
+    natpmp_parse_map(&answer, internal)
+}
+
+/// The NAT-PMP mapping answer: version 0, opcode 1, result code, ttl, epoch,
+/// millis, external port — 18 bytes. Input from the router (task rz2b step
+/// 6): the length and opcode checks come first, the result code must be zero.
+pub fn natpmp_parse_map(answer: &[u8], internal: u16) -> Result<Mapping, RouterError> {
     if answer.len() < 18 || answer[1] != 1 {
         return Err(RouterError::Malformed);
     }
@@ -212,6 +221,13 @@ pub fn natpmp_public_at(gw: Ipv4Addr, port: u16) -> Result<Ipv4Addr, RouterError
     request.extend_from_slice(&[0, 0, 0, 0]);
     request.extend_from_slice(&nonce()[..4]);
     let answer = udp_exchange(gw, port, &request)?;
+    natpmp_parse_public(&answer)
+}
+
+/// The NAT-PMP public address answer: version 0, opcode 0, seconds since 2000,
+/// latency, version, external address — 16 bytes. Input from the router
+/// (task rz2b step 6).
+pub fn natpmp_parse_public(answer: &[u8]) -> Result<Ipv4Addr, RouterError> {
     if answer.len() < 16 || answer[1] != 0 {
         return Err(RouterError::Malformed);
     }
@@ -291,6 +307,19 @@ fn soap(action: &str, body: &str) -> String {
     )
 }
 
+/// The control URL from the description XML the router serves: the text after
+/// the first `<controlURL>` tag up to its closing bracket. The description is
+/// input from the router (task rz2b step 6): no length or depth limits apply,
+/// the split simply takes what is there.
+pub fn upnp_control_url(description: &str) -> Option<String> {
+    description
+        .split("<controlURL>")
+        .nth(1)?
+        .split(">")
+        .next()
+        .map(str::to_string)
+}
+
 /// UPnP IGD mapping of one TCP port. The internal client is the host's LAN
 /// address; the lease duration is the lifetime.
 pub fn upnp_map(
@@ -300,14 +329,7 @@ pub fn upnp_map(
     lifetime: u32,
 ) -> Result<(), RouterError> {
     let path = http_get(location, "/desc.xml")
-        .and_then(|description| {
-            description
-                .split("<controlURL>")
-                .nth(1)?
-                .split(">")
-                .next()
-                .map(str::to_string)
-        })
+        .and_then(|description| upnp_control_url(&description))
         .ok_or(RouterError::Malformed)?;
     let body = format!(
         "<NewRemoteHost></NewRemoteHost><NewExternalPort>{internal}</NewExternalPort><NewProtocol>TCP</NewProtocol><NewInternalPort>{internal}</NewInternalPort><NewInternalClient>{internal_ip}</NewInternalClient><NewEnabled>1</NewEnabled><NewPortMappingDescription>rhYdesk</NewPortMappingDescription><NewLeaseDuration>{lifetime}</NewLeaseDuration>"
@@ -324,14 +346,7 @@ pub fn upnp_map(
 /// UPnP IGD removal of the same mapping.
 pub fn upnp_unmap(location: SocketAddr, internal: u16) -> Result<(), RouterError> {
     let path = http_get(location, "/desc.xml")
-        .and_then(|description| {
-            description
-                .split("<controlURL>")
-                .nth(1)?
-                .split(">")
-                .next()
-                .map(str::to_string)
-        })
+        .and_then(|description| upnp_control_url(&description))
         .ok_or(RouterError::Malformed)?;
     let body = format!(
         "<NewRemoteHost></NewRemoteHost><NewExternalPort>{internal}</NewExternalPort><NewProtocol>TCP</NewProtocol>"
