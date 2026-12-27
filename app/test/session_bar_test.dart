@@ -537,4 +537,55 @@ void main() {
 
     await endSession(tester, controller);
   });
+
+  // Task rk9 step 3: a .deb upgrade swaps the file under the running app,
+  // which keeps the old code. The bar shows one line asking for a restart.
+  group('the replaced-binary line', () {
+    testWidgets('a replaced binary shows one restart line in the bar', (
+      tester,
+    ) async {
+      tester.view.physicalSize = const Size(1200, 800);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      final backend = seededBackend();
+      final controller = Controller(
+        backend: backend,
+        clock: () => now,
+        binaryReplaced: true,
+      );
+      backend.session = viewing();
+      controller.refresh();
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: ListenableBuilder(
+            listenable: controller,
+            builder: (context, _) =>
+                SessionOverlay(controller: controller, phone: false),
+          ),
+        ),
+      );
+      await tester.pump();
+      expect(barKey, findsOneWidget, reason: 'the bar is up in a live session');
+      expect(
+        find.text('App updated - restart it to run the new version'),
+        findsOneWidget,
+        reason: 'the one line asks for a restart',
+      );
+
+      await endSession(tester, controller);
+    });
+
+    testWidgets('a current binary shows no line', (tester) async {
+      final controller = await mountBar(tester, const Size(1200, 800));
+      expect(
+        find.text('App updated - restart it to run the new version'),
+        findsNothing,
+        reason: 'the line appears only when the binary was replaced',
+      );
+      await endSession(tester, controller);
+    });
+  });
 }

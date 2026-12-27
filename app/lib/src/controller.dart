@@ -126,6 +126,7 @@ class Controller extends ChangeNotifier {
     double Function()? refreshRate,
     PhoneClipboard? phoneClipboard,
     ScreenLock? screenLock,
+    bool? binaryReplaced,
   }) : _clock = clock ?? DateTime.now,
        _phoneClipboard =
            phoneClipboard ??
@@ -136,13 +137,35 @@ class Controller extends ChangeNotifier {
            screenLock ??
            (defaultTargetPlatform == TargetPlatform.android
                ? PlatformScreenLock()
-               : null) {
+               : null),
+       binaryReplaced = binaryReplaced ?? _binaryWasReplaced() {
     _refreshRate = refreshRate;
   }
 
   /// The bridge every operation goes through.
   final Backend backend;
   final DateTime Function() _clock;
+
+  /// Whether this app's own binary was replaced since it started (task rk9
+  /// step 3): a .deb upgrade swaps the file under the running process, which
+  /// keeps the old code. `readlink /proc/self/exe` then ends with
+  /// " (deleted)"; the session bar asks for a restart, one line. Read once at
+  /// startup - the answer cannot change while the process lives.
+  final bool binaryReplaced;
+
+  /// The check behind [`binaryReplaced`]: Linux only, where the kernel marks
+  /// a replaced executable in `/proc/self/exe`. Any other platform, or a
+  /// failed read, means "not replaced" - the bar stays quiet.
+  static bool _binaryWasReplaced() {
+    if (!Platform.isLinux) return false;
+    try {
+      final result = Process.runSync('readlink', <String>['/proc/self/exe']);
+      if (result.exitCode != 0) return false;
+      return (result.stdout as String).trim().endsWith(' (deleted)');
+    } on Object {
+      return false;
+    }
+  }
 
   /// The phone's clipboard; null on a computer.
   final PhoneClipboard? _phoneClipboard;
