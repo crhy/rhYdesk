@@ -54,6 +54,19 @@ impl Backend {
         // to it (Conn::open created both), so the ownership claim is valid.
         unsafe {
             ffi::XSetSelectionOwner(conn.dpy, conn.clipboard, conn.window, ffi::CURRENT_TIME);
+            // Reading an external owner left the hint conversion's property on
+            // this window; as the new owner that mark would make readers take
+            // our text for a password manager's. Zero elements deletes it.
+            ffi::XChangeProperty(
+                conn.dpy,
+                conn.window,
+                conn.hint_target,
+                conn.hint_target,
+                8,
+                ffi::PROP_MODE_REPLACE,
+                std::ptr::null(),
+                0,
+            );
             ffi::XFlush(conn.dpy);
         }
         self.owns = true;
@@ -81,24 +94,45 @@ impl Backend {
         // `secret`. Either means the clipboard holds a password: skip it. The
         // target ask is bounded by HINT_TIMEOUT, so a slow or silent owner
         // holds the worker no more than that and the text request proceeds.
-        if password_manager_hint(conn, owner) {
+        // The property check reads the owner window's mark. When this session
+        // owns the selection, the owner window is its own: the hint conversion
+        // it ran while reading an external owner left that property on it, and
+        // the mark is its own leftover, no manager's (rhY 2026-12-26).
+        if owner != conn.window && password_manager_hint(conn, owner) {
             return Ok(None);
         }
-        let hint = convert_and_read(conn, self.text.as_deref(), conn.hint_target, HINT_TIMEOUT)?;
-        if hint
-            .as_deref()
-            .map(|value| !value.trim().is_empty())
-            .unwrap_or(false)
-        {
-            return Ok(None);
-        }
+        let mut text = None;
         for target in [conn.utf8, conn.text_target, conn.string_target] {
-            let result = convert_and_read(conn, self.text.as_deref(), target, PUMP_TIMEOUT)?;
-            if result.is_some() {
-                return Ok(result);
+            if let Some(result) =
+                convert_and_read(conn, self.text.as_deref(), target, PUMP_TIMEOUT)?
+            {
+                text = Some(result);
+                break;
             }
         }
-        Ok(None)
+        let Some(value) = text else {
+            return Ok(None);
+        };
+        // The hint ask, then: a manager answers it with its secret, which
+        // differs from the clipboard text. An owner that converts every target
+        // - xclip and the generic X11 clipboard managers - answers with the
+        // text itself: that is no manager, and the text is no password
+        // (rhY 2026-12-26: the host's clipboard was silently dropped). The ask
+        // only means something for an external owner: served by ourselves it
+        // writes the hint property onto our own window, marking our text as a
+        // manager's for every other reader (rhY 2026-12-26).
+        if owner != conn.window {
+            let hint =
+                convert_and_read(conn, self.text.as_deref(), conn.hint_target, HINT_TIMEOUT)?;
+            if hint
+                .as_deref()
+                .map(|hint| !hint.trim().is_empty() && hint != value)
+                .unwrap_or(false)
+            {
+                return Ok(None);
+            }
+        }
+        Ok(Some(value))
     }
 
     /// Release the session's claim on the selection so its text does not
@@ -458,15 +492,14 @@ mod tests {
 
     /// A raw selection owner on its own connection: owns CLIPBOARD, answers
     /// UTF8_STRING with `hunter2` and `x-kde-passwordManagerHint` with
-    /// `secret`. `ready` is set once ownership is claimed (so the reader never
-    /// races ahead of it), `stop` ends the serve loop so the test joins the
-    /// thread. `slow_hint` delays the hint answer past the reader's
+    /// `hint_value`. `slow_hint` delays the hint answer past the reader's
     /// [`HINT_TIMEOUT`]. The owner thread is inside Xlib on its own display
     /// while the reader pumps on its own - the same shape as the session's
     /// clipboard worker thread in the end-to-end tests.
     fn spawn_password_owner(
         display: String,
         slow_hint: bool,
+        hint_value: &'static [u8],
     ) -> (
         std::thread::JoinHandle<()>,
         Arc<AtomicBool>,
@@ -534,7 +567,7 @@ mod tests {
                         if slow_hint {
                             std::thread::sleep(Duration::from_millis(500));
                         }
-                        (b"secret".as_slice(), hint)
+                        (hint_value, hint)
                     } else if req.target == utf8 {
                         (b"hunter2".as_slice(), utf8)
                     } else {
@@ -697,7 +730,7 @@ mod tests {
             eprintln!("skipping: Xvfb not available");
             return;
         };
-        let (owner, stop, ready) = spawn_password_owner(xserver.display.clone(), false);
+        let (owner, stop, ready) = spawn_password_owner(xserver.display.clone(), false, b"secret");
         wait_for_owner(&ready);
         let mut reader = SessionClipboard::new(Some(&xserver.display), ClipboardGrant::Granted);
         assert_eq!(
@@ -710,6 +743,114 @@ mod tests {
     }
 
     #[test]
+    fn an_owner_that_converts_every_target_is_not_a_password_manager() {
+        // rhY 2026-12-26 (issue #20): xclip and the generic X11 clipboard
+        // managers answer a conversion to `x-kde-passwordManagerHint` with the
+        // clipboard text itself, because they convert every target. That answer
+        // equals the text, so it is no manager's secret and the text is not a
+        // password: the reader gets it, and the session syncs it.
+        let Some(xserver) = xvfb::Xvfb::start() else {
+            eprintln!("skipping: Xvfb not available");
+            return;
+        };
+        let (owner, stop, ready) = spawn_password_owner(xserver.display.clone(), false, b"hunter2");
+        wait_for_owner(&ready);
+        let mut reader = SessionClipboard::new(Some(&xserver.display), ClipboardGrant::Granted);
+        assert_eq!(
+            reader.get_text().unwrap().as_deref(),
+            Some("hunter2"),
+            "an owner answering the hint with the text is no password manager"
+        );
+        stop.store(true, Ordering::Relaxed);
+        owner.join().unwrap();
+    }
+
+    #[test]
+    fn a_reader_that_became_the_owner_serves_its_own_text() {
+        // rhY 2026-12-26 (issue #20): reading an external owner leaves the hint
+        // conversion's property on the reader's window. When the reader later
+        // owns the selection - the session's text - that leftover must not mark
+        // its own clipboard as a password manager's: it serves its own text,
+        // and an external reader sees that text, not the stale mark.
+        let Some(xserver) = xvfb::Xvfb::start() else {
+            eprintln!("skipping: Xvfb not available");
+            return;
+        };
+        let (owner, stop_owner, ready_owner) =
+            spawn_password_owner(xserver.display.clone(), false, b"hunter2");
+        wait_for_owner(&ready_owner);
+        let display = xserver.display.clone();
+        let stop = Arc::new(AtomicBool::new(false));
+        let ready = Arc::new(AtomicBool::new(false));
+        let flag = stop.clone();
+        let seen = ready.clone();
+        // The reader, as the product's worker is: read the external owner (the
+        // hint conversion leaves its mark on this window), claim the selection
+        // with our text, then pump and serve requests like the worker does.
+        let reader = std::thread::spawn(move || {
+            let mut backend = Backend::new(Some(&display));
+            assert_eq!(
+                backend.get_text().unwrap().as_deref(),
+                Some("hunter2"),
+                "the reader reads the external owner's text"
+            );
+            backend.set_text("mine").unwrap();
+            seen.store(true, Ordering::Relaxed);
+            while !flag.load(Ordering::Relaxed) {
+                let Some(conn) = backend.conn.as_mut() else {
+                    break;
+                };
+                // SAFETY: conn.dpy is this thread's own live connection; the
+                // call only reads its transport fd.
+                let fd = unsafe { ffi::XConnectionNumber(conn.dpy) };
+                let mut pf = ffi::PollFd {
+                    fd,
+                    events: ffi::POLLIN,
+                    revents: 0,
+                };
+                // SAFETY: pf is one local PollFd, matching the count of 1.
+                let ready_now = unsafe { ffi::poll(&mut pf, 1, 25) };
+                if ready_now < 0 {
+                    break;
+                }
+                if ready_now == 0 {
+                    continue;
+                }
+                // SAFETY: conn.dpy is live and used by this thread only.
+                while unsafe { ffi::XPending(conn.dpy) } > 0 {
+                    let mut buf = [0u64; 24];
+                    // SAFETY: conn.dpy is this thread's live connection and
+                    // `buf.as_mut_ptr()` points to a local buffer that lives
+                    // for the call.
+                    unsafe {
+                        ffi::XNextEvent(conn.dpy, buf.as_mut_ptr() as *mut raw::c_void);
+                    }
+                    // SAFETY: XNextEvent filled buf; every XEvent starts with
+                    // its int type, and a [u64; 24] is aligned for it.
+                    let event_type = unsafe { *(buf.as_ptr() as *const raw::c_int) };
+                    if event_type == ffi::SELECTION_REQUEST {
+                        serve_selection_request(conn, backend.text.as_deref(), &buf);
+                    }
+                }
+            }
+        });
+        wait_for_owner(&ready);
+        // The rk9_clip shape: a fresh reader - a different window, as on the
+        // host - must see the owner's text, not the mark the owner left on its
+        // own window while reading the external owner.
+        let mut outsider = SessionClipboard::new(Some(&xserver.display), ClipboardGrant::Granted);
+        assert_eq!(
+            outsider.get_text().unwrap().as_deref(),
+            Some("mine"),
+            "an external reader sees the owner's text, not its stale mark"
+        );
+        stop.store(true, Ordering::Relaxed);
+        reader.join().unwrap();
+        stop_owner.store(true, Ordering::Relaxed);
+        owner.join().unwrap();
+    }
+
+    #[test]
     fn a_slow_hint_answer_does_not_stall_the_reader() {
         // The hint ask is capped at HINT_TIMEOUT: an owner that answers the
         // hint late (past the cap) must not hold the worker - the text request
@@ -718,7 +859,7 @@ mod tests {
             eprintln!("skipping: Xvfb not available");
             return;
         };
-        let (owner, stop, ready) = spawn_password_owner(xserver.display.clone(), true);
+        let (owner, stop, ready) = spawn_password_owner(xserver.display.clone(), true, b"secret");
         wait_for_owner(&ready);
         let mut reader = SessionClipboard::new(Some(&xserver.display), ClipboardGrant::Granted);
         assert_eq!(
