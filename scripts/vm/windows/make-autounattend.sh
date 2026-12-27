@@ -243,17 +243,14 @@ rem Win32-OpenSSH sshd needs an explicit default shell. With DefaultShell unset
 rem the session channel for rd47 closes the instant it opens (ssh rc 255, no
 rem output) even though password auth succeeds; point it at cmd.exe.
 reg add "HKLM\SOFTWARE\OpenSSH" /v DefaultShell /t REG_SZ /d "C:\Windows\System32\cmd.exe" /f
-rem Run sshd as the LocalSystem service - the standard, correct setup. A sshd
-rem running as the normal logon user authenticates but closes every session
-rem channel the instant it opens (ssh rc 255, no output); the SYSTEM service
-rem spawns shells fine. The earlier 1067 was a port clash: a rd47 sshd already
-rem held 22, so the SYSTEM instance could not bind and exited. Start only the
-rem service (auto-start, so overlay boots get it too) and kill any stray rd47
-rem sshd first so the service wins port 22.
+rem Primary listener: sshd -d -ddd as the logon user, debug streamed straight to
+rem COM1 so the full session trace lands on serial-win.log (no guest file cache
+rem to lose on a hard kill). The 8.3 short path keeps the cmd /c string
+rem quote-free. The LocalSystem service exits 1067 on this eval image, so the
+rem logon-user sshd is the listener; the Run key gives overlay boots one too.
 taskkill /im sshd.exe /f >nul 2>&1
-sc.exe delete sshd >nul 2>&1
-sc.exe create sshd binPath= "C:\Program Files\OpenSSH\sshd.exe" start= auto obj= "LocalSystem"
-sc.exe start sshd
+start "" /min cmd.exe /c "C:\Progra~1\OpenSSH\sshd.exe -d -ddd 1>COM1 2>&1"
+reg add "HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Run" /v rd47sshd /d "C:\Progra~1\OpenSSH\sshd.exe" /f >nul
 >COM1 echo RD47_STEP_SSHD_START
 set TRY=0
 :poll
