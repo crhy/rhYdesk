@@ -24,8 +24,9 @@ use rhydesk_directory::{
 use rhydesk_discovery::Announcer;
 use rhydesk_identity::{DeviceId, Identity, VerifyingKey};
 use rhydesk_invite::{
-    encode_qr, open_proof, seal, EndpointHint, InvitationBook, InvitationWords, IssueSpec,
-    MeshInvite, Mode, MonotonicClock, Permissions, RedeemError, MAX_EXPIRY_SECS,
+    encode_qr, open_preface, open_proof, seal, sealed_preface_id, EndpointHint, InvitationBook,
+    InvitationWords, IssueSpec, MeshInvite, Mode, MonotonicClock, Permissions, RedeemError,
+    MAX_EXPIRY_SECS,
 };
 use rhydesk_mesh::{
     bind_phone, invite_phone, mesh_owner_for_invite, phone_has_address, PairingWindow,
@@ -36,7 +37,8 @@ use zeroize::Zeroize;
 
 use crate::messages::{SessionMessage, SessionOutcome};
 use crate::preface::{
-    parse_client_preface, read_preface_deadline, write_preface, HostPreface, PREFACE_VERSION,
+    parse_client_preface, read_preface_deadline, write_preface, ClaimedIdentity, HostPreface,
+    PREFACE_VERSION,
 };
 use crate::{hex_decode, load_identity, CliError};
 
@@ -449,7 +451,32 @@ fn handle_claim(
     // the connection — a slow sender is cut off, never kept alive by trickles.
     let deadline = Instant::now() + Duration::from_secs(CLAIM_READ_SECS);
     let bytes = read_preface_deadline(&mut stream, deadline)?;
-    let claimed = parse_client_preface(&bytes)?;
+    // The sealed first message (task rz2b step 5): version byte 3 carries the
+    // invitation ID in the clear and the claimant's key sealed under the
+    // pairing secret; the old JSON preface (beginning with `{`) still works,
+    // so older clients pair as before. A stranger without the secret cannot
+    // open the frame and gets the same silent close as garbage.
+    let claimed = match sealed_preface_id(&bytes) {
+        Some(sealed_id) => {
+            let peeked = match book.peek(&sealed_id, clock) {
+                Ok(invitation) => invitation,
+                Err(error) => {
+                    let reason = redeem_reason(&error);
+                    refuse(out, &reason)?;
+                    return Ok(ClaimOutcome::Denied { reason });
+                }
+            };
+            let key = open_preface(peeked.pairing_secret(), &sealed_id, &bytes)
+                .map_err(|_| CliError::Protocol("sealed preface does not open".into()))?;
+            ClaimedIdentity {
+                public_key: VerifyingKey::from_bytes(&key)
+                    .map_err(|_| CliError::Protocol("sealed key is invalid".into()))?,
+                invitation_id: Some(sealed_id),
+                receipt: false,
+            }
+        }
+        None => parse_client_preface(&bytes)?,
+    };
     let device_id = DeviceId::from_public_key(claimed.public_key.as_bytes());
 
     let mut access = Access::open(data_dir)?;

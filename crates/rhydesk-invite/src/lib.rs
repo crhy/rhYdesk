@@ -28,6 +28,7 @@ mod envelope;
 mod invitation;
 mod proof;
 mod qr;
+mod sealed;
 mod words;
 
 pub use book::{InvitationBook, IssueError, RedeemError};
@@ -44,5 +45,9 @@ pub use invitation::{
     SECRET_LEN, SIGNATURE_LEN, STATIC_KEY_LEN,
 };
 pub use proof::{open_proof, seal_proof, ProofError};
+pub use sealed::{
+    open_preface, seal_preface, sealed_preface_id, SealedError, SEALED_PREFACE_LEN,
+    SEALED_PREFACE_VERSION,
+};
 pub use qr::{decode_qr, encode_qr, QR_PREFIX};
 pub use words::{parse_words, InvitationWords, WordsError, WORD_COUNT};

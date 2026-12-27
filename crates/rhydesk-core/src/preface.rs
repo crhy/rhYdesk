@@ -127,11 +127,18 @@ fn hex_array(text: &str, label: &str) -> Result<[u8; ID_LEN], CoreError> {
 /// Write one bounded preface frame: big-endian length then payload.
 pub fn write_preface<W: Write>(writer: &mut W, message: &impl Serialize) -> Result<(), CoreError> {
     let json = serde_json::to_vec(message)?;
-    if json.len() > PREFACE_MAX_BYTES {
+    write_raw_frame(writer, &json)
+}
+
+/// Write one bounded frame of raw bytes: big-endian length then payload. The
+/// sealed preface (task rz2b step 5) rides this framing; its version byte
+/// tells the host apart from the old JSON preface, which begins with `{`.
+pub fn write_raw_frame<W: Write>(writer: &mut W, bytes: &[u8]) -> Result<(), CoreError> {
+    if bytes.len() > PREFACE_MAX_BYTES {
         return Err(CoreError::Protocol("preface is over the size limit".into()));
     }
-    writer.write_all(&(json.len() as u32).to_be_bytes())?;
-    writer.write_all(&json)?;
+    writer.write_all(&(bytes.len() as u32).to_be_bytes())?;
+    writer.write_all(bytes)?;
     writer.flush()?;
     Ok(())
 }

@@ -1277,15 +1277,18 @@ fn is_this_computer(peer: SocketAddr) -> bool {
     peer.port() != 0 && std::net::UdpSocket::bind((peer.ip(), 0)).is_ok()
 }
 
-/// Whether `peer` is on the local network (a private range), so a stranger from
-/// it is shown calmly instead of alarming the owner (task rz2b step 2). A mesh
-/// sentinel (loopback) is not "the local network" in this sense; it is handled
-/// by the mesh branch above.
+/// Whether `peer` is on the local network (a private range, or loopback), so
+/// a stranger from it is shown calmly instead of alarming the owner (task rz2b
+/// step 2). Loopback counts because mesh visitors arrive as 127.0.0.1:0: a
+/// stranger from there is the owner's own machine or the mesh, never an
+/// internet scanner.
 fn peer_is_on_the_lan(peer: &str) -> bool {
+    // Loopback counts: mesh visitors arrive as 127.0.0.1:0 (task rz2b step
+    // 3), so a stranger from there is the owner's own machine or the mesh.
     peer.parse::<SocketAddr>()
         .is_ok_and(|addr| match addr.ip() {
-            IpAddr::V4(v4) => v4.is_private(),
-            IpAddr::V6(v6) => v6.is_unique_local(),
+            IpAddr::V4(v4) => v4.is_loopback() || v4.is_private(),
+            IpAddr::V6(v6) => v6.is_loopback() || v6.is_unique_local(),
         })
 }
 
@@ -5716,10 +5719,11 @@ mod tests {
             "the running session keeps applying input"
         );
 
-        // The nineteen refusals are counted in the attempt log (issue #40
-        // step 2), all busy.
+        // The nineteen refusals all arrive from this computer's loopback on one
+        // day, so task rz2b step 2 keeps one record line for them (the warning
+        // gate folds the rest); every refusal is a busy attempt.
         let attempts = hub.attempts();
-        assert_eq!(attempts.len(), 19);
+        assert_eq!(attempts.len(), 1, "one line per address per day");
         assert!(
             attempts
                 .iter()
@@ -6063,10 +6067,12 @@ mod tests {
             let warned = !ui.warnings.lock().unwrap().is_empty();
             warned
         };
-        assert!(!warned("127.0.0.1:50646"));
+        assert!(!warned("127.0.0.1:50646"), "this computer is nobody else");
         assert!(warned("127.0.0.1:0"), "a mesh visitor");
-        assert!(warned("203.0.113.9:51234"));
-        assert_eq!(hub.attempts().len(), 3);
+        // Task rz2b step 2: a stranger from the internet is quiet - kept in the
+        // record, nothing on the owner's screen.
+        assert!(!warned("203.0.113.9:51234"), "an internet stranger is quiet");
+        assert_eq!(hub.attempts().len(), 3, "all three stay in the record");
         testutil::cleanup(&dir);
     }
 
