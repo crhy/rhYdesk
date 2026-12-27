@@ -15,6 +15,24 @@ class FirstRunPage extends StatefulWidget {
 
   final Controller controller;
 
+  /// The name the first run offers pre-filled, overriding the platform's own
+  /// host name. Tests set it so the golden screenshots do not depend on the
+  /// host's hostname (task rz2b step 9).
+  @visibleForTesting
+  static String? computerName;
+
+  /// The platform's own host name, or an empty string when it has none.
+  static String computerNameOfPlatform() {
+    if (computerName != null) {
+      return computerName!;
+    }
+    try {
+      return Platform.localHostname;
+    } on Object {
+      return '';
+    }
+  }
+
   @override
   State<FirstRunPage> createState() => _FirstRunPageState();
 }
@@ -22,16 +40,8 @@ class FirstRunPage extends StatefulWidget {
 class _FirstRunPageState extends State<FirstRunPage> {
   // The computer's own name (task rq1 step 6): the start screen offers a name
   // already filled in, so the first run needs no typing to begin.
-  final TextEditingController _name = TextEditingController(text: _computerName());
-
-  /// The platform's own host name, or an empty string when it has none.
-  static String _computerName() {
-    try {
-      return Platform.localHostname;
-    } on Object {
-      return '';
-    }
-  }
+  final TextEditingController _name =
+      TextEditingController(text: FirstRunPage.computerNameOfPlatform());
 
   /// The sign-in startup preference (issue #7): on by default, applied once
   /// the identity exists.
