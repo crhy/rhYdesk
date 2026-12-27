@@ -239,29 +239,39 @@ if not exist C:\ProgramData\ssh\sshd_config copy /Y sshd_config_default C:\Progr
 for %%f in (C:\ProgramData\ssh\ssh_host_*_key) do icacls "%%f" /setowner "NT AUTHORITY\SYSTEM" >nul
 netsh advfirewall firewall delete rule name=sshd >nul 2>&1
 netsh advfirewall firewall add rule name=RD47sshd dir=in action=allow program="C:\Program Files\OpenSSH\sshd.exe" profile=any >nul
+rem The service route (sc start sshd, LocalSystem) terminates with 1067 on this
+rem image, yet sshd.exe run directly as the logon user binds 22 and serves (the
+rem -d -ddd run proved it: "Server listening on 0.0.0.0 port 22"). Start it
+rem directly now, and add an HKLM Run key so every boot - including the overlay
+rem boot, where FirstLogonCommands do not run - gets a listener. The service is
+rem still created auto-start as a redundancy.
+reg add "HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Run" /v rd47sshd /d "\"C:\Program Files\OpenSSH\sshd.exe\"" /f >nul
 sc.exe delete sshd >nul 2>&1
-sc.exe create sshd binPath= "C:\Program Files\OpenSSH\sshd.exe" start= auto
-sc.exe start sshd
+rem Run the service as the logon user, not LocalSystem: the LocalSystem service
+rem terminated with 1067, while sshd.exe as rd47 listens fine.
+sc.exe create sshd binPath= "C:\Program Files\OpenSSH\sshd.exe" start= auto obj= ".\rd47" password= "Rd47-gate-Passw0rd" >nul
+sc.exe start sshd >nul 2>&1
+start "" /min "C:\Program Files\OpenSSH\sshd.exe"
 >COM1 echo RD47_STEP_SSHD_START
 set TRY=0
 :poll
-sc.exe query sshd | find "RUNNING" >nul && goto up
+netstat -ano | findstr ":22" | findstr "LISTENING" >nul && goto up
 set /a TRY+=1
-if %TRY% geq 60 goto down
+if %TRY% geq 40 goto down
 ping -n 3 127.0.0.1 >nul
 goto poll
 :up
 >COM1 echo RD47_SSHD_UP
 >COM1 echo RD47_STEP_NETSTAT
 netstat -ano | findstr ":22" >C:\rd47\net.log 2>&1
-netstat -ano | findstr /C:LISTENING >>C:\rd47\net.log 2>&1
 for /f "usebackq delims=" %%l in (C:\rd47\net.log) do >COM1 echo RD47_NET %%l
-netstat -ano | findstr ":22" | findstr "LISTENING" >nul 2>&1
-if errorlevel 1 (
-    >COM1 echo RD47_STEP_SSHD_DIRECT
-    start "" /b "C:\Program Files\OpenSSH\sshd.exe"
-    ping -n 4 127.0.0.1 >nul
-)
+rem Confirm sshd survives past the first-logon script ending: a /b instance dies
+rem with its console, the service and the /min instance should not.
+ping -n 90 127.0.0.1 >nul
+>COM1 echo RD47_STEP_SURVIVAL
+tasklist | findstr /I sshd >>C:\rd47\net.log 2>&1
+netstat -ano | findstr ":22" >>C:\rd47\net.log 2>&1
+for /f "usebackq delims=" %%l in (C:\rd47\net.log) do >COM1 echo RD47_SURV %%l
 exit /b 0
 :down
 >COM1 echo RD47_STEP_SSHD_DIAG
