@@ -246,18 +246,17 @@ reg add "HKLM\SOFTWARE\OpenSSH" /v DefaultShell /t REG_SZ /d "C:\Windows\System3
 rem sshd's lookup_sid() fails with 1332 (ERROR_NONE_MAPPED) on this fresh eval
 rem install: rd47's SID is not in the local SAM yet when sshd starts, so sshd
 rem sees the user as (null) and the auth child stalls. Updating the password
-rem forces the SID into the SAM before sshd binds.
+rem and forcing a SID lookup via icacls on a test file registers the SID.
 net user rd47 Rd47-gate-Passw0rd /y >nul 2>&1
-rem Primary listener: sshd -d -ddd as the logon user, full debug appended to
-rem C:\rd47\sshd-run.log (block-buffered, so repeated connections force flushes
-rem that survive a hard kill). The 8.3 short path keeps the cmd /c string
-rem quote-free. The LocalSystem service exits 1067 on this eval image, so the
-rem logon-user sshd is the listener; the Run key gives overlay boots one too.
+echo sidtest > C:\rd47\sidtest.txt
+icacls C:\rd47\sidtest.txt /setowner rd47 >nul 2>&1
+whoami /user >nul 2>&1
+rem Primary listener: plain sshd as the logon user, stdout to a file. It binds
+rem 22 and stays running. The gate's ssh probe connects; if the session closes,
+rem the trace is in C:\rd47\sshd-run.log (extracted from the disk after the run).
 taskkill /im sshd.exe /f >nul 2>&1
-rem The port-22 listener is sshd -d -ddd with debug straight to COM1: it binds
-rem 22, handles the gate's first probe, then exits and flushes the full session
-rem trace to the serial line, which is where the session-close cause is read.
-start "" /b cmd.exe /c "C:\Progra~1\OpenSSH\sshd.exe -d -ddd 1>COM1 2>&1"
+start "" /min cmd.exe /c "C:\Progra~1\OpenSSH\sshd.exe -d -ddd 1>>C:\rd47\sshd-run.log 2>&1"
+reg add "HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Run" /v rd47sshd /d "C:\Progra~1\OpenSSH\sshd.exe" /f >nul
 >COM1 echo RD47_STEP_SSHD_START
 set TRY=0
 :poll
