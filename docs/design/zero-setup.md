@@ -205,6 +205,20 @@ A mapped port is reachable from anywhere. The rules:
 - **Nothing secret before proof.** The invitation secret is revealed only after
   the key or code checks out; the QR/words are the only secret and are entered
   once (`DESIGN.md:51`).
+- **The first message seals the claimant's key** (task rz2b step 5). The old
+  plaintext preface began `{` and named the claimant's public key in the clear,
+  so anyone who had seen the key once could tell rhYdesk was running at the
+  address. The sealed frame is `[3][id:16][nonce:24][ciphertext+tag:48]`
+  (`sealed.rs`): the invitation ID stays in the clear because it already was, and
+  the key is sealed under the pairing secret — HKDF-SHA-256 (salt = the ID, info
+  = `rhYdesk sealed preface v3`) derives the key and nonce, XChaCha20-Poly1305
+  authenticates the version and ID as extra data. A stranger without the secret
+  sees one opaque blob; the claimant proves the key and the secret in the first
+  message. **Old versions keep working:** the version byte `3` and the old `{`
+  first byte never collide, so the host tells the two apart (`sealed_preface_id`)
+  and still answers a plaintext preface. The daemon's own plaintext `Hello`
+  (`session.rs`) still names its key in the clear — sealing it would need a
+  per-device shared secret the daemon does not hold at hello time, so it stays.
 - **Limits per source address.** Rate-limit per IP so a stranger cannot spray.
   **Built** (task rz2 step 5): `ConnectionLimiter` (`protocol.rs`) admits at most
   6 connections per address and 30 in total per 60 s window; over the limit the
