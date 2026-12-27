@@ -291,14 +291,11 @@ impl DaemonHub {
                     // The dual-stack listener delivers an IPv4 peer as a mapped
                     // address; carry the plain form into the session.
                     let peer_addr = rhydesk_core::unmapped(peer_addr);
-                    // Task rz2 step 5: over the per-address or total limit the
-                    // connection is dropped silently - no byte, no session
-                    // thread - so a flood cannot exhaust the daemon.
-                    if !lock_state(&self.limiter, "connection limiter").allow(peer_addr, self.now())
-                    {
-                        println!("connection from {peer_addr} dropped (limit)");
-                        continue;
-                    }
+                    // Task rz2b step 3: the per-address limit is applied in
+                    // `handle_connection`, once the hello has proved whether the
+                    // peer holds a paired key - a paired device is never counted,
+                    // a stranger is. The accept loop itself stays open so the
+                    // owner's own reconnects are never dropped here.
                     stream.set_nonblocking(false)?;
                     // Input and frame tails must not wait on Nagle.
                     stream.set_nodelay(true)?;
@@ -1021,6 +1018,19 @@ impl DaemonHub {
         self.attempts.record(attempt, self.now())
     }
 
+    /// Task rz2b step 3: whether a connection from `peer` proceeds to the
+    /// handshake. A connection that proved a paired key (`paired`) is never
+    /// counted and always proceeds - the owner's own devices reconnecting,
+    /// several devices behind one router, and online checks all share an
+    /// address. A stranger counts against the per-address limit; loopback and
+    /// the mesh sentinel (127.0.0.1:0) never count.
+    pub fn connection_allowed(&self, peer: SocketAddr, paired: bool) -> bool {
+        if paired || peer.ip().is_loopback() {
+            return true;
+        }
+        lock_state(&self.limiter, "connection limiter").allow(peer, self.now())
+    }
+
     /// Whether `peer` is blocked by the owner for twenty-four hours (issue
     /// #40 step 4): the IP is the key, the port never is.
     pub fn is_blocked(&self, peer: SocketAddr) -> bool {
@@ -1091,6 +1101,14 @@ impl DaemonHub {
     /// decides when: a folded attempt is counted in the next warning, not shown.
     pub fn raise_warning(&self, attempt: &Attempt, gate: Gate, ui: &dyn HostUi) {
         if !gate.warn {
+            return;
+        }
+        // Task rz2b step 2: a stranger - one that proved no paired key - causes
+        // nothing on the owner's screen. The red warning stays for the cases
+        // that mean something: a revoked device, a paired key used from two
+        // places, a wrong phrase during pairing. A stranger on the local network
+        // is shown calmly; one from the internet is not shown at all.
+        if attempt.device.is_none() && !peer_is_on_the_lan(&attempt.peer) {
             return;
         }
         let peer = attempt.peer.parse::<SocketAddr>().ok();
@@ -1259,6 +1277,18 @@ fn is_this_computer(peer: SocketAddr) -> bool {
     peer.port() != 0 && std::net::UdpSocket::bind((peer.ip(), 0)).is_ok()
 }
 
+/// Whether `peer` is on the local network (a private range), so a stranger from
+/// it is shown calmly instead of alarming the owner (task rz2b step 2). A mesh
+/// sentinel (loopback) is not "the local network" in this sense; it is handled
+/// by the mesh branch above.
+fn peer_is_on_the_lan(peer: &str) -> bool {
+    peer.parse::<SocketAddr>()
+        .is_ok_and(|addr| match addr.ip() {
+            IpAddr::V4(v4) => v4.is_private(),
+            IpAddr::V6(v6) => v6.is_unique_local(),
+        })
+}
+
 /// The modification time of `access.json`, if it exists.
 fn file_mtime(data_dir: &Path) -> Option<SystemTime> {
     std::fs::metadata(data_dir.join(ACCESS_FILE))
@@ -1382,6 +1412,37 @@ mod tests {
             hub.router.lock().unwrap().is_none(),
             "opening off: no maintainer is built, so no router packet is sent"
         );
+        testutil::cleanup(&dir);
+    }
+
+    /// Task rz2b step 3: ten reconnects of a paired device within a minute from
+    /// one address are never counted, while a flood of strangers from the same
+    /// address is limited to six per minute. The paired reconnects do not use up
+    /// the flood's budget, and loopback and the mesh sentinel never count.
+    #[test]
+    fn paired_reconnects_are_not_counted_and_a_flood_from_the_same_address_is_limited() {
+        let dir = testutil::temp_dir("limiter-paired");
+        let hub = DaemonHub::new(Identity::generate(), StaticKeys::generate(), dir.clone());
+        // Ten reconnects of a paired device from one address: each gets a new
+        // port, all proceed, none is counted against the limit.
+        for port in 50_000..50_010 {
+            let peer: SocketAddr = format!("10.0.0.5:{port}").parse().unwrap();
+            assert!(hub.connection_allowed(peer, true), "paired reconnect {port} proceeds");
+        }
+        // A flood of strangers from the same address: six proceed, the rest are
+        // dropped. The paired reconnects above did not use up this budget.
+        let flood: SocketAddr = "10.0.0.5:50000".parse().unwrap();
+        let mut allowed = 0;
+        for _ in 0..10 {
+            if hub.connection_allowed(flood, false) {
+                allowed += 1;
+            }
+        }
+        assert_eq!(allowed, 6, "the flood is limited to six per minute per address");
+        // Loopback and the mesh sentinel are never counted, so they always
+        // proceed.
+        assert!(hub.connection_allowed("127.0.0.1:40000".parse().unwrap(), false));
+        assert!(hub.connection_allowed("127.0.0.1:0".parse().unwrap(), false));
         testutil::cleanup(&dir);
     }
 

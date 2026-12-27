@@ -217,6 +217,13 @@ pub fn handle_connection(
     // only asks for a mesh key (issue #39) is not a session attempt: it takes
     // no slot, so the calm line does not catch it either.
     let live_grant = hub.authorize_fresh(&device).ok();
+    // Task rz2b step 3: only a connection that did not prove a paired key
+    // counts against the per-address limit. A stranger over the limit is
+    // dropped with no byte back; the owner's own paired reconnects, online
+    // checks and the mesh sentinel are never counted.
+    if !hub.connection_allowed(peer_addr, live_grant.is_some()) {
+        return Ok(());
+    }
     let probe_silent = hello.probe && live_grant.is_some();
     let active = hub.active_device();
     let show_replace = active.is_some()

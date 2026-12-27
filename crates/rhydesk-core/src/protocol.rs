@@ -33,7 +33,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::io::{self, Read};
-use std::net::{SocketAddr, TcpStream};
+use std::net::{IpAddr, SocketAddr, TcpStream};
 use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
@@ -1074,15 +1074,18 @@ pub fn read_bounded(stream: &mut impl std::io::Read, max: usize) -> Result<Vec<u
     Ok(bytes)
 }
 
-/// Connection limits per address and in total (task rz2 step 5): a flood from
-/// one address, or from everywhere at once, is dropped silently once the window
-/// is full. The window slides on the caller's clock, which tests inject.
+/// Connection limits per address and in total (task rz2 step 5, rz2b step 3):
+/// a flood from one address, or from everywhere at once, is dropped silently
+/// once the window is full. The address is the IP, not the `ip:port`: a device
+/// that reconnects gets a new port every time, and counting each port as a
+/// separate address would let a flood from one machine never reach the limit.
+/// The window slides on the caller's clock, which tests inject.
 #[derive(Debug)]
 pub struct ConnectionLimiter {
     window_secs: u64,
     per_addr_max: usize,
     total_max: usize,
-    per_addr: HashMap<SocketAddr, VecDeque<u64>>,
+    per_addr: HashMap<IpAddr, VecDeque<u64>>,
     total: VecDeque<u64>,
 }
 
@@ -1108,15 +1111,17 @@ impl ConnectionLimiter {
     }
 
     /// Whether `peer` may connect now, recording the connection when it may.
-    /// A connection over the limit is not recorded: the flood only counts
-    /// against itself while the window holds.
+    /// The key is the peer's IP, so reconnects from new ports share one
+    /// address's budget (task rz2b step 3). A connection over the limit is not
+    /// recorded: the flood only counts against itself while the window holds.
     pub fn allow(&mut self, peer: SocketAddr, now: u64) -> bool {
         self.prune(now);
-        let addr_count = self.per_addr.get(&peer).map_or(0, VecDeque::len);
+        let ip = peer.ip();
+        let addr_count = self.per_addr.get(&ip).map_or(0, VecDeque::len);
         if addr_count >= self.per_addr_max || self.total.len() >= self.total_max {
             return false;
         }
-        self.per_addr.entry(peer).or_default().push_back(now);
+        self.per_addr.entry(ip).or_default().push_back(now);
         self.total.push_back(now);
         if self.per_addr.len() > LIMIT_ADDR_MAX {
             // Keep only the addresses that still have a live connection.

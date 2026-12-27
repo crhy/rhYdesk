@@ -104,17 +104,31 @@ mod tests {
     /// whose stack prefers IPv6.
     #[test]
     fn a_dual_stack_listener_answers_an_ipv4_dial_on_the_same_port() {
+        use std::io::{ErrorKind, Read, Write};
+        use std::time::Duration;
         let listeners = Listeners::bind(0).unwrap();
         let addr = listeners.local_addr().unwrap();
         let dialer = std::thread::spawn(move || {
             TcpStream::connect(("127.0.0.1", addr.port())).unwrap()
         });
-        let (mut stream, peer) = listeners.accept().unwrap();
+        // The listener is non-blocking, so wait for the dial to land.
+        let (mut stream, peer) = loop {
+            match listeners.accept() {
+                Ok(pair) => break pair,
+                Err(error) if error.kind() == ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(error) => panic!("the listener failed: {error}"),
+            }
+        };
         stream.write_all(b"ping").unwrap();
         let mut buffer = [0u8; 4];
-        use std::io::Read;
         dialer.join().unwrap().read_exact(&mut buffer).unwrap();
         assert_eq!(&buffer, b"ping");
-        assert_eq!(crate::unmapped(peer).port(), addr.port());
+        // The IPv4 dial was delivered and carried as the plain IPv4 form.
+        assert_eq!(
+            crate::unmapped(peer).ip(),
+            std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
+        );
     }
 }
