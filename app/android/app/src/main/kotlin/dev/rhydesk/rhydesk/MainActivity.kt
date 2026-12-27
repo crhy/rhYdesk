@@ -6,6 +6,7 @@ import android.content.ClipboardManager
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
+import android.os.Build
 import android.provider.Settings
 import androidx.biometric.BiometricManager
 import androidx.biometric.BiometricPrompt
@@ -33,6 +34,14 @@ class MainActivity : FlutterFragmentActivity() {
                 MethodChannel(messenger, storageChannel).setMethodCallHandler { call, result ->
                     when (call.method) {
                         "dataDirectory" -> result.success(applicationContext.filesDir.absolutePath)
+                        "deviceName" -> {
+                            // The name the owner gave the phone (Settings >
+                            // About > Device name), otherwise its model. The
+                            // hostname is "localhost" on every Android, so it
+                            // is never used (task rz2b step 8).
+                            val owner = Settings.Global.getString(contentResolver, "device_name")
+                            result.success(owner?.takeIf { it.isNotBlank() } ?: Build.MODEL)
+                        }
                         else -> result.notImplemented()
                     }
                 }

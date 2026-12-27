@@ -2,6 +2,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:rhydesk/src/app.dart';
 import 'package:rhydesk/src/controller.dart';
+import 'package:rhydesk/src/device_name.dart';
 import 'package:rhydesk/src/fake_backend.dart';
 import 'package:rhydesk/src/lock.dart';
 import 'package:rhydesk/src/native/api.dart';
@@ -25,10 +26,11 @@ MachineInfo phoneMachine() => MachineInfo(
       notifyConnected: true,
     );
 
-Controller phone({FakeBackend? backend}) {
+Controller phone({FakeBackend? backend, DeviceName? deviceName}) {
   final controller = Controller(
     backend: backend ?? FakeBackend(machine: phoneMachine()),
     clock: () => now,
+    deviceName: deviceName ?? DeviceName(read: () async => 'Pixel 8'),
   )..refresh();
   addTearDown(controller.dispose);
   return controller;
