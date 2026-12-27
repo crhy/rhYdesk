@@ -164,14 +164,16 @@ impl<B: Backend> InputController<B> {
     }
 
     /// Release a held key (and its Shift wrap, if any). Releasing a key that is
-    /// not held does nothing.
+    /// not held does nothing. When the wire's own Shift is still held (its
+    /// keysym is in [`held_keysyms`]), the wrap's Shift release is skipped so
+    /// the held state is not killed by the wrap.
     pub fn key_up(&mut self, key: Key) -> Result<()> {
         let Some(pos) = self.held_keys.iter().position(|h| h.key == key) else {
             return Ok(());
         };
         let held = self.held_keys.remove(pos);
         self.backend.key_event(held.pressed_keysym, false)?;
-        if held.shift_wrapped {
+        if held.shift_wrapped && !self.held_keysyms.contains(&SHIFT_KEYSYM) {
             self.backend.key_event(SHIFT_KEYSYM, false)?;
         }
         Ok(())
@@ -212,7 +214,18 @@ impl<B: Backend> InputController<B> {
     /// typing). Other characters go through the keymap and fail with
     /// [`SessionError::KeysymNotInKeymap`] when the layout has no keycode for
     /// them (XTEST cannot inject keys the keymap does not know).
+    ///
+    /// When the wire holds Shift (its keysym is in [`held_keysyms`]), a
+    /// character whose unshifted keysym would be shifted by the held Shift
+    /// (lowercase letters, digits, space and the unshifted punctuation) must
+    /// arrive without it: Shift is released around the character and restored
+    /// after, so the held state survives the next character. An uppercase
+    /// letter uses its normal Shift wrap (the wire's Shift is already down, so
+    /// the wrap's press is a no-op and its release is skipped by [`key_up`]).
+    /// Shifted punctuation (! @ # $ % ^ & * ( ) _ + < > ? : { | } " ~) keeps
+    /// Shift held: their keysym produces the right character with Shift down.
     pub fn type_text(&mut self, text: &str) -> Result<()> {
+        let shift_held = self.held_keysyms.contains(&SHIFT_KEYSYM);
         for ch in text.chars() {
             let key = match ch {
                 '\n' | '\r' => Key::Return,
@@ -223,7 +236,18 @@ impl<B: Backend> InputController<B> {
                 other if other.is_control() => continue,
                 other => Key::Char(other),
             };
-            self.tap(key)?;
+            if shift_held && needs_shift_release(ch) {
+                // Shift is held from the wire; this character's unshifted
+                // keysym would be shifted by it. Release Shift, type the
+                // character, restore Shift.
+                self.backend.key_event(SHIFT_KEYSYM, false)?;
+                let pressed = key.sent_keysym();
+                self.backend.key_event(pressed, true)?;
+                self.backend.key_event(pressed, false)?;
+                self.backend.key_event(SHIFT_KEYSYM, true)?;
+            } else {
+                self.tap(key)?;
+            }
         }
         Ok(())
     }
@@ -274,6 +298,11 @@ impl<B: Backend> InputController<B> {
         self.held_buttons.clone()
     }
 
+    /// The raw keysyms currently held, in press order.
+    pub fn held_keysyms(&self) -> Vec<u64> {
+        self.held_keysyms.clone()
+    }
+
     /// The X event-state modifier mask implied by the held keys (including the
     /// virtual Shift of an uppercase wrap).
     pub fn modifier_mask(&self) -> u32 {
@@ -298,6 +327,20 @@ impl<B: Backend> InputController<B> {
     fn is_held(&self, key: Key) -> bool {
         self.held_keys.iter().any(|h| h.key == key)
     }
+}
+
+/// True when a character typed with Shift held would come out shifted, so its
+/// keysym must be pressed without Shift. On a US layout that is lowercase
+/// letters, digits, space and the unshifted punctuation; uppercase letters and
+/// shifted punctuation (! @ # $ % ^ & * ( ) _ + < > ? : { | } " ~) are typed
+/// with Shift held.
+fn needs_shift_release(ch: char) -> bool {
+    ch.is_lowercase()
+        || ch.is_ascii_digit()
+        || matches!(
+            ch,
+            ' ' | '-' | '=' | '[' | '\\' | ']' | ';' | '\'' | '`' | ',' | '.' | '/'
+        )
 }
 
 #[cfg(test)]
@@ -820,6 +863,92 @@ mod tests {
         assert_eq!(
             input.held_keys(),
             vec![Key::Char('a'), Key::Shift, Key::Tab],
+        );
+    }
+
+    #[test]
+    fn type_text_with_held_shift_keeps_lowercase_lowercase_and_uppercase_correct() {
+        // The wire holds Shift (keysym 0xffe1), then text "Aa" arrives.
+        // 'A' (uppercase): the wrap presses Shift (already held, no-op on the
+        // X server), presses 'a' (with Shift -> 'A'), releases 'a'; the wrap's
+        // Shift release is skipped because the wire's Shift is still held.
+        // 'a' (lowercase): Shift is released temporarily, 'a' is typed (without
+        // Shift -> 'a'), Shift is restored.
+        let (mut input, backend) = controller();
+        input.keysym_down(0xffe1).unwrap(); // Shift held from the wire
+        input.type_text("Aa").unwrap();
+        input.keysym_up(0xffe1).unwrap();
+        assert_eq!(
+            backend.calls(),
+            vec![
+                Call::Key(0xffe1, true), // keysym_down: Shift
+                Call::Key(0xffe1, true), // wrap Shift press for 'A'
+                Call::Key(0x61, true),   // 'a' press (with Shift -> 'A')
+                Call::Key(0x61, false),  // 'a' release
+                // wrap Shift release SKIPPED (wire's Shift still held)
+                Call::Key(0xffe1, false), // Shift release for lowercase 'a'
+                Call::Key(0x61, true),    // 'a' press (without Shift -> 'a')
+                Call::Key(0x61, false),   // 'a' release
+                Call::Key(0xffe1, true),  // Shift restore
+                Call::Key(0xffe1, false), // keysym_up: Shift
+            ],
+        );
+    }
+
+    #[test]
+    fn type_text_without_held_shift_is_unchanged() {
+        // No Shift held: the normal path, uppercase wraps Shift.
+        let (mut input, backend) = controller();
+        input.type_text("Aa").unwrap();
+        assert_eq!(
+            backend.calls(),
+            vec![
+                Call::Key(0xffe1, true),  // wrap Shift for 'A'
+                Call::Key(0x61, true),    // 'a' press
+                Call::Key(0x61, false),   // 'a' release
+                Call::Key(0xffe1, false), // wrap Shift release
+                Call::Key(0x61, true),    // 'a' press (lowercase)
+                Call::Key(0x61, false),   // 'a' release
+            ],
+        );
+    }
+
+    #[test]
+    fn key_up_with_held_shift_skips_the_wrap_release() {
+        // Shift held from the wire, then an uppercase letter is held and
+        // released: the wrap's Shift release is skipped.
+        let (mut input, backend) = controller();
+        input.keysym_down(0xffe1).unwrap();
+        input.key_down(Key::Char('A')).unwrap();
+        input.key_up(Key::Char('A')).unwrap();
+        assert_eq!(
+            backend.calls(),
+            vec![
+                Call::Key(0xffe1, true), // keysym_down
+                Call::Key(0xffe1, true), // wrap Shift press
+                Call::Key(0x61, true),   // 'a' press
+                Call::Key(0x61, false),  // 'a' release
+                                         // wrap Shift release skipped
+            ],
+        );
+        // The wire's Shift is still held.
+        assert!(input.held_keysyms().contains(&SHIFT_KEYSYM));
+    }
+
+    #[test]
+    fn key_up_without_held_shift_releases_the_wrap() {
+        // No Shift held: the normal path, the wrap's Shift is released.
+        let (mut input, backend) = controller();
+        input.key_down(Key::Char('A')).unwrap();
+        input.key_up(Key::Char('A')).unwrap();
+        assert_eq!(
+            backend.calls(),
+            vec![
+                Call::Key(0xffe1, true),
+                Call::Key(0x61, true),
+                Call::Key(0x61, false),
+                Call::Key(0xffe1, false),
+            ],
         );
     }
 }

@@ -312,6 +312,54 @@ mod tests {
         assert_eq!(uppercase, "A");
     }
 
+    /// The wire holds Shift (keysym 0xffe1), then text "A!a" arrives. The
+    /// X11 window receives exactly "A!a": uppercase 'A' uses the wrap (Shift
+    /// already held, wrap's release skipped), '!' is shifted punctuation
+    /// (Shift held gives '!'), and lowercase 'a' has Shift released around it
+    /// and restored so it arrives without Shift. No doubled or lost shift.
+    #[test]
+    fn held_shift_text_arrives_exactly() {
+        let Some(mut setup) = xvfb_setup() else {
+            eprintln!("skipping: Xvfb not available");
+            return;
+        };
+        setup.input.keysym_down(0xffe1).unwrap(); // Shift held from the wire
+        setup.input.type_text("A!a").unwrap();
+        setup.input.keysym_up(0xffe1).unwrap();
+        let mut typed = String::new();
+        while xvfb::pending(&setup.conn) {
+            let ev = xvfb::next_event(&setup.conn);
+            if ev.event_type() == KEY_PRESS {
+                let (text, _keysym) = xvfb::lookup_string(&ev);
+                typed.push_str(&text);
+            }
+        }
+        assert_eq!(typed, "A!a");
+    }
+
+    /// A password-style test: a window that reads key events (not XIM text)
+    /// receives "Pa$$W0rd!" typed with Shift held. Every character arrives
+    /// with the right case and the right shifted punctuation.
+    #[test]
+    fn password_field_receives_shift_typed_password() {
+        let Some(mut setup) = xvfb_setup() else {
+            eprintln!("skipping: Xvfb not available");
+            return;
+        };
+        setup.input.keysym_down(0xffe1).unwrap();
+        setup.input.type_text("Pa$$W0rd!").unwrap();
+        setup.input.keysym_up(0xffe1).unwrap();
+        let mut typed = String::new();
+        while xvfb::pending(&setup.conn) {
+            let ev = xvfb::next_event(&setup.conn);
+            if ev.event_type() == KEY_PRESS {
+                let (text, _keysym) = xvfb::lookup_string(&ev);
+                typed.push_str(&text);
+            }
+        }
+        assert_eq!(typed, "Pa$$W0rd!");
+    }
+
     #[test]
     fn release_all_releases_held_keys_and_buttons_on_drop() {
         let Some(mut setup) = xvfb_setup() else {

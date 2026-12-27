@@ -62,8 +62,11 @@ final Map<LogicalKeyboardKey, int> _keysyms = <LogicalKeyboardKey, int>{
   LogicalKeyboardKey.f10: 0xffc7,
   LogicalKeyboardKey.f11: 0xffc8,
   LogicalKeyboardKey.f12: 0xffc9,
-  // Ctrl, Alt and Super are forwarded so shortcuts work on the host. Shift is
-  // not: the text it produces already carries the case.
+  // Ctrl, Alt, Super and Shift are forwarded so shortcuts and held-State
+  // keys (Shift+Tab, Shift+arrows, password fields, terminals) work on the
+  // host. Printable text still carries its case through the Text event.
+  LogicalKeyboardKey.shiftLeft: 0xffe1,
+  LogicalKeyboardKey.shiftRight: 0xffe2,
   LogicalKeyboardKey.controlLeft: 0xffe3,
   LogicalKeyboardKey.controlRight: 0xffe4,
   LogicalKeyboardKey.altLeft: 0xffe9,
@@ -73,9 +76,10 @@ final Map<LogicalKeyboardKey, int> _keysyms = <LogicalKeyboardKey, int>{
 };
 
 /// The keysym to send for [key], or null when the key travels as text. Named
-/// keys and modifiers always map; while Ctrl, Alt or Super is held
-/// ([shortcut]), a letter or digit is sent as its key too (Ctrl+C is the C key
-/// under Control, not text), upper case when Shift is also held.
+/// keys and every modifier (including Shift) always map; while Ctrl, Alt or
+/// Super is held ([shortcut]), a letter or digit is sent as its key too
+/// (Ctrl+C is the C key under Control, not text), upper case when Shift is
+/// also held.
 int? keysymForKey(
   LogicalKeyboardKey key, {
   required bool shortcut,

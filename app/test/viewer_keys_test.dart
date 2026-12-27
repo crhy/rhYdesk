@@ -46,9 +46,14 @@ void main() {
       0x31,
     );
     expect(
-      keysymForKey(LogicalKeyboardKey.shiftLeft, shortcut: false, shift: true),
-      isNull,
-      reason: 'Shift alone is carried by the text it produces',
+      keysymForKey(LogicalKeyboardKey.shiftLeft, shortcut: false, shift: false),
+      0xffe1,
+      reason: 'Shift is forwarded as a keysym so Shift+Tab, Shift+arrows and '
+          'password fields work on the host',
+    );
+    expect(
+      keysymForKey(LogicalKeyboardKey.shiftRight, shortcut: false, shift: false),
+      0xffe2,
     );
   });
 

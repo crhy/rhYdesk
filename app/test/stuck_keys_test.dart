@@ -353,6 +353,79 @@ void main() {
     await endSession(tester, controller);
   });
 
+  testWidgets('Shift down, a key, Shift up sends the Shift keysym around the text', (
+    tester,
+  ) async {
+    final backend = seededBackend();
+    final controller = await openViewing(tester, backend);
+
+    // Shift is forwarded as keysym 0xffe1 (65505).
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.shiftLeft);
+    await tester.pump();
+    // 'a' with Shift held: Flutter's character is 'A', sent as text.
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.keyA, character: 'A');
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.keyA);
+    await tester.pump();
+    // Shift released.
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.shiftLeft);
+    await tester.pump();
+
+    expect(backend.spawned, [
+      ['key', '65505', 'true'],   // Shift down
+      ['text', 'A'],              // 'A' as text
+      ['key', '65505', 'false'],  // Shift up
+    ]);
+
+    await endSession(tester, controller);
+  });
+
+  testWidgets('Shift+Tab reaches the host as Shift held plus Tab', (
+    tester,
+  ) async {
+    final backend = seededBackend();
+    final controller = await openViewing(tester, backend);
+
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.shiftLeft);
+    await tester.pump();
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.tab);
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.tab);
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.shiftLeft);
+    await tester.pump();
+
+    expect(backend.spawned, [
+      ['key', '65505', 'true'],   // Shift down (0xffe1)
+      ['key', '65289', 'true'],   // Tab down (0xff09)
+      ['key', '65289', 'false'],  // Tab up
+      ['key', '65505', 'false'],  // Shift up
+    ]);
+
+    await endSession(tester, controller);
+  });
+
+  testWidgets('holding Shift and moving focus away releases it', (
+    tester,
+  ) async {
+    final backend = seededBackend();
+    final controller = await openViewing(tester, backend);
+
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.shiftLeft);
+    await tester.pump();
+    expect(keyCalls(backend), [
+      ['key', '65505', 'true'],
+    ]);
+
+    // Focus loss releases everything held, including Shift.
+    FocusManager.instance.primaryFocus?.unfocus();
+    await tester.pump();
+
+    expect(keyCalls(backend), [
+      ['key', '65505', 'true'],
+      ['key', '65505', 'false'],
+    ]);
+
+    await endSession(tester, controller);
+  });
+
 /// Every state of the session screen carries its own text style: the phases
 /// rhY sees (connecting, waiting, the first frame, view only, reconnecting,
 /// ended) each render every text with the theme's style, never the fallback.
