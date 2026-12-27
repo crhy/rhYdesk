@@ -573,6 +573,11 @@ class _ViewingScreenState extends State<_ViewingScreen> {
       onToggleFullscreen: () => _barAction(() => _setFullscreen(!_fullscreen)),
       onTogglePin: () => _barAction(_togglePin),
       onDisconnect: () => _barAction(controller.disconnectSession),
+      // Task rk9 step 3: the app still runs the code it started with after a
+      // .deb upgrade, so one line asks for a restart.
+      updateNote: controller.binaryReplaced
+          ? 'App updated - restart it to run the new version'
+          : null,
     );
 
     // The banner is a fixed-height block; in overlay mode the bar sits below

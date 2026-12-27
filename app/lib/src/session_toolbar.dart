@@ -66,6 +66,7 @@ class SessionBar extends StatelessWidget {
     required this.onToggleFullscreen,
     required this.onTogglePin,
     required this.onDisconnect,
+    this.updateNote,
   });
 
   final String name;
@@ -90,6 +91,10 @@ class SessionBar extends StatelessWidget {
   final VoidCallback onToggleFullscreen;
   final VoidCallback onTogglePin;
   final VoidCallback onDisconnect;
+
+  /// The one line for a replaced binary (task rk9 step 3): the app still runs
+  /// the code it started with, so it asks for a restart. Null hides it.
+  final String? updateNote;
 
   // The bar's geometry (rd45): an 8 px grid, one 20 px icon family. The pill
   // folds into a More menu below 700 px, the mode chip shortens below 480 px,
@@ -228,6 +233,10 @@ class SessionBar extends StatelessWidget {
                             if (session.clipboardNote != null) ...[
                               const SizedBox(width: 6),
                               ClipboardNote(note: session.clipboardNote!),
+                            ],
+                            if (updateNote != null) ...[
+                              const SizedBox(width: 6),
+                              Flexible(child: UpdateNote(note: updateNote!)),
                             ],
                             SizedBox(width: compactChip ? 4 : 6),
                             StreamDot(live: live),
@@ -604,6 +613,39 @@ class ClipboardNote extends StatelessWidget {
           maxLines: 1,
           overflow: TextOverflow.ellipsis,
           style: const TextStyle(color: Colors.white, fontSize: 11),
+        ),
+      ),
+    );
+  }
+}
+
+/// The one line for a replaced binary (task rk9 step 3): the app still runs
+/// the code it started with after a .deb upgrade, so the bar asks for a
+/// restart. It sits beside the clipboard note, same glass chip, one line.
+class UpdateNote extends StatelessWidget {
+  const UpdateNote({super.key, required this.note});
+
+  final String note;
+
+  @override
+  Widget build(BuildContext context) {
+    return Semantics(
+      label: note,
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 3),
+        decoration: BoxDecoration(
+          color: const Color(0xFFFFA000),
+          borderRadius: BorderRadius.circular(8),
+        ),
+        child: Text(
+          note,
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+          style: const TextStyle(
+            color: Colors.black,
+            fontSize: 11,
+            fontWeight: FontWeight.w600,
+          ),
         ),
       ),
     );
