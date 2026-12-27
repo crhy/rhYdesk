@@ -12,7 +12,7 @@ Use your Android phone to introduce two computers. Once the invitation arrives, 
 
 [Performance plan and TailRemote benchmark protocol](docs/PERFORMANCE.md)
 
-**Start on the same trusted LAN.** The refreshed installers use the original filenames. Download fresh copies. The default Headscale policy can block first pairing even when enrollment succeeds ([#29](https://github.com/crhy/rhYdesk/issues/29)).
+**Nothing to set up on one network.** Install rhYdesk on both computers, scan the code, and the controller drives the host: no account, no middleman, no password, no extra permission. Across networks the two computers need a route and today you supply it - a reachable address, or your own Headscale mesh as an optional extra for people who already run one ([docs/REMOTE.md](docs/REMOTE.md)). rhYdesk does not open a router port by itself yet ([#41](https://github.com/crhy/rhYdesk/issues/41)). The refreshed installers use the original filenames. Download fresh copies. The default Headscale policy can block first pairing even when enrollment succeeds ([#29](https://github.com/crhy/rhYdesk/issues/29)).
 
 ## Connect two computers
 
@@ -22,7 +22,7 @@ Use your Android phone to introduce two computers. Once the invitation arrives, 
 4. Choose **Review invitation** on the controller. Compare the phrase on both computers. If it matches, approve pairing on the host.
 5. On the controller, select the host in **Computers** and click **Connect**. The host can deny, allow viewing or allow control.
 
-Start on the same LAN. Across networks, use a reachable route or [an owner-operated Headscale mesh](docs/REMOTE.md). Both computers need a route to each other. The phone needs to reach the controller during delivery. Enroll the phone separately using the mesh owner's **Let a phone join my mesh** option. Leave that option off when forwarding a host invitation. Mesh traffic may use the owner's DERP relay if direct connectivity fails.
+Start on the same LAN: that needs nothing else. Across networks both computers need a route to each other - a reachable address, or an owner-operated Headscale mesh, an optional extra for people who already run one ([docs/REMOTE.md](docs/REMOTE.md)). The phone needs to reach the controller during delivery. Enroll the phone separately using the mesh owner's **Let a phone join my mesh** option. Leave that option off when forwarding a host invitation. Mesh traffic may use the owner's DERP relay if direct connectivity fails.
 
 This is a test release. See [the design](docs/DESIGN.md), [architecture](docs/ARCHITECTURE.md) and [Windows testing notes](docs/WINDOWS.md).
 
