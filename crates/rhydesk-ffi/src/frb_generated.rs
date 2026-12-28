@@ -3628,6 +3628,7 @@ impl SseDecode for crate::session::SessionState {
         let mut var_warning = <Option<crate::flows::WarningInfo>>::sse_decode(deserializer);
         let mut var_error = <Option<String>>::sse_decode(deserializer);
         let mut var_system = <Option<String>>::sse_decode(deserializer);
+        let mut var_way = <Option<String>>::sse_decode(deserializer);
         return crate::session::SessionState {
             phase: var_phase,
             alias: var_alias,
@@ -3640,6 +3641,7 @@ impl SseDecode for crate::session::SessionState {
             warning: var_warning,
             error: var_error,
             system: var_system,
+            way: var_way,
         };
     }
 }
@@ -4461,6 +4463,7 @@ impl flutter_rust_bridge::IntoDart for crate::session::SessionState {
             self.warning.into_into_dart().into_dart(),
             self.error.into_into_dart().into_dart(),
             self.system.into_into_dart().into_dart(),
+            self.way.into_into_dart().into_dart(),
         ]
         .into_dart()
     }
@@ -5225,6 +5228,7 @@ impl SseEncode for crate::session::SessionState {
         <Option<crate::flows::WarningInfo>>::sse_encode(self.warning, serializer);
         <Option<String>>::sse_encode(self.error, serializer);
         <Option<String>>::sse_encode(self.system, serializer);
+        <Option<String>>::sse_encode(self.way, serializer);
     }
 }
 

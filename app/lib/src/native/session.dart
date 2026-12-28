@@ -229,6 +229,10 @@ class SessionState {
   /// from a peer before that field.
   final String? system;
 
+  /// The way the session runs (task dp1 step 6): `"Direct (UDP)"` or
+  /// `"Direct (TCP)"`, once connected. `null` before the session settles.
+  final String? way;
+
   const SessionState({
     required this.phase,
     this.alias,
@@ -241,6 +245,7 @@ class SessionState {
     this.warning,
     this.error,
     this.system,
+    this.way,
   });
 
   static Future<SessionState> default_() =>
@@ -258,7 +263,8 @@ class SessionState {
       clipboardNote.hashCode ^
       warning.hashCode ^
       error.hashCode ^
-      system.hashCode;
+      system.hashCode ^
+      way.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -275,5 +281,6 @@ class SessionState {
           clipboardNote == other.clipboardNote &&
           warning == other.warning &&
           error == other.error &&
-          system == other.system;
+          system == other.system &&
+          way == other.way;
 }

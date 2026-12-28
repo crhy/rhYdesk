@@ -125,6 +125,10 @@ pub struct Established {
     /// distribution and the families it derives from. `None` from a host before
     /// that field, and never trusted raw - callers clean it before use.
     pub host_system: Option<System>,
+    /// The way this session runs (task dp1 step 6): `"Direct (UDP)"` when the
+    /// link is QUIC, `"Direct (TCP)"` when it is the TCP link. The session
+    /// details show it.
+    pub way: &'static str,
 }
 
 /// The peer record for `name`: a device ID, else a unique alias match. Shared
@@ -515,6 +519,12 @@ pub fn establish_with_dial(
     let granted = result.granted.clone();
     let control = granted.iter().any(|scope| scope == "control");
     let clipboard = granted.iter().any(|scope| scope == "clipboard");
+    // Task dp1 step 6: the way the session runs, from the link it settled on.
+    let way = if viewer_stream.as_quic().is_some() {
+        "Direct (UDP)"
+    } else {
+        "Direct (TCP)"
+    };
     Ok(Established {
         session,
         viewer_stream,
@@ -525,6 +535,7 @@ pub fn establish_with_dial(
         control,
         clipboard,
         host_system: result.system.map(|system| system.clean()),
+        way,
     })
 }
 
