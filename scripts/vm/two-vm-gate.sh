@@ -16,9 +16,11 @@
 #   S5       a viewer killed mid-keypress leaves no stuck modifier on the host;
 #   S6       a revoke that lands during the consent prompt is refused.
 # Evidence lands in build/two-vm-gate/<date>/, docs/GATE.md is written on PASS,
-# and a PASS file is written only when every check holds. The VM disks live
-# under /media/rhy/data (the root filesystem is full) and a cleanup trap
-# removes them, unless KEEP_WORKDIR=1 leaves the VMs and disks in place.
+# and a PASS file is written only when every check holds. The golden images
+# live in /media/rhy/data/vm-golden/ (one per Spaced ISO version): the system
+# is installed once and every run boots an overlay of it. The run disks live
+# under /media/rhy/data/vm-golden/runs/rd23-gate and a cleanup trap removes
+# them, unless KEEP_WORKDIR=1 leaves the VMs and disks in place.
 #
 # Deviations from the task wording, recorded in docs/GATE.md:
 #   - the host has no tcpdump, so the packet capture runs in the guest
@@ -35,8 +37,9 @@ set -u
 REPO_ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 VM_SCRIPTS="$REPO_ROOT/scripts/vm"
 EVIDENCE="$REPO_ROOT/build/two-vm-gate/$(date +%F)"
-WORKDIR="${RHYDESK_VM_WORKDIR:-/media/rhy/data/rhYdesk-vms/rd23-gate}"
+WORKDIR="${RHYDESK_VM_WORKDIR:-/media/rhy/data/vm-golden/runs/rd23-gate}"
 CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-/media/rhy/data/rhydesk-target}"
+GOLDEN="$REPO_ROOT/scripts/vm/golden.sh"
 
 A_IP=192.168.77.10
 B_IP=192.168.77.11
@@ -256,26 +259,15 @@ fi
 [ -x "$RHYDESK_BIN" ] && [ -x "$RHYDESKD_BIN" ] || fail "release binaries missing after build"
 log "binaries: $RHYDESK_BIN, $RHYDESKD_BIN"
 
-# ---------------------------------------------------------------- VM disks
-mkdir -p "$WORKDIR" || fail "cannot create $WORKDIR"
-qemu-img create -f qcow2 "$WORKDIR/disk-a.qcow2" "$DISK_SIZE" >>"$GATE_LOG" 2>&1 || fail "disk-a create failed"
-qemu-img create -f qcow2 "$WORKDIR/disk-b.qcow2" "$DISK_SIZE" >>"$GATE_LOG" 2>&1 || fail "disk-b create failed"
-
-# ---------------------------------------------------------------- launch VMs
-# A is the first VM; start it and confirm its QMP is up so B's socket netdev
-# connects to a live listener on the first try.
-qemu-system-x86_64 -enable-kvm -cpu host -m "$VM_RAM_MB" -smp "$VM_CPUS" \
-    -vga std -display none -boot order=d -cdrom "$ISO" \
-    -drive file="$WORKDIR/disk-a.qcow2",if=virtio \
-    -netdev user,id=wan,hostfwd=tcp:127.0.0.1:$A_SSH_PORT-:22 \
-    -device virtio-net-pci,netdev=wan \
-    -netdev socket,id=lan,listen=127.0.0.1:$LAN_LISTEN_PORT \
-    -device virtio-net-pci,netdev=lan,mac=52:54:00:23:00:0a \
-    -qmp unix:$WORKDIR/qmp-a.sock,server,nowait \
-    -serial file:$WORKDIR/serial-a.log \
-    >>"$WORKDIR/qemu-a.log" 2>&1 &
-A_QEMU_PID=$!
-log "VM A launched (pid $A_QEMU_PID, SSH :$A_SSH_PORT, LAN listen :$LAN_LISTEN_PORT)"
+# ---------------------------------------------------------------- golden image
+# One image per ISO version (task xd4d): the live system is installed to disk
+# once and every run boots an overlay of it. Without an image, VM A boots live,
+# the golden is built from it, and both VMs then boot overlays.
+ISO_BASE=$(basename "$ISO")
+GOLDEN_NAME="spaced-$(printf '%s' "$ISO_BASE" | sed -E 's/^spaced-linux-([0-9.]+)-amd64\.iso$/\1/')"
+GOLDEN_DISK=$(bash "$GOLDEN" get "$GOLDEN_NAME" 2>/dev/null || true)
+DISK_A="$WORKDIR/disk-a.qcow2"
+DISK_B="$WORKDIR/disk-b.qcow2"
 
 wait_vm_up() {  # qmp probe name
     local _
@@ -288,23 +280,6 @@ wait_vm_up() {  # qmp probe name
         log "VM $3: QMP not responsive"; return 1; }
     return 0
 }
-wait_vm_up "$WORKDIR/qmp-a.sock" "$WORKDIR/probe-a.ppm" "A" || fail "VM A did not come up"
-log "VM A QMP up"
-
-qemu-system-x86_64 -enable-kvm -cpu host -m "$VM_RAM_MB" -smp "$VM_CPUS" \
-    -vga std -display none -boot order=d -cdrom "$ISO" \
-    -drive file="$WORKDIR/disk-b.qcow2",if=virtio \
-    -netdev user,id=wan,hostfwd=tcp:127.0.0.1:$B_SSH_PORT-:22 \
-    -device virtio-net-pci,netdev=wan \
-    -netdev socket,id=lan,connect=127.0.0.1:$LAN_LISTEN_PORT \
-    -device virtio-net-pci,netdev=lan,mac=52:54:00:23:00:0b \
-    -qmp unix:$WORKDIR/qmp-b.sock,server,nowait \
-    -serial file:$WORKDIR/serial-b.log \
-    >>"$WORKDIR/qemu-b.log" 2>&1 &
-B_QEMU_PID=$!
-log "VM B launched (pid $B_QEMU_PID, SSH :$B_SSH_PORT, LAN connect :$LAN_LISTEN_PORT)"
-wait_vm_up "$WORKDIR/qmp-b.sock" "$WORKDIR/probe-b.ppm" "B" || fail "VM B did not come up"
-log "VM B QMP up"
 
 wait_ssh() {  # port name
     local _
@@ -317,8 +292,86 @@ wait_ssh() {  # port name
     log "VM $2: SSH never came up"
     return 1
 }
+
+launch_a() {  # $1: boot order
+    rm -f "$WORKDIR/qmp-a.sock"
+    qemu-system-x86_64 -enable-kvm -cpu host -m "$VM_RAM_MB" -smp "$VM_CPUS" \
+        -vga std -display none -boot "order=$1" -cdrom "$ISO" \
+        -drive file="$DISK_A",if=virtio \
+        -netdev user,id=wan,hostfwd=tcp:127.0.0.1:$A_SSH_PORT-:22 \
+        -device virtio-net-pci,netdev=wan \
+        -netdev socket,id=lan,listen=127.0.0.1:$LAN_LISTEN_PORT \
+        -device virtio-net-pci,netdev=lan,mac=52:54:00:23:00:0a \
+        -qmp unix:$WORKDIR/qmp-a.sock,server,nowait \
+        -serial file:$WORKDIR/serial-a.log \
+        >>"$WORKDIR/qemu-a.log" 2>&1 &
+    A_QEMU_PID=$!
+    log "VM A launched (pid $A_QEMU_PID, SSH :$A_SSH_PORT, boot order $1)"
+}
+
+launch_b() {  # $1: boot order
+    rm -f "$WORKDIR/qmp-b.sock"
+    qemu-system-x86_64 -enable-kvm -cpu host -m "$VM_RAM_MB" -smp "$VM_CPUS" \
+        -vga std -display none -boot "order=$1" -cdrom "$ISO" \
+        -drive file="$DISK_B",if=virtio \
+        -netdev user,id=wan,hostfwd=tcp:127.0.0.1:$B_SSH_PORT-:22 \
+        -device virtio-net-pci,netdev=wan \
+        -netdev socket,id=lan,connect=127.0.0.1:$LAN_LISTEN_PORT \
+        -device virtio-net-pci,netdev=lan,mac=52:54:00:23:00:0b \
+        -qmp unix:$WORKDIR/qmp-b.sock,server,nowait \
+        -serial file:$WORKDIR/serial-b.log \
+        >>"$WORKDIR/qemu-b.log" 2>&1 &
+    B_QEMU_PID=$!
+    log "VM B launched (pid $B_QEMU_PID, SSH :$B_SSH_PORT, boot order $1)"
+}
+
+mkdir -p "$WORKDIR" || fail "cannot create $WORKDIR"
+if [ -n "$GOLDEN_DISK" ]; then
+    log "golden image $GOLDEN_NAME found; both VMs boot overlays of it"
+    bash "$GOLDEN" overlay "$GOLDEN_NAME" "$DISK_A" >/dev/null || fail "overlay A failed"
+    bash "$GOLDEN" overlay "$GOLDEN_NAME" "$DISK_B" >/dev/null || fail "overlay B failed"
+    BOOT_ORDER=c
+else
+    log "no golden image for $ISO_BASE: VM A boots live and the golden is built from it"
+    qemu-img create -f qcow2 "$DISK_A" "$DISK_SIZE" >>"$GATE_LOG" 2>&1 || fail "disk-a create failed"
+    qemu-img create -f qcow2 "$DISK_B" "$DISK_SIZE" >>"$GATE_LOG" 2>&1 || fail "disk-b create failed"
+    BOOT_ORDER=d
+fi
+
+# A is the first VM; start it and confirm its QMP is up so B's socket netdev
+# connects to a live listener on the first try.
+launch_a "$BOOT_ORDER"
+wait_vm_up "$WORKDIR/qmp-a.sock" "$WORKDIR/probe-a.ppm" "A" || fail "VM A did not come up"
+log "VM A QMP up"
 wait_ssh "$A_SSH_PORT" "A" || fail "VM A SSH timeout"
 log "VM A SSH up"
+
+if [ -z "$GOLDEN_DISK" ]; then
+    # Build the golden from A's live system: install the live root onto A's
+    # disk, stop A cleanly, save. Both VMs then boot overlays like every
+    # later run.
+    log "building the golden image $GOLDEN_NAME from VM A's live system"
+    push_to_a "$VM_SCRIPTS/spaced-golden-install.sh" root@127.0.0.1:/tmp/ >>"$GATE_LOG" 2>&1 \
+        || fail "copying the golden installer failed"
+    ssh_a 'bash /tmp/spaced-golden-install.sh /dev/vda' >"$EVIDENCE/golden-build.log" 2>&1 \
+        || { tail -8 "$EVIDENCE/golden-build.log"; fail "golden build failed"; }
+    kill "$A_QEMU_PID" 2>/dev/null || true
+    sleep 2
+    GOLDEN_ISO="$ISO" GOLDEN_STAGE=installed \
+        GOLDEN_QEMU_OPTS="ram=${VM_RAM_MB} smp=${VM_CPUS} disk=${DISK_SIZE}" \
+        bash "$GOLDEN" save "$GOLDEN_NAME" "$DISK_A" || fail "saving the golden failed"
+    rm -f "$DISK_A"
+    bash "$GOLDEN" overlay "$GOLDEN_NAME" "$DISK_A" >/dev/null || fail "overlay A failed"
+    bash "$GOLDEN" overlay "$GOLDEN_NAME" "$DISK_B" >/dev/null || fail "overlay B failed"
+    launch_a c
+    wait_vm_up "$WORKDIR/qmp-a.sock" "$WORKDIR/probe-a2.ppm" "A" || fail "VM A did not come up on the golden overlay"
+    wait_ssh "$A_SSH_PORT" "A" || fail "VM A SSH timeout on the golden overlay"
+    log "VM A up on the golden overlay"
+fi
+
+launch_b c
+wait_vm_up "$WORKDIR/qmp-b.sock" "$WORKDIR/probe-b.ppm" "B" || fail "VM B did not come up"
+log "VM B QMP up"
 wait_ssh "$B_SSH_PORT" "B" || fail "VM B SSH timeout"
 log "VM B SSH up"
 

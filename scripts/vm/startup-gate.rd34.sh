@@ -13,18 +13,21 @@
 # intermittently lands in a console session with no reachable sshd on this
 # host), exactly like the android mode of scripts/installed-app-acceptance.
 #
-# Environment: RHYDESK_VM_ISO, RHYDESK_VM_WORKDIR (default /media/rhy/data/rhYdesk-vms)
+# Environment: RHYDESK_VM_ISO, RHYDESK_VM_WORKDIR (default /media/rhy/data/vm-golden/runs).
+# The golden image (scripts/vm/golden.sh) stores one installed system per ISO
+# version: the first run boots live and builds it, later runs boot its overlay.
 #
 # Usage: bash scripts/vm/startup-gate.rd34.sh
 set -u
 
 REPO_ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 VM_SCRIPTS="$REPO_ROOT/scripts/vm"
-WORKBASE="${RHYDESK_VM_WORKDIR:-/media/rhy/data/rhYdesk-vms}"
+WORKBASE="${RHYDESK_VM_WORKDIR:-/media/rhy/data/vm-golden/runs}"
 SSH_PORT=2265
 VM_RAM_MB=2048
 VM_CPUS=2
 DISK_SIZE=8G
+GOLDEN="$REPO_ROOT/scripts/vm/golden.sh"
 
 SSH_OPTS="-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -o ConnectTimeout=10 -o ServerAliveInterval=5 -o ServerAliveCountMax=3"
 
@@ -69,6 +72,20 @@ boot_vm_kernel() {  # boot_vm_kernel disk qmp workdir kernel initrd append
     log "VM H launched (pid $QEMU_PID, direct kernel boot)"
 }
 
+boot_vm_disk() {  # boot_vm_disk disk qmp workdir: boot the installed golden disk
+    local disk=$1 qmp=$2 wdir=$3
+    qemu-system-x86_64 -enable-kvm -cpu host -m "$VM_RAM_MB" -smp "$VM_CPUS" \
+        -vga std -display none -boot order=c \
+        -drive file="$disk",if=virtio \
+        -netdev user,id=wan,hostfwd=tcp:127.0.0.1:$SSH_PORT-:22 \
+        -device virtio-net-pci,netdev=wan \
+        -qmp unix:"$qmp",server,nowait \
+        -serial file:"$wdir/serial-H.log" \
+        >>"$wdir/qemu-H.log" 2>&1 &
+    QEMU_PID=$!
+    log "VM H launched (pid $QEMU_PID, golden disk boot)"
+}
+
 wait_ssh() {
     local _
     for _ in $(seq 1 180); do
@@ -91,35 +108,72 @@ wait_desktop() {
 
 mkdir -p "$wd" "$ev" || fail "cannot create $wd or $ev"
 rm -f "$wd/disk.qcow2" "$wd/qmp-h.sock" "$wd/serial-H.log" "$wd/probe-h.ppm"
-qemu-img create -f qcow2 "$wd/disk.qcow2" "$DISK_SIZE" >>"$RUN_LOG" 2>&1 || fail "disk create failed"
 
 resolve_iso
 log "ISO: $ISO"
 
-# The live kernel and initrd straight from the ISO.
-local_kdir="$wd/live"
-rm -rf "$local_kdir"; mkdir -p "$local_kdir"
-7z x -y "$ISO" "live/vmlinuz-*" "live/initrd.img-*" -o"$wd" >>"$RUN_LOG" 2>&1 ||
-    fail "could not extract the live kernel from the ISO"
-vmlinuz=$(ls "$local_kdir"/vmlinuz-* 2>/dev/null | head -1)
-initrd=$(ls "$local_kdir"/initrd.img-* 2>/dev/null | head -1)
-[ -n "$vmlinuz" ] && [ -n "$initrd" ] || fail "no live kernel/initrd in the ISO"
-kappend="boot=live components loglevel=7 username=user hostname=spaced console=ttyS0,115200 vt.global_cursor_default=0"
+# Golden image (task xd4d): one per ISO version. When it exists the VM boots
+# an overlay of it; when it does not, the VM boots live and the golden is
+# built from that live system, then the gate continues on an overlay.
+ISO_BASE=$(basename "$ISO")
+GOLDEN_NAME="spaced-$(printf '%s' "$ISO_BASE" | sed -E 's/^spaced-linux-([0-9.]+)-amd64\.iso$/\1/')"
+GOLDEN_DISK=$(bash "$GOLDEN" get "$GOLDEN_NAME" 2>/dev/null || true)
 
-H_booted=""
-for attempt in 1 2 3; do
-    rm -f "$wd/qmp-h.sock"
-    boot_vm_kernel "$wd/disk.qcow2" "$wd/qmp-h.sock" "$wd" "$vmlinuz" "$initrd" "$kappend"
-    if wait_ssh; then
-        H_booted=1
-        break
-    fi
-    log "VM H: boot attempt $attempt never reached SSH, rebooting"
+if [ -n "$GOLDEN_DISK" ]; then
+    log "golden image $GOLDEN_NAME found; VM H boots an overlay of it"
+    bash "$GOLDEN" overlay "$GOLDEN_NAME" "$wd/disk.qcow2" >/dev/null || fail "overlay creation failed"
+    boot_vm_disk "$wd/disk.qcow2" "$wd/qmp-h.sock" "$wd"
+    wait_ssh || fail "VM H never reached SSH on the golden overlay"
+    wait_desktop || fail "VM H desktop timeout"
+else
+    log "no golden image for $ISO_BASE: booting live and building the golden"
+    qemu-img create -f qcow2 "$wd/disk.qcow2" "$DISK_SIZE" >>"$RUN_LOG" 2>&1 || fail "disk create failed"
+
+    # The live kernel and initrd straight from the ISO.
+    local_kdir="$wd/live"
+    rm -rf "$local_kdir"; mkdir -p "$local_kdir"
+    7z x -y "$ISO" "live/vmlinuz-*" "live/initrd.img-*" -o"$wd" >>"$RUN_LOG" 2>&1 ||
+        fail "could not extract the live kernel from the ISO"
+    vmlinuz=$(ls "$local_kdir"/vmlinuz-* 2>/dev/null | head -1)
+    initrd=$(ls "$local_kdir"/initrd.img-* 2>/dev/null | head -1)
+    [ -n "$vmlinuz" ] && [ -n "$initrd" ] || fail "no live kernel/initrd in the ISO"
+    kappend="boot=live components loglevel=7 username=user hostname=spaced console=ttyS0,115200 vt.global_cursor_default=0"
+
+    H_booted=""
+    for attempt in 1 2 3; do
+        rm -f "$wd/qmp-h.sock"
+        boot_vm_kernel "$wd/disk.qcow2" "$wd/qmp-h.sock" "$wd" "$vmlinuz" "$initrd" "$kappend"
+        if wait_ssh; then
+            H_booted=1
+            break
+        fi
+        log "VM H: boot attempt $attempt never reached SSH, rebooting"
+        kill "$QEMU_PID" 2>/dev/null
+        sleep 2
+    done
+    [ -n "$H_booted" ] || fail "VM H never reached SSH after 3 boots"
+    wait_desktop || fail "VM H desktop timeout"
+
+    # Build the golden from this live system: install the live root onto the
+    # (otherwise unused) disk, stop the VM, save. The gate then continues on
+    # an overlay of the golden, like every later run.
+    log "building the golden image $GOLDEN_NAME"
+    push_vm "$VM_SCRIPTS/spaced-golden-install.sh" root@127.0.0.1:/tmp/ >>"$RUN_LOG" 2>&1 ||
+        fail "copying the golden installer failed"
+    ssh_vm 'bash /tmp/spaced-golden-install.sh /dev/vda' >"$ev/golden-build.log" 2>&1 || {
+        tail -8 "$ev/golden-build.log"; fail "golden build failed"; }
+    ssh_vm sync >/dev/null 2>&1 || true
     kill "$QEMU_PID" 2>/dev/null
     sleep 2
-done
-[ -n "$H_booted" ] || fail "VM H never reached SSH after 3 boots"
-wait_desktop || fail "VM H desktop timeout"
+    GOLDEN_ISO="$ISO" GOLDEN_STAGE=installed \
+        GOLDEN_QEMU_OPTS="ram=${VM_RAM_MB} smp=${VM_CPUS} disk=${DISK_SIZE}" \
+        bash "$GOLDEN" save "$GOLDEN_NAME" "$wd/disk.qcow2" || fail "saving the golden failed"
+    rm -f "$wd/disk.qcow2"
+    bash "$GOLDEN" overlay "$GOLDEN_NAME" "$wd/disk.qcow2" >/dev/null || fail "overlay creation failed"
+    boot_vm_disk "$wd/disk.qcow2" "$wd/qmp-h.sock" "$wd"
+    wait_ssh || fail "VM H never reached SSH on the golden overlay"
+    wait_desktop || fail "VM H desktop timeout"
+fi
 
 version=$(workspace_version)
 deb_base="rhydesk_${version}_amd64.deb"

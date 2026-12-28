@@ -17,17 +17,24 @@
 # post-install reboots continue from the disk and never re-enter winpe.
 #
 # Idempotent: a live VM is reused; the disk survives a re-run. Env:
-# RHYDESK_WIN_WORKDIR (default /home/rhy/rd47-gate-xd4),
+# RHYDESK_WIN_WORKDIR (default /media/rhy/data/vm-golden/runs/win-gate),
 # RHYDESK_WIN_BOOT_DISK (disk to boot; default $WORKDIR/disk-win.qcow2),
 # RHYDESK_WIN_DISK_INSTALLED (1 = skip the first-logon marker wait),
+# RHYDESK_WIN_BOOT_ORDER (cd|c, default cd),
+# RHYDESK_WIN_TPM_STATE (swtpm state dir; default $WORKDIR/swtpm-tpm),
+# RHYDESK_WIN_VARS_FILE (UEFI variable store; empty = SeaBIOS),
 # RHYDESK_WIN_ISO, RHYDESK_WIN_SSH_PORT (default 2280),
 # RHYDESK_WIN_LAN_PORT (default 24445), KEEP_RUNNING=1 leaves the VM up.
 set -u
 
 REPO_ROOT=$(cd "$(dirname "$0")/../../.." && pwd)
 VM_WINDOWS="$REPO_ROOT/scripts/vm/windows"
-WORKDIR="${RHYDESK_WIN_WORKDIR:-/home/rhy/rd47-gate-xd4}"
+WORKDIR="${RHYDESK_WIN_WORKDIR:-/media/rhy/data/vm-golden/runs/win-gate}"
 BOOT_DISK="${RHYDESK_WIN_BOOT_DISK:-$WORKDIR/disk-win.qcow2}"
+BOOT_ORDER="${RHYDESK_WIN_BOOT_ORDER:-cd}"
+TPM_STATE="${RHYDESK_WIN_TPM_STATE:-$WORKDIR/swtpm-tpm}"
+VARS_FILE="${RHYDESK_WIN_VARS_FILE:-}"
+OVMF_CODE="${RHYDESK_WIN_OVMF_CODE:-/usr/share/OVMF/OVMF_CODE_4M.fd}"
 WIN_ISO="${RHYDESK_WIN_ISO:-/media/rhy/data/rhYdesk-vms/windows/win11-enterprise-eval-enus.iso}"
 SWTPM="${RHYDESK_SWTPM:-/media/rhy/data/rhYdesk-vms/windows/swtpm-install/bin/swtpm}"
 SSH_PORT="${RHYDESK_WIN_SSH_PORT:-2280}"
@@ -70,10 +77,14 @@ if [ -f "$WORKDIR/swtpm.pid" ] && kill -0 "$(cat "$WORKDIR/swtpm.pid")" 2>/dev/n
     sleep 0.5
 fi
 rm -f "$WORKDIR/swtpm-ctrl.sock"
-rm -rf "$WORKDIR/swtpm-tpm"
-mkdir -p "$WORKDIR/swtpm-tpm"
+# An external TPM state (the run's own copy of the saved golden state) keeps
+# its content; only the workdir default starts empty.
+if [ "$TPM_STATE" = "$WORKDIR/swtpm-tpm" ]; then
+    rm -rf "$TPM_STATE"
+fi
+mkdir -p "$TPM_STATE"
 "$SWTPM" socket --tpm2 \
-    --tpmstate "dir=$WORKDIR/swtpm-tpm" \
+    --tpmstate "dir=$TPM_STATE" \
     --ctrl "type=unixio,path=$WORKDIR/swtpm-ctrl.sock" \
     --daemon --pid "file=$WORKDIR/swtpm.pid" --log "file=$WORKDIR/swtpm.log" \
     || die "swtpm failed to start (see $WORKDIR/swtpm.log)"
@@ -99,13 +110,21 @@ rm -f "$WORKDIR/serial-win.log"
 
 # SeaBIOS (the default) boots the evaluation media; the ahci controller and
 # the e1000e NICs are covered by Windows' own drivers, so no virtio-win ISO
-# is needed. QMP drives the screendumps, HMP is kept for sendkey debugging.
-# order=cd tries the installed disk first and only falls back to the CD, so
-# the post-install reboots continue from the disk and never re-enter winpe
-# (which would wipe the disk again via the answer file's WillWipeDisk).
+# is needed. order=cd boots the media first (a fresh install); order=c boots
+# the installed disk first (a golden overlay), so the post-install reboots
+# continue from the disk and never re-enter winpe. A saved UEFI variable store
+# (RHYDESK_WIN_VARS_FILE) switches the run to OVMF firmware. QMP drives the
+# screendumps, HMP is kept for sendkey debugging.
+FIRMWARE_ARGS=()
+if [ -n "$VARS_FILE" ]; then
+    [ -f "$VARS_FILE" ] || die "UEFI variable store not found: $VARS_FILE"
+    [ -f "$OVMF_CODE" ] || die "no OVMF firmware at $OVMF_CODE"
+    FIRMWARE_ARGS=(-bios "$OVMF_CODE" -drive "if=pflash,format=raw,file=$VARS_FILE")
+fi
 qemu-system-x86_64 -enable-kvm -cpu host -m "$VM_RAM_MB" -smp 4 \
     -vga std -display none \
-    -cdrom "$WIN_ISO" -boot order=cd \
+    -cdrom "$WIN_ISO" -boot "order=$BOOT_ORDER" \
+    "${FIRMWARE_ARGS[@]}" \
     -drive file="$BOOT_DISK",format=qcow2,if=none,id=winroot \
     -device ich9-ahci,id=sata \
     -device ide-hd,bus=sata.0,drive=winroot \

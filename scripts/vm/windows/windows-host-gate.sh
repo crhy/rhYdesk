@@ -27,7 +27,8 @@
 #
 # Evidence lands in build/windows-host-gate/<date>-<time>/ (one directory per
 # run), docs/GATE.md gains a Windows section, and a PASS file is written only
-# when every check holds. The VM disks live under /home/rhy/rd47-gate-xd4.
+# when every check holds. The golden images live in /media/rhy/data/vm-golden/
+# and each run works on an overlay under /media/rhy/data/vm-golden/runs/win-gate.
 #
 # Deviations from the task wording, recorded in docs/GATE.md:
 #   - UI Automation run over SSH lands in the sshd session (session 0), which
@@ -48,12 +49,15 @@
 #     A future artifact that ships its own shortcut is found and used first.
 #
 # Usage: bash scripts/vm/windows/windows-host-gate.sh [--fresh]
-#   --fresh             the full install: the base disk is removed and Windows
-#                       is installed from the answer file alone; the installed
-#                       disk is then shut down cleanly and kept read-only as the
-#                       base. Without --fresh the gate boots a new overlay of the
-#                       base (under two minutes) and does the full install only
-#                       when the base is missing.
+#   --fresh             the clean-install proof: Windows is installed from the
+#                       evaluation media onto a temporary disk, the installed
+#                       disk is proven bootable, and only then does it replace
+#                       the saved golden images. Needed for a release or when
+#                       the answer file or ISO changes; never deletes a good
+#                       image before its replacement is proven. Without
+#                       --fresh every run starts from an overlay of the saved
+#                       image (stage 1 installed, stage 2 ready) - a stage 2
+#                       failure repeats only stage 2, from an overlay of stage 1.
 #   RHYDESK_WIN_KEEP=1  leaves the VM running afterwards (default: stop it)
 set -u
 
@@ -69,15 +73,24 @@ REPO_ROOT=$(cd "$(dirname "$0")/../../.." && pwd)
 VM_WINDOWS="$REPO_ROOT/scripts/vm/windows"
 VM_SCRIPTS="$REPO_ROOT/scripts/vm"
 EVIDENCE="$REPO_ROOT/build/windows-host-gate/$(date +%F-%H%M%S)"
-WORKDIR="${RHYDESK_WIN_WORKDIR:-/home/rhy/rd47-gate-xd4}"
+GOLDEN="$REPO_ROOT/scripts/vm/golden.sh"
+WORKDIR="${RHYDESK_WIN_WORKDIR:-/media/rhy/data/vm-golden/runs/win-gate}"
 ARTIFACT_DIR="${RHYDESK_WIN_ARTIFACT:-/media/rhy/data/rhYdesk-vms/windows/artifact}"
 CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-/media/rhy/data/rhydesk-target}"
+WIN_STAGE1=win-installed
+WIN_STAGE2=win-ready
+BASE="$WORKDIR/disk-win.qcow2"
+OVERLAY="$WORKDIR/disk-win-ov.qcow2"
 
 WIN_USER=rd47
 WIN_PASS="Rd47-gate-Passw0rd"
 WIN_SSH_PORT="${RHYDESK_WIN_SSH_PORT:-2280}"
 WIN_LAN_PORT="${RHYDESK_WIN_LAN_PORT:-24445}"
 WIN_DESK_PORT=21001
+WIN_ISO="${RHYDESK_WIN_ISO:-/media/rhy/data/rhYdesk-vms/windows/win11-enterprise-eval-enus.iso}"
+SWTPM="${RHYDESK_SWTPM:-/media/rhy/data/rhYdesk-vms/windows/swtpm-install/bin/swtpm}"
+VM_RAM_MB="${RHYDESK_WIN_RAM:-6144}"
+DISK_SIZE="${RHYDESK_WIN_DISK:-40G}"
 SETUP_EXE="$ARTIFACT_DIR/rhydesk-0.1.0-windows-x86_64-setup.exe"
 ZIP_FILE="$ARTIFACT_DIR/rhydesk-0.1.0-windows-x86_64.zip"
 QR_WINDOW_SECS=10
@@ -105,6 +118,7 @@ cleanup() {
     if [ "${RHYDESK_WIN_KEEP:-0}" != 1 ] && [ -f "$WORKDIR/qemu-win.pid" ]; then
         kill "$(cat "$WORKDIR/qemu-win.pid")" 2>/dev/null || true
     fi
+    rm -f "$OVERLAY" "$OVERLAY.tpm" "$OVERLAY.vars"
 }
 trap cleanup EXIT
 
@@ -156,6 +170,10 @@ win_screendump() {
 for tool in qemu-system-x86_64 qemu-img sshpass ssh python3 scp; do
     command -v "$tool" >/dev/null 2>&1 || fail "missing required tool: $tool"
 done
+[ -f "$WIN_ISO" ] || fail "no Windows evaluation ISO at $WIN_ISO (set RHYDESK_WIN_ISO); the golden image cannot be rebuilt without it"
+[ -x "$SWTPM" ] || fail "no swtpm at $SWTPM (set RHYDESK_SWTPM); build it under /media/rhy/data, no root needed"
+mkdir -p "$WORKDIR" || fail "cannot create $WORKDIR"
+bash "$GOLDEN" freecheck || fail "not enough free space on /media/rhy/data for a VM run (prune ran first; see above)"
 [ -f "$SETUP_EXE" ] || fail "no Windows installer at $SETUP_EXE"
 [ -f "$ZIP_FILE" ] || fail "no Windows zip at $ZIP_FILE"
 if [ -f "$ARTIFACT_DIR/SHA256SUMS" ]; then
@@ -164,59 +182,140 @@ if [ -f "$ARTIFACT_DIR/SHA256SUMS" ]; then
     log "artifacts verified against SHA256SUMS"
 fi
 
-# ---------------------------------------------------------------- clean install
-# The clean-install proof needs a guest that the answer file produced. The
-# installed disk is kept read-only as a base; every run boots a new overlay of
-# it (qemu-img create -b), which takes under two minutes. --fresh (or a missing
-# base) does the full install: the base is removed, the evaluation media
-# installs Windows hands-off, the guest is then shut down cleanly and the disk
-# kept read-only; the rest of the gate continues on an overlay of it.
-BASE="$WORKDIR/disk-win.qcow2"
-OVERLAY="$WORKDIR/disk-win-ov.qcow2"
-boot_guest() {  # $1: disk to boot, $2: DISK_INSTALLED flag for the boot script
-    RHYDESK_WIN_WORKDIR="$WORKDIR" RHYDESK_WIN_BOOT_DISK="$1" RHYDESK_WIN_DISK_INSTALLED="$2" \
-        bash "$VM_WINDOWS/start-windows-vm.sh" >>"$GATE_LOG" 2>&1 \
-        || fail "the Windows VM never reached a usable SSH (see $GATE_LOG)"
-}
-make_overlay() {
-    rm -f "$OVERLAY"
-    qemu-img create -f qcow2 -F qcow2 -b "$BASE" "$OVERLAY" >/dev/null || fail "overlay creation failed"
-    log "overlay $OVERLAY created from the read-only base $BASE"
+# ---------------------------------------------------------------- golden images
+# The system is installed once and every run starts from an overlay of the
+# saved image (task xd4d). Two stages for Windows:
+#   win-installed  stage 1 "installed": the answer file's fresh install,
+#                  desktop reached, shut down cleanly - before SSH or anything
+#                  of rhYdesk.
+#   win-ready      stage 2 "ready": stage 1 plus working SSH, rhYdesk not
+#                  installed. A failure in stage 2 repeats only stage 2, from
+#                  an overlay of stage 1.
+# --fresh (release, or a changed answer file/ISO) proves the clean install
+# again: the new disk is installed under a temporary name and replaces the old
+# stage only after it has booted and passed its check. A good image is never
+# deleted before its replacement is proven.
+GOLDEN_ROOT="${GOLDEN_ROOT:-/media/rhy/data/vm-golden}"
+golden_expiry() {  # <name>: the saved image's evaluation expiry, empty when unknown
+    local f="$GOLDEN_ROOT/$1/info.json"
+    [ -f "$f" ] && python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("expiry",""))' "$f" 2>/dev/null
 }
 
-if [ "$FRESH" = 1 ] || [ ! -f "$BASE" ]; then
-    log "full install: removing the base disk and installing from the evaluation media"
-    rm -f "$BASE" "$WORKDIR/serial-win.log" "$OVERLAY"
-    boot_guest "$BASE" 0
-    grep -q RD47_WINDOWS_READY "$WORKDIR/serial-win.log" && grep -q RD47_SSHD_UP "$WORKDIR/serial-win.log" \
-        || fail "the fresh install never signalled its first-logon markers"
-    cp "$WORKDIR/serial-win.log" "$EVIDENCE/serial-fresh.log" 2>/dev/null || true
-    record clean-install-ssh 1 "the answer file installed Windows and brought OpenSSH up hands-off (serial markers RD47_WINDOWS_READY and RD47_SSHD_UP)"
-    # Shut the guest down cleanly and keep the installed disk read-only as base.
-    # The guest's sshd session channel closes on exec, so an in-guest shutdown
-    # never runs; drive ACPI powerdown over HMP and force-kill as the backstop
-    # so the fresh base is always kept, even when Windows ignores ACPI.
+boot_guest() {  # $1: disk to boot, $2: DISK_INSTALLED flag, $3: boot order (cd|c)
+    local tpm_state="$WORKDIR/swtpm-tpm" vars_file=""
+    [ -d "$OVERLAY.tpm" ] && tpm_state="$OVERLAY.tpm"
+    [ -f "$OVERLAY.vars" ] && vars_file="$OVERLAY.vars"
+    RHYDESK_WIN_WORKDIR="$WORKDIR" RHYDESK_WIN_BOOT_DISK="$1" \
+        RHYDESK_WIN_DISK_INSTALLED="$2" RHYDESK_WIN_BOOT_ORDER="${3:-cd}" \
+        RHYDESK_WIN_TPM_STATE="$tpm_state" RHYDESK_WIN_VARS_FILE="$vars_file" \
+        bash "$VM_WINDOWS/start-windows-vm.sh" >>"$GATE_LOG" 2>&1
+}
+make_overlay() {  # $1: golden stage name
+    rm -f "$OVERLAY" "$OVERLAY.tpm" "$OVERLAY.vars"
+    bash "$GOLDEN" overlay "$1" "$OVERLAY" >/dev/null || fail "overlay creation from $1 failed"
+    log "overlay $OVERLAY created from the golden image $1"
+}
+# Shut the guest down cleanly. The guest's sshd session channel closes on exec,
+# so an in-guest shutdown never runs; drive ACPI powerdown over HMP and
+# force-kill as the backstop so the disk is always left consistent.
+stop_guest() {
     ssh_win 'shutdown /s /t 0' >/dev/null 2>&1 || true
     python3 - "$WORKDIR/hmp-win.sock" <<'PY' >/dev/null 2>&1 || true
 import socket, sys
 s = socket.socket(socket.AF_UNIX); s.settimeout(5); s.connect(sys.argv[1])
 s.recv(65536); s.sendall(b"system_powerdown\n")
 PY
-    WIN_PID=$(cat "$WORKDIR/qemu-win.pid" 2>/dev/null || true)
+    local pid
+    pid=$(cat "$WORKDIR/qemu-win.pid" 2>/dev/null || true)
     for _ in $(seq 1 90); do
-        [ -z "$WIN_PID" ] || kill -0 "$WIN_PID" 2>/dev/null || break
+        [ -z "$pid" ] || kill -0 "$pid" 2>/dev/null || break
         sleep 1
     done
-    [ -z "$WIN_PID" ] || kill -9 "$WIN_PID" 2>/dev/null || true
+    [ -z "$pid" ] || kill -9 "$pid" 2>/dev/null || true
     rm -f "$WORKDIR/qemu-win.pid"
-    chmod 444 "$BASE" || fail "could not make the installed base disk read-only"
-    log "fresh install kept as a read-only base: $BASE"
-    make_overlay
-    boot_guest "$OVERLAY" 1
+}
+# The evaluation ends at a fixed date: read the real end date in the guest
+# (slmgr's time remaining), store it, and rebuild from the ISO 7 days before.
+# Never extended or worked around.
+read_eval_expiry() {
+    local dlv days
+    dlv=$(ssh_win 'cscript //nologo C:\Windows\System32\slmgr.vds /dlv' 2>/dev/null | tr -d '\r')
+    days=$(printf '%s\n' "$dlv" | grep -oiE 'time remaining[^0-9]*[0-9]+' | grep -oE '[0-9]+' | tail -1)
+    [ -n "$days" ] && date -u -d "+$days days" +%F
+}
+
+STAGE1_PATH=$(bash "$GOLDEN" get "$WIN_STAGE1" 2>/dev/null || true)
+STAGE2_PATH=$(bash "$GOLDEN" get "$WIN_STAGE2" 2>/dev/null || true)
+FORCE_FRESH=0
+EXPIRY=$(golden_expiry "$WIN_STAGE2")
+[ -z "$EXPIRY" ] && EXPIRY=$(golden_expiry "$WIN_STAGE1")
+if [ -n "$EXPIRY" ]; then
+    now=$(date -u +%s)
+    exp_s=$(date -u -d "$EXPIRY" +%s 2>/dev/null || echo "")
+    if [ -n "$exp_s" ] && [ "$now" -ge $((exp_s - 7 * 86400)) ]; then
+        log "the evaluation expires $EXPIRY; the rebuild window (7 days before) opened"
+        FORCE_FRESH=1
+    fi
+fi
+
+if [ "$FRESH" = 1 ] || [ "$FORCE_FRESH" = 1 ] || { [ -z "$STAGE1_PATH" ] && [ -z "$STAGE2_PATH" ]; }; then
+    # ---- full install: the clean-install proof onto a temporary disk ----
+    log "full install: installing Windows from the evaluation media onto $BASE"
+    rm -f "$BASE" "$WORKDIR/serial-win.log" "$OVERLAY" "$OVERLAY.tpm"
+    boot_guest "$BASE" 0 cd || fail "the Windows VM never reached a usable SSH (see $GATE_LOG)"
+    grep -q RD47_WINDOWS_READY "$WORKDIR/serial-win.log" \
+        || fail "the fresh install never reached its desktop (no RD47_WINDOWS_READY)"
+    cp "$WORKDIR/serial-win.log" "$EVIDENCE/serial-fresh.log" 2>/dev/null || true
+    record clean-install-desktop 1 "the answer file installed Windows and reached the desktop hands-off (serial marker RD47_WINDOWS_READY)"
+    EVAL_EXPIRY=$(read_eval_expiry || true)
+    log "evaluation end date in the guest: ${EVAL_EXPIRY:-unknown}"
+    stop_guest
+    # The installed disk is proven bootable before it replaces any old image:
+    # an overlay of it boots and reaches SSH (the first-logon OpenSSH and the
+    # Run-key listener). Only then does it become the saved stage 1.
+    qemu-img create -f qcow2 -F qcow2 -b "$BASE" "$OVERLAY" >/dev/null || fail "stage 1 check overlay failed"
+    boot_guest "$OVERLAY" 1 c || fail "the installed disk never reached SSH on its overlay check boot"
+    record clean-install-ssh 1 "the installed disk boots from an overlay and reaches SSH hands-off"
+    GOLDEN_ISO="$WIN_ISO" GOLDEN_STAGE=installed GOLDEN_EXPIRY="$EVAL_EXPIRY" \
+        GOLDEN_TPM="$WORKDIR/swtpm-tpm" \
+        GOLDEN_QEMU_OPTS="ram=${VM_RAM_MB} smp=4 disk=${DISK_SIZE} tpm=swtpm2" \
+        bash "$GOLDEN" save "$WIN_STAGE1" "$BASE" || fail "saving stage 1 failed"
+    stop_guest
+    # ---- stage 2 ready: stage 1 plus working SSH, rhYdesk not installed ----
+    make_overlay "$WIN_STAGE1"
+    boot_guest "$OVERLAY" 1 c || fail "stage 2 never reached SSH (see $GATE_LOG)"
+    stop_guest
+    GOLDEN_ISO="$WIN_ISO" GOLDEN_STAGE=ready GOLDEN_EXPIRY="$EVAL_EXPIRY" \
+        GOLDEN_TPM="$OVERLAY.tpm" \
+        GOLDEN_QEMU_OPTS="ram=${VM_RAM_MB} smp=4 disk=${DISK_SIZE} tpm=swtpm2" \
+        bash "$GOLDEN" save "$WIN_STAGE2" "$OVERLAY" || fail "saving stage 2 failed"
+    make_overlay "$WIN_STAGE2"
+    boot_guest "$OVERLAY" 1 c || fail "the stage 2 overlay never reached SSH (see $GATE_LOG)"
 else
-    make_overlay
-    boot_guest "$OVERLAY" 1
-    record clean-install-ssh 1 "SSH up on the installed base disk (overlay boot; the full answer-file install is proven by a --fresh run)"
+    # ---- overlay path: every run starts from the saved image ----
+    if [ -n "$STAGE2_PATH" ]; then
+        make_overlay "$WIN_STAGE2"
+        if boot_guest "$OVERLAY" 1 c; then
+            record clean-install-ssh 1 "SSH up from the golden stage 2 overlay"
+        else
+            log "stage 2 boot failed; repeating only stage 2 from an overlay of stage 1"
+            stop_guest
+            make_overlay "$WIN_STAGE1"
+            boot_guest "$OVERLAY" 1 c || fail "the repeated stage 2 never reached SSH (see $GATE_LOG)"
+            record clean-install-ssh 1 "SSH up after repeating stage 2 from a stage 1 overlay"
+        fi
+    else
+        make_overlay "$WIN_STAGE1"
+        boot_guest "$OVERLAY" 1 c || fail "the stage 1 overlay never reached SSH (see $GATE_LOG)"
+        record clean-install-ssh 1 "SSH up from the golden stage 1 overlay; saving stage 2"
+        stop_guest
+        GOLDEN_ISO="$WIN_ISO" GOLDEN_STAGE=ready GOLDEN_EXPIRY="$(golden_expiry "$WIN_STAGE1")" \
+            GOLDEN_TPM="$OVERLAY.tpm" \
+            GOLDEN_QEMU_OPTS="ram=${VM_RAM_MB} smp=4 disk=${DISK_SIZE} tpm=swtpm2" \
+            bash "$GOLDEN" save "$WIN_STAGE2" "$OVERLAY" || fail "saving stage 2 failed"
+        make_overlay "$WIN_STAGE2"
+        boot_guest "$OVERLAY" 1 c || fail "the stage 2 overlay never reached SSH (see $GATE_LOG)"
+    fi
 fi
 log "Windows VM is up and reachable over SSH"
 
