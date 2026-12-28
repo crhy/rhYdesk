@@ -1582,6 +1582,147 @@ mod tests {
         ScopeFlags::from_flags([ScopeFlag::View, ScopeFlag::Control])
     }
 
+    /// Task rk11 step 12: the exact bytes a 0.1.0-17 viewer sends and accepts.
+    /// Its hello carries only `v` and `public_key`; its request is
+    /// `{"scope":["view","control"]}`; its consent parser is
+    /// `deny_unknown_fields` over `{granted, reason}`. The host's `system`
+    /// answer (issue #5) is an unknown field there and breaks the whole parse -
+    /// "malformed consent result" - losing the session before a single frame.
+    /// The host answers only a controller that announced it reads the answer, so
+    /// the old viewer's approval carries no `system` and parses whole; a viewer
+    /// that announces its system gets the host's answer.
+    #[test]
+    fn an_old_viewer_gets_the_consent_its_parser_reads() {
+        let dir = testutil::temp_dir("old-viewer-consent");
+        let host_keys = StaticKeys::generate();
+        let host = Identity::generate();
+        let host_key = host.public_key();
+        let controller = Identity::generate();
+        GrantStore::open(&dir)
+            .unwrap()
+            .issue(
+                *host.device_id(),
+                *controller.device_id(),
+                "Road laptop",
+                ScopeFlags::from_flags([
+                    ScopeFlag::View,
+                    ScopeFlag::Control,
+                    ScopeFlag::Clipboard,
+                ]),
+                None,
+            )
+            .unwrap();
+        let ui = Arc::new(FixedHostUi::new(ConsentDecision::approved(view_and_control())));
+        let (hub, addr) = spawn_hub(
+            &dir,
+            host,
+            &host_keys,
+            Arc::clone(&ui) as Arc<dyn HostUi>,
+            Arc::new(NullFrameSource),
+            Arc::new(NoopInputSink),
+        );
+
+        // The old viewer's hello: only v and public_key, the exact bytes.
+        let mut stream = TcpStream::connect(&addr).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(30)))
+            .unwrap();
+        let hello = serde_json::json!({
+            "v": HELLO_VERSION,
+            "public_key": hex_encode(controller.public_key().as_bytes()),
+        });
+        crate::protocol::write_bounded(
+            &mut stream,
+            &serde_json::to_vec(&hello).unwrap(),
+            HELLO_MAX_BYTES,
+        )
+        .unwrap();
+        let ack = readack(&mut stream).unwrap();
+        assert!(ack.is_ok());
+        let mut session = connect(
+            &controller,
+            &StaticKeys::generate(),
+            &SessionConfig::new(host_key).with_remote_static_key(host_keys.public()),
+            stream,
+        )
+        .unwrap();
+
+        // The old viewer's request: scope only, the exact bytes.
+        let request = serde_json::json!({"scope": ["view", "control"]});
+        let mut message = vec![KIND_REQUEST];
+        message.extend_from_slice(&serde_json::to_vec(&request).unwrap());
+        session.send(&message).unwrap();
+
+        // The approval bytes, read raw: the old viewer's parser is a struct
+        // with deny_unknown_fields over granted and reason.
+        let mut buffer = Vec::new();
+        loop {
+            session.recv(&mut buffer).unwrap();
+            match buffer.first().copied() {
+                Some(KIND_ENDPOINTS) => continue,
+                Some(KIND_CONSENT) => break,
+                _ => panic!("expected a consent result"),
+            }
+        }
+        let consent_bytes = buffer[1..].to_vec();
+        let value: serde_json::Value = serde_json::from_slice(&consent_bytes).unwrap();
+        assert!(
+            value.get("system").is_none(),
+            "the old viewer cannot read a system answer: {value}"
+        );
+
+        #[derive(serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct OldConsentResult {
+            granted: Vec<String>,
+            reason: Option<String>,
+        }
+        let old: OldConsentResult =
+            serde_json::from_slice(&consent_bytes).expect("the old viewer reads the approval");
+        assert_eq!(old.granted, vec!["view".to_string(), "control".to_string()]);
+        assert!(old.reason.is_none());
+        let _ = session.close();
+
+        // The one-controller slot frees when the first session's thread ends.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while hub.active_device().is_some() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        // A viewer that announces its system (issue #5) gets the host's answer.
+        let mut stream = TcpStream::connect(&addr).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(30)))
+            .unwrap();
+        crate::protocol::write_bounded(
+            &mut stream,
+            &serde_json::to_vec(&hello).unwrap(),
+            HELLO_MAX_BYTES,
+        )
+        .unwrap();
+        let ack = readack(&mut stream).unwrap();
+        assert!(ack.is_ok());
+        let mut session = connect(
+            &controller,
+            &StaticKeys::generate(),
+            &SessionConfig::new(host_key).with_remote_static_key(host_keys.public()),
+            stream,
+        )
+        .unwrap();
+        let mut request = SessionRequest::new(&["view".to_string(), "control".to_string()]);
+        request.system = Some(System::local());
+        let mut message = vec![KIND_REQUEST];
+        message.extend_from_slice(&serde_json::to_vec(&request).unwrap());
+        session.send(&message).unwrap();
+        let consent = recv_consent(&mut session).unwrap();
+        assert!(
+            consent.system.is_some(),
+            "an announcing viewer gets the host's system answer"
+        );
+        let _ = session.close();
+        hub.stop();
+    }
+
     // ---- qr3c: only a phone paired directly by QR gets a mesh key ----
     //
     // The rule: the session's controller gets a key only when its own grant

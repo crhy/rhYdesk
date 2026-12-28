@@ -492,7 +492,14 @@ pub fn establish_with_dial(
         return Err(CoreError::Protocol("expected a consent result".into()));
     }
     let result: ConsentResult = serde_json::from_slice(&buffer[1..])
-        .map_err(|_| CoreError::Protocol("malformed consent result".into()))?;
+        .map_err(|_| {
+            // Task rk11 step 12: the host answered in a form this viewer cannot
+            // read - this computer runs an older rhYdesk than the host. Say so
+            // in plain words, naming the computer to update.
+            CoreError::Protocol(
+                "the host's consent answer is in a form this viewer cannot read - update rhYdesk on this computer".into(),
+            )
+        })?;
     // Issue #5: remember what the host runs, cleaned because it came from the
     // other side, so the computer list can draw its logo. Refreshed at every
     // connection; a host before that field answers nothing and the record keeps
@@ -1209,6 +1216,112 @@ mod tests {
         // The host's system is stored, cleaned, for the computer list to draw.
         let record = computers.get(&host_device).unwrap();
         assert_eq!(record.system(), Some(&host_system.clean()));
+        host.join().unwrap();
+        cleanup(&dir);
+    }
+
+    /// Task rk11 step 12: the new viewer ignores unknown scope names - a host
+    /// may grant a scope this viewer has never heard of, and the viewer reads
+    /// the scopes it knows and drops the rest. An answer the viewer's parser
+    /// cannot read at all (a field it does not know) says in plain words which
+    /// computer needs the update, instead of failing silently.
+    #[test]
+    fn a_new_viewer_ignores_unknown_scopes_and_names_the_update() {
+        let host_identity = Identity::generate();
+        let host_keys = StaticKeys::generate();
+        let host_public = *host_identity.public_key().as_bytes();
+        let host_static = *host_keys.public();
+        let host_device = DeviceId::from_public_key(&host_public);
+        let client_identity = Identity::generate();
+        let client_keys = StaticKeys::generate();
+
+        // A host that takes two connections: the first grants a scope the
+        // viewer has never heard of, the second answers with a field the
+        // viewer's parser does not know.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let host = thread::spawn(move || {
+            for connection in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                let hello_bytes = read_bounded(&mut stream, HELLO_MAX_BYTES).unwrap();
+                let hello: Hello = serde_json::from_slice(&hello_bytes).unwrap();
+                let key_bytes: [u8; 32] =
+                    hex_decode(&hello.public_key).unwrap().try_into().unwrap();
+                write_bounded(
+                    &mut stream,
+                    &serde_json::to_vec(&HelloAck::ok()).unwrap(),
+                    HELLO_MAX_BYTES,
+                )
+                .unwrap();
+                let mut session = accept(
+                    &host_identity,
+                    &host_keys,
+                    &SessionConfig::new(VerifyingKey::from_bytes(&key_bytes).unwrap()),
+                    stream,
+                )
+                .unwrap();
+                let mut buffer = Vec::new();
+                session.recv(&mut buffer).unwrap();
+                let mut message = vec![KIND_CONSENT];
+                if connection == 0 {
+                    let decision = ConsentResult::approved(&[
+                        "view".to_string(),
+                        "control".to_string(),
+                        "clipboard".to_string(),
+                        "brand-new-scope".to_string(),
+                    ]);
+                    message.extend_from_slice(&serde_json::to_vec(&decision).unwrap());
+                } else {
+                    let raw = serde_json::json!({"granted": ["view"], "bogus": 1});
+                    message.extend_from_slice(&serde_json::to_vec(&raw).unwrap());
+                }
+                session.send(&message).unwrap();
+            }
+        });
+
+        let dir = temp_dir("unknown-scope");
+        let mut computers = Computers::open(&dir).unwrap();
+        host_record(
+            &mut computers,
+            host_device,
+            host_public,
+            host_static,
+            addr(&format!("127.0.0.1:{port}")),
+        );
+        let options = ClientOptions {
+            name: "Road".into(),
+            host: None,
+            port: None,
+            rate_hz: None,
+            width: None,
+            height: None,
+            i444: false,
+            ticket: None,
+            self_name: String::new(),
+            mesh_join: None,
+        };
+        let established = establish(&mut computers, &client_identity, &client_keys, options.clone(), &mut |_| {})
+            .unwrap();
+        assert!(established.control, "the known control scope is read");
+        assert!(established.clipboard, "the known clipboard scope is read");
+        let error = match establish(
+            &mut computers,
+            &client_identity,
+            &client_keys,
+            options,
+            &mut |_| {},
+        ) {
+            Ok(_) => panic!("the unreadable answer ended the session"),
+            Err(error) => error,
+        };
+        assert_eq!(
+            error.to_string(),
+            "protocol error: the host's consent answer is in a form this viewer cannot read - update rhYdesk on this computer",
+            "the unreadable answer names the computer to update"
+        );
         host.join().unwrap();
         cleanup(&dir);
     }

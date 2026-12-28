@@ -490,8 +490,23 @@ pub fn handle_connection(
     if message_kind(&buffer)? != KIND_REQUEST {
         return Err(DaemonError::Protocol("expected a session request".into()));
     }
-    let request: SessionRequest = serde_json::from_slice(&buffer[1..])
-        .map_err(|_| DaemonError::Protocol("malformed session request".into()))?;
+    let request: SessionRequest = match serde_json::from_slice(&buffer[1..]) {
+        Ok(request) => request,
+        Err(_) => {
+            // Task rk11 step 12: the viewer asks in a form this host cannot
+            // read - its computer runs a newer rhYdesk than this host. Say so in
+            // plain words, naming the computer to update, instead of closing
+            // silently: the denial parses on every viewer, old and new.
+            let _ = send_consent(
+                &mut session,
+                &ConsentResult::denied(
+                    "the viewer's request is in a form this host cannot read - update rhYdesk on the viewer's computer",
+                ),
+            );
+            let _ = session.close();
+            return Ok(());
+        }
+    };
 
     // Issue #5 step 4: the controller says what it is called now, inside the
     // session. A name pairing stored wrong is corrected here - in the computer
@@ -879,9 +894,15 @@ fn consent_phase(
     }
 
     // Issue #5: answer the controller's question about what this host runs,
-    // inside the session, so its computer list can show which system the host is.
+    // inside the session, so its computer list can show which system the host
+    // is. Task rk11 step 12: only a controller that announced it reads the
+    // answer gets one - a viewer before that field refuses the whole consent
+    // (its parser denies unknown fields) and loses the session before a single
+    // frame arrives.
     let mut approval = ConsentResult::approved(&scope_names(effective));
-    approval.system = Some(System::local());
+    if request.system.is_some() {
+        approval.system = Some(System::local());
+    }
     send_consent(session, &approval)?;
     Ok(Some(Negotiated {
         scope: effective,
