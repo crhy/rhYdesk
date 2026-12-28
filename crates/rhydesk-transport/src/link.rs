@@ -135,6 +135,7 @@ mod tests {
     fn a_link_reads_and_writes_its_peer() {
         let (mut client, mut server) = tcp_pair();
         client.write_all(b"hello").unwrap();
+        client.shutdown().unwrap();
         let mut got = Vec::new();
         server.read_to_end(&mut got).unwrap();
         assert_eq!(got, b"hello");
