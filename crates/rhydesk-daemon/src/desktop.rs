@@ -1997,33 +1997,43 @@ mod tests {
 
         // Full-screen motion: a large rectangle repainted every 25 ms is a
         // change at every capture, so the screen is grabbed at the pace, and
-        // the frames are drained like a viewer's.
-        let before = source.captures();
-        let motion_end = Instant::now() + Duration::from_secs(2);
+        // the frames are drained like a viewer's. The grabs are compared with
+        // the repaints the test really made: at least half. The other tests
+        // run beside this one and can take the processor for a moment (GitHub's
+        // runner once grabbed 34 of 78), so one of three windows has to reach
+        // it. A capture that is slow by itself misses all three.
         let mut top = true;
-        let mut repaints = 0u64;
-        while Instant::now() < motion_end {
-            fill_rect(
-                &conn,
-                0,
-                if top { 0 } else { 400 },
-                1024,
-                400,
-                if top { 0x336699 } else { 0x996633 },
-            );
-            repaints += 1;
-            top = !top;
-            while source.try_frame().is_some() {}
-            std::thread::sleep(Duration::from_millis(25));
+        let mut windows = Vec::new();
+        for _ in 0..3 {
+            let before = source.captures();
+            let motion_end = Instant::now() + Duration::from_secs(2);
+            let mut repaints = 0u64;
+            while Instant::now() < motion_end {
+                fill_rect(
+                    &conn,
+                    0,
+                    if top { 0 } else { 400 },
+                    1024,
+                    400,
+                    if top { 0x336699 } else { 0x996633 },
+                );
+                repaints += 1;
+                top = !top;
+                while source.try_frame().is_some() {}
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            windows.push((source.captures() - before, repaints));
+            if windows
+                .last()
+                .is_some_and(|(grabs, made)| grabs * 2 >= *made)
+            {
+                break;
+            }
         }
-        let motion_grabs = source.captures() - before;
-        // A slow machine makes fewer repaints in the window (GitHub's runner
-        // grabbed 26 of the ~40 it managed), so the grabs are compared with
-        // the repaints the test really made: at least the present share, half
-        // (40 of 80). A slow capture on a fast machine still fails.
+        let (motion_grabs, repaints) = windows[windows.len() - 1];
         assert!(
             motion_grabs * 2 >= repaints,
-            "full-screen motion grabbed {motion_grabs} of {repaints} repaints in 2 s"
+            "full-screen motion never grabbed half the repaints in 2 s: {windows:?}"
         );
         assert!(
             motion_grabs > static_grabs * 10,
