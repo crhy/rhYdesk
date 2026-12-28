@@ -14,6 +14,12 @@ path = "src/main.rs"
 name = "rhydesk_daemon"
 path = "src/lib.rs"
 
+# Task tr2's capture-pipeline bench: run with `cargo bench -p rhydesk-daemon
+# --bench pipeline`; the gate compiles it but does not run it.
+[[bench]]
+name = "pipeline"
+harness = false
+
 [features]
 # The GTK4 consent prompt and host strip (task rd12 stopgap; the Flutter UI
 # replaces it in rd15). Off by default: building it needs libgtk-4-dev.

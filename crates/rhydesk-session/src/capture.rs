@@ -312,6 +312,13 @@ impl Capturer {
         changed
     }
 
+    /// Whether the server tracks screen damage (task tr2): when true,
+    /// [`Self::screen_changed`] answering true means pixels really moved, so
+    /// the host can skip comparing the whole frame against the last one.
+    pub fn change_tracking(&self) -> bool {
+        self.damage.is_some()
+    }
+
     /// The current frame timestamp in milliseconds, for a frame encoded
     /// without a grab (issue #35's liveness frame).
     pub fn timestamp_ms(&mut self) -> u64 {

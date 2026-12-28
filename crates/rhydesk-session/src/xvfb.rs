@@ -216,7 +216,7 @@ impl Xvfb {
     /// announces a display (the test then skips) - unless
     /// `RHYDESK_REQUIRE_XVFB=1` is set, where the absence fails the test.
     pub fn start() -> Option<Xvfb> {
-        Self::spawn(Some(x_access()))
+        Self::spawn(Some(x_access()), 1024, 768)
     }
 
     /// Start a private Xvfb without taking [`x_access`]. A test that drives two
@@ -224,10 +224,25 @@ impl Xvfb {
     /// [`x_access`] itself for the whole test and starts each server with this.
     /// The same `RHYDESK_REQUIRE_XVFB=1` rule applies as in [`Xvfb::start`].
     pub fn start_unlocked() -> Option<Xvfb> {
-        Self::spawn(None)
+        Self::spawn(None, 1024, 768)
     }
 
-    fn spawn(access: Option<std::sync::MutexGuard<'static, ()>>) -> Option<Xvfb> {
+    /// As [`Xvfb::start`], on a screen of `width` x `height` (task tr2's
+    /// 1080p/1440p capture bench): the same skip-or-fail rule applies.
+    pub fn start_at(width: u32, height: u32) -> Option<Xvfb> {
+        Self::spawn(Some(x_access()), width, height)
+    }
+
+    /// As [`Xvfb::start_unlocked`], on a screen of `width` x `height`.
+    pub fn start_unlocked_at(width: u32, height: u32) -> Option<Xvfb> {
+        Self::spawn(None, width, height)
+    }
+
+    fn spawn(
+        access: Option<std::sync::MutexGuard<'static, ()>>,
+        width: u32,
+        height: u32,
+    ) -> Option<Xvfb> {
         init_x_threads();
         let mut fds: [raw::c_int; 2] = [0; 2];
         if unsafe {
@@ -263,7 +278,7 @@ impl Xvfb {
             .arg("-noreset")
             .arg("-screen")
             .arg("0")
-            .arg("1024x768x24")
+            .arg(format!("{width}x{height}x24"))
             .stdin(Stdio::from(stdin_file))
             .stdout(Stdio::null())
             .stderr(Stdio::null())
