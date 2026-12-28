@@ -263,11 +263,17 @@ net user rd47 Rd47-gate-Passw0rd /y >nul 2>&1
 echo sidtest > C:\rd47\sidtest.txt
 icacls C:\rd47\sidtest.txt /setowner rd47 >nul 2>&1
 whoami /user >nul 2>&1
-rem Primary listener: plain sshd as the logon user, stdout to a file. It binds
-rem 22 and stays running. The gate's ssh probe connects; if the session closes,
-rem the trace is in C:\rd47\sshd-run.log (extracted from the disk after the run).
+rem Primary listener: the sshd service as LocalSystem. The logon-user sshd
+rem authenticates rd47 but CreateProcessAsUserW fails with 1314 (no logon
+rem session for the duplicated token in a workgroup); the SYSTEM service
+rem issues rd47's token through the LSA and the session process starts. The
+rem earlier 1067 service failures had user-owned host keys and the default
+rem config's Match Group administrators; both are fixed above.
 taskkill /im sshd.exe /f >nul 2>&1
-start "" /min cmd.exe /c "C:\Progra~1\OpenSSH\sshd.exe -d -ddd 1>>C:\rd47\sshd-run.log 2>&1"
+sc.exe create sshd binPath= "C:\Program Files\OpenSSH\sshd.exe" start= auto obj= "LocalSystem" DisplayName= "OpenSSH SSH Server" >nul
+sc.exe description sshd "rhYdesk gate sshd" >nul
+sc.exe failure sshd reset= 86400 actions= restart/5000/restart/5000/restart/5000 >nul
+net start sshd
 reg add "HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Run" /v rd47sshd /d "C:\Progra~1\OpenSSH\sshd.exe" /f >nul
 >COM1 echo RD47_STEP_SSHD_START
 set TRY=0
