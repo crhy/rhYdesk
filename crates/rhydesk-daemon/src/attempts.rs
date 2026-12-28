@@ -157,7 +157,20 @@ impl AttemptLog {
     /// is counted, not shown one connection at a time.
     pub fn record(&self, attempt: &Attempt, now: u64) -> Gate {
         let mut log = lock_state(&self.inner, "attempt log");
-        log.entries.push(attempt.clone());
+        // Task rz2b step 2: a stranger - one that proved no paired key - is
+        // logged at most one line per address and day, so a scanner knocking
+        // all day does not fill the record. A proven key (a device) is always
+        // kept: those are the cases that mean something. The duplicate only
+        // withholds the record line; the warning gate below still runs for
+        // every knock, so a scan is counted even when the record keeps one.
+        let duplicate_stranger = attempt.device.is_none()
+            && log.entries.iter().any(|entry| {
+                entry.device.is_none()
+                    && day_key(&entry.peer, entry.time) == day_key(&attempt.peer, attempt.time)
+            });
+        if !duplicate_stranger {
+            log.entries.push(attempt.clone());
+        }
         let cutoff = now.saturating_sub(ATTEMPT_KEEP_SECS);
         log.entries.retain(|entry| entry.time >= cutoff);
         if log.entries.len() > ATTEMPTS_MAX {
@@ -268,6 +281,14 @@ fn ip_key(peer: &str) -> String {
         Ok(addr) => addr.ip().to_string(),
         Err(_) => peer.to_string(),
     }
+}
+
+/// The address and the day, for the one-line-per-stranger-per-day record
+/// (task rz2b step 2): the port never separates two knocks from the same place.
+/// The key is [`ip_key`], so the mesh sentinel (loopback, port 0) is its own
+/// address and does not fold into a program on this computer.
+fn day_key(peer: &str, time: u64) -> String {
+    format!("{}/{}", ip_key(peer), time / 86_400)
 }
 
 /// The warning's time in plain words: "2026-12-23 17:05:44 UTC". The daemon
@@ -611,15 +632,18 @@ mod tests {
             serde_json::from_slice(&std::fs::read(dir.join("attempts.json")).unwrap()).unwrap()
         };
         log.record(&attempt("203.0.113.9:4000", AttemptReason::Busy), 1_000);
-        for _ in 0..4 {
-            log.record(&attempt("203.0.113.9:4001", AttemptReason::Busy), 1_001);
+        for host in 10..14 {
+            log.record(
+                &attempt(&format!("203.0.113.{host}:4001"), AttemptReason::Busy),
+                1_001,
+            );
         }
         assert_eq!(
             read(&log).entries.len(),
             1,
             "within five seconds the file is written once"
         );
-        log.record(&attempt("203.0.113.9:4002", AttemptReason::Busy), 1_005);
+        log.record(&attempt("203.0.113.14:4002", AttemptReason::Busy), 1_005);
         assert_eq!(
             read(&log).entries.len(),
             6,
@@ -656,6 +680,29 @@ mod tests {
         // A different address warns on its own.
         let other = log.record(&attempt("198.51.100.4:4000", AttemptReason::Busy), 1_000);
         assert!(other.warn && other.more == 0);
+        testutil::cleanup(&dir);
+    }
+
+    /// Task rz2b step 2: a stranger - one that proved no paired key - is logged
+    /// at most one line per address and day, so a scanner knocking all day does
+    /// not fill the record. A proven key is always kept.
+    #[test]
+    fn a_stranger_is_logged_one_line_per_address_per_day() {
+        let dir = testutil::temp_dir("attempts-stranger-day");
+        let log = AttemptLog::open(&dir);
+        // Five knocks from one stranger address on one day: one line.
+        for port in 4000..4005 {
+            log.record(
+                &attempt(&format!("203.0.113.9:{port}"), AttemptReason::Busy),
+                1_000,
+            );
+        }
+        assert_eq!(log.entries().len(), 1, "one line per stranger per day");
+        // A proven key from the same address on the same day is kept in full.
+        let mut known = attempt("203.0.113.9:4009", AttemptReason::Revoked);
+        known.device = Some(DeviceId::from_public_key(&[7u8; 32]));
+        log.record(&known, 1_000);
+        assert_eq!(log.entries().len(), 2, "a proven key is always kept");
         testutil::cleanup(&dir);
     }
 

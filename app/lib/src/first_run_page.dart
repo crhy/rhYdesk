@@ -1,8 +1,11 @@
+import 'dart:async';
 import 'dart:io';
 
+import 'package:flutter/foundation.dart';
 import 'package:material_ui/material_ui.dart';
 
 import 'controller.dart';
+import 'device_name.dart';
 import 'dialogs.dart';
 import 'widgets.dart';
 
@@ -15,17 +18,25 @@ class FirstRunPage extends StatefulWidget {
 
   final Controller controller;
 
+  /// The name the first run offers pre-filled, overriding the machine's own
+  /// name. Tests set it so the golden screenshots do not depend on the host's
+  /// hostname (task rz2b step 9).
+  @visibleForTesting
+  static String? computerName;
+
   @override
   State<FirstRunPage> createState() => _FirstRunPageState();
 }
 
 class _FirstRunPageState extends State<FirstRunPage> {
   // The computer's own name (task rq1 step 6): the start screen offers a name
-  // already filled in, so the first run needs no typing to begin.
-  final TextEditingController _name = TextEditingController(text: _computerName());
+  // already filled in, so the first run needs no typing to begin. A test sets
+  // [FirstRunPage.computerName] for a fixed picture; a phone refills with the
+  // name its owner gave it once the platform answers (task rz2b step 8).
+  final TextEditingController _name =
+      TextEditingController(text: FirstRunPage.computerName ?? _platformName());
 
-  /// The platform's own host name, or an empty string when it has none.
-  static String _computerName() {
+  static String _platformName() {
     try {
       return Platform.localHostname;
     } on Object {
@@ -36,6 +47,19 @@ class _FirstRunPageState extends State<FirstRunPage> {
   /// The sign-in startup preference (issue #7): on by default, applied once
   /// the identity exists.
   bool _startup = true;
+
+  @override
+  void initState() {
+    super.initState();
+    if (FirstRunPage.computerName == null &&
+        defaultTargetPlatform == TargetPlatform.android) {
+      unawaited(DeviceName().machineName().then((name) {
+        if (mounted && _name.text.isEmpty) {
+          _name.text = name;
+        }
+      }));
+    }
+  }
 
   @override
   void dispose() {

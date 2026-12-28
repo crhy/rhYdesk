@@ -6,11 +6,14 @@
 @Tags(['golden'])
 library;
 
-import 'package:material_ui/material_ui.dart' show Size;
+import 'dart:io';
+
+import 'package:material_ui/material_ui.dart' show Size, TextField;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:rhydesk/src/app.dart';
 import 'package:rhydesk/src/controller.dart';
 import 'package:rhydesk/src/fake_backend.dart';
+import 'package:rhydesk/src/first_run_page.dart';
 import 'package:rhydesk/src/native/api.dart';
 import 'package:rhydesk/src/native/flows.dart';
 import 'package:rhydesk/src/native/wallet.dart';
@@ -51,6 +54,10 @@ void main() {
     addTearDown(tester.view.resetPhysicalSize);
     addTearDown(tester.view.resetDevicePixelRatio);
 
+    // A fixed name, so the picture does not depend on the host's hostname.
+    FirstRunPage.computerName = 'Road laptop';
+    addTearDown(() => FirstRunPage.computerName = null);
+
     final controller = Controller(backend: FakeBackend(), clock: () => now);
     addTearDown(controller.dispose);
     await tester.pumpWidget(RhYdeskApp(controller: controller));
@@ -58,6 +65,20 @@ void main() {
     await expectLater(
       find.byType(RhYdeskApp),
       matchesGoldenFile('../../docs/screens/rq1/rq1-first-run-light.png'),
+    );
+  });
+
+  testWidgets('rq1 first run: the real host name is offered when no test name is set',
+      (tester) async {
+    FirstRunPage.computerName = null;
+    final controller = Controller(backend: FakeBackend(), clock: () => now);
+    addTearDown(controller.dispose);
+    await tester.pumpWidget(RhYdeskApp(controller: controller));
+    await tester.pumpAndSettle();
+    expect(
+      tester.widget<TextField>(find.byType(TextField)).controller!.text,
+      Platform.localHostname,
+      reason: 'the first run offers the computer\'s own name',
     );
   });
 

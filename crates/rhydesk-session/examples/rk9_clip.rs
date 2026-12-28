@@ -1,13 +1,22 @@
 //! rk9 repro helper: copy or read text on one X display through the product's
 //! own clipboard seam, the way a desktop clipboard manager does. `--set` claims
 //! the CLIPBOARD selection and keeps serving paste requests; `--get` reads the
-//! current owner's text once.
+//! current owner's text once. The X11 seam is Linux-only, so the example body
+//! builds only there; elsewhere the binary is empty.
 
+#[cfg(target_os = "linux")]
 use std::time::Duration;
 
+#[cfg(target_os = "linux")]
 use rhydesk_session::{ClipboardGrant, SessionClipboard};
 
 fn main() {
+    #[cfg(target_os = "linux")]
+    linux_main();
+}
+
+#[cfg(target_os = "linux")]
+fn linux_main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut display: Option<String> = None;
     let mut set: Option<String> = None;

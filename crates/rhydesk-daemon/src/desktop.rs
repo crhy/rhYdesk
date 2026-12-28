@@ -410,6 +410,9 @@ pub struct DesktopFrameSource {
     i444_wanted: AtomicBool,
     /// NVENC failed to open on this host once; do not retry every session.
     nvenc_failed: AtomicBool,
+    /// Whether the screen has settled: the settle frames after the last
+    /// change are all encoded, so a still screen costs no more grabs.
+    settled: AtomicBool,
     /// Issue #35's counts, kept across encoder restarts: screen grabs
     /// performed, grabs the change signal flagged as moved, encoder runs, and
     /// wire bytes queued for the viewer.
@@ -461,6 +464,7 @@ impl Default for DesktopFrameSource {
             h264_wanted: AtomicBool::new(false),
             i444_wanted: AtomicBool::new(false),
             nvenc_failed: AtomicBool::new(false),
+            settled: AtomicBool::new(false),
             captures: AtomicU64::new(0),
             changes: AtomicU64::new(0),
             encoded: AtomicU64::new(0),
@@ -569,6 +573,14 @@ impl DesktopFrameSource {
     /// Screen grabs performed since start (issue #35's measurement).
     pub fn captures(&self) -> u64 {
         self.captures.load(Ordering::Relaxed)
+    }
+
+    /// Whether the screen has settled since the last change: the settle
+    /// frames are all encoded, so a still screen costs no more grabs. A test
+    /// waits on this instead of the clock: however long a slow host takes,
+    /// the settle is counted in frames, not in seconds.
+    pub fn settled(&self) -> bool {
+        self.settled.load(Ordering::Relaxed)
     }
 
     /// Grabs the change signal flagged as moved, or forced frames the signal
@@ -757,6 +769,9 @@ impl DesktopFrameSource {
                         source.captures.fetch_add(outcome.grabs, Ordering::Relaxed);
                         source.changes.fetch_add(outcome.changes, Ordering::Relaxed);
                         source.encoded.fetch_add(outcome.encodes, Ordering::Relaxed);
+                        source
+                            .settled
+                            .store(worker.still.settled(), Ordering::Relaxed);
                         source.record_stages(&timings);
                         // Issue #33: the pipeline's work for this frame, and
                         // whether the queue's age says the producer outran the
@@ -1019,6 +1034,12 @@ impl StillScreen {
     /// the capture backend is not grabbed at all (issue #35).
     fn settling(&self) -> bool {
         self.sharpened.is_some_and(|frames| frames < SETTLE_FRAMES)
+    }
+
+    /// Whether the settle frames after the last change are all encoded.
+    /// `false` before the first frame.
+    fn settled(&self) -> bool {
+        self.sharpened.is_some_and(|frames| frames >= SETTLE_FRAMES)
     }
 
     /// The stored pixels for a liveness frame when one is due at `now`, with
@@ -1852,7 +1873,18 @@ mod tests {
             frames
         };
         wait_for_frame(&source);
-        count_for(Duration::from_millis(20) * SETTLE_FRAMES * 2);
+        // The settle is counted in frames, not the clock: a slow host takes
+        // longer, and the cap keeps the test from hanging.
+        let settle_cap = Instant::now() + Duration::from_secs(30);
+        while !source.settled() {
+            assert!(
+                Instant::now() < settle_cap,
+                "the screen did not settle within {} frames",
+                SETTLE_FRAMES
+            );
+            source.try_frame();
+            std::thread::sleep(Duration::from_millis(5));
+        }
         let still = count_for(Duration::from_secs(2));
         assert!(
             (1..=3).contains(&still),
@@ -1898,9 +1930,15 @@ mod tests {
 
         // Static text: past the settle frames nothing is drawn, so the screen
         // is not grabbed at all - only the liveness frame is encoded, from the
-        // stored pixels.
-        let settle_end = Instant::now() + Duration::from_millis(20) * SETTLE_FRAMES * 2;
-        while Instant::now() < settle_end {
+        // stored pixels. The wait is for the settle in frames, not the clock:
+        // a slow host takes longer, and the cap keeps the test from hanging.
+        let settle_cap = Instant::now() + Duration::from_secs(30);
+        while !source.settled() {
+            assert!(
+                Instant::now() < settle_cap,
+                "the screen did not settle within {} frames",
+                SETTLE_FRAMES
+            );
             // Consume the settle frames as a viewer would: an overflowing
             // queue forces a keyframe grab every round, which refreshes the
             // settle clock and never lets the screen settle.
@@ -1959,33 +1997,43 @@ mod tests {
 
         // Full-screen motion: a large rectangle repainted every 25 ms is a
         // change at every capture, so the screen is grabbed at the pace, and
-        // the frames are drained like a viewer's.
-        let before = source.captures();
-        let motion_end = Instant::now() + Duration::from_secs(2);
+        // the frames are drained like a viewer's. The grabs are compared with
+        // the repaints the test really made: at least half. The other tests
+        // run beside this one and can take the processor for a moment (GitHub's
+        // runner once grabbed 34 of 78), so one of three windows has to reach
+        // it. A capture that is slow by itself misses all three.
         let mut top = true;
-        let mut repaints = 0u64;
-        while Instant::now() < motion_end {
-            fill_rect(
-                &conn,
-                0,
-                if top { 0 } else { 400 },
-                1024,
-                400,
-                if top { 0x336699 } else { 0x996633 },
-            );
-            repaints += 1;
-            top = !top;
-            while source.try_frame().is_some() {}
-            std::thread::sleep(Duration::from_millis(25));
+        let mut windows = Vec::new();
+        for _ in 0..3 {
+            let before = source.captures();
+            let motion_end = Instant::now() + Duration::from_secs(2);
+            let mut repaints = 0u64;
+            while Instant::now() < motion_end {
+                fill_rect(
+                    &conn,
+                    0,
+                    if top { 0 } else { 400 },
+                    1024,
+                    400,
+                    if top { 0x336699 } else { 0x996633 },
+                );
+                repaints += 1;
+                top = !top;
+                while source.try_frame().is_some() {}
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            windows.push((source.captures() - before, repaints));
+            if windows
+                .last()
+                .is_some_and(|(grabs, made)| grabs * 2 >= *made)
+            {
+                break;
+            }
         }
-        let motion_grabs = source.captures() - before;
-        // A slow machine makes fewer repaints in the window (GitHub's runner
-        // grabbed 26 of the ~40 it managed), so the grabs are compared with
-        // the repaints the test really made: at least the present share, half
-        // (40 of 80). A slow capture on a fast machine still fails.
+        let (motion_grabs, repaints) = windows[windows.len() - 1];
         assert!(
             motion_grabs * 2 >= repaints,
-            "full-screen motion grabbed {motion_grabs} of {repaints} repaints in 2 s"
+            "full-screen motion never grabbed half the repaints in 2 s: {windows:?}"
         );
         assert!(
             motion_grabs > static_grabs * 10,

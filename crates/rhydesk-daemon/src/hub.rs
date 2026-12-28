@@ -13,7 +13,7 @@
 
 use std::collections::HashMap;
 use std::io;
-use std::net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream};
+use std::net::{IpAddr, Shutdown, SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
@@ -39,6 +39,8 @@ use crate::session;
 use crate::source::{FrameSource, InputSink};
 use crate::ui::HostUi;
 use crate::DaemonError;
+use rhydesk_core::dualstack::Listeners;
+use rhydesk_core::protocol::ConnectionLimiter;
 use rhydesk_mesh;
 
 /// How long the accept loop sleeps between polls, in milliseconds.
@@ -157,6 +159,17 @@ pub struct DaemonHub {
     /// The mesh keys each phone drew, by the second they were issued (qr3c):
     /// at most ten per hour, counted on the hub's clock.
     mesh_keys: Arc<Mutex<HashMap<DeviceId, Vec<u64>>>>,
+    /// The router's mapping state while opening is on (task rz2 step 4): the
+    /// daemon port is mapped while incoming connections are on, and removed
+    /// when they are off. `None` until the first tick that needs it.
+    router: Arc<Mutex<Option<rhydesk_core::router::Maintainer>>>,
+    /// Connection limits per address and in total (task rz2 step 5): a flood
+    /// is dropped silently once the window is full, counted on the hub's clock.
+    limiter: Arc<Mutex<ConnectionLimiter>>,
+    /// Whether a router open is in flight (task rz2 step 5): the open talks to
+    /// the router over the network and can block for seconds, so it runs off
+    /// the accept loop; this flag keeps one open at a time.
+    router_ensuring: Arc<AtomicBool>,
 }
 
 impl DaemonHub {
@@ -200,6 +213,9 @@ impl DaemonHub {
             mesh_pin: Arc::new(Mutex::new(rhydesk_mesh::HEADSCALE_SHA256.to_string())),
             warn_about_itself: false,
             mesh_keys: Arc::new(Mutex::new(HashMap::new())),
+            router: Arc::new(Mutex::new(None)),
+            limiter: Arc::new(Mutex::new(ConnectionLimiter::new())),
+            router_ensuring: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -228,17 +244,17 @@ impl DaemonHub {
     }
 
     /// Bind the listening port; `0` asks the OS for an ephemeral port. The
-    /// listener is non-blocking: [`DaemonHub::run`] polls it.
-    pub fn bind(port: u16) -> Result<TcpListener, DaemonError> {
-        let listener = TcpListener::bind(("0.0.0.0", port))?;
-        listener.set_nonblocking(true)?;
-        Ok(listener)
+    /// listeners are non-blocking: [`DaemonHub::run`] polls them. They answer
+    /// both stacks - the IPv6 socket carries `IPV6_V6ONLY` off explicitly, so
+    /// an IPv4 dial arrives on Windows too (task rz2b step 1).
+    pub fn bind(port: u16) -> Result<Listeners, DaemonError> {
+        Ok(Listeners::bind(port)?)
     }
 
     /// Accept connections until [`DaemonHub::stop`] is signalled.
     pub fn run(
         &self,
-        listener: TcpListener,
+        listener: Listeners,
         ui: Arc<dyn HostUi>,
         source: Arc<dyn FrameSource>,
         sink: Arc<dyn InputSink>,
@@ -258,7 +274,7 @@ impl DaemonHub {
     /// every tick, and a close request served when one is pending.
     fn accept(
         &self,
-        listener: TcpListener,
+        listener: Listeners,
         ui: Arc<dyn HostUi>,
         source: Arc<dyn FrameSource>,
         sink: Arc<dyn InputSink>,
@@ -272,6 +288,14 @@ impl DaemonHub {
             self.service_close_request();
             match listener.accept() {
                 Ok((stream, peer_addr)) => {
+                    // The dual-stack listener delivers an IPv4 peer as a mapped
+                    // address; carry the plain form into the session.
+                    let peer_addr = rhydesk_core::unmapped(peer_addr);
+                    // Task rz2b step 3: the per-address limit is applied in
+                    // `handle_connection`, once the hello has proved whether the
+                    // peer holds a paired key - a paired device is never counted,
+                    // a stranger is. The accept loop itself stays open so the
+                    // owner's own reconnects are never dropped here.
                     stream.set_nonblocking(false)?;
                     // Input and frame tails must not wait on Nagle.
                     stream.set_nodelay(true)?;
@@ -994,6 +1018,19 @@ impl DaemonHub {
         self.attempts.record(attempt, self.now())
     }
 
+    /// Task rz2b step 3: whether a connection from `peer` proceeds to the
+    /// handshake. A connection that proved a paired key (`paired`) is never
+    /// counted and always proceeds - the owner's own devices reconnecting,
+    /// several devices behind one router, and online checks all share an
+    /// address. A stranger counts against the per-address limit; loopback and
+    /// the mesh sentinel (127.0.0.1:0) never count.
+    pub fn connection_allowed(&self, peer: SocketAddr, paired: bool) -> bool {
+        if paired || peer.ip().is_loopback() {
+            return true;
+        }
+        lock_state(&self.limiter, "connection limiter").allow(peer, self.now())
+    }
+
     /// Whether `peer` is blocked by the owner for twenty-four hours (issue
     /// #40 step 4): the IP is the key, the port never is.
     pub fn is_blocked(&self, peer: SocketAddr) -> bool {
@@ -1066,6 +1103,14 @@ impl DaemonHub {
         if !gate.warn {
             return;
         }
+        // Task rz2b step 2: a stranger - one that proved no paired key - causes
+        // nothing on the owner's screen. The red warning stays for the cases
+        // that mean something: a revoked device, a paired key used from two
+        // places, a wrong phrase during pairing. A stranger on the local network
+        // is shown calmly; one from the internet is not shown at all.
+        if attempt.device.is_none() && !peer_is_on_the_lan(&attempt.peer) {
+            return;
+        }
         let peer = attempt.peer.parse::<SocketAddr>().ok();
         // A program on this very computer is nobody else: it is in the record,
         // but no reason to alarm the owner.
@@ -1127,6 +1172,9 @@ impl DaemonHub {
         // Issue #39 step 3: catch up the mesh node removals noted while the mesh
         // was unreachable, so an unreachable mesh is done later, not lost.
         self.flush_pending_mesh_removals();
+        // Task rz2 step 4: keep the router's mapping in step with the setting
+        // and the incoming switch, on every tick.
+        self.maintain_router_port();
         let mtime = file_mtime(&self.data_dir);
         {
             let mut watch = lock_state(&self.watch, "grant watch");
@@ -1154,6 +1202,63 @@ impl DaemonHub {
             self.close_active_if(&device);
         }
     }
+
+    /// Keep the router's mapping in step with the opening setting (task rz2
+    /// step 4): when opening is on and incoming connections are on, the daemon
+    /// port is mapped (renewed at half the lifetime on the hub's clock); when
+    /// incoming is off, the mapping is removed. A router that does not answer
+    /// simply leaves the port closed.
+    fn maintain_router_port(&self) {
+        if !rhydesk_core::router::opening(&self.data_dir) {
+            return;
+        }
+        // The open runs in a background thread and holds this lock while it
+        // talks to the router; the accept loop skips a tick rather than wait
+        // on it, so a waiting connection is never kept by a router that may
+        // not answer.
+        let Ok(mut state) = self.router.try_lock() else {
+            return;
+        };
+        if !crate::notify::incoming_setting(&self.data_dir) {
+            if let Some(maintainer) = state.as_mut() {
+                maintainer.release();
+            }
+            return;
+        }
+        if state.is_none() {
+            let Some(gw) = rhydesk_core::router::gateway() else {
+                return;
+            };
+            let internal_ip = rhydesk_core::iface::interface_addresses()
+                .into_iter()
+                .find_map(|addr| match addr {
+                    std::net::IpAddr::V4(v4) => Some(v4),
+                    std::net::IpAddr::V6(_) => None,
+                })
+                .unwrap_or(std::net::Ipv4Addr::UNSPECIFIED);
+            *state = Some(rhydesk_core::router::Maintainer::new(
+                gw,
+                internal_ip,
+                DEFAULT_PORT,
+                rhydesk_core::router::DEFAULT_LIFETIME_SECS,
+            ));
+        }
+        // The open talks to the router over the network and can block for
+        // seconds; it runs off the accept loop so a waiting connection is
+        // never kept by a router that may not answer. One open at a time.
+        if !self.router_ensuring.swap(true, Ordering::Relaxed) {
+            let router = Arc::clone(&self.router);
+            let ensuring = Arc::clone(&self.router_ensuring);
+            let now = self.clock.now_unix_secs();
+            thread::spawn(move || {
+                let mut state = lock_state(&router, "router state");
+                if let Some(maintainer) = state.as_mut() {
+                    maintainer.ensure_at(now);
+                }
+                ensuring.store(false, Ordering::Relaxed);
+            });
+        }
+    }
 }
 
 /// Cut an active session: signal the pump and shut the duplicate stream down,
@@ -1170,6 +1275,21 @@ fn signal_close(active: &ActiveSession) {
 /// a visitor from elsewhere.
 fn is_this_computer(peer: SocketAddr) -> bool {
     peer.port() != 0 && std::net::UdpSocket::bind((peer.ip(), 0)).is_ok()
+}
+
+/// Whether `peer` is on the local network (a private range, or loopback), so
+/// a stranger from it is shown calmly instead of alarming the owner (task rz2b
+/// step 2). Loopback counts because mesh visitors arrive as 127.0.0.1:0: a
+/// stranger from there is the owner's own machine or the mesh, never an
+/// internet scanner.
+fn peer_is_on_the_lan(peer: &str) -> bool {
+    // Loopback counts: mesh visitors arrive as 127.0.0.1:0 (task rz2b step
+    // 3), so a stranger from there is the owner's own machine or the mesh.
+    peer.parse::<SocketAddr>()
+        .is_ok_and(|addr| match addr.ip() {
+            IpAddr::V4(v4) => v4.is_loopback() || v4.is_private(),
+            IpAddr::V6(v6) => v6.is_loopback() || v6.is_unique_local(),
+        })
 }
 
 /// The modification time of `access.json`, if it exists.
@@ -1279,6 +1399,60 @@ mod tests {
             let _ = thread_hub.run(listener, ui, source, sink);
         });
         (hub, addr)
+    }
+
+    /// Task rz2b step 4: while opening is OFF (the default) nothing talks to the
+    /// router at all. The daemon builds no maintainer and spawns no open, so no
+    /// PCP, NAT-PMP or UPnP packet leaves the machine.
+    #[test]
+    fn with_opening_off_the_daemon_talks_to_no_router() {
+        let dir = testutil::temp_dir("router-off");
+        let hub = DaemonHub::new(Identity::generate(), StaticKeys::generate(), dir.clone());
+        // No router.json: opening is off by default.
+        assert!(!rhydesk_core::router::opening(&dir));
+        hub.maintain_router_port();
+        assert!(
+            hub.router.lock().unwrap().is_none(),
+            "opening off: no maintainer is built, so no router packet is sent"
+        );
+        testutil::cleanup(&dir);
+    }
+
+    /// Task rz2b step 3: ten reconnects of a paired device within a minute from
+    /// one address are never counted, while a flood of strangers from the same
+    /// address is limited to six per minute. The paired reconnects do not use up
+    /// the flood's budget, and loopback and the mesh sentinel never count.
+    #[test]
+    fn paired_reconnects_are_not_counted_and_a_flood_from_the_same_address_is_limited() {
+        let dir = testutil::temp_dir("limiter-paired");
+        let hub = DaemonHub::new(Identity::generate(), StaticKeys::generate(), dir.clone());
+        // Ten reconnects of a paired device from one address: each gets a new
+        // port, all proceed, none is counted against the limit.
+        for port in 50_000..50_010 {
+            let peer: SocketAddr = format!("10.0.0.5:{port}").parse().unwrap();
+            assert!(
+                hub.connection_allowed(peer, true),
+                "paired reconnect {port} proceeds"
+            );
+        }
+        // A flood of strangers from the same address: six proceed, the rest are
+        // dropped. The paired reconnects above did not use up this budget.
+        let flood: SocketAddr = "10.0.0.5:50000".parse().unwrap();
+        let mut allowed = 0;
+        for _ in 0..10 {
+            if hub.connection_allowed(flood, false) {
+                allowed += 1;
+            }
+        }
+        assert_eq!(
+            allowed, 6,
+            "the flood is limited to six per minute per address"
+        );
+        // Loopback and the mesh sentinel are never counted, so they always
+        // proceed.
+        assert!(hub.connection_allowed("127.0.0.1:40000".parse().unwrap(), false));
+        assert!(hub.connection_allowed("127.0.0.1:0".parse().unwrap(), false));
+        testutil::cleanup(&dir);
     }
 
     /// A UI that revokes the grant while the consent prompt is open, then
@@ -1406,6 +1580,145 @@ mod tests {
 
     fn view_and_control() -> ScopeFlags {
         ScopeFlags::from_flags([ScopeFlag::View, ScopeFlag::Control])
+    }
+
+    /// Task rk11 step 12: the exact bytes a 0.1.0-17 viewer sends and accepts.
+    /// Its hello carries only `v` and `public_key`; its request is
+    /// `{"scope":["view","control"]}`; its consent parser is
+    /// `deny_unknown_fields` over `{granted, reason}`. The host's `system`
+    /// answer (issue #5) is an unknown field there and breaks the whole parse -
+    /// "malformed consent result" - losing the session before a single frame.
+    /// The host answers only a controller that announced it reads the answer, so
+    /// the old viewer's approval carries no `system` and parses whole; a viewer
+    /// that announces its system gets the host's answer.
+    #[test]
+    fn an_old_viewer_gets_the_consent_its_parser_reads() {
+        let dir = testutil::temp_dir("old-viewer-consent");
+        let host_keys = StaticKeys::generate();
+        let host = Identity::generate();
+        let host_key = host.public_key();
+        let controller = Identity::generate();
+        GrantStore::open(&dir)
+            .unwrap()
+            .issue(
+                *host.device_id(),
+                *controller.device_id(),
+                "Road laptop",
+                ScopeFlags::from_flags([ScopeFlag::View, ScopeFlag::Control, ScopeFlag::Clipboard]),
+                None,
+            )
+            .unwrap();
+        let ui = Arc::new(FixedHostUi::new(ConsentDecision::approved(
+            view_and_control(),
+        )));
+        let (hub, addr) = spawn_hub(
+            &dir,
+            host,
+            &host_keys,
+            Arc::clone(&ui) as Arc<dyn HostUi>,
+            Arc::new(NullFrameSource),
+            Arc::new(NoopInputSink),
+        );
+
+        // The old viewer's hello: only v and public_key, the exact bytes.
+        let mut stream = TcpStream::connect(addr).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(30)))
+            .unwrap();
+        let hello = serde_json::json!({
+            "v": HELLO_VERSION,
+            "public_key": hex_encode(controller.public_key().as_bytes()),
+        });
+        crate::protocol::write_bounded(
+            &mut stream,
+            &serde_json::to_vec(&hello).unwrap(),
+            HELLO_MAX_BYTES,
+        )
+        .unwrap();
+        let ack = readack(&mut stream).unwrap();
+        assert!(ack.is_ok());
+        let mut session = connect(
+            &controller,
+            &StaticKeys::generate(),
+            &SessionConfig::new(host_key).with_remote_static_key(host_keys.public()),
+            stream,
+        )
+        .unwrap();
+
+        // The old viewer's request: scope only, the exact bytes.
+        let request = serde_json::json!({"scope": ["view", "control"]});
+        let mut message = vec![KIND_REQUEST];
+        message.extend_from_slice(&serde_json::to_vec(&request).unwrap());
+        session.send(&message).unwrap();
+
+        // The approval bytes, read raw: the old viewer's parser is a struct
+        // with deny_unknown_fields over granted and reason.
+        let mut buffer = Vec::new();
+        loop {
+            session.recv(&mut buffer).unwrap();
+            match buffer.first().copied() {
+                Some(KIND_ENDPOINTS) => continue,
+                Some(KIND_CONSENT) => break,
+                _ => panic!("expected a consent result"),
+            }
+        }
+        let consent_bytes = buffer[1..].to_vec();
+        let value: serde_json::Value = serde_json::from_slice(&consent_bytes).unwrap();
+        assert!(
+            value.get("system").is_none(),
+            "the old viewer cannot read a system answer: {value}"
+        );
+
+        #[derive(serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct OldConsentResult {
+            granted: Vec<String>,
+            reason: Option<String>,
+        }
+        let old: OldConsentResult =
+            serde_json::from_slice(&consent_bytes).expect("the old viewer reads the approval");
+        assert_eq!(old.granted, vec!["view".to_string(), "control".to_string()]);
+        assert!(old.reason.is_none());
+        let _ = session.close();
+
+        // The one-controller slot frees when the first session's thread ends.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while hub.active_device().is_some() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        // A viewer that announces its system (issue #5) gets the host's answer.
+        let mut stream = TcpStream::connect(addr).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(30)))
+            .unwrap();
+        crate::protocol::write_bounded(
+            &mut stream,
+            &serde_json::to_vec(&hello).unwrap(),
+            HELLO_MAX_BYTES,
+        )
+        .unwrap();
+        let ack = readack(&mut stream).unwrap();
+        assert!(ack.is_ok());
+        let mut session = connect(
+            &controller,
+            &StaticKeys::generate(),
+            &SessionConfig::new(host_key).with_remote_static_key(host_keys.public()),
+            stream,
+        )
+        .unwrap();
+        let mut request = SessionRequest::new(&["view".to_string(), "control".to_string()]);
+        request.system = Some(System::local());
+        let mut message = vec![KIND_REQUEST];
+        message.extend_from_slice(&serde_json::to_vec(&request).unwrap());
+        session.send(&message).unwrap();
+        let consent = recv_consent(&mut session).unwrap();
+        assert!(
+            consent.system.is_some(),
+            "an announcing viewer gets the host's system answer"
+        );
+        let _ = session.close();
+        hub.stop();
     }
 
     // ---- qr3c: only a phone paired directly by QR gets a mesh key ----
@@ -2461,16 +2774,10 @@ mod tests {
             probe: false,
         };
         writehello(&mut stream, &hello).unwrap();
-        let ack = readack(&mut stream).unwrap();
-        assert!(
-            !ack.is_ok(),
-            "a mesh peer without a grant must be refused at hello"
-        );
-        let reason = ack.reason.unwrap_or_default();
-        assert!(
-            reason.contains("no access grant"),
-            "the refusal must name the missing grant, got {reason:?}"
-        );
+        use std::io::Read;
+        let mut buf = [0u8; 64];
+        let got = stream.read(&mut buf).unwrap();
+        assert_eq!(got, 0, "a mesh peer without a grant gets no byte back");
     }
 
     #[test]
@@ -3582,19 +3889,25 @@ mod tests {
             br#"{"version":1,"display_name":"x","incoming_enabled":false,"theme":"system"}"#,
         )
         .unwrap();
-        let error = match establish(
-            &addr,
-            &client_a,
-            host_key,
-            host_keys.public(),
-            &["view", "control"],
-        ) {
-            Ok(_) => panic!("the connection must be refused while incoming is off"),
-            Err(error) => error,
+        use std::io::Read;
+        let mut stream = TcpStream::connect(addr).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(30)))
+            .unwrap();
+        let hello = Hello {
+            v: HELLO_VERSION,
+            public_key: hex_encode(client_a.public_key().as_bytes()),
+            ticket: false,
+            name: None,
+            mesh_only: false,
+            probe: false,
         };
+        writehello(&mut stream, &hello).unwrap();
+        let mut buf = [0u8; 64];
+        let got = stream.read(&mut buf).unwrap();
         assert_eq!(
-            error,
-            "This computer is not accepting connections right now"
+            got, 0,
+            "the granted device gets no byte back while incoming is off"
         );
 
         // On: the standing grant serves at once, no re-pairing needed.
@@ -4640,13 +4953,25 @@ mod tests {
             Arc::new(ChannelSink { tx }),
         );
 
-        let error = match establish(&addr, &controller, host_key, host_keys.public(), &["view"]) {
-            Ok(_) => panic!("the connection must be refused while incoming is off"),
-            Err(error) => error,
+        use std::io::Read;
+        let mut stream = TcpStream::connect(addr).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(30)))
+            .unwrap();
+        let hello = Hello {
+            v: HELLO_VERSION,
+            public_key: hex_encode(controller.public_key().as_bytes()),
+            ticket: false,
+            name: None,
+            mesh_only: false,
+            probe: false,
         };
+        writehello(&mut stream, &hello).unwrap();
+        let mut buf = [0u8; 64];
+        let got = stream.read(&mut buf).unwrap();
         assert_eq!(
-            error,
-            "This computer is not accepting connections right now"
+            got, 0,
+            "the granted device gets no byte back while incoming is off"
         );
 
         // The switch on: the same standing grant serves at once, no re-pairing.
@@ -4932,9 +5257,13 @@ mod tests {
             probe: false,
         };
         writehello(&mut stream, &hello).unwrap();
-        let ack = readack(&mut stream).unwrap();
-        assert!(!ack.is_ok());
-        assert_eq!(ack.reason.as_deref(), Some("Somebody is already connected"));
+        use std::io::Read;
+        let mut buf = [0u8; 64];
+        let got = stream.read(&mut buf).unwrap();
+        assert_eq!(
+            got, 0,
+            "a second controller without a grant gets no byte back"
+        );
 
         let _ = session.close();
         hub.stop();
@@ -5101,10 +5430,14 @@ mod tests {
             probe: true,
         };
         writehello(&mut stream, &hello).unwrap();
-        let ack = readack(&mut stream).unwrap();
-        assert!(
-            !ack.is_ok(),
-            "a stranger is refused even with the probe flag"
+        // Task rz2 step 5: a stranger gets no byte back — the connection
+        // closes in silence while the owner still sees the attempt.
+        use std::io::Read;
+        let mut buf = [0u8; 64];
+        let got = stream.read(&mut buf).unwrap();
+        assert_eq!(
+            got, 0,
+            "a stranger is refused even with the probe flag, in silence"
         );
 
         let attempts = hub.attempts();
@@ -5117,6 +5450,58 @@ mod tests {
             ui.warnings.lock().unwrap().len(),
             1,
             "the stranger raises the red warning"
+        );
+        hub.stop();
+        testutil::cleanup(&dir);
+    }
+
+    /// Task rz2 step 5: a stranger without a paired key or a valid code gets
+    /// no byte back on the daemon port — the connection closes in silence,
+    /// while the owner still sees the attempt and its red warning.
+    #[test]
+    fn a_stranger_without_a_grant_gets_no_byte_back_on_the_daemon_port() {
+        let dir = testutil::temp_dir("stranger-silent");
+        let host = Identity::generate();
+        let host_keys = StaticKeys::generate();
+        let stranger = Identity::generate();
+
+        let ui = Arc::new(FixedHostUi::new(ConsentDecision::approved(
+            ScopeFlags::VIEW,
+        )));
+        let sink = Arc::new(RecordingSink::new());
+        let (hub, addr) = spawn_hub(
+            &dir,
+            host,
+            &host_keys,
+            ui.clone() as Arc<dyn HostUi>,
+            Arc::new(NullFrameSource),
+            sink,
+        );
+
+        use std::io::Read;
+        let mut stream = TcpStream::connect(addr).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(30)))
+            .unwrap();
+        let hello = Hello {
+            v: HELLO_VERSION,
+            public_key: hex_encode(stranger.public_key().as_bytes()),
+            ticket: false,
+            name: None,
+            mesh_only: false,
+            probe: false,
+        };
+        writehello(&mut stream, &hello).unwrap();
+        let mut buf = [0u8; 64];
+        let got = stream.read(&mut buf).unwrap();
+        assert_eq!(got, 0, "the stranger gets no byte back");
+
+        let attempts = hub.attempts();
+        assert_eq!(attempts.len(), 1, "the stranger's attempt is recorded");
+        assert_eq!(
+            ui.warnings.lock().unwrap().len(),
+            1,
+            "the owner still sees the red warning"
         );
         hub.stop();
         testutil::cleanup(&dir);
@@ -5359,9 +5744,15 @@ mod tests {
             probe: false,
         };
         writehello(&mut stream, &hello).unwrap();
-        let ack = readack(&mut stream).unwrap();
-        assert!(!ack.is_ok());
-        assert_eq!(ack.reason.as_deref(), Some("Somebody is already connected"));
+        // Task rz2 step 5: the busy answer is for a device with a live grant;
+        // a stranger without one gets silence — the connection closes.
+        use std::io::Read;
+        let mut buf = [0u8; 64];
+        let got = stream.read(&mut buf).unwrap();
+        assert_eq!(
+            got, 0,
+            "a stranger gets no byte back while one session is live"
+        );
         assert_eq!(
             ui.replaces.lock().unwrap().len(),
             0,
@@ -5429,7 +5820,8 @@ mod tests {
         .unwrap();
         assert!(consent.is_approved());
 
-        // Nineteen connections at once, each reading its own refusal.
+        // Nineteen connections at once, each refused in silence (task rz2
+        // step 5): the connection closes with no byte back.
         let handles: Vec<_> = controllers
             .into_iter()
             .map(|identity| {
@@ -5440,10 +5832,7 @@ mod tests {
             .collect();
         for handle in handles {
             match handle.join().unwrap() {
-                Err(reason) => assert_eq!(
-                    reason, "Somebody is already connected",
-                    "every stranger reads the busy refusal"
-                ),
+                Err(_) => {}
                 Ok(_) => panic!("exactly one controller is admitted"),
             }
         }
@@ -5475,10 +5864,11 @@ mod tests {
             "the running session keeps applying input"
         );
 
-        // The nineteen refusals are counted in the attempt log (issue #40
-        // step 2), all busy.
+        // The nineteen refusals all arrive from this computer's loopback on one
+        // day, so task rz2b step 2 keeps one record line for them (the warning
+        // gate folds the rest); every refusal is a busy attempt.
         let attempts = hub.attempts();
-        assert_eq!(attempts.len(), 19);
+        assert_eq!(attempts.len(), 1, "one line per address per day");
         assert!(
             attempts
                 .iter()
@@ -5661,13 +6051,24 @@ mod tests {
         .unwrap();
         assert!(consent.is_approved());
 
-        // The stranger is refused before the handshake.
-        assert_eq!(
-            establish(&addr, &stranger, host_key, host_keys.public(), &["view"])
-                .err()
-                .unwrap(),
-            "Somebody is already connected"
-        );
+        // The stranger is refused before the handshake: silence, no byte back.
+        use std::io::Read;
+        let mut stranger_stream = TcpStream::connect(addr).unwrap();
+        stranger_stream
+            .set_read_timeout(Some(Duration::from_secs(30)))
+            .unwrap();
+        let stranger_hello = Hello {
+            v: HELLO_VERSION,
+            public_key: hex_encode(stranger.public_key().as_bytes()),
+            ticket: false,
+            name: None,
+            mesh_only: false,
+            probe: false,
+        };
+        writehello(&mut stranger_stream, &stranger_hello).unwrap();
+        let mut buf = [0u8; 64];
+        let got = stranger_stream.read(&mut buf).unwrap();
+        assert_eq!(got, 0, "the stranger gets no byte back");
 
         let warnings = ui.warnings.lock().unwrap().clone();
         assert_eq!(warnings.len(), 1, "one warning per refused visitor");
@@ -5763,9 +6164,13 @@ mod tests {
             probe: false,
         };
         writehello(&mut stream, &hello).unwrap();
-        let ack = readack(&mut stream).unwrap();
-        assert!(!ack.is_ok());
-        assert_eq!(ack.reason.as_deref(), Some("Somebody is already connected"));
+        use std::io::Read;
+        let mut buf = [0u8; 64];
+        let got = stream.read(&mut buf).unwrap();
+        assert_eq!(
+            got, 0,
+            "a stranger claiming a known device gets no byte back"
+        );
 
         let warnings = ui.warnings.lock().unwrap().clone();
         assert_eq!(warnings.len(), 1, "one warning per refused visitor");
@@ -5807,10 +6212,15 @@ mod tests {
             let warned = !ui.warnings.lock().unwrap().is_empty();
             warned
         };
-        assert!(!warned("127.0.0.1:50646"));
+        assert!(!warned("127.0.0.1:50646"), "this computer is nobody else");
         assert!(warned("127.0.0.1:0"), "a mesh visitor");
-        assert!(warned("203.0.113.9:51234"));
-        assert_eq!(hub.attempts().len(), 3);
+        // Task rz2b step 2: a stranger from the internet is quiet - kept in the
+        // record, nothing on the owner's screen.
+        assert!(
+            !warned("203.0.113.9:51234"),
+            "an internet stranger is quiet"
+        );
+        assert_eq!(hub.attempts().len(), 3, "all three stay in the record");
         testutil::cleanup(&dir);
     }
 
@@ -5850,7 +6260,6 @@ mod tests {
     fn a_blocked_address_is_refused_at_hello_before_the_handshake() {
         let dir = testutil::temp_dir("blocked-hello");
         let host = Identity::generate();
-        let host_key = host.public_key();
         let host_keys = StaticKeys::generate();
         let controller = Identity::generate();
 
@@ -5883,18 +6292,23 @@ mod tests {
         hub.block_ip(&lan.to_string());
         let lan_addr = SocketAddr::from((lan, addr.port()));
 
-        assert_eq!(
-            establish(
-                &lan_addr,
-                &controller,
-                host_key,
-                host_keys.public(),
-                &["view"]
-            )
-            .err()
-            .unwrap(),
-            "This address is blocked"
-        );
+        use std::io::Read;
+        let mut stream = TcpStream::connect(lan_addr).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(30)))
+            .unwrap();
+        let hello = Hello {
+            v: HELLO_VERSION,
+            public_key: hex_encode(controller.public_key().as_bytes()),
+            ticket: false,
+            name: None,
+            mesh_only: false,
+            probe: false,
+        };
+        writehello(&mut stream, &hello).unwrap();
+        let mut buf = [0u8; 64];
+        let got = stream.read(&mut buf).unwrap();
+        assert_eq!(got, 0, "a blocked address gets no byte back");
 
         let attempts = hub.attempts();
         assert_eq!(attempts.len(), 1, "the block is one attempt");
@@ -6828,17 +7242,23 @@ mod tests {
             .unwrap()
             .revoke(&controller_id)
             .unwrap();
-        let refused = establish(
-            &addr,
-            &controller,
-            host_key,
-            host_keys.public(),
-            &["view", "control"],
-        );
-        match refused {
-            Err(message) => assert_eq!(message, "access revoked"),
-            Ok(_) => panic!("a revoked device must be refused before consent runs"),
-        }
+        use std::io::Read;
+        let mut stream = TcpStream::connect(addr).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(30)))
+            .unwrap();
+        let hello = Hello {
+            v: HELLO_VERSION,
+            public_key: hex_encode(controller.public_key().as_bytes()),
+            ticket: false,
+            name: None,
+            mesh_only: false,
+            probe: false,
+        };
+        writehello(&mut stream, &hello).unwrap();
+        let mut buf = [0u8; 64];
+        let got = stream.read(&mut buf).unwrap();
+        assert_eq!(got, 0, "a revoked device gets no byte back");
         let access = Access::open(&dir).unwrap();
         assert!(access.get(&controller_id).unwrap().is_revoked());
 
@@ -7471,16 +7891,10 @@ mod tests {
             probe: false,
         };
         writehello(&mut probe, &hello).unwrap();
-        let ack = readack(&mut probe).unwrap();
-        assert!(
-            !ack.is_ok(),
-            "a tailnet peer without a grant must be refused at hello"
-        );
-        let reason = ack.reason.unwrap_or_default();
-        assert!(
-            reason.contains("no access grant"),
-            "the refusal must name the missing grant, got {reason:?}"
-        );
+        use std::io::Read;
+        let mut buf = [0u8; 64];
+        let got = probe.read(&mut buf).unwrap();
+        assert_eq!(got, 0, "a tailnet peer without a grant gets no byte back");
 
         let stream = node_viewer
             .dial_tcp(&format!("{address_a}:{MESH_DESK_PORT}"))

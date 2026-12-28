@@ -6,6 +6,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/scheduler.dart';
 
 import 'backend.dart';
+import 'device_name.dart';
 import 'lock.dart';
 import 'native/api.dart';
 import 'native/flows.dart';
@@ -127,7 +128,9 @@ class Controller extends ChangeNotifier {
     PhoneClipboard? phoneClipboard,
     ScreenLock? screenLock,
     bool? binaryReplaced,
+    DeviceName? deviceName,
   }) : _clock = clock ?? DateTime.now,
+       _deviceName = deviceName ?? DeviceName(),
        _phoneClipboard =
            phoneClipboard ??
            (defaultTargetPlatform == TargetPlatform.android
@@ -170,6 +173,10 @@ class Controller extends ChangeNotifier {
   /// The phone's clipboard; null on a computer.
   final PhoneClipboard? _phoneClipboard;
 
+  /// The name this machine gives itself (task rn1, repaired by task rz2b
+  /// step 8): a phone takes the owner's name or its model, never "localhost".
+  final DeviceName _deviceName;
+
   /// The phone's screen lock in front of the wallet (issue #39 step 4); null
   /// on a computer, where there is no lock to ask for.
   ScreenLock? get screenLock => _screenLock;
@@ -198,6 +205,9 @@ class Controller extends ChangeNotifier {
   // first-run card as the fallback.
   bool _autoIdentityTried = false;
   bool _autoIdentityDone = false;
+  // Task rz2b step 8: a phone rhYdesk named "localhost" gets its real name
+  // once; the flag keeps the rename from repeating.
+  bool _localhostRenamed = false;
   // Whether a phone's forwarded invitation has been redeemed by itself.
   bool _autoRedeemedInvitation = false;
 
@@ -295,18 +305,6 @@ class Controller extends ChangeNotifier {
   /// identity; the main window opens the share dialog once on that frame.
   bool get justCompletedFirstRun => _autoIdentityDone;
 
-  /// The name the automatic first run gives a fresh machine: its own hostname,
-  /// or a plain fallback when the platform has none.
-  static String _machineName() {
-    try {
-      final name = Platform.localHostname;
-      if (name.isNotEmpty) return name;
-    } on Object {
-      // A platform without a hostname falls through to the plain name.
-    }
-    return 'this computer';
-  }
-
   /// The share window's state, null before it has been opened (design 03).
   ShareState? get share => _share;
 
@@ -362,7 +360,21 @@ class Controller extends ChangeNotifier {
   void refresh() => _apply(() {
     if (backend.firstRunNeeded() && !_autoIdentityTried) {
       _autoIdentityTried = true;
-      _machine = backend.completeFirstRun(_machineName());
+      unawaited(_autoIdentity());
+    } else if (!_localhostRenamed &&
+        backend.machineInfo()?.displayName == 'localhost') {
+      _localhostRenamed = true;
+      unawaited(_renameFromLocalhost());
+    }
+  });
+
+  /// The fresh machine's identity, named by the platform (task rn1): a phone
+  /// takes the name its owner gave it or its model, never "localhost"
+  /// (task rz2b step 8).
+  Future<void> _autoIdentity() async {
+    final name = await _deviceName.machineName();
+    _apply(() {
+      _machine = backend.completeFirstRun(name);
       _autoIdentityDone = true;
       // Task rn2 item 4: on a fresh install the sign-in startup entry has not
       // run yet, so the first app start brings the host up itself - app and
@@ -372,8 +384,17 @@ class Controller extends ChangeNotifier {
           !backend.daemonUiState().connected) {
         backend.startDaemon();
       }
-    }
-  });
+    });
+  }
+
+  /// The phone rhYdesk named "localhost" (task rn1 before step 8) gets the
+  /// owner's name or its model, once.
+  Future<void> _renameFromLocalhost() async {
+    final name = await _deviceName.machineName();
+    _apply(() {
+      _machine = backend.completeFirstRun(name);
+    });
+  }
 
   /// Ctrl+F: search across alias and advertised name (design 01).
   void search(String query) {
