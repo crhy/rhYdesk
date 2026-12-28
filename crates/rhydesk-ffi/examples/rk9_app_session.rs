@@ -49,7 +49,7 @@ fn pump_viewer(mut window: SendWindow, mut established: rhydesk_core::client::Es
     let fd = established.viewer_stream.as_tcp().unwrap().as_raw_fd();
     window
         .0
-        .pump(session, fd, true, None, true)
+        .pump(session, fd, true, None, true, None)
         .expect("the viewer pumps")
 }
 
