@@ -2350,6 +2350,7 @@ dependencies = [
  "rhydesk-identity",
  "rhydesk-invite",
  "rhydesk-mesh",
+ "rhydesk-quic",
  "rhydesk-session",
  "rhydesk-status",
  "rhydesk-transport",

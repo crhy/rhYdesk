@@ -165,6 +165,34 @@ pub const KIND_MESH_REPLY: u8 = 0x0B;
 /// the record and the session carries on.
 pub const KIND_OBSERVED: u8 = 0x0C;
 
+/// Task dp4 (design direct-p2p.md §8): on a QUIC link a new viewer runs the
+/// session's classes on separate streams of the same connection, so input never
+/// waits behind video and a clipboard copy never waits behind input. The control
+/// stream (the Noise session) keeps requests, consent, endpoints, warnings, mesh
+/// and keyframe requests; the three classes below ride side streams, tagged by
+/// this first byte so the receiver knows what a stream carries. QUIC's own
+/// encryption protects them (design §2): after the handshake the Noise session
+/// has proved the pair, and every stream of the connection is encrypted.
+///
+/// Input: the controller's [`KIND_INPUT`] events, the highest priority. Mouse
+/// movement keeps only the newest position; keys, buttons and releases are
+/// reliable and in order, and a movement and a click stay in order so a click
+/// lands where the person saw the pointer.
+pub const SIDE_INPUT: u8 = 0x01;
+/// Video: one stream per [`KIND_FRAME`] frame, the medium priority. A frame the
+/// viewer has waited for too long is cancelled (its stream is stopped), and the
+/// viewer asks for recovery with [`KIND_KEYFRAME`] on the control stream.
+pub const SIDE_VIDEO: u8 = 0x02;
+/// Clipboard: [`KIND_CLIPBOARD`] text in both directions, the lowest priority,
+/// so a 20 MB copy never delays input or video.
+pub const SIDE_CLIPBOARD: u8 = 0x03;
+
+/// The send priorities of the three side streams (task dp4 §8): higher goes
+/// first. Input above video above clipboard.
+pub const SIDE_PRIORITY_INPUT: i32 = 8;
+pub const SIDE_PRIORITY_VIDEO: i32 = 0;
+pub const SIDE_PRIORITY_CLIPBOARD: i32 = -8;
+
 /// Largest warning message one [`KIND_WARNING`] carries, in bytes: the who,
 /// address, place, time and reason of one attempt, bounded before parsing.
 pub const WARNING_MAX_BYTES: usize = 2048;
@@ -273,6 +301,13 @@ pub struct Hello {
     /// field) means a real attempt, as before.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub probe: bool,
+    /// Whether this controller runs the session's classes on separate streams of
+    /// a QUIC connection (task dp4, design direct-p2p.md §8): input on the
+    /// highest-priority stream, one stream per video frame, clipboard on the
+    /// lowest. Absent (every controller before this field) means the single
+    /// stream of task dp1, and a TCP connection always stays on one stream.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub mux: bool,
 }
 
 /// The daemon's answer to a hello, sent before the handshake: `ok` starts it,
@@ -1895,6 +1930,7 @@ mod tests {
             name: None,
             mesh_only: false,
             probe: false,
+            mux: false,
         };
         let hello_json = serde_json::to_string(&hello).unwrap();
         assert!(!hello_json.contains("system"));

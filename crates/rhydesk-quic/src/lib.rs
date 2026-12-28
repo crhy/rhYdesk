@@ -76,8 +76,19 @@ fn server_config() -> ServerConfig {
         .expect("the QUIC server config accepts the certificate");
     let mut transport = TransportConfig::default();
     transport.keep_alive_interval(Some(Duration::from_secs(15)));
+    transport.congestion_controller_factory(congestion_factory());
     config.transport = Arc::new(transport);
     config
+}
+
+/// The sender's congestion controller, so the harness can compare the three
+/// quinn ships by the numbers the design §8 asks for. Cubic is the default.
+fn congestion_factory() -> Arc<dyn quinn::congestion::ControllerFactory + Send + Sync + 'static> {
+    match std::env::var("RHYDESK_CONGESTION").as_deref() {
+        Ok("newreno") => Arc::new(quinn::congestion::NewRenoConfig::default()),
+        Ok("bbr") => Arc::new(quinn::congestion::BbrConfig::default()),
+        _ => Arc::new(quinn::congestion::CubicConfig::default()),
+    }
 }
 
 /// The client trusts the peer's certificate because the Noise handshake over
@@ -146,12 +157,15 @@ impl quinn::rustls::client::danger::ServerCertVerifier for AcceptPeerCertificate
 #[derive(Debug)]
 pub struct QuicStream {
     connection: Connection,
-    read: mpsc::Receiver<Vec<u8>>,
+    /// Shared by every duplicate of this stream: a duplicate is another handle
+    /// on the same stream, as a TCP duplicate's clone is on the same socket, so
+    /// the session's watcher and the session itself read and write one stream.
+    read: std::sync::Arc<std::sync::Mutex<mpsc::Receiver<Vec<u8>>>>,
     write: tokio::sync::mpsc::Sender<Command>,
     finish: tokio::sync::mpsc::Sender<()>,
     /// Signalled when the writer task ends, so a shutdown waits for the queued
     /// writes to reach the wire before the connection closes.
-    done: mpsc::Receiver<()>,
+    done: std::sync::Arc<std::sync::Mutex<mpsc::Receiver<()>>>,
     read_timeout: Option<Duration>,
     /// Bytes of a record larger than the last read buffer, kept for the next.
     pending: Vec<u8>,
@@ -160,7 +174,9 @@ pub struct QuicStream {
 
 impl QuicStream {
     /// Set the read timeout: a wait past it is [`WouldBlock`], the wake the
-    /// session pump already handles.
+    /// session pump already handles. `None` means the read waits as long as the
+    /// stream lasts - what the session's socket watcher wants, since a quiet
+    /// session stream carries nothing and must not end the session.
     pub fn set_read_timeout(&mut self, timeout: Option<Duration>) {
         self.read_timeout = timeout;
     }
@@ -174,7 +190,11 @@ impl QuicStream {
         // Wait for the writer task to drain the queued writes and finish the
         // stream, so the connection close does not drop them (quinn sends no
         // more data once closed).
-        let _ = self.done.recv_timeout(Duration::from_secs(5));
+        let _ = self
+            .done
+            .lock()
+            .unwrap()
+            .recv_timeout(Duration::from_secs(5));
         self.connection
             .close(quinn::VarInt::from_u32(0), b"rhYdesk session closed");
         Ok(())
@@ -185,11 +205,43 @@ impl QuicStream {
         Ok(self.connection.remote_address())
     }
 
-    /// Another stream of the same connection, for the watchers and the cut.
+    /// Another handle on this stream, for the watchers and the cut (task dp4):
+    /// the same stream, so the session's watcher reads the records the session
+    /// itself wrote, as a TCP duplicate's clone does on the same socket.
     pub fn duplicate(&self) -> std::io::Result<QuicStream> {
+        Ok(QuicStream {
+            connection: self.connection.clone(),
+            read: std::sync::Arc::clone(&self.read),
+            write: self.write.clone(),
+            finish: self.finish.clone(),
+            done: std::sync::Arc::clone(&self.done),
+            read_timeout: self.read_timeout,
+            pending: Vec::new(),
+            closed: false,
+        })
+    }
+
+    /// A new stream of the same connection with a send priority (task dp4,
+    /// design direct-p2p.md §8): higher priority streams transmit their buffered
+    /// data before lower ones, so input rides above video and clipboard below.
+    pub fn side(&self, priority: i32) -> std::io::Result<QuicStream> {
         let connection = self.connection.clone();
         let (send, recv) = runtime()
             .block_on(async { connection.open_bi().await })
+            .map_err(std::io::Error::other)?;
+        // The priority is set before any write: quinn schedules locally buffered
+        // data by priority, and a stream with pending data only changes once
+        // that data has gone.
+        let _ = send.set_priority(priority);
+        Ok(bridge(connection, send, recv))
+    }
+
+    /// Accept the next incoming stream of the same connection (task dp4): the
+    /// peer's side streams (input, clipboard) arrive here.
+    pub fn accept_side(&self) -> std::io::Result<QuicStream> {
+        let connection = self.connection.clone();
+        let (send, recv) = runtime()
+            .block_on(async { connection.accept_bi().await })
             .map_err(std::io::Error::other)?;
         Ok(bridge(connection, send, recv))
     }
@@ -230,6 +282,14 @@ impl rhydesk_transport::QuicLink for QuicStream {
         Ok(Box::new(QuicStream::duplicate(self)?))
     }
 
+    fn side(&self, priority: i32) -> std::io::Result<Box<dyn rhydesk_transport::QuicLink>> {
+        Ok(Box::new(QuicStream::side(self, priority)?))
+    }
+
+    fn accept_side(&self) -> std::io::Result<Box<dyn rhydesk_transport::QuicLink>> {
+        Ok(Box::new(QuicStream::accept_side(self)?))
+    }
+
     fn exporter(&self, label: &[u8], context: &[u8]) -> Vec<u8> {
         QuicStream::exporter(self, label, context)
     }
@@ -246,9 +306,27 @@ impl Read for QuicStream {
         if self.closed {
             return Ok(0);
         }
-        let waited = self.read_timeout.unwrap_or(Duration::from_secs(30));
-        match self.read.recv_timeout(waited) {
-            Ok(mut record) => {
+        // A stream that never set a timeout keeps the bridge's default; `None`
+        // from `set_read_timeout` waits as long as the stream lasts, which is
+        // what a session's socket watcher wants on a quiet session stream.
+        enum Waited {
+            Data(Vec<u8>),
+            Timeout,
+            End,
+        }
+        let waited = match self.read_timeout {
+            Some(timeout) => match self.read.lock().unwrap().recv_timeout(timeout) {
+                Ok(record) => Waited::Data(record),
+                Err(mpsc::RecvTimeoutError::Timeout) => Waited::Timeout,
+                Err(mpsc::RecvTimeoutError::Disconnected) => Waited::End,
+            },
+            None => match self.read.lock().unwrap().recv() {
+                Ok(record) => Waited::Data(record),
+                Err(_) => Waited::End,
+            },
+        };
+        match waited {
+            Waited::Data(mut record) => {
                 let take = record.len().min(buf.len());
                 buf[..take].copy_from_slice(&record[..take]);
                 if take < record.len() {
@@ -256,11 +334,11 @@ impl Read for QuicStream {
                 }
                 Ok(take)
             }
-            Err(mpsc::RecvTimeoutError::Timeout) => Err(std::io::Error::new(
+            Waited::Timeout => Err(std::io::Error::new(
                 std::io::ErrorKind::WouldBlock,
                 "read timeout",
             )),
-            Err(mpsc::RecvTimeoutError::Disconnected) => {
+            Waited::End => {
                 self.closed = true;
                 Ok(0)
             }
@@ -288,6 +366,9 @@ impl Write for QuicStream {
         Ok(())
     }
 }
+
+/// How long a bridged stream waits when nothing set a timeout of its own.
+const DEFAULT_READ_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// What the writer task of a bridged stream is asked to do, in order.
 enum Command {
@@ -341,11 +422,11 @@ fn bridge(connection: Connection, send: SendStream, mut recv: RecvStream) -> Qui
 
     QuicStream {
         connection,
-        read: read_rx,
+        read: std::sync::Arc::new(std::sync::Mutex::new(read_rx)),
         write: write_tx,
         finish: finish_tx,
-        done: done_rx,
-        read_timeout: None,
+        done: std::sync::Arc::new(std::sync::Mutex::new(done_rx)),
+        read_timeout: Some(DEFAULT_READ_TIMEOUT),
         pending: Vec::new(),
         closed: false,
     }

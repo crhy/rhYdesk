@@ -1694,6 +1694,7 @@ mod tests {
             ticket: false,
             name: None,
             mesh_only: false,
+            mux: false,
             probe: false,
         };
         writehello(&mut stream, &hello)?;
@@ -2959,6 +2960,7 @@ mod tests {
             ticket: false,
             name: None,
             mesh_only: false,
+            mux: false,
             probe: false,
         };
         writehello(&mut stream, &hello).unwrap();
@@ -3008,6 +3010,7 @@ mod tests {
                 ticket: false,
                 name: None,
                 mesh_only: false,
+                mux: false,
                 probe: false,
             },
         )
@@ -3371,6 +3374,7 @@ mod tests {
             ticket: true,
             name: None,
             mesh_only: false,
+            mux: false,
             probe: false,
         };
         writehello(&mut stream, &hello)?;
@@ -3584,6 +3588,7 @@ mod tests {
             ticket: true,
             name: None,
             mesh_only: false,
+            mux: false,
             probe: false,
         };
         let mut stream_a = Link::tcp(TcpStream::connect(addr).unwrap());
@@ -4200,6 +4205,7 @@ mod tests {
             ticket: false,
             name: None,
             mesh_only: false,
+            mux: false,
             probe: false,
         };
         writehello(&mut stream, &hello).unwrap();
@@ -5264,6 +5270,7 @@ mod tests {
             ticket: false,
             name: None,
             mesh_only: false,
+            mux: false,
             probe: false,
         };
         writehello(&mut stream, &hello).unwrap();
@@ -5659,6 +5666,7 @@ mod tests {
             ticket: false,
             name: None,
             mesh_only: false,
+            mux: false,
             probe: false,
         };
         writehello(&mut stream, &hello).unwrap();
@@ -5720,6 +5728,7 @@ mod tests {
             ticket: false,
             name: None,
             mesh_only: false,
+            mux: false,
             probe: true,
         };
         writehello(&mut stream, &hello).unwrap();
@@ -5832,6 +5841,7 @@ mod tests {
             ticket: false,
             name: None,
             mesh_only: false,
+            mux: false,
             probe: true,
         };
         writehello(&mut stream, &hello).unwrap();
@@ -5894,6 +5904,7 @@ mod tests {
             ticket: false,
             name: None,
             mesh_only: false,
+            mux: false,
             probe: false,
         };
         writehello(&mut stream, &hello).unwrap();
@@ -6052,6 +6063,7 @@ mod tests {
             ticket: false,
             name: Some("Office PC".to_string()),
             mesh_only: false,
+            mux: false,
             probe: false,
         };
         writehello(&mut stream, &hello).unwrap();
@@ -6146,6 +6158,7 @@ mod tests {
             ticket: false,
             name: None,
             mesh_only: false,
+            mux: false,
             probe: false,
         };
         writehello(&mut stream, &hello).unwrap();
@@ -6468,6 +6481,7 @@ mod tests {
             ticket: false,
             name: None,
             mesh_only: false,
+            mux: false,
             probe: false,
         };
         writehello(&mut stranger_stream, &stranger_hello).unwrap();
@@ -6566,6 +6580,7 @@ mod tests {
             ticket: false,
             name: Some("Dad's phone".to_string()),
             mesh_only: false,
+            mux: false,
             probe: false,
         };
         writehello(&mut stream, &hello).unwrap();
@@ -6708,6 +6723,7 @@ mod tests {
             ticket: false,
             name: None,
             mesh_only: false,
+            mux: false,
             probe: false,
         };
         writehello(&mut stream, &hello).unwrap();
@@ -7658,6 +7674,7 @@ mod tests {
             ticket: false,
             name: None,
             mesh_only: false,
+            mux: false,
             probe: false,
         };
         writehello(&mut stream, &hello).unwrap();
@@ -8293,6 +8310,7 @@ mod tests {
             ticket: false,
             name: None,
             mesh_only: false,
+            mux: false,
             probe: false,
         };
         writehello(&mut probe, &hello).unwrap();
