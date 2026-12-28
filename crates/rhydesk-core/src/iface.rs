@@ -19,23 +19,34 @@ pub struct InterfaceAddress {
     pub up: bool,
     /// Whether the interface is the loopback.
     pub loopback: bool,
+    /// Whether this is a temporary (privacy) address: it rotates, so a hint
+    /// built from it stops being true when the address changes.
+    pub temporary: bool,
 }
 
 /// The addresses a hint may carry: up, not loopback, not unspecified, and
 /// routable. A link-local IPv6 address has no scope inside a [`std::net::SocketAddr`],
-/// so it is skipped: it is not a concrete address another PC can dial.
+/// so it is skipped: it is not a concrete address another PC can dial. A
+/// temporary (privacy) address loses to a stable address of the same
+/// interface: the stable one is the hint that stays true.
 pub fn usable_interface_addresses(addresses: &[InterfaceAddress]) -> Vec<IpAddr> {
-    addresses
+    let kept: Vec<&InterfaceAddress> = addresses
         .iter()
         .filter(|iface| iface.up && !iface.loopback)
-        .map(|iface| iface.addr)
-        .filter(|addr| {
-            !addr.is_unspecified()
-                && match addr {
-                    IpAddr::V4(v4) => !v4.is_link_local(),
-                    IpAddr::V6(v6) => !v6.is_unicast_link_local(),
-                }
+        .filter(|iface| !iface.addr.is_unspecified())
+        .filter(|iface| match iface.addr {
+            IpAddr::V4(v4) => !v4.is_link_local(),
+            IpAddr::V6(v6) => !v6.is_unicast_link_local(),
         })
+        .collect();
+    kept.iter()
+        .filter(|iface| {
+            !iface.temporary
+                || !kept
+                    .iter()
+                    .any(|other| other.name == iface.name && !other.temporary)
+        })
+        .map(|iface| iface.addr)
         .collect()
 }
 
@@ -77,6 +88,7 @@ fn raw_interface_addresses() -> Vec<InterfaceAddress> {
                 addr,
                 up: entry.ifa_flags & (libc::IFF_UP as libc::c_uint) != 0,
                 loopback: entry.ifa_flags & (libc::IFF_LOOPBACK as libc::c_uint) != 0,
+                temporary: entry.ifa_flags & (libc::IFA_F_TEMPORARY as libc::c_uint) != 0,
             });
         }
         node = entry.ifa_next;
@@ -98,6 +110,7 @@ fn raw_interface_addresses() -> Vec<InterfaceAddress> {
             addr,
             up: true,
             loopback: addr.is_loopback(),
+            temporary: false,
         })
         .collect()
 }
@@ -202,36 +215,42 @@ mod tests {
                 addr: Ipv4Addr::LOCALHOST.into(),
                 up: true,
                 loopback: true,
+                temporary: false,
             },
             InterfaceAddress {
                 name: "eth0".into(),
                 addr: Ipv4Addr::new(10, 0, 0, 5).into(),
                 up: true,
                 loopback: false,
+                temporary: false,
             },
             InterfaceAddress {
                 name: "eth0".into(),
                 addr: IpAddr::from(Ipv6Addr::UNSPECIFIED),
                 up: true,
                 loopback: false,
+                temporary: false,
             },
             InterfaceAddress {
                 name: "eth0".into(),
                 addr: Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1).into(),
                 up: true,
                 loopback: false,
+                temporary: false,
             },
             InterfaceAddress {
                 name: "eth1".into(),
                 addr: Ipv4Addr::new(10, 0, 1, 5).into(),
                 up: false,
                 loopback: false,
+                temporary: false,
             },
             InterfaceAddress {
                 name: "wlan0".into(),
                 addr: Ipv4Addr::new(192, 168, 1, 5).into(),
                 up: true,
                 loopback: false,
+                temporary: false,
             },
         ];
         assert_eq!(
@@ -240,6 +259,43 @@ mod tests {
                 IpAddr::from(Ipv4Addr::new(10, 0, 0, 5)),
                 IpAddr::from(Ipv4Addr::new(192, 168, 1, 5)),
             ]
+        );
+    }
+
+    /// A temporary (privacy) address rotates, so a hint built from it stops
+    /// being true: when the interface also carries a stable address, the
+    /// temporary one is dropped from the hints. Alone, it is still usable.
+    #[test]
+    fn a_temporary_address_loses_to_the_stable_address_of_its_interface() {
+        let stable = Ipv6Addr::new(0xfd10, 0, 0, 0, 0, 0, 0, 5);
+        let privacy = Ipv6Addr::new(0xfd10, 0, 0, 0, 0, 0, 0, 9);
+        let ifaces = vec![
+            InterfaceAddress {
+                name: "eth0".into(),
+                addr: stable.into(),
+                up: true,
+                loopback: false,
+                temporary: false,
+            },
+            InterfaceAddress {
+                name: "eth0".into(),
+                addr: privacy.into(),
+                up: true,
+                loopback: false,
+                temporary: true,
+            },
+            InterfaceAddress {
+                name: "wlan0".into(),
+                addr: privacy.into(),
+                up: true,
+                loopback: false,
+                temporary: true,
+            },
+        ];
+        assert_eq!(
+            usable_interface_addresses(&ifaces),
+            vec![IpAddr::from(stable), IpAddr::from(privacy)],
+            "eth0 keeps only its stable address; wlan0's temporary one stands alone"
         );
     }
 
@@ -265,12 +321,14 @@ mod tests {
                 addr: IpAddr::from(Ipv4Addr::new(100, 64, 0, 1)),
                 up: true,
                 loopback: false,
+                temporary: false,
             },
             InterfaceAddress {
                 name: "wlan0".into(),
                 addr: IpAddr::from(Ipv4Addr::new(192, 168, 1, 5)),
                 up: true,
                 loopback: false,
+                temporary: false,
             },
         ];
         let usable = usable_interface_addresses(&ifaces);

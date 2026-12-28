@@ -30,7 +30,7 @@ use rhydesk_directory::{validate_name, Computers, ComputersError, PeerRecord, Pl
 use rhydesk_discovery::{MdnsWire, SystemClock};
 use rhydesk_identity::{DeviceId, Identity, VerifyingKey};
 use rhydesk_invite::{
-    decode_qr, open_envelope_qr, parse_signed, parse_words, seal_proof, Invitation,
+    decode_qr, open_envelope_qr, parse_signed, parse_words, seal_preface, seal_proof, Invitation,
     ENVELOPE_QR_PREFIX,
 };
 use rhydesk_transport::{connect, SessionConfig, StaticKeys, TransportError};
@@ -39,7 +39,8 @@ use zeroize::Zeroize;
 use crate::discovery::{discovered_host, DISCOVER_TIMEOUT};
 use crate::messages::{SessionMessage, SessionOutcome};
 use crate::preface::{
-    read_preface, write_preface, ClientPreface, HostError, HostPreface, PREFACE_VERSION,
+    read_preface, write_preface, write_raw_frame, ClientPreface, HostError, HostPreface,
+    PREFACE_VERSION,
 };
 use crate::routes::{connect_bounded, RouteResolver, CONNECT_TIMEOUT_SECS};
 use crate::{hex_encode, load_identity, CliError};
@@ -305,16 +306,13 @@ fn attempt_pairing(
     };
     stream.set_read_timeout(Some(Duration::from_secs(ADD_TIMEOUT_SECS)))?;
 
-    // Introduce ourselves with the bounded preface: the invitation ID only.
-    // The pairing secret stays out of the clear; it is proved inside the
-    // encrypted session.
-    let preface = ClientPreface {
-        v: PREFACE_VERSION,
-        public_key: hex_encode(identity.public_key().as_bytes()),
-        invitation: Some(invitation.id().to_hex()),
-        receipt: None,
-    };
-    if let Err(error) = write_preface(&mut stream, &preface) {
+    // Introduce ourselves with the sealed preface (task rz2b step 5): the
+    // invitation ID in the clear, the public key sealed under the pairing
+    // secret. A stranger without the secret sees one opaque blob, not the
+    // device's key; the secret is still proved inside the encrypted session.
+    let key_bytes: [u8; 32] = *identity.public_key().as_bytes();
+    let frame = seal_preface(invitation.pairing_secret(), invitation.id(), &key_bytes);
+    if let Err(error) = write_raw_frame(&mut stream, &frame) {
         return Ok(PairAttempt::Failed(error.into()));
     }
 

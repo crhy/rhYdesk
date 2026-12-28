@@ -15,6 +15,7 @@ import 'package:material_ui/material_ui.dart'
     show AlertDialog, GlobalKey, RepaintBoundary, Size, ValueKey;
 import 'package:rhydesk/src/app.dart';
 import 'package:rhydesk/src/controller.dart';
+import 'package:rhydesk/src/device_name.dart';
 import 'package:rhydesk/src/fake_backend.dart';
 import 'package:rhydesk/src/native/api.dart';
 import 'package:rhydesk/src/native/flows.dart';
@@ -239,11 +240,17 @@ void main() {
 
   // Item 4: on a fresh install the sign-in startup entry has not run yet, so
   // the first app start brings the host up itself.
-  test('a fresh install starts the daemon at the first app start', () {
+  test('a fresh install starts the daemon at the first app start', () async {
     final backend = FakeBackend();
-    final controller = Controller(backend: backend, clock: () => now)
-      ..refresh();
+    final controller = Controller(
+      backend: backend,
+      clock: () => now,
+      deviceName: DeviceName(read: () async => 'Road laptop'),
+    )..refresh();
     addTearDown(controller.dispose);
+    // The auto first run (task rn1) names the machine through the platform;
+    // one turn of the queue lets the identity land.
+    await pumpEventQueue();
     expect(backend.daemonRunning, isTrue);
   });
 

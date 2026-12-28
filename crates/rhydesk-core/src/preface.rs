@@ -127,13 +127,43 @@ fn hex_array(text: &str, label: &str) -> Result<[u8; ID_LEN], CoreError> {
 /// Write one bounded preface frame: big-endian length then payload.
 pub fn write_preface<W: Write>(writer: &mut W, message: &impl Serialize) -> Result<(), CoreError> {
     let json = serde_json::to_vec(message)?;
-    if json.len() > PREFACE_MAX_BYTES {
+    write_raw_frame(writer, &json)
+}
+
+/// Write one bounded frame of raw bytes: big-endian length then payload. The
+/// sealed preface (task rz2b step 5) rides this framing; its version byte
+/// tells the host apart from the old JSON preface, which begins with `{`.
+pub fn write_raw_frame<W: Write>(writer: &mut W, bytes: &[u8]) -> Result<(), CoreError> {
+    if bytes.len() > PREFACE_MAX_BYTES {
         return Err(CoreError::Protocol("preface is over the size limit".into()));
     }
-    writer.write_all(&(json.len() as u32).to_be_bytes())?;
-    writer.write_all(&json)?;
+    writer.write_all(&(bytes.len() as u32).to_be_bytes())?;
+    writer.write_all(bytes)?;
     writer.flush()?;
     Ok(())
+}
+
+/// Read one bounded preface frame with an absolute deadline across the whole
+/// read: a slow sender is cut off at the deadline, never kept alive by
+/// trickled bytes (task rz2 step 5).
+pub fn read_preface_deadline(
+    stream: &mut std::net::TcpStream,
+    deadline: std::time::Instant,
+) -> Result<Vec<u8>, CoreError> {
+    let mut length = [0u8; 4];
+    crate::protocol::read_exact_by(stream, &mut length, deadline)?;
+    let declared = u32::from_be_bytes(length);
+    if usize::try_from(declared)
+        .map_err(|_| CoreError::Protocol("preface length out of range".into()))?
+        > PREFACE_MAX_BYTES
+    {
+        return Err(CoreError::Protocol(format!(
+            "preface declares {declared} bytes, over the {PREFACE_MAX_BYTES}-byte limit"
+        )));
+    }
+    let mut payload = vec![0u8; declared as usize];
+    crate::protocol::read_exact_by(stream, &mut payload, deadline)?;
+    Ok(payload)
 }
 
 /// Read one bounded preface frame; an oversized declaration is rejected
