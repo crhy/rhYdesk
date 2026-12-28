@@ -213,13 +213,16 @@ jobs:
         working-directory: dist
         run: |
           rm -f SHA256SUMS
-          sha256sum rhydesk-* > SHA256SUMS
+          # rhydesk* not rhydesk-*: the .deb is rhydesk_<version>-<revision>_amd64.deb
+          # with an underscore, so the dash-only glob would drop it from both
+          # SHA256SUMS and the attached files.
+          sha256sum rhydesk* > SHA256SUMS
           cat SHA256SUMS
       - name: Attach to the GitHub release
         uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5 # v3
         with:
           files: |
-            dist/rhydesk-*
+            dist/rhydesk*
             dist/SHA256SUMS
           generate_release_notes: true
           fail_on_unmatched_files: true
