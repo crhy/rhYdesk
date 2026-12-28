@@ -138,6 +138,10 @@ pub struct DaemonHub {
     /// listener hands them over one by one, and the accept loop below picks
     /// them up between LAN polls. `None` when the machine is not on a mesh.
     mesh: Arc<Mutex<Option<mpsc::Receiver<Link>>>>,
+    /// Sessions arriving over UDP at the same port as TCP (task dp1 step 5):
+    /// the QUIC listener hands them over one by one, and the accept loop picks
+    /// them up between polls. `None` when the port has no UDP listener.
+    udp: Arc<Mutex<Option<rhydesk_quic::UdpListener>>>,
     /// The seven-day record of refused connection attempts (issue #40 step 2).
     attempts: Arc<AttemptLog>,
     /// The offline place lookup (issue #40 step 3): the user's city database
@@ -206,6 +210,7 @@ impl DaemonHub {
             unattended_snapshot: Arc::new(Mutex::new(None)),
             notifier: Arc::new(Mutex::new(None)),
             mesh: Arc::new(Mutex::new(None)),
+            udp: Arc::new(Mutex::new(None)),
             attempts,
             place,
             blocks,
@@ -283,6 +288,12 @@ impl DaemonHub {
         // with no local address, so the port is given to each session rather
         // than read from its stream.
         let service_port = listener.local_addr()?.port();
+        // Task dp1 step 5: the same port number over UDP, while incoming
+        // connections are on. A host that cannot bind it simply has no QUIC
+        // way; the TCP listener below still answers.
+        if let Ok(udp) = rhydesk_quic::listen_udp(service_port) {
+            *lock_state(&self.udp, "udp listener") = Some(udp);
+        }
         while !self.stop.load(Ordering::Relaxed) {
             self.watch_access();
             self.service_close_request();
@@ -319,6 +330,18 @@ impl DaemonHub {
                     });
                 }
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    // A QUIC session next, so a UDP peer is served as soon as
+                    // the TCP listener has nothing waiting.
+                    if let Some(stream) = self.take_udp_session() {
+                        self.serve_quic(
+                            stream,
+                            service_port,
+                            Arc::clone(&ui),
+                            Arc::clone(&source),
+                            Arc::clone(&sink),
+                        );
+                        continue;
+                    }
                     // A mesh session first, so a tailnet peer is served as
                     // soon as the LAN listener has nothing waiting.
                     if let Some(stream) = self.take_mesh_session() {
@@ -361,6 +384,40 @@ impl DaemonHub {
     pub fn set_mesh_listener(&self, receiver: mpsc::Receiver<Link>) {
         let mut mesh = lock_state(&self.mesh, "mesh listener");
         *mesh = Some(receiver);
+    }
+
+    /// The next QUIC session, if one has arrived (task dp1 step 5).
+    fn take_udp_session(&self) -> Option<Link> {
+        let udp = lock_state(&self.udp, "udp listener");
+        udp.as_ref()
+            .and_then(|listener| listener.next())
+            .map(Link::quic)
+    }
+
+    /// Run one QUIC session on its own thread, exactly as the TCP path does:
+    /// same hello, same consent, same one-controller-at-a-time rule.
+    fn serve_quic(
+        &self,
+        stream: Link,
+        service_port: u16,
+        ui: Arc<dyn HostUi>,
+        source: Arc<dyn FrameSource>,
+        sink: Arc<dyn InputSink>,
+    ) {
+        stream.set_blocking(true).ok();
+        stream.set_nodelay().ok();
+        let peer = stream.peer_addr();
+        let hub = self.clone();
+        let ui = Arc::clone(&ui);
+        let source = Arc::clone(&source);
+        let sink = Arc::clone(&sink);
+        thread::spawn(move || {
+            if let Err(error) =
+                session::handle_connection(stream, peer, service_port, hub, ui, source, sink)
+            {
+                println!("quic session from {peer} failed: {error}");
+            }
+        });
     }
 
     /// The next mesh session, if one has arrived (task rk3m).

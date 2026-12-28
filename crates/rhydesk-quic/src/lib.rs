@@ -282,7 +282,7 @@ fn bridge(connection: Connection, send: SendStream, mut recv: RecvStream) -> Qui
     let (write_tx, mut write_rx) = tokio::sync::mpsc::channel::<Command>(64);
     let (finish_tx, mut finish_rx) = tokio::sync::mpsc::channel::<()>(1);
 
-    tokio::spawn(async move {
+    runtime().spawn(async move {
         let mut buffer = vec![0u8; 64 * 1024];
         loop {
             match recv.read(&mut buffer).await {
@@ -297,7 +297,7 @@ fn bridge(connection: Connection, send: SendStream, mut recv: RecvStream) -> Qui
         }
     });
 
-    tokio::spawn(async move {
+    runtime().spawn(async move {
         let mut send = send;
         loop {
             let command = tokio::select! {
@@ -328,6 +328,75 @@ fn bridge(connection: Connection, send: SendStream, mut recv: RecvStream) -> Qui
         pending: Vec::new(),
         closed: false,
     }
+}
+
+/// A UDP listener on one port, answering both stacks: incoming QUIC streams
+/// arrive as [`QuicStream`]s through [`UdpListener::next`].
+#[derive(Debug)]
+pub struct UdpListener {
+    rx: mpsc::Receiver<QuicStream>,
+}
+
+impl UdpListener {
+    /// The next incoming stream, if one has arrived.
+    pub fn next(&self) -> Option<QuicStream> {
+        self.rx.try_recv().ok()
+    }
+}
+
+/// Listen on UDP at `port` for both stacks, as the TCP listeners do (task
+/// rz2b step 1): one IPv6 socket with `IPV6_V6ONLY` off, or two when that
+/// cannot be bound.
+pub fn listen_udp(port: u16) -> std::io::Result<UdpListener> {
+    let sockets = udp_sockets(port)?;
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        for socket in sockets {
+            let tx = tx.clone();
+            runtime().spawn(async move {
+                let endpoint = Endpoint::new(
+                    quinn::EndpointConfig::default(),
+                    Some(server_config()),
+                    socket,
+                    quinn_runtime(),
+                )
+                .expect("the endpoint binds");
+                loop {
+                    let Some(incoming) = endpoint.accept().await else {
+                        break;
+                    };
+                    let tx = tx.clone();
+                    runtime().spawn(async move {
+                        if let Ok(connection) = incoming.await {
+                            if let Ok((send, recv)) = connection.accept_bi().await {
+                                let _ = tx.send(bridge(connection, send, recv));
+                            }
+                        }
+                    });
+                }
+            });
+        }
+    });
+    Ok(UdpListener { rx })
+}
+
+/// One dual-stack UDP socket, or an IPv4 and an IPv6 one when the single
+/// socket cannot be bound.
+fn udp_sockets(port: u16) -> std::io::Result<Vec<UdpSocket>> {
+    use socket2::{Domain, Protocol, Socket, Type};
+    let socket = Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP))?;
+    socket.set_only_v6(false)?;
+    socket.bind(&std::net::SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, port)).into())?;
+    let mut sockets = vec![socket.into()];
+    if let Ok(v4) = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP)) {
+        if v4
+            .bind(&std::net::SocketAddr::from((std::net::Ipv4Addr::UNSPECIFIED, port)).into())
+            .is_ok()
+        {
+            sockets.push(v4.into());
+        }
+    }
+    Ok(sockets)
 }
 
 /// Listen on UDP at `addr`; the first connection answers with one stream.

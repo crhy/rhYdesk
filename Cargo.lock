@@ -2367,6 +2367,7 @@ dependencies = [
  "rhydesk-directory",
  "rhydesk-identity",
  "rhydesk-invite",
+ "rhydesk-quic",
  "rhydesk-transport",
  "serde",
  "serde_json",
@@ -2387,6 +2388,7 @@ dependencies = [
  "rhydesk-identity",
  "rhydesk-invite",
  "rhydesk-mesh",
+ "rhydesk-quic",
  "rhydesk-session",
  "rhydesk-transport",
  "rhydesk-tsnet",
@@ -2497,6 +2499,7 @@ dependencies = [
  "rcgen",
  "rhydesk-identity",
  "rhydesk-transport",
+ "socket2",
  "tokio",
 ]
 
