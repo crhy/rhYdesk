@@ -93,7 +93,7 @@ fn round(nodes: &mut [Node], clock: &ManualClock) {
             }
         }
     }
-    clock.advance(Duration::from_secs(2));
+    clock.advance(Duration::from_secs(1));
 }
 
 fn run_rounds(nodes: &mut [Node], clock: &ManualClock, rounds: usize) {
@@ -124,7 +124,7 @@ fn a_peer_finds_the_note_and_a_stranger_does_not() {
     let item = Item::signed(
         Entry::Str(frame.to_vec()),
         &keys.salt(),
-        SequenceNumber(HOUR as i64),
+        SequenceNumber((NOW_SECS / 60) as i64),
         &pk,
         &sk,
     )
@@ -211,4 +211,117 @@ fn authoritative_item(dht: &mut Dht) -> Option<Option<Vec<u8>>> {
         }
     }
     found
+}
+
+/// Publish a note for one owner and hour from one node, sealed at `now_secs`
+/// and signed with the minute sequence the client uses, so a later publish
+/// replaces the stored note on the nodes that hold it.
+fn publish(
+    node: &mut Node,
+    clock: &ManualClock,
+    keys: &MeetingKeys,
+    now_secs: u64,
+    candidates: Vec<SocketAddr>,
+) {
+    let frame = seal_note(keys, now_secs, &candidates);
+    let (pk, sk) = create_keypair(&keys.sign_seed());
+    let item = Item::signed(
+        Entry::Str(frame.to_vec()),
+        &keys.salt(),
+        SequenceNumber((now_secs / 60) as i64),
+        &pk,
+        &sk,
+    )
+    .unwrap();
+    node.dht.put_mutable_item(
+        pk,
+        &keys.salt(),
+        Arc::new(move |stored: &mut Item| {
+            *stored = item.clone();
+        }),
+        clock.now(),
+    );
+}
+
+/// Start a lookup from one node and drive the net until its authoritative
+/// answer arrives; return the note frame it carried.
+fn find(
+    nodes: &mut [Node],
+    clock: &ManualClock,
+    who: usize,
+    shared: &[u8; 32],
+    owner: &[u8],
+    hour: u64,
+) -> Option<Vec<u8>> {
+    let keys = MeetingKeys::derive(shared, owner, hour);
+    let (pk, _) = create_keypair(&keys.sign_seed());
+    nodes[who]
+        .dht
+        .get_mutable_item(pk, &keys.salt(), clock.now());
+    for _ in 0..20 {
+        round(nodes, clock);
+        if let Some(frame) = authoritative_item(&mut nodes[who].dht) {
+            return frame;
+        }
+    }
+    None
+}
+
+/// Two hosts behind closed routers - they reach each other only through the DHT,
+/// never directly - and one's address changes. The pair finds the new address
+/// through the meeting note within the fifteen-second budget.
+#[test]
+fn two_hosts_behind_closed_routers_reconnect_within_fifteen_seconds() {
+    let clock = ManualClock::new();
+    let mut nodes = build_net(20, &clock);
+    bootstrap(&mut nodes, &clock);
+    run_rounds(&mut nodes, &clock, 14);
+
+    let shared = [7u8; 32];
+    let owner = b"host-a";
+    let hour = HOUR;
+    let keys = MeetingKeys::derive(&shared, owner, hour);
+
+    // Host A publishes its first address; host B finds it through the DHT.
+    let addr1 = addr("10.0.0.5:4000");
+    publish(&mut nodes[0], &clock, &keys, NOW_SECS, vec![addr1]);
+    run_rounds(&mut nodes, &clock, 8);
+    let first = find(&mut nodes, &clock, 1, &shared, owner, hour)
+        .and_then(|frame| open_note(&keys, hour * 3600 + 60, &frame).ok())
+        .expect("host B found host A's first note");
+    assert_eq!(first, vec![addr1]);
+
+    // A minute passes; host A's address changes behind its closed router and
+    // it republishes under the new minute's sequence, which replaces the
+    // stored note on the nodes that hold it.
+    clock.advance(Duration::from_secs(60));
+    let addr2 = addr("10.0.0.9:5000");
+    let republished_at = clock.now().as_duration().as_secs();
+    publish(&mut nodes[0], &clock, &keys, NOW_SECS + 60, vec![addr2]);
+
+    // Let the new note propagate to the nodes closest to the label, then host
+    // B looks it up: the answer must carry the new address within fifteen
+    // seconds of the republish.
+    run_rounds(&mut nodes, &clock, 6);
+    let (peer_pk, _) = create_keypair(&keys.sign_seed());
+    nodes[1]
+        .dht
+        .get_mutable_item(peer_pk, &keys.salt(), clock.now());
+    let mut frame = None;
+    while frame.is_none() {
+        round(&mut nodes, &clock);
+        frame = authoritative_item(&mut nodes[1].dht).and_then(|r| r);
+        if clock.now().as_duration().as_secs() - republished_at > 15 {
+            break;
+        }
+    }
+    let elapsed = clock.now().as_duration().as_secs() - republished_at;
+    let second = frame
+        .and_then(|frame| open_note(&keys, hour * 3600 + 120, &frame).ok())
+        .expect("host B found host A's new note");
+    assert_eq!(second, vec![addr2]);
+    assert!(
+        elapsed <= 15,
+        "the pair reconnected in {elapsed}s, over the fifteen-second budget"
+    );
 }

@@ -219,7 +219,7 @@ impl MeetingClient {
         let item = Item::signed(
             Entry::Str(frame.to_vec()),
             &own.salt(),
-            SequenceNumber(hour as i64),
+            SequenceNumber((cmd.now_secs / 60) as i64),
             &pk,
             &sk,
         )
