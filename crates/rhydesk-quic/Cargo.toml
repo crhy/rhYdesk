@@ -11,3 +11,6 @@ quinn = { version = "0.11", default-features = false, features = ["runtime-tokio
 rcgen = "0.14"
 rhydesk-transport = { path = "../rhydesk-transport" }
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "net", "time", "sync", "macros"] }
+
+[dev-dependencies]
+rhydesk-identity = { path = "../rhydesk-identity" }

@@ -325,7 +325,7 @@ pub fn handle_connection(
     let mut session = accept(
         hub.identity(),
         hub.static_keys(),
-        &SessionConfig::new(verifying_key),
+        &SessionConfig::new(verifying_key).with_prologue_extra(stream.prologue_extra()),
         stream,
     )?;
 

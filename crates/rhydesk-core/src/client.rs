@@ -224,7 +224,9 @@ fn join_mesh_with_ticket(
         )));
     }
     let viewer_stream = stream.duplicate().map_err(CoreError::from)?;
-    let config = SessionConfig::new(pinned_key).with_remote_static_key(&pinned_static);
+    let config = SessionConfig::new(pinned_key)
+        .with_remote_static_key(&pinned_static)
+        .with_prologue_extra(stream.prologue_extra());
     let mut session = connect(
         &identity,
         &StaticKeys::from_secret_bytes(secret_bytes),
@@ -663,7 +665,9 @@ pub fn handshake_candidate(
 
     // Handshake over Noise XK, pinning exactly the stored host static key:
     // the handshake authenticates that exact host and a different one fails.
-    let config = SessionConfig::new(*pinned_key).with_remote_static_key(pinned_static);
+    let config = SessionConfig::new(*pinned_key)
+        .with_remote_static_key(pinned_static)
+        .with_prologue_extra(stream.prologue_extra());
     let mut session = connect(identity, keys, &config, stream)?;
 
     // The ticket itself is the first message inside the encrypted session: the

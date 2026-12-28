@@ -2495,6 +2495,7 @@ version = "0.1.0"
 dependencies = [
  "quinn",
  "rcgen",
+ "rhydesk-identity",
  "rhydesk-transport",
  "tokio",
 ]

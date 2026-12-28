@@ -136,7 +136,9 @@ impl quinn::rustls::client::danger::ServerCertVerifier for AcceptPeerCertificate
 }
 
 /// One QUIC stream, blocking, for the session's reads and writes.
+#[derive(Debug)]
 pub struct QuicStream {
+    connection: Connection,
     read: mpsc::Receiver<Vec<u8>>,
     write: tokio::sync::mpsc::Sender<Command>,
     finish: tokio::sync::mpsc::Sender<()>,
@@ -158,6 +160,60 @@ impl QuicStream {
     pub fn shutdown(&self) -> std::io::Result<()> {
         let _ = self.finish.blocking_send(());
         Ok(())
+    }
+
+    /// The address the peer is at.
+    pub fn peer_addr(&self) -> std::io::Result<std::net::SocketAddr> {
+        Ok(self.connection.remote_address())
+    }
+
+    /// Another stream of the same connection, for the watchers and the cut.
+    pub fn duplicate(&self) -> std::io::Result<QuicStream> {
+        let connection = self.connection.clone();
+        let (send, recv) = runtime()
+            .block_on(async { connection.open_bi().await })
+            .map_err(std::io::Error::other)?;
+        Ok(bridge(connection, send, recv))
+    }
+
+    /// The connection's exporter value for this label and context.
+    pub fn exporter(&self, label: &[u8], context: &[u8]) -> Vec<u8> {
+        let mut out = vec![0u8; 32];
+        let connection = self.connection.clone();
+        if connection
+            .export_keying_material(&mut out, label, context)
+            .is_err()
+        {
+            out.clear();
+        }
+        out
+    }
+}
+
+impl rhydesk_transport::QuicLink for QuicStream {
+    fn peer_addr(&self) -> std::io::Result<std::net::SocketAddr> {
+        QuicStream::peer_addr(self)
+    }
+
+    fn set_read_timeout(&mut self, timeout: Option<Duration>) -> std::io::Result<()> {
+        QuicStream::set_read_timeout(self, timeout);
+        Ok(())
+    }
+
+    fn set_write_timeout(&mut self, _timeout: Option<Duration>) -> std::io::Result<()> {
+        Ok(())
+    }
+
+    fn shutdown(&self) -> std::io::Result<()> {
+        QuicStream::shutdown(self)
+    }
+
+    fn duplicate(&self) -> std::io::Result<Box<dyn rhydesk_transport::QuicLink>> {
+        Ok(Box::new(QuicStream::duplicate(self)?))
+    }
+
+    fn exporter(&self, label: &[u8], context: &[u8]) -> Vec<u8> {
+        QuicStream::exporter(self, label, context)
     }
 }
 
@@ -221,7 +277,7 @@ enum Command {
 }
 
 /// Bridge one quinn bidi stream into a blocking [`QuicStream`] on the runtime.
-fn bridge(send: SendStream, mut recv: RecvStream) -> QuicStream {
+fn bridge(connection: Connection, send: SendStream, mut recv: RecvStream) -> QuicStream {
     let (read_tx, read_rx) = mpsc::channel();
     let (write_tx, mut write_rx) = tokio::sync::mpsc::channel::<Command>(64);
     let (finish_tx, mut finish_rx) = tokio::sync::mpsc::channel::<()>(1);
@@ -264,6 +320,7 @@ fn bridge(send: SendStream, mut recv: RecvStream) -> QuicStream {
     });
 
     QuicStream {
+        connection,
         read: read_rx,
         write: write_tx,
         finish: finish_tx,
@@ -289,7 +346,7 @@ pub fn listen(addr: std::net::SocketAddr) -> std::io::Result<QuicStream> {
             .accept_bi()
             .await
             .expect("one stream is accepted");
-        Ok(bridge(send, recv))
+        Ok(bridge(connection, send, recv))
     })
 }
 
@@ -309,7 +366,7 @@ pub fn dial(addr: std::net::SocketAddr) -> std::io::Result<QuicStream> {
             .expect("the connect starts");
         let connection = connecting.await.expect("the handshake completes");
         let (send, recv) = connection.open_bi().await.expect("one stream opens");
-        Ok(bridge(send, recv))
+        Ok(bridge(connection, send, recv))
     })
 }
 
@@ -332,6 +389,8 @@ pub fn exporter(connection: &mut Connection, label: &[u8], context: &[u8]) -> Ve
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rhydesk_identity::{Identity, VerifyingKey};
+    use rhydesk_transport::{accept, connect, Link, SessionConfig, StaticKeys};
     use std::net::SocketAddr;
 
     fn free_addr() -> SocketAddr {
@@ -352,6 +411,70 @@ mod tests {
         let mut got = Vec::new();
         server_stream.read_to_end(&mut got).unwrap();
         assert_eq!(got, b"hello");
+    }
+
+    /// Design direct-p2p.md §2: the Noise handshake runs on the first QUIC
+    /// stream, with the exporter value in its prologue. Both ends derive the
+    /// same one from the same connection, so the handshake succeeds.
+    #[test]
+    fn a_noise_session_runs_over_one_quic_stream() {
+        let addr = free_addr();
+        let a_id = Identity::generate();
+        let b_id = Identity::generate();
+        let a_keys = StaticKeys::generate();
+        let b_keys = StaticKeys::generate();
+        let a_public: VerifyingKey = a_id.public_key();
+        let b_public: VerifyingKey = b_id.public_key();
+        let b_static = *b_keys.public();
+
+        let host = std::thread::spawn(move || {
+            let link = Link::quic(listen(addr).unwrap());
+            let config = SessionConfig::new(a_public).with_prologue_extra(link.prologue_extra());
+            let mut session = accept(&b_id, &b_keys, &config, link).unwrap();
+            let mut received = Vec::new();
+            session.recv(&mut received).unwrap();
+            session.send(b"pong").unwrap();
+            received
+        });
+
+        let link = Link::quic(dial(addr).unwrap());
+        let config = SessionConfig::new(b_public)
+            .with_remote_static_key(&b_static)
+            .with_prologue_extra(link.prologue_extra());
+        let mut controller = connect(&a_id, &a_keys, &config, link).unwrap();
+        controller.send(b"ping").unwrap();
+        let mut got = Vec::new();
+        controller.recv(&mut got).unwrap();
+        assert_eq!(got, b"pong");
+        assert_eq!(host.join().unwrap(), b"ping");
+    }
+
+    /// A man in the middle ends QUIC on both sides, so the two exporter values
+    /// differ and the prologues differ: the handshake fails (design §2).
+    #[test]
+    fn a_man_in_the_middle_with_two_exporter_values_is_refused() {
+        let addr = free_addr();
+        let a_id = Identity::generate();
+        let b_id = Identity::generate();
+        let a_keys = StaticKeys::generate();
+        let b_keys = StaticKeys::generate();
+        let a_public: VerifyingKey = a_id.public_key();
+        let b_public: VerifyingKey = b_id.public_key();
+        let b_static = *b_keys.public();
+
+        let host = std::thread::spawn(move || {
+            let link = Link::quic(listen(addr).unwrap());
+            // The middle's own QUIC connection, so a different exporter value.
+            let config = SessionConfig::new(a_public).with_prologue_extra(vec![9u8; 32]);
+            accept(&b_id, &b_keys, &config, link)
+        });
+
+        let link = Link::quic(dial(addr).unwrap());
+        let config = SessionConfig::new(b_public)
+            .with_remote_static_key(&b_static)
+            .with_prologue_extra(link.prologue_extra());
+        assert!(connect(&a_id, &a_keys, &config, link).is_err());
+        let _ = host.join();
     }
 
     #[test]

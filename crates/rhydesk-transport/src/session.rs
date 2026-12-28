@@ -73,6 +73,10 @@ pub struct SessionConfig {
     pub invitation_id: Option<InvitationId>,
     /// Rekey after this many data messages; defaults to [`REKEY_AFTER`].
     pub rekey_after: u64,
+    /// Bytes the carrier adds to the prologue (design direct-p2p.md §2): on a
+    /// QUIC link the exporter value, so a man in the middle who ends QUIC on
+    /// both sides gets two different prologues and the handshake fails.
+    pub prologue_extra: Vec<u8>,
 }
 
 impl SessionConfig {
@@ -85,6 +89,7 @@ impl SessionConfig {
             remote_static_key: None,
             invitation_id: None,
             rekey_after: REKEY_AFTER,
+            prologue_extra: Vec::new(),
         }
     }
 
@@ -92,6 +97,12 @@ impl SessionConfig {
     /// initiator). Returns the config so call sites stay readable.
     pub fn with_remote_static_key(mut self, remote_static_key: &[u8; STATIC_KEY_LEN]) -> Self {
         self.remote_static_key = Some(*remote_static_key);
+        self
+    }
+
+    /// Add the carrier's bytes to the prologue (design direct-p2p.md §2).
+    pub fn with_prologue_extra(mut self, prologue_extra: Vec<u8>) -> Self {
+        self.prologue_extra = prologue_extra;
         self
     }
 }
@@ -390,7 +401,7 @@ fn handshake<R: Read + Write>(
     initiator: bool,
 ) -> Result<Session<R>, TransportError> {
     let params: NoiseParams = PATTERN.parse()?;
-    let prologue = build_prologue(config.invitation_id);
+    let prologue = build_prologue(config);
     // XK: the initiator must pin the responder's static key before the first
     // flight, so the handshake authenticates that exact host. The responder has
     // nothing to pin and learns the initiator's key from the handshake.
@@ -463,13 +474,14 @@ fn handshake<R: Read + Write>(
     })
 }
 
-fn build_prologue(invitation_id: Option<InvitationId>) -> Vec<u8> {
-    let mut prologue = Vec::with_capacity(PROLOGUE.len() + ID_LEN);
+fn build_prologue(config: &SessionConfig) -> Vec<u8> {
+    let mut prologue = Vec::with_capacity(PROLOGUE.len() + ID_LEN + config.prologue_extra.len());
     prologue.extend_from_slice(PROLOGUE);
-    match invitation_id {
+    match config.invitation_id {
         Some(id) => prologue.extend_from_slice(id.as_bytes()),
         None => prologue.extend_from_slice(&[0u8; ID_LEN]),
     }
+    prologue.extend_from_slice(&config.prologue_extra);
     prologue
 }
 
@@ -684,6 +696,7 @@ mod tests {
             remote_static_key: None,
             invitation_id: invitation,
             rekey_after: rekey,
+            prologue_extra: Vec::new(),
         }
     }
 

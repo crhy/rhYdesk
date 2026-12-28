@@ -4,19 +4,52 @@
 //! A link offers exactly what the session code needs and nothing more: a read
 //! half and a write half, a read and a write timeout, a shutdown that ends the
 //! peer's reads at once, a duplicate for the handles that watch and cut a
-//! session, and the peer's address. Today every link is a TCP stream; QUIC
-//! arrives behind this same interface (task dp1), so the session code never
+//! session, and the peer's address. A link is a TCP stream, or one QUIC stream
+//! of a connection behind [`QuicLink`] (task dp1), so the session code never
 //! names a socket type of its own.
 
+use std::fmt::Debug;
 use std::io::{Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpStream};
 use std::time::Duration;
+
+/// The exporter label and context both ends of a QUIC link use, so they derive
+/// the same prologue bytes (design direct-p2p.md §2).
+const EXPORTER_LABEL: &[u8] = b"rhYdesk session";
+const EXPORTER_CONTEXT: &[u8] = b"rhYdesk session v1";
+
+/// What a QUIC stream behind a [`Link`] must offer, so the session code and the
+/// TCP link share one interface. The crate that carries QUIC (rhydesk-quic)
+/// implements it; this crate stays free of that dependency.
+pub trait QuicLink: Read + Write + Send + Debug {
+    /// The address the peer is at.
+    fn peer_addr(&self) -> std::io::Result<SocketAddr>;
+
+    /// Shorten or clear the read timeout.
+    fn set_read_timeout(&mut self, timeout: Option<Duration>) -> std::io::Result<()>;
+
+    /// The write timeout.
+    fn set_write_timeout(&mut self, timeout: Option<Duration>) -> std::io::Result<()>;
+
+    /// End the stream both ways.
+    fn shutdown(&self) -> std::io::Result<()>;
+
+    /// Another stream of the same connection, for the watchers and the cut.
+    fn duplicate(&self) -> std::io::Result<Box<dyn QuicLink>>;
+
+    /// The connection's exporter value for this stream's label and context
+    /// (design direct-p2p.md §2). Both ends derive the same one, so a man in
+    /// the middle who ends QUIC on both sides gets two different ones.
+    fn exporter(&self, label: &[u8], context: &[u8]) -> Vec<u8>;
+}
 
 /// The byte path of one connected session.
 #[derive(Debug)]
 pub enum Link {
     /// An ordinary TCP connection.
     Tcp(TcpStream),
+    /// One stream of a QUIC connection.
+    Quic(Box<dyn QuicLink>),
 }
 
 impl Link {
@@ -25,20 +58,43 @@ impl Link {
         Self::Tcp(stream)
     }
 
+    /// Wrap a QUIC stream as a link.
+    pub fn quic(stream: impl QuicLink + 'static) -> Self {
+        Self::Quic(Box::new(stream))
+    }
+
     /// The TCP stream behind this link, when it is one.
     pub fn as_tcp(&self) -> Option<&TcpStream> {
         match self {
             Self::Tcp(stream) => Some(stream),
+            Self::Quic(_) => None,
+        }
+    }
+
+    /// The QUIC stream behind this link, when it is one.
+    pub fn as_quic(&self) -> Option<&dyn QuicLink> {
+        match self {
+            Self::Quic(stream) => Some(stream.as_ref()),
+            Self::Tcp(_) => None,
+        }
+    }
+
+    /// Bytes the handshake mixes into its prologue (design direct-p2p.md §2):
+    /// the QUIC exporter value on a QUIC link, nothing on TCP.
+    pub fn prologue_extra(&self) -> Vec<u8> {
+        match self {
+            Self::Tcp(_) => Vec::new(),
+            Self::Quic(stream) => stream.exporter(EXPORTER_LABEL, EXPORTER_CONTEXT),
         }
     }
 
     /// The address the peer is at.
     pub fn peer_addr(&self) -> SocketAddr {
         match self {
-            Self::Tcp(stream) => stream
-                .peer_addr()
-                .unwrap_or(SocketAddr::from(([127, 0, 0, 1], 0))),
+            Self::Tcp(stream) => stream.peer_addr(),
+            Self::Quic(stream) => stream.peer_addr(),
         }
+        .unwrap_or(SocketAddr::from(([127, 0, 0, 1], 0)))
     }
 
     /// Shorten or clear the read timeout (task rd26): a short budget wakes a
@@ -46,6 +102,7 @@ impl Link {
     pub fn set_read_timeout(&mut self, timeout: Option<Duration>) -> std::io::Result<()> {
         match self {
             Self::Tcp(stream) => stream.set_read_timeout(timeout),
+            Self::Quic(stream) => stream.set_read_timeout(timeout),
         }
     }
 
@@ -53,6 +110,7 @@ impl Link {
     pub fn set_write_timeout(&mut self, timeout: Option<Duration>) -> std::io::Result<()> {
         match self {
             Self::Tcp(stream) => stream.set_write_timeout(timeout),
+            Self::Quic(stream) => stream.set_write_timeout(timeout),
         }
     }
 
@@ -62,6 +120,7 @@ impl Link {
     pub fn shutdown(&self) -> std::io::Result<()> {
         match self {
             Self::Tcp(stream) => stream.shutdown(Shutdown::Both),
+            Self::Quic(stream) => stream.shutdown(),
         }
     }
 
@@ -69,6 +128,7 @@ impl Link {
     pub fn duplicate(&self) -> std::io::Result<Link> {
         match self {
             Self::Tcp(stream) => Ok(Self::Tcp(stream.try_clone()?)),
+            Self::Quic(stream) => Ok(Self::Quic(stream.duplicate()?)),
         }
     }
 
@@ -76,6 +136,7 @@ impl Link {
     pub fn set_blocking(&self, blocking: bool) -> std::io::Result<()> {
         match self {
             Self::Tcp(stream) => stream.set_nonblocking(!blocking),
+            Self::Quic(_) => Ok(()),
         }
     }
 
@@ -83,6 +144,7 @@ impl Link {
     pub fn set_nodelay(&self) -> std::io::Result<()> {
         match self {
             Self::Tcp(stream) => stream.set_nodelay(true),
+            Self::Quic(_) => Ok(()),
         }
     }
 }
@@ -91,6 +153,7 @@ impl Read for Link {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         match self {
             Self::Tcp(stream) => stream.read(buf),
+            Self::Quic(stream) => stream.read(buf),
         }
     }
 }
@@ -99,12 +162,14 @@ impl Write for Link {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         match self {
             Self::Tcp(stream) => stream.write(buf),
+            Self::Quic(stream) => stream.write(buf),
         }
     }
 
     fn flush(&mut self) -> std::io::Result<()> {
         match self {
             Self::Tcp(stream) => stream.flush(),
+            Self::Quic(stream) => stream.flush(),
         }
     }
 }
