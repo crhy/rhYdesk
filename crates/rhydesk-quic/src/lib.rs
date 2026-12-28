@@ -142,6 +142,9 @@ pub struct QuicStream {
     read: mpsc::Receiver<Vec<u8>>,
     write: tokio::sync::mpsc::Sender<Command>,
     finish: tokio::sync::mpsc::Sender<()>,
+    /// Signalled when the writer task ends, so a shutdown waits for the queued
+    /// writes to reach the wire before the connection closes.
+    done: mpsc::Receiver<()>,
     read_timeout: Option<Duration>,
     /// Bytes of a record larger than the last read buffer, kept for the next.
     pending: Vec<u8>,
@@ -155,10 +158,18 @@ impl QuicStream {
         self.read_timeout = timeout;
     }
 
-    /// End the stream both ways: the writer task closes it and the peer's reads
-    /// finish at once.
+    /// End the stream both ways: the connection closes, so the peer's reads
+    /// finish at once. A duplicate's shutdown ends the whole connection, as a
+    /// TCP duplicate's shutdown does (task rd22), so the hub's cut reaches the
+    /// session's own stream, not just the duplicate it shuts down.
     pub fn shutdown(&self) -> std::io::Result<()> {
         let _ = self.finish.blocking_send(());
+        // Wait for the writer task to drain the queued writes and finish the
+        // stream, so the connection close does not drop them (quinn sends no
+        // more data once closed).
+        let _ = self.done.recv_timeout(Duration::from_secs(5));
+        self.connection
+            .close(quinn::VarInt::from_u32(0), b"rhYdesk session closed");
         Ok(())
     }
 
@@ -281,6 +292,7 @@ fn bridge(connection: Connection, send: SendStream, mut recv: RecvStream) -> Qui
     let (read_tx, read_rx) = mpsc::channel();
     let (write_tx, mut write_rx) = tokio::sync::mpsc::channel::<Command>(64);
     let (finish_tx, mut finish_rx) = tokio::sync::mpsc::channel::<()>(1);
+    let (done_tx, done_rx) = mpsc::channel();
 
     runtime().spawn(async move {
         let mut buffer = vec![0u8; 64 * 1024];
@@ -317,6 +329,7 @@ fn bridge(connection: Connection, send: SendStream, mut recv: RecvStream) -> Qui
                 }
             }
         }
+        let _ = done_tx.send(());
     });
 
     QuicStream {
@@ -324,6 +337,7 @@ fn bridge(connection: Connection, send: SendStream, mut recv: RecvStream) -> Qui
         read: read_rx,
         write: write_tx,
         finish: finish_tx,
+        done: done_rx,
         read_timeout: None,
         pending: Vec::new(),
         closed: false,
@@ -555,5 +569,113 @@ mod tests {
         let mut buf = [0u8; 8];
         let error = client.read(&mut buf).unwrap_err();
         assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock);
+    }
+
+    /// Task dp1 step 7: 1200-byte packets - the smallest QUIC datagram - are
+    /// enough to connect and run a session, with the Noise handshake and the
+    /// exporter value as always.
+    #[test]
+    fn packets_of_1200_bytes_are_enough_to_connect() {
+        let addr = free_addr();
+        let a_id = Identity::generate();
+        let b_id = Identity::generate();
+        let a_keys = StaticKeys::generate();
+        let b_keys = StaticKeys::generate();
+        let a_public: VerifyingKey = a_id.public_key();
+        let b_public: VerifyingKey = b_id.public_key();
+        let b_static = *b_keys.public();
+
+        let host = std::thread::spawn(move || {
+            let link = runtime().block_on(async move {
+                let socket = UdpSocket::bind(addr).unwrap();
+                let mut endpoint_config = quinn::EndpointConfig::default();
+                endpoint_config.max_udp_payload_size(1200).unwrap();
+                let endpoint = Endpoint::new(
+                    endpoint_config,
+                    Some(server_config()),
+                    socket,
+                    quinn_runtime(),
+                )
+                .unwrap();
+                let incoming = endpoint.accept().await.expect("an incoming connection");
+                let connection = incoming.await.expect("the handshake completes");
+                let (send, recv) = connection
+                    .accept_bi()
+                    .await
+                    .expect("one stream is accepted");
+                bridge(connection, send, recv)
+            });
+            let link = Link::quic(link);
+            let config = SessionConfig::new(a_public).with_prologue_extra(link.prologue_extra());
+            let mut session = accept(&b_id, &b_keys, &config, link).unwrap();
+            let mut received = Vec::new();
+            session.recv(&mut received).unwrap();
+            session.send(b"pong").unwrap();
+            received
+        });
+
+        let stream = runtime().block_on(async move {
+            let socket = UdpSocket::bind((std::net::Ipv4Addr::UNSPECIFIED, 0)).unwrap();
+            let mut endpoint_config = quinn::EndpointConfig::default();
+            endpoint_config.max_udp_payload_size(1200).unwrap();
+            let mut endpoint =
+                Endpoint::new(endpoint_config, None, socket, quinn_runtime()).unwrap();
+            endpoint.set_default_client_config(client_config());
+            let connecting = endpoint
+                .connect(addr, "rhYdesk")
+                .expect("the connect starts");
+            let connection = connecting.await.expect("the handshake completes");
+            let (send, recv) = connection.open_bi().await.expect("one stream opens");
+            bridge(connection, send, recv)
+        });
+        let link = Link::quic(stream);
+        let config = SessionConfig::new(b_public)
+            .with_remote_static_key(&b_static)
+            .with_prologue_extra(link.prologue_extra());
+        let mut controller = connect(&a_id, &a_keys, &config, link).unwrap();
+        controller.send(b"ping").unwrap();
+        let mut got = Vec::new();
+        controller.recv(&mut got).unwrap();
+        assert_eq!(got, b"pong");
+        assert_eq!(host.join().unwrap(), b"ping");
+    }
+
+    /// Task dp1 step 7: a controller whose device key the host does not hold is
+    /// refused by the Noise handshake over the QUIC link, as on TCP.
+    #[test]
+    fn a_wrong_device_key_is_refused_over_quic() {
+        let addr = free_addr();
+        let a_id = Identity::generate();
+        let a_keys = StaticKeys::generate();
+        let b_id = Identity::generate();
+        let b_keys = StaticKeys::generate();
+        let b_public: VerifyingKey = b_id.public_key();
+        let b_static = *b_keys.public();
+        // The host pins a key the controller does not hold.
+        let wrong_public: VerifyingKey = Identity::generate().public_key();
+
+        let host = std::thread::spawn(move || {
+            let link = Link::quic(listen(addr).unwrap());
+            let config =
+                SessionConfig::new(wrong_public).with_prologue_extra(link.prologue_extra());
+            accept(&b_id, &b_keys, &config, link)
+        });
+
+        let link = Link::quic(dial(addr).unwrap());
+        let config = SessionConfig::new(b_public)
+            .with_remote_static_key(&b_static)
+            .with_prologue_extra(link.prologue_extra());
+        // The controller's side completes; the host, pinning a device key the
+        // controller does not hold, refuses the handshake (as on TCP).
+        let controller = connect(&a_id, &a_keys, &config, link).unwrap();
+        let host_result = host.join().unwrap();
+        assert!(
+            matches!(
+                host_result,
+                Err(rhydesk_transport::TransportError::IdentityMismatch)
+            ),
+            "the host pinning the wrong device key must refuse with an identity mismatch"
+        );
+        drop(controller);
     }
 }

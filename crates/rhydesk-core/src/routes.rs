@@ -437,4 +437,29 @@ mod tests {
         let dead = SocketAddr::from(([127, 0, 0, 1], 1));
         assert!(connect_bounded(dead, Duration::from_secs(5)).is_err());
     }
+
+    /// Task dp1 step 7: a host that does not answer on UDP costs only the head
+    /// start; the TCP way joins and wins, and the session runs on it.
+    #[test]
+    fn udp_blocked_falls_back_to_tcp_in_under_one_second() {
+        // A UDP socket that is bound and never reads: the QUIC packets go
+        // nowhere, so the QUIC way never answers within the head start.
+        let udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let peer = udp.local_addr().unwrap();
+        let listener = TcpListener::bind(peer).unwrap();
+        let accept = std::thread::spawn(move || listener.accept().ok());
+
+        let started = Instant::now();
+        let stream = connect_bounded(peer, Duration::from_secs(5)).unwrap();
+        assert!(
+            stream.as_quic().is_none(),
+            "the blocked UDP way must lose to TCP"
+        );
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "the fallback took {elapsed:?}; the task bounds it at 1 s"
+        );
+        assert!(accept.join().unwrap().is_some());
+    }
 }

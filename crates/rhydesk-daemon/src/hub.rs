@@ -1548,6 +1548,21 @@ mod tests {
         establish_on(stream, controller, host_key, host_static, scope)
     }
 
+    /// Connect over the QUIC way (task dp1 step 5): the hub listens on UDP at
+    /// the TCP port, so the same address dials over QUIC and the session runs
+    /// the same hello, ack and handshake, with the exporter value in the
+    /// prologue (design §2).
+    fn establish_quic(
+        addr: &SocketAddr,
+        controller: &Identity,
+        host_key: VerifyingKey,
+        host_static: &[u8; 32],
+        scope: &[&str],
+    ) -> Result<(Session<Link>, ConsentResult), String> {
+        let stream = Link::quic(rhydesk_quic::dial(*addr).map_err(|error| error.to_string())?);
+        establish_on(stream, controller, host_key, host_static, scope)
+    }
+
     /// The handshake over an already-connected stream (task rk3m): the same
     /// hello, ack, transport connect, request and consent the LAN path runs,
     /// so a session established over the mesh tailnet is byte-for-byte the
@@ -1580,7 +1595,11 @@ mod tests {
         let mut session = connect(
             controller,
             &StaticKeys::generate(),
-            &SessionConfig::new(host_key).with_remote_static_key(host_static),
+            &SessionConfig::new(host_key)
+                .with_remote_static_key(host_static)
+                // The QUIC exporter value joins the prologue on a QUIC link
+                // (design §2); nothing extra on TCP.
+                .with_prologue_extra(stream.prologue_extra()),
             stream,
         )
         .map_err(|error| error.to_string())?;
@@ -3202,7 +3221,33 @@ mod tests {
         scope: &[&str],
         ticket_hex: &str,
     ) -> Result<(Session<Link>, ConsentResult), String> {
-        let mut stream = Link::tcp(TcpStream::connect(addr).map_err(|error| error.to_string())?);
+        let stream = Link::tcp(TcpStream::connect(addr).map_err(|error| error.to_string())?);
+        establish_with_ticket_on(stream, controller, host_key, host_static, scope, ticket_hex)
+    }
+
+    /// Connect over the QUIC way with a phone ticket (task dp1 step 5): the
+    /// same hello, ack, handshake and ticket message as the TCP way, with the
+    /// exporter value in the prologue as the QUIC link requires (design §2).
+    fn establish_with_ticket_quic(
+        addr: &SocketAddr,
+        controller: &Identity,
+        host_key: VerifyingKey,
+        host_static: &[u8; 32],
+        scope: &[&str],
+        ticket_hex: &str,
+    ) -> Result<(Session<Link>, ConsentResult), String> {
+        let stream = Link::quic(rhydesk_quic::dial(*addr).map_err(|error| error.to_string())?);
+        establish_with_ticket_on(stream, controller, host_key, host_static, scope, ticket_hex)
+    }
+
+    fn establish_with_ticket_on(
+        mut stream: Link,
+        controller: &Identity,
+        host_key: VerifyingKey,
+        host_static: &[u8; 32],
+        scope: &[&str],
+        ticket_hex: &str,
+    ) -> Result<(Session<Link>, ConsentResult), String> {
         stream
             .set_read_timeout(Some(Duration::from_secs(30)))
             .map_err(|error| error.to_string())?;
@@ -3222,7 +3267,9 @@ mod tests {
         let mut session = connect(
             controller,
             &StaticKeys::generate(),
-            &SessionConfig::new(host_key).with_remote_static_key(host_static),
+            &SessionConfig::new(host_key)
+                .with_remote_static_key(host_static)
+                .with_prologue_extra(stream.prologue_extra()),
             stream,
         )
         .map_err(|error| error.to_string())?;
@@ -3644,6 +3691,87 @@ mod tests {
         );
 
         let (_, consent) = establish_with_ticket(
+            &addr,
+            &device,
+            host_key,
+            &host_static,
+            &["view"],
+            &ticket_hex,
+        )
+        .unwrap();
+        assert!(!consent.is_approved());
+        assert!(
+            consent
+                .reason
+                .as_deref()
+                .is_some_and(|reason| reason.contains("revoked")),
+            "{consent:?}"
+        );
+
+        hub.stop();
+        testutil::cleanup(&dir);
+    }
+
+    /// Task dp1 step 7: a revoked device stays out over the QUIC way too - the
+    /// ticket is valid, the device is not, and the host refuses as on TCP.
+    #[test]
+    fn a_revoked_device_stays_out_over_quic() {
+        let dir = testutil::temp_dir("ticket-revoked-device-quic");
+        let host = Identity::generate();
+        let host_key = host.public_key();
+        let host_keys = StaticKeys::generate();
+        let host_static = *host_keys.public();
+        let phone = Identity::generate();
+        let device = Identity::generate();
+
+        let store = GrantStore::open(&dir).unwrap();
+        store
+            .issue_standing(
+                *host.device_id(),
+                *phone.device_id(),
+                "Phone",
+                ScopeFlags::VIEW,
+                None,
+                None,
+            )
+            .unwrap();
+        store
+            .issue_standing(
+                *host.device_id(),
+                *device.device_id(),
+                "Road laptop",
+                ScopeFlags::VIEW,
+                None,
+                None,
+            )
+            .unwrap();
+        store.revoke(device.device_id()).unwrap();
+
+        let mut ticket_id_bytes = [0u8; 16];
+        ticket_id_bytes[0] = 63;
+        let ticket = Ticket::issue(
+            TicketId::from_bytes(ticket_id_bytes),
+            &phone,
+            *host.device_id(),
+            ScopeFlags::VIEW,
+            None,
+            SystemClock.now_unix_secs(),
+            None,
+        );
+        let ticket_hex = hex_encode(ticket.signed_bytes());
+
+        let (tx, _rx) = mpsc::channel();
+        let ui = Arc::new(FixedHostUi::new(ConsentDecision::denied("the host asked")));
+        let (hub, addr) = spawn_hub(
+            &dir,
+            host.clone(),
+            &host_keys,
+            ui,
+            Arc::new(NullFrameSource),
+            Arc::new(ChannelSink { tx }),
+        );
+
+        let (_, consent) = establish_with_ticket_quic(
             &addr,
             &device,
             host_key,
@@ -5138,6 +5266,111 @@ mod tests {
         assert!(
             matches!(result, Err(TransportError::Closed)),
             "revoking must close the live session, got {result:?}"
+        );
+
+        hub.stop();
+        testutil::cleanup(&dir);
+    }
+
+    /// Task dp1 step 7: revoking acts at once on the QUIC way too - the same
+    /// close, on the link the session actually runs on.
+    #[test]
+    fn revoking_closes_the_live_session_over_quic() {
+        let dir = testutil::temp_dir("revoke-mid-quic");
+        let host = Identity::generate();
+        let host_key = host.public_key();
+        let host_keys = StaticKeys::generate();
+        let controller = Identity::generate();
+        let controller_id = *controller.device_id();
+
+        GrantStore::open(&dir)
+            .unwrap()
+            .issue(
+                *host.device_id(),
+                controller_id,
+                "Road laptop",
+                view_and_control(),
+                None,
+            )
+            .unwrap();
+
+        let ui = Arc::new(FixedHostUi::new(ConsentDecision::approved(
+            view_and_control(),
+        )));
+        let sink = Arc::new(RecordingSink::new());
+        let (hub, addr) = spawn_hub(&dir, host, &host_keys, ui, Arc::new(NullFrameSource), sink);
+
+        let (mut session, consent) = establish_quic(
+            &addr,
+            &controller,
+            host_key,
+            host_keys.public(),
+            &["view", "control"],
+        )
+        .unwrap();
+        assert!(consent.is_approved());
+
+        hub.revoke_now(controller_id);
+        let mut buffer = Vec::new();
+        let result = session.recv(&mut buffer);
+        assert!(
+            matches!(result, Err(TransportError::Closed)),
+            "revoking must close the live QUIC session, got {result:?}"
+        );
+
+        hub.stop();
+        testutil::cleanup(&dir);
+    }
+
+    /// Task dp1 step 7: Stop acts at once on the QUIC way too - the hub cut
+    /// the live session, and the controller sees the close at once.
+    #[test]
+    fn stopping_closes_the_live_session_over_quic() {
+        let dir = testutil::temp_dir("stop-mid-quic");
+        let host = Identity::generate();
+        let host_key = host.public_key();
+        let host_keys = StaticKeys::generate();
+        let controller = Identity::generate();
+
+        GrantStore::open(&dir)
+            .unwrap()
+            .issue(
+                *host.device_id(),
+                *controller.device_id(),
+                "Road laptop",
+                view_and_control(),
+                None,
+            )
+            .unwrap();
+
+        let ui = Arc::new(FixedHostUi::new(ConsentDecision::approved(
+            view_and_control(),
+        )));
+        let sink = Arc::new(RecordingSink::new());
+        let (hub, addr) = spawn_hub(&dir, host, &host_keys, ui, Arc::new(NullFrameSource), sink);
+
+        let (mut session, consent) = establish_quic(
+            &addr,
+            &controller,
+            host_key,
+            host_keys.public(),
+            &["view", "control"],
+        )
+        .unwrap();
+        assert!(consent.is_approved());
+
+        let started = Instant::now();
+        hub.stop_active();
+        let mut buffer = Vec::new();
+        let result = session.recv(&mut buffer);
+        let elapsed = started.elapsed();
+        assert!(
+            matches!(result, Err(TransportError::Closed)),
+            "stopping must close the live QUIC session, got {result:?}"
+        );
+        assert!(
+            elapsed < Duration::from_millis(300),
+            "stopping took {elapsed:?}; the task bounds it at 300 ms"
         );
 
         hub.stop();
