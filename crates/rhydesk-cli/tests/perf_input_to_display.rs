@@ -34,7 +34,7 @@ use rhydesk_daemon::protocol::{
     KIND_ENDPOINTS, KIND_FRAME, KIND_INPUT, KIND_OBSERVED, KIND_REQUEST, SIDE_INPUT, SIDE_VIDEO,
 };
 use rhydesk_daemon::ui::HostUi;
-use rhydesk_directory::{GrantStore, ScopeFlag, ScopeFlags};
+use rhydesk_directory::{Computers, GrantStore, PeerRecord, Platform, ScopeFlag, ScopeFlags};
 use rhydesk_identity::{Identity, VerifyingKey};
 use rhydesk_session::xvfb::{
     fill_rect, init_x_threads, lookup_string, next_event, pending, x_access, TestConn, TestWindow,
@@ -753,11 +753,16 @@ fn apply_netem(spec: &str) {
     assert!(shaped.success(), "the qdisc lands: {spec}");
 }
 
-/// Connect, hello, handshake and request consent; returns the live session and
-/// a stream of the same connection for the viewer's side streams (task dp4).
+/// Connect, knock, hello, handshake and request consent; returns the live
+/// session and a stream of the same connection for the viewer's side streams
+/// (task dp4). On QUIC the controller knocks the host on the socket it dials
+/// on, so the host's knock filter marks the source and the Initial passes
+/// (design direct-p2p.md §3, §5); the pair's key comes from the host's
+/// computer list, so the controller is paired here too.
 fn establish(
     addr: SocketAddr,
     controller: &Identity,
+    controller_keys: &StaticKeys,
     host_key: &[u8; 32],
     host_static: &[u8; 32],
     transport: Transport,
@@ -766,9 +771,33 @@ fn establish(
         Transport::Tcp => {
             rhydesk_transport::Link::tcp(TcpStream::connect(addr).expect("the daemon listens"))
         }
-        Transport::Quic => rhydesk_transport::Link::quic(
-            rhydesk_quic::dial(addr).expect("the QUIC connection opens"),
-        ),
+        Transport::Quic => {
+            let socket = std::net::UdpSocket::bind((std::net::Ipv4Addr::UNSPECIFIED, 0))
+                .expect("the dial socket binds");
+            let source = socket.local_addr().expect("the source is known");
+            let key = rhydesk_quic::KnockKey::from_statics(controller_keys.secret(), host_static);
+            let mut nonce = [0u8; 12];
+            nonce[..4].copy_from_slice(&0u32.to_be_bytes());
+            let stamp = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            // The clone shares the source port, so the marked source covers the
+            // dial; the sends keep going while the listener binds.
+            let knock_socket = socket.try_clone().expect("the knock socket clones");
+            let knock = rhydesk_quic::knock::build_knock(&key, source, stamp, nonce);
+            std::thread::spawn(move || {
+                for _ in 0..50 {
+                    if knock_socket.send_to(&knock, addr).is_err() {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            });
+            rhydesk_transport::Link::quic(
+                rhydesk_quic::dial_on_socket(addr, socket).expect("the QUIC connection opens"),
+            )
+        }
     };
     // The narrow end of the capacity step: a small receive buffer makes the
     // host's sends block as soon as the viewer stops draining, which is what a
@@ -819,7 +848,7 @@ fn establish(
     let pinned = VerifyingKey::from_bytes(host_key).expect("the host key is valid");
     let mut session = connect(
         controller,
-        &StaticKeys::generate(),
+        controller_keys,
         &SessionConfig::new(pinned)
             .with_remote_static_key(host_static)
             .with_prologue_extra(viewer_stream.prologue_extra()),
@@ -925,6 +954,7 @@ fn typed_input_reaches_a_displayed_pixel_and_motion_keeps_up_under_xvfb() {
     let static_keys = StaticKeys::generate();
     let host_static = *static_keys.public();
     let controller = Identity::generate();
+    let controller_keys = StaticKeys::generate();
 
     GrantStore::open(&dir)
         .expect("the grant store opens")
@@ -936,6 +966,20 @@ fn typed_input_reaches_a_displayed_pixel_and_motion_keeps_up_under_xvfb() {
             None,
         )
         .expect("the grant is issued");
+
+    // Paired, so the host's knock filter holds the pair's key and the QUIC way
+    // opens (task dp2 repair: an empty key list answers nobody).
+    Computers::open(&dir)
+        .expect("the computer list opens")
+        .add(PeerRecord::new(
+            *controller.device_id(),
+            *controller.public_key().as_bytes(),
+            *controller_keys.public(),
+            "Performance harness",
+            "Performance harness",
+            Platform::Linux,
+        ))
+        .expect("the controller is paired");
 
     let host_conn =
         SendTestConn(TestConn::open(&host_xvfb.display).expect("the host display answers"));
@@ -1008,7 +1052,14 @@ fn typed_input_reaches_a_displayed_pixel_and_motion_keeps_up_under_xvfb() {
             "shaping: delay {delay_ms} ms, jitter {jitter_ms} ms, loss {loss_permille} per mille"
         );
     }
-    let (session, viewer_stream) = establish(addr, &controller, &host_key, &host_static, transport);
+    let (session, viewer_stream) = establish(
+        addr,
+        &controller,
+        &controller_keys,
+        &host_key,
+        &host_static,
+        transport,
+    );
 
     let samples = env_number("RHYDESK_PERF_SAMPLES", 24);
     let probes: Vec<(i32, i32)> = (0..samples)
