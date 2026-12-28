@@ -106,6 +106,22 @@ fn an_unknown_kind_between_frames_is_ignored_and_both_frames_arrive() {
         }
         assert_eq!(message_kind(&buffer).unwrap(), KIND_REQUEST);
 
+        // The controller reports its observed address after the request (dp2
+        // step 5); drain it so the socket carries no unread data when the
+        // session drops. An unread message makes the kernel reset the peer,
+        // discarding the frames the controller has not read yet.
+        loop {
+            match session.recv(&mut buffer) {
+                Ok(()) => {}
+                Err(rhydesk_transport::TransportError::Io(error))
+                    if error.kind() == std::io::ErrorKind::WouldBlock =>
+                {
+                    break
+                }
+                Err(_) => break,
+            }
+        }
+
         // Consent, then frame 7, an unknown kind with 100 bytes, then frame 8.
         let mut consent = vec![KIND_CONSENT];
         consent.extend_from_slice(

@@ -47,7 +47,7 @@ use rhydesk_cli::preface::{
 use rhydesk_cli::CONNECT_TIMEOUT_SECS;
 use rhydesk_cli::{connect_bounded, interface_addresses, RouteResolver};
 use rhydesk_core::protocol::{
-    MeshReply, SessionRequest, KIND_ENDPOINTS, KIND_MESH_REPLY, KIND_REQUEST,
+    MeshReply, SessionRequest, KIND_ENDPOINTS, KIND_MESH_REPLY, KIND_OBSERVED, KIND_REQUEST,
 };
 use rhydesk_directory::{
     validate_name, Clock, Computers, MeshTicket, PeerRecord, Platform, ScopeFlag, ScopeFlags,
@@ -1308,9 +1308,10 @@ fn request_mesh_key_from_host(
 /// on the host's own thread, and a slow owner is still answered.
 const MESH_KEY_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Wait for the host's KIND_MESH_REPLY, skipping the endpoint hints it offers
-/// first. The session's read timeout is short, so a wait that blocks is checked
-/// against the deadline; any other message ends the attempt.
+/// Wait for the host's KIND_MESH_REPLY, skipping the endpoint hints and the
+/// observed address it offers first. The session's read timeout is short, so a
+/// wait that blocks is checked against the deadline; any other message ends the
+/// attempt.
 fn recv_mesh_reply(session: &mut Session<Link>) -> Option<MeshReply> {
     let deadline = Instant::now() + MESH_KEY_TIMEOUT;
     let mut buffer = Vec::new();
@@ -1321,7 +1322,7 @@ fn recv_mesh_reply(session: &mut Session<Link>) -> Option<MeshReply> {
                 if kind == KIND_MESH_REPLY {
                     return serde_json::from_slice(&buffer[1..]).ok();
                 }
-                if kind != KIND_ENDPOINTS {
+                if kind != KIND_ENDPOINTS && kind != KIND_OBSERVED {
                     return None;
                 }
             }
@@ -3088,7 +3089,7 @@ mod tests {
             other_session.recv(&mut buffer).unwrap();
             match buffer[0] {
                 KIND_CONSENT => consented = true,
-                KIND_ENDPOINTS => {}
+                KIND_ENDPOINTS | KIND_OBSERVED => {}
                 other => panic!("the running computer must be approved, got {other}"),
             }
         }

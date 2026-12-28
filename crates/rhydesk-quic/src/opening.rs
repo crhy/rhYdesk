@@ -69,6 +69,10 @@ pub struct Opener {
     clock: Arc<dyn Clock>,
     budget: SendBudget,
     start: u64,
+    /// The address a knock from the peer arrived on: the outside address the peer
+    /// mapped us to, which its own candidate list cannot know (design §6: a DHT
+    /// node tells a caller its outside address; here the peer's knock does).
+    observed: Option<std::net::SocketAddr>,
 }
 
 impl Opener {
@@ -80,6 +84,9 @@ impl Opener {
         key: KnockKey,
         clock: Arc<dyn Clock>,
     ) -> Self {
+        // The round loop reads answers with a plain recv and treats WouldBlock as
+        // "no answer this round", so the socket must be non-blocking.
+        let _ = socket.set_nonblocking(true);
         let candidates = sanitize(&candidates);
         let start = clock.now_millis();
         Opener {
@@ -89,7 +96,14 @@ impl Opener {
             clock,
             budget: SendBudget::new(),
             start,
+            observed: None,
         }
+    }
+
+    /// The outside address a knock from the peer arrived on, if one did: the
+    /// address the peer mapped us to, which no candidate list carries.
+    pub fn observed(&self) -> Option<std::net::SocketAddr> {
+        self.observed
     }
 
     /// One round: send a knock to every candidate, then collect the answers. The
@@ -108,21 +122,36 @@ impl Opener {
             let packet = build_knock(&self.key, source, stamp, nonce);
             let _ = self.socket.send_to(&packet, candidate);
         }
-        // Collect answers: each echoes its nonce, which names the candidate.
+        // Collect answers: each echoes its nonce, which names the candidate. A
+        // knock from the peer arrives on our own socket from the outside address
+        // the peer mapped us to; that address is recorded, because it is the one
+        // address neither candidate list can carry (design §6).
         let mut buf = [0u8; 2048];
         loop {
-            match self.socket.recv(&mut buf) {
-                Ok(n) if n >= KNOCK_LEN => {
-                    let index = u32::from_be_bytes([buf[3], buf[4], buf[5], buf[6]]) as usize;
-                    if let Some(&candidate) = self.candidates.get(index) {
-                        return Some(candidate);
+            match self.socket.recv_from(&mut buf) {
+                Ok((n, from)) => {
+                    if n >= KNOCK_LEN {
+                        let index = u32::from_be_bytes([buf[3], buf[4], buf[5], buf[6]]) as usize;
+                        if let Some(&candidate) = self.candidates.get(index) {
+                            return Some(candidate);
+                        }
+                        if self.observed.is_none()
+                            && from != self.socket.local_addr().unwrap_or(from)
+                        {
+                            self.observed = Some(from);
+                        }
                     }
                 }
-                Ok(_) => {}
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return None,
                 Err(_) => return None,
             }
         }
+    }
+
+    /// The socket the opener used, for dialing the winning candidate on the same
+    /// source the knocks left from (the host's knock filter has marked it).
+    pub fn into_socket(self) -> std::net::UdpSocket {
+        self.socket
     }
 
     /// Run the opening: send rounds on the schedule until a candidate answers, or

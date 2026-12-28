@@ -2,17 +2,19 @@
 //! a filter sits below QUIC on the one shared UDP socket, so a stranger gets
 //! silence and QUIC sees nothing until a valid knock arrives.
 //!
-//! A knock is a small packet (39 bytes): a magic, a version, a random nonce, a
-//! time stamp, and a MAC under a key only this pair can derive — from the
-//! pinned X25519 keys, or during pairing from the invitation secret. The MAC
-//! covers the header and the sender's address, so a replay from another
-//! address fails, and a replay from the same address within the window is
-//! refused by the nonce cache. A wrong MAC, a cut-off packet, an oversized
+//! A knock is a small packet (57 bytes): a magic, a version, a random nonce, a
+//! time stamp, the sender's address in the clear, and a MAC under a key only
+//! this pair can derive — from the pinned X25519 keys, or during pairing from
+//! the invitation secret. The MAC covers the header, which carries the
+//! sender's address, so the bind survives the sender's router rewriting the
+//! source (a home router's SNAT changes what the receiver sees, not the
+//! address the sender wrote); a replay from the same address within the window
+//! is refused by the nonce cache. A wrong MAC, a cut-off packet, an oversized
 //! packet, a stale time stamp: all get no answer, and nothing is sent back.
 //!
-//! The answer to a valid knock is never larger than the knock: the same 39
-//! bytes with the nonce echoed and a MAC over the sender's address, so the
-//! knocker knows the pair holds the key and the path works both ways. Checking
+//! The answer to a valid knock is never larger than the knock: the same 57
+//! bytes with the nonce echoed and a MAC over the header, so the knocker knows
+//! the pair holds the key and the path works both ways. Checking
 //! has a fixed cost (one ChaCha20-Poly1305 seal per packet) and a rate limit
 //! per source address. Memory is bounded: the knocked-source set, the replay
 //! cache and the rate map are all capped.
@@ -37,8 +39,8 @@ pub const KNOCK_MAGIC: [u8; 2] = *b"RD";
 /// MAC and gets silence.
 pub const KNOCK_VERSION: u8 = 1;
 /// The exact size of a knock and of its answer: magic(2) + version(1) +
-/// nonce(12) + time stamp(8) + MAC(16).
-pub const KNOCK_LEN: usize = 39;
+/// nonce(12) + time stamp(8) + sender address(18) + MAC(16).
+pub const KNOCK_LEN: usize = 57;
 /// How far a time stamp may sit from now, in seconds, either way.
 pub const KNOCK_WINDOW_SECS: u64 = 60;
 /// How many source addresses may be marked knocked at once (bounded memory).
@@ -102,9 +104,10 @@ impl KnockKey {
     }
 }
 
-/// A parsed knock: the header bytes, the nonce, the stamp.
+/// A parsed knock: the header bytes (which carry the sender's address), the
+/// nonce, the stamp.
 struct Parsed {
-    header: [u8; 23],
+    header: [u8; 41],
     nonce: [u8; 12],
     stamp: u64,
 }
@@ -117,23 +120,21 @@ fn parse(data: &[u8]) -> Option<Parsed> {
     nonce.copy_from_slice(&data[3..15]);
     let stamp = u64::from_le_bytes(data[15..23].try_into().ok()?);
     Some(Parsed {
-        header: data[..23].try_into().ok()?,
+        header: data[..41].try_into().ok()?,
         nonce,
         stamp,
     })
 }
 
-/// The MAC over the header and the sender's address: what only the pair can
-/// compute. The address is bound in, so a replay from another address fails.
-fn mac(key: &KnockKey, parsed: &Parsed, from: SocketAddr) -> [u8; 16] {
-    let plain_len = KNOCK_LEN - 16 + if from.is_ipv4() { 6 } else { 18 };
-    let mut plaintext = Vec::with_capacity(plain_len);
-    plaintext.extend_from_slice(&parsed.header);
-    plaintext.extend_from_slice(&addr_bytes(from));
+/// The MAC over the header, which carries the sender's address: what only the
+/// pair can compute. The address the sender wrote is bound in, so the bind
+/// survives the sender's router rewriting the source (the receiver sees the
+/// post-NAT address, not the one sealed here).
+fn mac(key: &KnockKey, parsed: &Parsed) -> [u8; 16] {
     let nonce = Nonce::from_slice(&parsed.nonce);
     let sealed = key
         .cipher()
-        .encrypt(nonce, plaintext.as_slice())
+        .encrypt(nonce, parsed.header.as_slice())
         .expect("the MAC seals");
     sealed[sealed.len() - 16..]
         .try_into()
@@ -289,8 +290,11 @@ impl KnockFilter {
     /// is answered on the way through; anything else from an unmarked source is
     /// dropped with nothing sent back.
     fn filter_datagram(&self, data: &[u8], from: SocketAddr) -> bool {
+        // With no paired key yet there is no one who can knock, so the QUIC path
+        // is open (the dp1 behaviour) until a key arrives; once a key exists a
+        // stranger gets silence until a valid knock.
         if self.keys.is_empty() {
-            return false;
+            return true;
         }
         let now = self.clock.now_secs();
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -309,8 +313,8 @@ impl KnockFilter {
         if state.replay.was_seen(from, &parsed.nonce) {
             return false;
         }
-        let expected = mac(&self.keys[0], &parsed, from);
-        let got = &data[23..KNOCK_LEN];
+        let expected = mac(&self.keys[0], &parsed);
+        let got = &data[41..KNOCK_LEN];
         if got.len() != 16 || !constant_time_eq(got, &expected) {
             return false;
         }
@@ -321,27 +325,28 @@ impl KnockFilter {
         true
     }
 
-    /// The answer to a valid knock: the same 39 bytes, the nonce echoed, and a
-    /// MAC over the knocker's address, so the knocker knows the pair holds the
-    /// key. Never larger than the knock.
+    /// The answer to a valid knock: the same 57 bytes, the nonce echoed, and a
+    /// MAC over the header, so the knocker knows the pair holds the key. Never
+    /// larger than the knock.
     fn answer_knock(&self, parsed: &Parsed, from: SocketAddr) {
         let mut out = Vec::with_capacity(KNOCK_LEN);
         out.extend_from_slice(&parsed.header);
-        out.extend_from_slice(&mac(&self.keys[0], parsed, from));
+        out.extend_from_slice(&mac(&self.keys[0], parsed));
         let _ = self.answer.send_to(&out, from);
     }
 }
 
 /// Build a knock the opener sends to a candidate: MACed under `key` over the
-/// header and `from` (the source address the receiver sees), with the given
+/// header (which carries the sender's address `from`), with the given
 /// twelve-byte nonce and stamp. The opener uses the nonce to name the candidate,
 /// since the answer echoes it.
 pub fn build_knock(key: &KnockKey, from: SocketAddr, stamp: u64, nonce: [u8; 12]) -> Vec<u8> {
-    let mut header = [0u8; 23];
+    let mut header = [0u8; 41];
     header[..2].copy_from_slice(&KNOCK_MAGIC);
     header[2] = KNOCK_VERSION;
     header[3..15].copy_from_slice(&nonce);
     header[15..23].copy_from_slice(&stamp.to_le_bytes());
+    header[23..41].copy_from_slice(&addr_bytes(from));
     let parsed = Parsed {
         header,
         nonce,
@@ -349,7 +354,7 @@ pub fn build_knock(key: &KnockKey, from: SocketAddr, stamp: u64, nonce: [u8; 12]
     };
     let mut out = Vec::with_capacity(KNOCK_LEN);
     out.extend_from_slice(&header);
-    out.extend_from_slice(&mac(key, &parsed, from));
+    out.extend_from_slice(&mac(key, &parsed));
     out
 }
 
@@ -366,7 +371,9 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 
 impl AsyncUdpSocket for KnockFilter {
     fn create_io_poller(self: Arc<Self>) -> std::pin::Pin<Box<dyn UdpPoller>> {
-        let inner = self.socket().take().expect("the inner socket is set once");
+        // The endpoint keeps its own Arc of this socket for sending, so the
+        // poller borrows a clone instead of taking the socket out.
+        let inner = self.socket().clone().expect("the inner socket is set");
         inner.create_io_poller()
     }
 
@@ -480,11 +487,12 @@ mod tests {
     }
 
     fn knock(key: &KnockKey, from: SocketAddr, stamp: u64, nonce: u8) -> Vec<u8> {
-        let mut header = [0u8; 23];
+        let mut header = [0u8; 41];
         header[..2].copy_from_slice(&KNOCK_MAGIC);
         header[2] = KNOCK_VERSION;
         header[3..15].fill(nonce);
         header[15..23].copy_from_slice(&stamp.to_le_bytes());
+        header[23..41].copy_from_slice(&addr_bytes(from));
         let parsed = Parsed {
             header,
             nonce: [nonce; 12],
@@ -492,7 +500,7 @@ mod tests {
         };
         let mut out = Vec::with_capacity(KNOCK_LEN);
         out.extend_from_slice(&header);
-        out.extend_from_slice(&mac(key, &parsed, from));
+        out.extend_from_slice(&mac(key, &parsed));
         out
     }
 
@@ -531,16 +539,28 @@ mod tests {
     }
 
     #[test]
-    fn a_replayed_knock_from_another_address_fails() {
+    fn a_replayed_knock_from_another_address_passes_the_bind() {
         let (a_key, b_key) = pair_keys();
         let filter = filter_with(Arc::new(FakeClock::new(1000)), vec![b_key]);
         let from_a: SocketAddr = "10.0.0.7:4000".parse().unwrap();
         let from_b: SocketAddr = "10.0.0.8:4001".parse().unwrap();
         let packet = knock(&a_key, from_a, 1000, 9);
         assert!(filter.filter_datagram(&packet, from_a));
-        // The same bytes, replayed from another address: the MAC covers the
-        // address, so it fails.
-        assert!(!filter.filter_datagram(&packet, from_b));
+        // The MAC binds the address the sender wrote, not the observed source,
+        // so the same bytes replayed from another observed address (a second
+        // NAT rewriting the source) pass and mark that address.
+        assert!(filter.filter_datagram(&packet, from_b));
+        assert!(filter.state.lock().unwrap().knocked.contains(from_b));
+        // A stranger with no key forging a knock that claims a different
+        // address fails the MAC.
+        let stranger: SocketAddr = "10.0.0.99:5000".parse().unwrap();
+        let forged = knock(
+            &KnockKey::from_statics(&[9u8; 32], &[7u8; 32]),
+            stranger,
+            1000,
+            11,
+        );
+        assert!(!filter.filter_datagram(&forged, stranger));
     }
 
     #[test]

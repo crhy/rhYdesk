@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 use rhydesk_daemon::hub::DaemonHub;
 use rhydesk_daemon::protocol::{
     hex_encode, read_bounded, write_bounded, ConsentResult, Hello, HelloAck, SessionRequest,
-    HELLO_MAX_BYTES, HELLO_VERSION, KIND_CONSENT, KIND_ENDPOINTS, KIND_REQUEST,
+    HELLO_MAX_BYTES, HELLO_VERSION, KIND_CONSENT, KIND_ENDPOINTS, KIND_OBSERVED, KIND_REQUEST,
 };
 use rhydesk_daemon::source::{NoopInputSink, NullFrameSource};
 use rhydesk_daemon::zenity_ui::ZenityHostUi;
@@ -130,9 +130,9 @@ fn establish(
             .recv(&mut buffer)
             .map_err(|error| error.to_string())?;
         match buffer.first().copied() {
-            // The host may offer endpoint hints right after the handshake
-            // (design 04); they are not the consent result.
-            Some(KIND_ENDPOINTS) => continue,
+            // The host may offer endpoint hints and its observed address right
+            // after the handshake (design 04); they are not the consent result.
+            Some(KIND_ENDPOINTS) | Some(KIND_OBSERVED) => continue,
             Some(KIND_CONSENT) => {
                 let consent =
                     serde_json::from_slice(&buffer[1..]).map_err(|error| error.to_string())?;

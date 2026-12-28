@@ -31,7 +31,7 @@ use rhydesk_daemon::hub::DaemonHub;
 use rhydesk_daemon::protocol::{
     hex_encode, message_kind, read_bounded, write_bounded, ConsentResult, FrameAssembler, Hello,
     HelloAck, InputEvent, SessionRequest, HELLO_MAX_BYTES, HELLO_VERSION, KIND_CONSENT,
-    KIND_ENDPOINTS, KIND_FRAME, KIND_INPUT, KIND_REQUEST,
+    KIND_ENDPOINTS, KIND_FRAME, KIND_INPUT, KIND_OBSERVED, KIND_REQUEST,
 };
 use rhydesk_daemon::ui::HostUi;
 use rhydesk_directory::{GrantStore, ScopeFlag, ScopeFlags};
@@ -598,9 +598,10 @@ fn establish(
     loop {
         match session.recv(&mut buffer) {
             Ok(()) => {
-                // The host may offer endpoint hints right after the handshake;
-                // they are not the consent result.
-                if message_kind(&buffer).expect("the kind byte") == KIND_ENDPOINTS {
+                // The host may offer endpoint hints and its observed address
+                // right after the handshake; they are not the consent result.
+                let kind = message_kind(&buffer).expect("the kind byte");
+                if kind == KIND_ENDPOINTS || kind == KIND_OBSERVED {
                     continue;
                 }
                 break;

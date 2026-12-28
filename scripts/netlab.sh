@@ -64,6 +64,11 @@ ns_kill_all() {
   for f in "$PIDS"/*; do
     [ -f "$f" ] && kill "$(cat "$f")" 2>/dev/null || true
   done
+  # The daemons and share listeners are started as children of this shell, so
+  # they outlive their namespace and keep the ports and the daemon's single
+  # instance lock; they are killed here so the next run starts clean.
+  pkill -x rhydeskd 2>/dev/null || true
+  pkill -x rhydesk 2>/dev/null || true
   # Wait for the old namespace holders to actually exit before rebuilding.
   t=0
   while [ "$t" -lt 50 ]; do
@@ -537,7 +542,7 @@ run_table() {
   # host is a fresh identity with the same display name) and the name is
   # ambiguous — a bench artifact, not an app fault.
   rm -rf "$BUILD/data/$scen" "$BUILD/home/$scen" "$BUILD/data/$scen-client" "$BUILD/home/$scen-client"
-  mkdir -p "$BUILD/data/$scen" "$BUILD/home/$scen" "$BUILD/data/$scen-client" "$BUILD/home/$scen-client"
+  mkdir -p "$BUILD/data/$scen" "$BUILD/home/$scen" "$BUILD/data/$scen-client" "$BUILD/home/$scen-client" "$BUILD/home/$scen/rt" "$BUILD/home/$scen-client/rt"
   local DH="$BUILD/data/$scen" HH="$BUILD/home/$scen"
   local CD="$BUILD/data/$scen-client" CH="$BUILD/home/$scen-client"
   # upnp_on turns the router-opening setting on: the app asks the stand-in
@@ -548,14 +553,16 @@ run_table() {
     echo '{"opening": true}' > "$DH/rhydesk/router.json"
   fi
 
-  nsx host "env XDG_DATA_HOME=$DH HOME=$HH $CLI init" > "$LOGS/$scen-init-host.log" 2>&1
-  nsx client "env XDG_DATA_HOME=$CD HOME=$CH $CLI init" > "$LOGS/$scen-init-client.log" 2>&1
+  # A fresh runtime dir per run: the daemon's single-instance lock lives there,
+  # so a leftover daemon from the previous run would make this one exit.
+  nsx host "env XDG_DATA_HOME=$DH HOME=$HH XDG_RUNTIME_DIR=$HH/rt $CLI init" > "$LOGS/$scen-init-host.log" 2>&1
+  nsx client "env XDG_DATA_HOME=$CD HOME=$CH XDG_RUNTIME_DIR=$CH/rt $CLI init" > "$LOGS/$scen-init-client.log" 2>&1
 
-  nsx host "env XDG_DATA_HOME=$DH HOME=$HH $CLI share --port 21000 --name $HOST_NAME --timeout 300" > "$LOGS/$scen-share.log" 2>&1 &
+  nsx host "env XDG_DATA_HOME=$DH HOME=$HH XDG_RUNTIME_DIR=$HH/rt $CLI share --port 21000 --name $HOST_NAME --timeout 300" > "$LOGS/$scen-share.log" 2>&1 &
   # The daemon serves sessions (what `connect` speaks); `share` is the one-use
   # pairing listener. Both share the identity and access list via XDG_DATA_HOME.
   # Headless consent is answered by StdioHostUi reading stdin: `yes y` approves.
-  nsx host "yes y | env XDG_DATA_HOME=$DH HOME=$HH $DAEMON --port 21001" > "$LOGS/$scen-daemon.log" 2>&1 &
+  nsx host "yes y | env XDG_DATA_HOME=$DH HOME=$HH XDG_RUNTIME_DIR=$HH/rt $DAEMON --port 21001" > "$LOGS/$scen-daemon.log" 2>&1 &
   local t=0
   while ! grep -q "listening on" "$LOGS/$scen-share.log" 2>/dev/null && [ $t -lt 100 ]; do sleep 0.2; t=$((t+1)); done
   sleep 1
@@ -564,16 +571,29 @@ run_table() {
   qr=$(sed -n 's/^qr: //p' "$LOGS/$scen-share.log" | head -1)
 
   local add_rc=0
-  nsx client "env XDG_DATA_HOME=$CD HOME=$CH $CLI add '$qr' --host $addr --name $CLIENT_NAME" > "$LOGS/$scen-add.log" 2>&1 || add_rc=$?
+  nsx client "env XDG_DATA_HOME=$CD HOME=$CH XDG_RUNTIME_DIR=$CH/rt $CLI add '$qr' --host $addr --name $CLIENT_NAME" > "$LOGS/$scen-add.log" 2>&1 || add_rc=$?
   # Connect by the device id the pairing produced — the way the app does after a
   # scan — never by display name.
   local dev_id target
   dev_id=$(sed -n 's/^paired with .* (\(.*\))/\1/p' "$LOGS/$scen-add.log" | head -1)
   target=${dev_id:-$HOST_NAME}
-  nsx client "env XDG_DATA_HOME=$CD HOME=$CH $CLI connect $target" > "$LOGS/$scen-connect.log" 2>&1 &
+  # NETLAB_SNIFF=1 watches the host's and the client's own interface during the
+  # connect, so the way a run actually went (UDP or TCP) is visible.
+  if [ "${NETLAB_SNIFF:-0}" = 1 ]; then
+    nsx host "nohup python3 $NETLAB/sniffer.py --iface eth0 --out $LOGS/$scen-sniff-host.log 2>$LOGS/$scen-sniff-host.err &" >/dev/null 2>&1 || true
+    nsx client "nohup python3 $NETLAB/sniffer.py --iface eth0 --out $LOGS/$scen-sniff-client.log 2>$LOGS/$scen-sniff-client.err &" >/dev/null 2>&1 || true
+  fi
+  nsx client "env XDG_DATA_HOME=$CD HOME=$CH XDG_RUNTIME_DIR=$CH/rt $CLI connect $target" > "$LOGS/$scen-connect.log" 2>&1 &
   local ct=0
   while ! grep -qE "connected to|error" "$LOGS/$scen-connect.log" 2>/dev/null && [ $ct -lt 60 ]; do sleep 0.5; ct=$((ct+1)); done
   pkill -f "connect $target" 2>/dev/null || true
+  if [ "${NETLAB_SNIFF:-0}" = 1 ]; then
+    nsx host "pkill -f 'sniff[e]r\.py'" >/dev/null 2>&1 || true
+    nsx client "pkill -f 'sniff[e]r\.py'" >/dev/null 2>&1 || true
+    echo "== host eth0 =="; { sort "$LOGS/$scen-sniff-host.log" 2>/dev/null | uniq -c | sort -rn | head -6; } || true
+    echo "== client eth0 =="; { sort "$LOGS/$scen-sniff-client.log" 2>/dev/null | uniq -c | sort -rn | head -6; } || true
+    echo "== host sockets =="; nsx host "ss -lnup" || true
+  fi
 
   local conn_out
   if grep -q "connected to" "$LOGS/$scen-connect.log" 2>/dev/null; then
@@ -616,10 +636,444 @@ run_table_all() {
   ns_kill_all
 }
 
+# ---------------------------------------------------------------- p2p matrix (task dp2 steps 6-8)
+# The design table separates two things a home router does, on each side
+# independently, with nothing forwarded:
+#   mapping   fixed   = one outside port: every outbound UDP leaves as wanip:41000,
+#                       and inbound wanip:41000 is DNAT'd to the node's 41000.
+#             perdest = a new outside port per destination (masquerade only, the
+#                       return path rides conntrack).
+#   filtering open    = any source may reach the node's 41000.
+#             strict  = only the exact address and port conntrack established.
+P2P_PORT=41000
+
+# The share port (TCP 21000) is the one-time pairing setup and is always reachable:
+# every router DNATs it to the node and accepts it inbound. The UDP mapping and
+# filtering vary by the combination, which is what the matrix measures.
+P2P_SHARE_PORT=21000
+
+p2p_router() { # p2p_router <ns> <wanip> <nodeip> <mapping> <filtering>
+  local ns=$1 wan=$2 node=$3 map=$4 filt=$5
+  local lan=${node%.*}.1
+  nsx "$ns" "
+    ip link set lo up
+    ip addr add $wan/24 dev weth
+    ip addr add $lan/24 dev leth
+    ip link set weth up; ip link set leth up
+    /sbin/sysctl -w net.ipv4.ip_forward=1 net.ipv4.conf.all.rp_filter=0
+    $NFT flush table inet r 2>/dev/null || true
+    $NFT add table inet r
+    $NFT add chain inet r nat \"{ type nat hook postrouting priority 0; }\"
+    $NFT add chain inet r prt \"{ type nat hook prerouting priority 0; }\"
+    $NFT add chain inet r fw \"{ type filter hook forward priority 0; }\"
+    $NFT add rule inet r prt iifname weth tcp dport $P2P_SHARE_PORT dnat ip to $node:$P2P_SHARE_PORT
+    $NFT add rule inet r fw iifname weth oifname leth tcp dport $P2P_SHARE_PORT accept
+  "
+  if [ "$map" = fixed ]; then
+    nsx "$ns" "
+      $NFT add rule inet r nat oifname weth ip protocol udp snat ip to $wan
+      $NFT add rule inet r nat oifname weth masquerade
+      $NFT add rule inet r prt iifname weth udp dport $P2P_PORT dnat ip to $node:$P2P_PORT
+    "
+  else
+    # perdest: UDP leaves on a new outside port per destination, so the node's own
+    # port is not what the peer sees and no inbound DNAT exists - only the return
+    # path of a flow the node started carries traffic in. Other protocols (the
+    # pairing TCP) are masqueraded as before.
+    nsx "$ns" "
+      $NFT add rule inet r nat oifname weth meta l4proto udp snat ip to $wan:40000-40999
+      $NFT add rule inet r nat oifname weth masquerade
+    "
+  fi
+  # Filtering, per design direct-p2p.md §5: "open" lets in any port of an address
+  # already contacted, which is the conntrack established state; "strict" lets in
+  # only the exact address and port that state pins. The established rule carries
+  # no dport qualifier on either, because the reply to a node's own outbound UDP
+  # arrives on the port that outbound happened to take, not on the service port.
+  if [ "$filt" = open ]; then
+    nsx "$ns" "
+      $NFT add rule inet r fw iifname weth oifname leth ct state established,related accept
+      $NFT add rule inet r fw iifname weth oifname leth udp dport $P2P_PORT accept
+      $NFT add rule inet r fw iifname leth oifname weth accept
+    "
+  else
+    # strict: only the exact address and port conntrack established gets in. A
+    # fresh inbound is dropped even on the fixed mapping, whose one outside port
+    # is a mapping fact, not an opened one - that is what makes the table's "no"
+    # cells "no" (design direct-p2p.md §5).
+    nsx "$ns" "
+      $NFT add rule inet r fw iifname weth oifname leth ct state established,related accept
+      $NFT add rule inet r fw iifname weth oifname leth drop
+      $NFT add rule inet r fw iifname leth oifname weth accept
+    "
+  fi
+}
+
+# sc_p2p <host_map> <host_filt> <client_map> <client_filt>: host and client each
+# behind their own router, nothing forwarded, the phone on a third router so the
+# pairing handshake has a path. The middle network is `internet`.
+sc_p2p() {
+  local hm=$1 hf=$2 cm=$3 cf=$4
+  for n in internet rhost rclient rphone host client phone; do ns_start "$n"; done
+  setup_internet
+  wan_link veth-ir rhost
+  wire rhost leth host eth0
+  wan_link veth-cr rclient
+  wire rclient leth client eth0
+  wan_link veth-pr rphone
+  wire rphone leth phone eth0
+  p2p_router rhost 10.77.0.2 10.10.1.5 "$hm" "$hf"
+  p2p_router rclient 10.77.0.3 10.20.1.5 "$cm" "$cf"
+  router_base rphone 10.77.0.4 - 10.30.1.1 -
+  nat_base_rules rphone 10.77.0.4 10.30.1.5 1
+  node_base host 10.10.1.5 10.10.1.1 -
+  node_base client 10.20.1.5 10.20.1.1 -
+  node_base phone 10.30.1.5 10.30.1.1 -
+}
+
+# sc_p2p_double <host_map> <host_filt>: the client sits behind two routers in a
+# row (its home router on a provider's LAN), the host behind its own. The client's
+# UDP crosses the provider and its home router before reaching the host's router.
+# Both routers open; the host router uses the given mapping/filtering.
+sc_p2p_double() {
+  local hm=$1 hf=$2
+  for n in internet rhost rclient rphone provider host client phone; do ns_start "$n"; done
+  setup_internet
+  wan_link veth-ir rhost
+  wire rhost leth host eth0
+  wire provider leth rclient weth
+  wan_link veth-pv provider
+  wire rclient leth client eth0
+  wan_link veth-pr rphone
+  wire rphone leth phone eth0
+  p2p_router rhost 10.77.0.2 10.10.1.5 "$hm" "$hf"
+  nsx provider "
+    ip link set lo up
+    ip addr add 10.77.0.5/24 dev weth
+    ip addr add 10.21.1.1/24 dev leth
+    ip link set weth up; ip link set leth up
+    /sbin/sysctl -w net.ipv4.ip_forward=1 net.ipv4.conf.all.rp_filter=0
+    ip route add 10.20.1.0/24 via 10.21.1.2
+    $NFT flush table inet r 2>/dev/null || true
+    $NFT add table inet r
+    $NFT add chain inet r nat \"{ type nat hook postrouting priority 0; }\"
+    $NFT add chain inet r prt \"{ type nat hook prerouting priority 0; }\"
+    $NFT add chain inet r fw \"{ type filter hook forward priority 0; }\"
+    $NFT add rule inet r nat oifname weth masquerade
+    $NFT add rule inet r prt iifname weth udp dport $P2P_PORT dnat ip to 10.21.1.2:$P2P_PORT
+    $NFT add rule inet r fw iifname weth oifname leth accept
+    $NFT add rule inet r fw iifname leth oifname weth accept
+  "
+  nsx rclient "
+    ip link set lo up
+    ip addr add 10.21.1.2/24 dev weth
+    ip addr add 10.20.1.1/24 dev leth
+    ip link set weth up; ip link set leth up
+    /sbin/sysctl -w net.ipv4.ip_forward=1 net.ipv4.conf.all.rp_filter=0
+    ip route add default via 10.21.1.1
+    $NFT flush table inet r 2>/dev/null || true
+    $NFT add table inet r
+    $NFT add chain inet r nat \"{ type nat hook postrouting priority 0; }\"
+    $NFT add chain inet r prt \"{ type nat hook prerouting priority 0; }\"
+    $NFT add chain inet r fw \"{ type filter hook forward priority 0; }\"
+    $NFT add rule inet r nat oifname weth masquerade
+    $NFT add rule inet r prt iifname weth udp dport $P2P_PORT dnat ip to 10.20.1.5:$P2P_PORT
+    $NFT add rule inet r fw iifname weth oifname leth accept
+    $NFT add rule inet r fw iifname leth oifname weth accept
+  "
+  router_base rphone 10.77.0.4 - 10.30.1.1 -
+  nat_base_rules rphone 10.77.0.4 10.30.1.5 1
+  node_base host 10.10.1.5 10.10.1.1 -
+  node_base client 10.20.1.5 10.20.1.1 -
+  node_base phone 10.30.1.5 10.30.1.1 -
+}
+
+# sc_p2p_udp_blocked: the fixed/open topology with every UDP dropped on the client
+# router, both ways, so nothing reaches the host on UDP and the TCP way has no
+# forwarding either.
+sc_p2p_udp_blocked() {
+  sc_p2p fixed open fixed open
+  nsx rclient "
+    $NFT flush chain inet r fw
+    $NFT add rule inet r fw iifname leth oifname weth meta l4proto udp drop
+    $NFT add rule inet r fw iifname weth oifname leth meta l4proto udp drop
+    $NFT add rule inet r fw iifname leth oifname weth accept
+    $NFT add rule inet r fw iifname weth oifname leth accept
+  "
+}
+
+# One connect attempt: pair once, then dial the host's WAN over QUIC and time it.
+# Prints "yes <secs>" when it connects within 3 s, "no <secs>" when it ends
+# within 10 s with the plain sentence.
+p2p_attempt() {
+  local DH="$BUILD/data/p2p" HH="$BUILD/home/p2p"
+  local CD="$BUILD/data/p2p-client" CH="$BUILD/home/p2p-client"
+  rm -rf "$DH" "$HH" "$CD" "$CH"
+  mkdir -p "$DH/rhydesk" "$HH/rt" "$CD" "$CH/rt"
+  # A clean slate per attempt: the previous daemon and share still hold the ports,
+  # and the daemon's single-instance lock lives in XDG_RUNTIME_DIR, so each attempt
+  # gets a fresh runtime dir and the old processes are killed first.
+  nsx host "pkill -x rhydeskd 2>/dev/null; pkill -x rhydesk 2>/dev/null; true" >/dev/null 2>&1
+  nsx client "pkill -x rhydesk 2>/dev/null; true" >/dev/null 2>&1
+  # The killed listeners release their ports a moment after the signal, and a new
+  # daemon or share that cannot bind is silently absent, so the wait is for the
+  # ports themselves, not for the processes.
+  nsx host "for i in \$(seq 1 100); do ss -lntu | grep -qE ':($P2P_SHARE_PORT|$P2P_PORT) ' || break; sleep 0.1; done" >/dev/null 2>&1
+  nsx host "env XDG_DATA_HOME=$DH HOME=$HH XDG_RUNTIME_DIR=$HH/rt $CLI init" >/dev/null 2>&1
+  nsx client "env XDG_DATA_HOME=$CD HOME=$CH XDG_RUNTIME_DIR=$CH/rt $CLI init" >/dev/null 2>&1
+  nsx host "yes y | env XDG_DATA_HOME=$DH HOME=$HH XDG_RUNTIME_DIR=$HH/rt $DAEMON --port $P2P_PORT" >"$LOGS/p2p-daemon.log" 2>&1 &
+  nsx host "env XDG_DATA_HOME=$DH HOME=$HH XDG_RUNTIME_DIR=$HH/rt $CLI share --port $P2P_SHARE_PORT --name hostpc --timeout 300" >"$LOGS/p2p-share.log" 2>&1 &
+  local t=0
+  while ! grep -q "listening on" "$LOGS/p2p-share.log" 2>/dev/null && [ $t -lt 100 ]; do sleep 0.2; t=$((t+1)); done
+  sleep 0.5
+  local qr
+  qr=$(sed -n 's/^qr: //p' "$LOGS/p2p-share.log" | head -1)
+  # Pair over the WAN share port (TCP), which the router DNATs to the host.
+  nsx client "env XDG_DATA_HOME=$CD HOME=$CH XDG_RUNTIME_DIR=$CH/rt $CLI add '$qr' --host 10.77.0.2:$P2P_SHARE_PORT --name clientpc" >"$LOGS/p2p-add.log" 2>&1
+  local dev_id
+  dev_id=$(sed -n 's/^paired with .* (\(.*\))/\1/p' "$LOGS/p2p-add.log" | head -1)
+  local target=${dev_id:-hostpc}
+  local start=$SECONDS
+  # The service is the daemon's UDP port on the host's WAN, which is what the
+  # matrix measures; the pairing above used the share port only to trade keys.
+  nsx client "env XDG_DATA_HOME=$CD HOME=$CH XDG_RUNTIME_DIR=$CH/rt $CLI connect $target --host 10.77.0.2:$P2P_PORT --port $P2P_PORT" >"$LOGS/p2p-connect.log" 2>&1 &
+  local ct=0 secs=0
+  while [ $ct -lt 120 ]; do
+    if grep -q "connected to" "$LOGS/p2p-connect.log" 2>/dev/null; then
+      secs=$((SECONDS-start)); echo "yes $secs"; pkill -x rhydesk 2>/dev/null || true; return 0
+    fi
+    if grep -qiE "cannot|no route|unable|error|fail|could not reach" "$LOGS/p2p-connect.log" 2>/dev/null; then
+      secs=$((SECONDS-start)); echo "no $secs"; pkill -x rhydesk 2>/dev/null || true; return 0
+    fi
+    sleep 0.25; ct=$((ct+1))
+  done
+  secs=$((SECONDS-start)); echo "no $secs"
+  pkill -x rhydesk 2>/dev/null || true
+}
+
+# Run one combination twenty times and classify it against the design table.
+p2p_combo() { # p2p_combo <label> <topo> <host_map> <host_filt> <client_map> <client_filt> <expect>
+  local label=$1 topo=$2 hm=$3 hf=$4 cm=$5 cf=$6 expect=$7
+  ns_kill_all
+  case "$topo" in
+    double) sc_p2p_double "$hm" "$hf" ;;
+    udpblocked) sc_p2p_udp_blocked ;;
+    *) sc_p2p "$hm" "$hf" "$cm" "$cf" ;;
+  esac
+  local yes=0 no=0 i res
+  for i in $(seq 1 20); do
+    res=$(p2p_attempt)
+    case "$res" in yes*) yes=$((yes+1));; no*) no=$((no+1));; esac
+  done
+  local verdict
+  if [ "$expect" = yes ]; then
+    [ $yes -eq 20 ] && verdict="yes (20/20)" || verdict="MIXED ($yes yes / $no no)"
+  else
+    [ $no -eq 20 ] && verdict="no (20/20)" || verdict="MIXED ($yes yes / $no no)"
+  fi
+  echo "| $label | $hm/$hf | $cm/$cf | $expect | $verdict |"
+  ns_kill_all
+}
+
+# Step 8: one open/open attempt with a raw sniffer on the middle network's bridge.
+# Prints the addresses that actually talked and flags any pair other than the two
+# routers' WANs (10.77.0.2 <-> 10.77.0.3).
+p2p_capture() {
+  ns_kill_all
+  sc_p2p fixed open fixed open
+  rm -f "$LOGS"/p2p-capture-*.log "$LOGS/p2p-capture.log"
+  # The middle network is what the two routers share: each router's WAN side is
+  # one end of it, so the two WAN links are watched there. The bridge inside the
+  # internet namespace sees nothing until it has to flood, and a sniffer on it
+  # captures an empty file. Each sniffer writes its own file - two writers on one
+  # file truncate each other - and the two are joined before the pairs are counted.
+  nsx rhost "nohup python3 $NETLAB/sniffer.py --iface weth --out $LOGS/p2p-capture-rhost.log 2>$LOGS/p2p-capture-rhost.err >/dev/null 2>&1 &" >/dev/null 2>&1
+  nsx rclient "nohup python3 $NETLAB/sniffer.py --iface weth --out $LOGS/p2p-capture-rclient.log 2>$LOGS/p2p-capture-rclient.err >/dev/null 2>&1 &" >/dev/null 2>&1
+  local res
+  res=$(p2p_attempt)
+  sleep 0.5
+  nsx rhost "pkill -f 'sniff[e]r\.py'" >/dev/null 2>&1 || true
+  nsx rclient "pkill -f 'sniff[e]r\.py'" >/dev/null 2>&1 || true
+  sleep 0.3
+  cat "$LOGS/p2p-capture-rhost.log" "$LOGS/p2p-capture-rclient.log" >"$LOGS/p2p-capture.log" 2>/dev/null || true
+  echo "### step 8 — middle-network capture during the attempt (connect: $res)"
+  echo "captured: $(wc -l <"$LOGS/p2p-capture.log" 2>/dev/null || echo 0) packets"
+  local out
+  out=$(python3 - <<PY
+import collections
+pairs = collections.Counter()
+for line in open('$LOGS/p2p-capture.log'):
+    parts = line.split()
+    if len(parts) >= 2:
+        pairs[(parts[0], parts[2])] += 1
+allowed = {('10.77.0.2', '10.77.0.3'), ('10.77.0.3', '10.77.0.2')}
+unexpected = []
+for (a, b), n in sorted(pairs.items()):
+    print(f'{a} -> {b}: {n}')
+    if (a, b) not in allowed:
+        unexpected.append(f'{a}->{b}')
+print('unexpected:', ', '.join(unexpected) if unexpected else 'none')
+print('FAIL' if unexpected or not pairs else 'PASS')
+PY
+)
+  echo "$out"
+  case "$out" in
+    *FAIL*) ns_kill_all; return 1 ;;
+  esac
+  ns_kill_all
+}
+
+run_p2p() {
+  echo "## p2p matrix — mapping × filtering, nothing forwarded (task dp2 steps 6-8)"
+  echo "| combination | host router | client router | expected | measured (20 runs) |"
+  echo "|---|---|---|---|---|"
+  p2p_combo "open/open"        single fixed   open    fixed   open    yes
+  p2p_combo "open/strict"      single fixed   open    fixed   strict  yes
+  p2p_combo "open/perdest"     single fixed   open    perdest open    yes
+  p2p_combo "strict/open"      single fixed   strict  fixed   open    yes
+  p2p_combo "strict/strict"    single fixed   strict  fixed   strict  yes
+  p2p_combo "strict/perdest"   single fixed   strict  perdest open    no
+  p2p_combo "perdest/open"     single perdest open    fixed   open    yes
+  p2p_combo "perdest/strict"   single perdest strict  fixed   strict  no
+  p2p_combo "perdest/perdest"  single perdest open    perdest open    no
+  echo "## two routers in a row (client behind a provider too) and UDP blocked"
+  echo "| combination | host router | client router | expected | measured (20 runs) |"
+  echo "|---|---|---|---|---|"
+  # Two routers in a row: the client's traffic crosses its home router and a
+  # provider router before reaching the host's router.
+  p2p_combo "double/open"      double fixed   open    fixed   open    yes
+  # UDP blocked on the client router: nothing gets through on UDP.
+  p2p_combo "udp-blocked"      udpblocked fixed open   fixed   open    no
+  p2p_capture || exit 1
+  ns_kill_all
+}
+
+# Set up open/open, pair, then send a raw knock-shaped UDP packet from the client
+# to the host's WAN and print whatever comes back, plus the routers' counters, to
+# see exactly where the UDP path breaks.
+p2p_probe() {
+  ns_kill_all
+  sc_p2p fixed open fixed open
+  local DH="$BUILD/data/p2p" HH="$BUILD/home/p2p"
+  local CD="$BUILD/data/p2p-client" CH="$BUILD/home/p2p-client"
+  rm -rf "$DH" "$HH" "$CD" "$CH"; mkdir -p "$DH/rhydesk" "$HH/rt" "$CD" "$CH/rt"
+  nsx host "env XDG_DATA_HOME=$DH HOME=$HH XDG_RUNTIME_DIR=$HH/rt $CLI init" >/dev/null 2>&1
+  nsx client "env XDG_DATA_HOME=$CD HOME=$CH XDG_RUNTIME_DIR=$CH/rt $CLI init" >/dev/null 2>&1
+  nsx host "yes y | env XDG_DATA_HOME=$DH HOME=$HH XDG_RUNTIME_DIR=$HH/rt $DAEMON --port $P2P_PORT" >"$LOGS/p2p-daemon.log" 2>&1 &
+  nsx host "env XDG_DATA_HOME=$DH HOME=$HH XDG_RUNTIME_DIR=$HH/rt $CLI share --port $P2P_SHARE_PORT --name hostpc --timeout 300" >"$LOGS/p2p-share.log" 2>&1 &
+  local t=0
+  while ! grep -q "listening on" "$LOGS/p2p-share.log" 2>/dev/null && [ $t -lt 100 ]; do sleep 0.2; t=$((t+1)); done
+  sleep 0.5
+  local qr; qr=$(sed -n 's/^qr: //p' "$LOGS/p2p-share.log" | head -1)
+  nsx client "env XDG_DATA_HOME=$CD HOME=$CH XDG_RUNTIME_DIR=$CH/rt $CLI add '$qr' --host 10.77.0.2:$P2P_SHARE_PORT --name clientpc" >"$LOGS/p2p-add.log" 2>&1
+  echo "== pair =="; tail -1 "$LOGS/p2p-add.log"
+  local target
+  target=$(sed -n 's/^paired with .* (\(.*\))/\1/p' "$LOGS/p2p-add.log" | head -1)
+  target=${target:-hostpc}
+  # Watch the connect on both routers' WAN and LAN sides and on the host's own
+  # interface, so the hop where the QUIC Initial dies is the one that is missing.
+  for side in "rhost weth" "rhost leth" "rclient weth" "rclient leth" "host eth0" "internet br0"; do
+    set -- $side
+    nsx "$1" "nohup python3 $NETLAB/sniffer.py --iface $2 --out $LOGS/probe-$1-$2.log 2>$LOGS/probe-$1-$2.err &" >/dev/null 2>&1 || true
+  done
+  sleep 0.5
+  echo "== connect =="
+  nsx client "env XDG_DATA_HOME=$CD HOME=$CH XDG_RUNTIME_DIR=$CH/rt $CLI connect $target --host 10.77.0.2:$P2P_PORT --port $P2P_PORT" >"$LOGS/probe-connect.log" 2>&1 &
+  local ct=0
+  while [ $ct -lt 40 ]; do grep -q "connected to" "$LOGS/probe-connect.log" 2>/dev/null && break; sleep 0.25; ct=$((ct+1)); done
+  echo "connect log: $(head -3 "$LOGS/probe-connect.log" 2>/dev/null | tr '\n' ' ')"
+  sleep 0.5
+  nsx host "pkill -f 'sniff[e]r\.py'" >/dev/null 2>&1 || true
+  nsx internet "pkill -f 'sniff[e]r\.py'" >/dev/null 2>&1 || true
+  nsx rclient "pkill -f 'sniff[e]r\.py'" >/dev/null 2>&1 || true
+  for side in rhost-weth rhost-leth rclient-weth rclient-leth host-eth0 internet-br0; do
+    echo "== $side =="; { cat "$LOGS/probe-$side.log" 2>/dev/null | sort | uniq -c | head -6; echo "err: $(head -2 "$LOGS/probe-$side.err" 2>/dev/null)"; } || true
+  done
+  echo "== rhost sockets =="; nsx host "ss -lnup 2>/dev/null | head" || true
+  echo "== rclient conntrack =="; nsx rclient "cat /proc/net/nf_conntrack | head; $NFT list chain inet r fw" || true
+  ns_kill_all
+}
+
 # ---------------------------------------------------------------- main
 case "${1:-}" in
   --selftest) check_selftest ;;
   --table) run_table_all ;;
+  --p2p) run_p2p ;;
+  --p2p-one)
+    # One open/open attempt for fast iteration on the connect wiring.
+    ns_kill_all
+    sc_p2p fixed open fixed open
+    p2p_attempt
+    ns_kill_all
+    ;;
+  --p2p-tri)
+    # One attempt on an arbitrary combination, printing the connect log and the
+    # client router's conntrack, to tell a broken path from a broken handshake.
+    ns_kill_all
+    sc_p2p "${2:-fixed}" "${3:-open}" "${4:-fixed}" "${5:-open}"
+    p2p_attempt
+    echo "== connect log"; cat "$LOGS/p2p-connect.log" 2>/dev/null
+    echo "== client conntrack"; nsx rclient "cat /proc/net/nf_conntrack" 2>/dev/null
+    echo "== host conntrack"; nsx rhost "cat /proc/net/nf_conntrack" 2>/dev/null
+    echo "== client daemon socket"; nsx client "ss -lnup" 2>/dev/null
+    ns_kill_all
+    ;;
+  --p2p-probe) p2p_probe ;;
+  --p2p-udp)
+    # Plain UDP path check with no rhYdesk in the way: an echo socket on the
+    # host's 41000, one datagram and a size sweep from the client to the host's
+    # WAN, so a broken NAT path is told apart from a broken handshake.
+    ns_kill_all
+    sc_p2p fixed open fixed open
+    nsx host "nohup python3 -u -c \"
+import socket
+s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM); s.bind(('0.0.0.0',41000)); print('listening',flush=True)
+while True:
+    d,a=s.recvfrom(2048); print('got',len(d),'from',a,flush=True); s.sendto(d,a)
+\" > $LOGS/echo.log 2>&1 &" >/dev/null 2>&1
+    sleep 0.5
+    echo "== ping client -> host wan"; nsx client "ping -c2 -W1 10.77.0.2" || true
+    echo "== udp client -> host wan:41000"
+    nsx client "python3 -c \"
+import socket
+s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM); s.settimeout(4)
+s.sendto(b'hello',('10.77.0.2',41000))
+try: print('reply',s.recvfrom(2048))
+except socket.timeout: print('NO REPLY')
+\"" || true
+    echo "== size sweep client -> host wan:41000 (ephemeral source ports)"
+    nsx client "python3 -c \"
+import socket
+for size in (5,100,500,1000,1200,1242,1400,1472):
+    s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM); s.settimeout(0.6)
+    s.sendto(bytes(size),('10.77.0.2',41000))
+    try:
+        s.recvfrom(2048); r='ok'
+    except socket.timeout: r='LOST'
+    s.close(); print(size, r)
+\"" || true
+    echo "== host echo log"; nsx host "cat $LOGS/echo.log" || true
+    ns_kill_all
+    ;;
+  --p2p-loop)
+    # n attempts in one namespace setup, printing each result and why the pairing
+    # failed, to tell a flaky bench from a broken path.
+    attempts=${2:-5}
+    ns_kill_all
+    sc_p2p fixed open fixed open
+    for i in $(seq 1 "$attempts"); do
+      res=$(p2p_attempt)
+      echo "attempt $i: $res | add: $(tail -1 "$LOGS/p2p-add.log" 2>/dev/null) | share: $(tail -1 "$LOGS/p2p-share.log" 2>/dev/null)"
+    done
+    ns_kill_all
+    ;;
+  --p2p-keep)
+    # Set up open/open and leave the namespaces alive so the path can be poked by
+    # hand: nsenter -t $(cat build/netlab/pids/<ns>) -n -- <cmd>.
+    ns_kill_all
+    sc_p2p fixed open fixed open
+    echo "namespaces alive: $(ls "$PIDS")"
+    ;;
   --one)
     # --one <scenario> [addr] [forward]: a single run_table for fast iteration.
     scen=${2:-same_lan}
