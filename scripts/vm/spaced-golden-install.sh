@@ -43,7 +43,10 @@ log "root copied ($(du -sh "$TARGET" 2>/dev/null | cut -f1))"
 KVER=$(ls "$TARGET"/lib/modules | head -1)
 [ -n "$KVER" ] || die "no /lib/modules in the copied root"
 cp /run/live/medium/live/vmlinuz-* "$TARGET/boot/vmlinuz-$KVER" || die "kernel copy failed"
-mkdir -p "$TARGET/dev" "$TARGET/proc" "$TARGET/sys" "$TARGET/run" "$TARGET/var/tmp"
+mkdir -p "$TARGET/dev" "$TARGET/proc" "$TARGET/sys" "$TARGET/run" "$TARGET/tmp" "$TARGET/var/tmp"
+# The live root's /tmp is a 1777 tmpfs; the copied root needs the same mode or
+# the greeter user cannot write to /tmp (no dbus session bus, glycin temp files).
+chmod 1777 "$TARGET/tmp" "$TARGET/var/tmp"
 mount --bind /dev "$TARGET/dev"
 mount -t proc proc "$TARGET/proc"
 chroot "$TARGET" update-initramfs -c -k "$KVER" || die "initramfs build failed"
