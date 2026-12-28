@@ -449,14 +449,14 @@ fn run_session(
             crate::meshjoin::ensure_mesh_joined(&dir, &mesh, login_server, auth_key, &hostname)
                 .map_err(|error| CoreError::Protocol(error.message()))?;
             joined_c.store(true, Ordering::Relaxed);
-            Ok(
-                Arc::new(move |addr: std::net::SocketAddr| mesh.dial_tcp(addr))
-                    as Arc<
-                        dyn Fn(std::net::SocketAddr) -> std::io::Result<std::net::TcpStream>
-                            + Send
-                            + Sync,
-                    >,
-            )
+            Ok(Arc::new(move |addr: std::net::SocketAddr| {
+                mesh.dial_tcp(addr).map(rhydesk_transport::Link::tcp)
+            })
+                as Arc<
+                    dyn Fn(std::net::SocketAddr) -> std::io::Result<rhydesk_transport::Link>
+                        + Send
+                        + Sync,
+                >)
         });
     let options = ClientOptions {
         name,

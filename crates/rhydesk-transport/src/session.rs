@@ -1,5 +1,5 @@
 use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpStream};
+use std::net::SocketAddr;
 use std::time::Duration;
 
 use rhydesk_identity::{DeviceId, Identity, Signature, VerifyingKey};
@@ -8,6 +8,7 @@ use snow::{params::NoiseParams, Builder, TransportState};
 
 use crate::error::TransportError;
 use crate::keys::{StaticKeys, STATIC_KEY_LEN};
+use crate::link::Link;
 use crate::phrase::verification_phrase;
 
 /// Domain separator mixed into every handshake prologue.
@@ -339,7 +340,7 @@ impl<R: Read + Write> Session<R> {
     }
 }
 
-impl Session<TcpStream> {
+impl Session<Link> {
     /// Shorten or clear the stream's read timeout so a pump can interleave
     /// sends with reads (task rd26): a short budget wakes a quiet session
     /// often enough to deliver controller input while the host is idle.
@@ -375,10 +376,10 @@ pub fn dial(
     identity: &Identity,
     keys: &StaticKeys,
     config: &SessionConfig,
-) -> Result<Session<TcpStream>, TransportError> {
-    let stream = TcpStream::connect(addr)?;
+) -> Result<Session<Link>, TransportError> {
+    let stream = std::net::TcpStream::connect(addr)?;
     stream.set_nodelay(true)?;
-    connect(identity, keys, config, stream)
+    connect(identity, keys, config, Link::tcp(stream))
 }
 
 fn handshake<R: Read + Write>(
@@ -651,6 +652,7 @@ mod tests {
         MAX_FRAME_BYTES, REKEY_AFTER,
     };
     use crate::phrase::{verification_phrase, PHRASE_WORD_COUNT};
+    use crate::Link;
     use rhydesk_identity::{Identity, VerifyingKey};
     use rhydesk_invite::{InvitationId, ID_LEN};
     use std::io::Write;
@@ -658,15 +660,15 @@ mod tests {
     use std::thread;
     use std::time::{Duration, Instant};
 
-    fn tcp_pair() -> (TcpStream, TcpStream) {
+    fn tcp_pair() -> (Link, Link) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let (tx, rx) = std::sync::mpsc::channel();
         let handle = thread::spawn(move || {
             let (stream, _) = listener.accept().unwrap();
-            tx.send(stream).unwrap();
+            tx.send(Link::tcp(stream)).unwrap();
         });
-        let client = TcpStream::connect(addr).unwrap();
+        let client = Link::tcp(TcpStream::connect(addr).unwrap());
         let server = rx.recv().unwrap();
         handle.join().unwrap();
         (client, server)
@@ -693,8 +695,8 @@ mod tests {
         b_keys: StaticKeys,
         b_config: SessionConfig,
     ) -> (
-        Result<Session<TcpStream>, TransportError>,
-        Result<Session<TcpStream>, TransportError>,
+        Result<Session<Link>, TransportError>,
+        Result<Session<Link>, TransportError>,
     ) {
         let (client, server) = tcp_pair();
         let handle = thread::spawn(move || accept(&b_id, &b_keys, &b_config, server));
@@ -707,7 +709,7 @@ mod tests {
     /// `WouldBlock` and hands out at most five bytes per successful read: what
     /// a read timeout over a slow link does to a large record.
     struct ChoppyStream {
-        inner: TcpStream,
+        inner: Link,
         choppy: std::sync::Arc<std::sync::atomic::AtomicBool>,
         block_next: bool,
     }

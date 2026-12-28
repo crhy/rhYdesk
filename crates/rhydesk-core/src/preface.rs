@@ -147,7 +147,7 @@ pub fn write_raw_frame<W: Write>(writer: &mut W, bytes: &[u8]) -> Result<(), Cor
 /// read: a slow sender is cut off at the deadline, never kept alive by
 /// trickled bytes (task rz2 step 5).
 pub fn read_preface_deadline(
-    stream: &mut std::net::TcpStream,
+    stream: &mut rhydesk_transport::Link,
     deadline: std::time::Instant,
 ) -> Result<Vec<u8>, CoreError> {
     let mut length = [0u8; 4];

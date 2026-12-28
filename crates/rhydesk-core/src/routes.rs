@@ -28,6 +28,7 @@ use std::time::Duration;
 
 use rhydesk_directory::{parse_route, ManualRoute, PeerRecord};
 use rhydesk_invite::EndpointHint;
+use rhydesk_transport::Link;
 
 // The interface enumeration lives in this core crate, which offers the same
 // addresses as post-handshake endpoint hints; the daemon and the CLI re-export
@@ -95,7 +96,7 @@ pub fn manual_route_candidates(record: &PeerRecord) -> Vec<SocketAddr> {
 /// dead candidate would hold the whole resolve. The connect runs on a helper
 /// thread and is abandoned when the timeout lands; the thread ends on its own
 /// when the OS gives up on the connect.
-pub fn connect_bounded(addr: SocketAddr, timeout: Duration) -> io::Result<TcpStream> {
+pub fn connect_bounded(addr: SocketAddr, timeout: Duration) -> io::Result<Link> {
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
         let _ = tx.send(TcpStream::connect(addr));
@@ -103,7 +104,9 @@ pub fn connect_bounded(addr: SocketAddr, timeout: Duration) -> io::Result<TcpStr
     match rx.recv_timeout(timeout) {
         // Session records are latency-bound (input, the tail of each frame):
         // never let Nagle hold them back for an acknowledgement.
-        Ok(result) => result.and_then(|stream| stream.set_nodelay(true).map(|()| stream)),
+        Ok(result) => {
+            result.and_then(|stream| stream.set_nodelay(true).map(|()| Link::tcp(stream)))
+        }
         Err(_) => Err(io::Error::new(
             io::ErrorKind::TimedOut,
             format!("connect to {addr} timed out"),
@@ -380,7 +383,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let peer = listener.local_addr().unwrap();
         let stream = connect_bounded(peer, Duration::from_secs(5)).unwrap();
-        assert!(stream.local_addr().is_ok());
+        assert!(stream.as_tcp().unwrap().local_addr().is_ok());
     }
 
     #[test]
@@ -388,7 +391,10 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let peer = listener.local_addr().unwrap();
         let stream = connect_bounded(peer, Duration::from_secs(5)).unwrap();
-        assert!(stream.nodelay().unwrap(), "TCP_NODELAY must be set");
+        assert!(
+            stream.as_tcp().unwrap().nodelay().unwrap(),
+            "TCP_NODELAY must be set"
+        );
     }
 
     #[test]

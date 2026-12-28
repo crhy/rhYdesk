@@ -559,7 +559,7 @@ fn parse_mesh_address(address: &str) -> Result<Ipv4Addr, MeshJoinError> {
 
 /// Use the same mesh for a later phone link, delivery, or desktop session
 /// as for the initial QR. Desktop peers use their OS Headscale route.
-pub(crate) fn dial_saved(addr: SocketAddr) -> io::Result<TcpStream> {
+pub(crate) fn dial_saved(addr: SocketAddr) -> io::Result<rhydesk_transport::Link> {
     if rhydesk_cli::is_mesh_address(addr.ip()) {
         if let Ok(dir) = crate::machine::data_dir() {
             if let Some(record) = load_mesh_record(&dir) {
@@ -572,7 +572,7 @@ pub(crate) fn dial_saved(addr: SocketAddr) -> io::Result<TcpStream> {
                 // Resume only from the private state. Never save or reuse an invite key.
                 mesh.ensure_joined(&record.login_server, "", &name)
                     .map_err(|e| io::Error::other(e.message()))?;
-                return mesh.dial_tcp(addr);
+                return mesh.dial_tcp(addr).map(rhydesk_transport::Link::tcp);
             }
         }
     }
@@ -647,7 +647,7 @@ mod tests {
 
     /// The LAN dialer the join race uses when the QR candidate is not a mesh
     /// address: the same bounded connect the real path uses.
-    fn lan_dial(addr: SocketAddr) -> io::Result<TcpStream> {
+    fn lan_dial(addr: SocketAddr) -> io::Result<rhydesk_transport::Link> {
         connect_bounded(addr, Duration::from_secs(CONNECT_TIMEOUT_SECS))
     }
 
