@@ -141,7 +141,9 @@ fn an_unknown_kind_between_frames_is_ignored_and_both_frames_arrive() {
             mesh_join: None,
         },
         &mut |_| {},
-        std::sync::Arc::new(TcpStream::connect),
+        std::sync::Arc::new(|addr: std::net::SocketAddr| {
+            Ok(rhydesk_transport::Link::tcp(TcpStream::connect(addr)?))
+        }),
     )
     .expect("the session establishes");
 
@@ -149,7 +151,7 @@ fn an_unknown_kind_between_frames_is_ignored_and_both_frames_arrive() {
     let frames = window
         .pump(
             &mut established.session,
-            established.viewer_stream.as_raw_fd(),
+            established.viewer_stream.as_tcp().unwrap().as_raw_fd(),
             true,
             None,
             false,

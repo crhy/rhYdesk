@@ -813,6 +813,7 @@ mod tests {
     use crate::ui::HostUi;
     use rhydesk_directory::{ScopeFlag, ScopeFlags};
     use rhydesk_identity::Identity;
+    use rhydesk_transport::Link;
     use rhydesk_transport::StaticKeys;
     use std::io::BufRead;
     use std::io::BufReader;
@@ -1098,7 +1099,7 @@ mod tests {
             *identity.device_id(),
             "Road laptop".to_string(),
             stop_tx,
-            stream.try_clone().unwrap(),
+            Link::tcp(stream.try_clone().unwrap()),
             Arc::new(AtomicBool::new(false)),
             warnings_tx,
         )

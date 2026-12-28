@@ -11,12 +11,12 @@
 //! silent fallback. A peer whose identity changed is blocked until it is
 //! explicitly replaced.
 
-use std::net::{IpAddr, SocketAddr, TcpStream};
+use std::net::{IpAddr, SocketAddr};
 use std::time::{Duration, Instant};
 
 use rhydesk_directory::{Computers, PeerRecord, Ticket};
 use rhydesk_identity::{DeviceId, Identity, VerifyingKey};
-use rhydesk_transport::{connect, Session, SessionConfig, StaticKeys, TransportError};
+use rhydesk_transport::{connect, Link, Session, SessionConfig, StaticKeys, TransportError};
 
 use crate::protocol::{
     message_kind, read_bounded, write_bounded, ConsentResult, EndpointList, Hello, HelloAck,
@@ -50,9 +50,7 @@ pub type MeshJoinCallback = std::sync::Arc<
             &str,
             &str,
         ) -> Result<
-            std::sync::Arc<
-                dyn Fn(std::net::SocketAddr) -> std::io::Result<TcpStream> + Send + Sync,
-            >,
+            std::sync::Arc<dyn Fn(std::net::SocketAddr) -> std::io::Result<Link> + Send + Sync>,
             CoreError,
         > + Send
         + Sync,
@@ -106,10 +104,10 @@ pub enum ConnectPhase {
 /// An authenticated, consented session ready to stream frames and input.
 pub struct Established {
     /// The authenticated transport session.
-    pub session: Session<TcpStream>,
+    pub session: Session<Link>,
     /// A duplicate of the session stream, polled for frame availability; the
     /// session keeps the original and the duplicate is only polled, never read.
-    pub viewer_stream: TcpStream,
+    pub viewer_stream: Link,
     /// The route this session dialled.
     pub route: SocketAddr,
     /// The peer's display name.
@@ -127,6 +125,10 @@ pub struct Established {
     /// distribution and the families it derives from. `None` from a host before
     /// that field, and never trusted raw - callers clean it before use.
     pub host_system: Option<System>,
+    /// The way this session runs (task dp1 step 6): `"Direct (UDP)"` when the
+    /// link is QUIC, `"Direct (TCP)"` when it is the TCP link. The session
+    /// details show it.
+    pub way: &'static str,
 }
 
 /// The peer record for `name`: a device ID, else a unique alias match. Shared
@@ -195,7 +197,7 @@ fn join_mesh_with_ticket(
     ticket: Option<Vec<u8>>,
     self_name: String,
     alias: String,
-) -> Result<(Session<TcpStream>, TcpStream, SocketAddr), CoreError> {
+) -> Result<(Session<Link>, Link, SocketAddr), CoreError> {
     let dial_fn = mesh_join(&login_server, &auth_key, &alias)
         .map_err(|e| CoreError::Protocol(format!("mesh join failed: {e}")))?;
     let mesh_addr = SocketAddr::from((host_addr, crate::DEFAULT_PORT));
@@ -225,8 +227,10 @@ fn join_mesh_with_ticket(
             ack.reason.unwrap_or_else(|| "refused".into())
         )));
     }
-    let viewer_stream = stream.try_clone().map_err(CoreError::from)?;
-    let config = SessionConfig::new(pinned_key).with_remote_static_key(&pinned_static);
+    let viewer_stream = stream.duplicate().map_err(CoreError::from)?;
+    let config = SessionConfig::new(pinned_key)
+        .with_remote_static_key(&pinned_static)
+        .with_prologue_extra(stream.prologue_extra());
     let mut session = connect(
         &identity,
         &StaticKeys::from_secret_bytes(secret_bytes),
@@ -256,7 +260,7 @@ pub fn establish_with_dial(
     keys: &StaticKeys,
     mut options: ClientOptions,
     progress: &mut dyn FnMut(ConnectPhase),
-    dial: std::sync::Arc<dyn Fn(SocketAddr) -> std::io::Result<TcpStream> + Send + Sync>,
+    dial: std::sync::Arc<dyn Fn(SocketAddr) -> std::io::Result<Link> + Send + Sync>,
 ) -> Result<Established, CoreError> {
     progress(ConnectPhase::Connecting);
     let record = select_peer(computers, &options.name)?;
@@ -515,6 +519,12 @@ pub fn establish_with_dial(
     let granted = result.granted.clone();
     let control = granted.iter().any(|scope| scope == "control");
     let clipboard = granted.iter().any(|scope| scope == "clipboard");
+    // Task dp1 step 6: the way the session runs, from the link it settled on.
+    let way = if viewer_stream.as_quic().is_some() {
+        "Direct (UDP)"
+    } else {
+        "Direct (TCP)"
+    };
     Ok(Established {
         session,
         viewer_stream,
@@ -525,6 +535,7 @@ pub fn establish_with_dial(
         control,
         clipboard,
         host_system: result.system.map(|system| system.clean()),
+        way,
     })
 }
 
@@ -636,13 +647,13 @@ pub fn handshake_candidate(
     ticket: Option<&[u8]>,
     self_name: &str,
     mesh_only: bool,
-    dial: &dyn Fn(SocketAddr) -> std::io::Result<TcpStream>,
-) -> Result<(Session<TcpStream>, TcpStream), CoreError> {
+    dial: &dyn Fn(SocketAddr) -> std::io::Result<Link>,
+) -> Result<(Session<Link>, Link), CoreError> {
     let mut stream = dial(addr)?;
     stream.set_read_timeout(Some(POLL))?;
     // A duplicate of the stream for the viewer's poll loop. The session keeps
     // the original; the duplicate's descriptor is only polled, never read.
-    let viewer_stream = stream.try_clone()?;
+    let viewer_stream = stream.duplicate()?;
 
     // The bounded plaintext hello: claim this machine's identity key, and say
     // whether a pairing ticket follows inside the session (issue #39).
@@ -665,7 +676,9 @@ pub fn handshake_candidate(
 
     // Handshake over Noise XK, pinning exactly the stored host static key:
     // the handshake authenticates that exact host and a different one fails.
-    let config = SessionConfig::new(*pinned_key).with_remote_static_key(pinned_static);
+    let config = SessionConfig::new(*pinned_key)
+        .with_remote_static_key(pinned_static)
+        .with_prologue_extra(stream.prologue_extra());
     let mut session = connect(identity, keys, &config, stream)?;
 
     // The ticket itself is the first message inside the encrypted session: the
@@ -1438,8 +1451,10 @@ mod tests {
                     auth_key.to_string(),
                     alias.to_string(),
                 ));
-                let dial_fn: Arc<dyn Fn(SocketAddr) -> std::io::Result<TcpStream> + Send + Sync> =
-                    Arc::new(move |_addr: SocketAddr| TcpStream::connect(host_addr));
+                let dial_fn: Arc<dyn Fn(SocketAddr) -> std::io::Result<Link> + Send + Sync> =
+                    Arc::new(move |_addr: SocketAddr| {
+                        Ok(Link::tcp(std::net::TcpStream::connect(host_addr)?))
+                    });
                 Ok(dial_fn)
             });
 
@@ -1577,15 +1592,17 @@ mod tests {
         // candidate must still win the race.
         let mesh_join: MeshJoinCallback =
             Arc::new(move |_login_server: &str, _auth_key: &str, _alias: &str| {
-                let dial_fn: Arc<dyn Fn(SocketAddr) -> std::io::Result<TcpStream> + Send + Sync> =
-                    Arc::new(move |_addr: SocketAddr| TcpStream::connect("127.0.0.1:2"));
+                let dial_fn: Arc<dyn Fn(SocketAddr) -> std::io::Result<Link> + Send + Sync> =
+                    Arc::new(move |_addr: SocketAddr| {
+                        Ok(Link::tcp(std::net::TcpStream::connect("127.0.0.1:2")?))
+                    });
                 Ok(dial_fn)
             });
 
         // The dial that makes the candidate slow: the relay takes 4.4 s to
         // answer, past the 3 s give-up and inside the candidate's own limit.
         let slow_addr_c = slow_addr;
-        let dial: Arc<dyn Fn(SocketAddr) -> std::io::Result<TcpStream> + Send + Sync> =
+        let dial: Arc<dyn Fn(SocketAddr) -> std::io::Result<Link> + Send + Sync> =
             Arc::new(move |addr: SocketAddr| {
                 if addr == slow_addr_c {
                     thread::sleep(Duration::from_millis(4400));

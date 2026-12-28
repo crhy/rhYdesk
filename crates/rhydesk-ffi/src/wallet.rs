@@ -22,7 +22,7 @@
 
 use std::collections::HashMap;
 use std::io::Read;
-use std::net::{SocketAddr, TcpStream};
+use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::LazyLock;
 use std::sync::{mpsc, Arc, Condvar, Mutex};
@@ -60,7 +60,7 @@ use rhydesk_invite::{
     MAX_ENVELOPE_QR_TEXT, MAX_EXPIRY_SECS,
 };
 use rhydesk_transport::{
-    accept, connect, Session, SessionConfig, TransportError, MAX_PAYLOAD_BYTES,
+    accept, connect, Link, Session, SessionConfig, TransportError, MAX_PAYLOAD_BYTES,
 };
 use rhydesk_wallet::{
     import as import_bundle, import_qr_text, ImportSummary, Selection, Wallet, WalletBundle,
@@ -1208,7 +1208,7 @@ fn send_link_payload(
     let host_key = VerifyingKey::from_bytes(&hex_to_array::<32>(&card.public_key)?)
         .map_err(|_| FfiError::new("the linked computer's stored key is invalid"))?;
     let static_key: [u8; 32] = hex_to_array(&card.static_key)?;
-    let stream = crate::meshjoin::dial_saved(addr)
+    let mut stream = crate::meshjoin::dial_saved(addr)
         .map_err(|error| FfiError::new(format!("cannot reach the linked computer: {error}")))?;
     stream
         .set_read_timeout(Some(Duration::from_secs(10)))
@@ -1311,7 +1311,7 @@ const MESH_KEY_TIMEOUT: Duration = Duration::from_secs(30);
 /// Wait for the host's KIND_MESH_REPLY, skipping the endpoint hints it offers
 /// first. The session's read timeout is short, so a wait that blocks is checked
 /// against the deadline; any other message ends the attempt.
-fn recv_mesh_reply(session: &mut Session<TcpStream>) -> Option<MeshReply> {
+fn recv_mesh_reply(session: &mut Session<Link>) -> Option<MeshReply> {
     let deadline = Instant::now() + MESH_KEY_TIMEOUT;
     let mut buffer = Vec::new();
     loop {
@@ -1517,10 +1517,10 @@ pub fn wallet_link_join(qr_text: &str, words: Option<String>) -> Result<LinkStat
 /// The dialer the join race uses for one candidate: a bounded connect. The
 /// real path is the saved mesh or OS route; tests inject their own to drive the race
 /// deterministically (task rd57).
-type JoinDial = dyn Fn(SocketAddr) -> std::io::Result<TcpStream> + Send + Sync;
+type JoinDial = dyn Fn(SocketAddr) -> std::io::Result<Link> + Send + Sync;
 
 /// The default join dialer: the same bounded connect the route resolver uses.
-fn default_join_dial(addr: SocketAddr) -> std::io::Result<TcpStream> {
+fn default_join_dial(addr: SocketAddr) -> std::io::Result<Link> {
     crate::meshjoin::dial_saved(addr)
 }
 
@@ -1544,7 +1544,7 @@ pub(crate) fn join_link_in_with<F>(
     dial: F,
 ) -> Result<LinkState, FfiError>
 where
-    F: Fn(SocketAddr) -> std::io::Result<TcpStream> + Send + Sync + 'static,
+    F: Fn(SocketAddr) -> std::io::Result<Link> + Send + Sync + 'static,
 {
     join_link_in_with_mesh(dir, qr_text, words, dial, None)
 }
@@ -1564,7 +1564,7 @@ pub fn join_link_in_with_mesh<F>(
     mesh: Option<Arc<dyn crate::meshjoin::MeshClient>>,
 ) -> Result<LinkState, FfiError>
 where
-    F: Fn(SocketAddr) -> std::io::Result<TcpStream> + Send + Sync + 'static,
+    F: Fn(SocketAddr) -> std::io::Result<Link> + Send + Sync + 'static,
 {
     cancel_join_run()?;
     let invitation = resolve_invitation(qr_text, words)?;
@@ -1767,6 +1767,7 @@ fn run_link(
                 stream
                     .set_read_timeout(Some(Duration::from_secs(LINK_WINDOW_SECS)))
                     .ok();
+                let stream = rhydesk_transport::Link::tcp(stream);
                 match handle_claim(
                     stream, peer_addr, &identity, &keys, &book, &clock, &dir, &state, &approval,
                     &cancel, deadline,
@@ -1841,7 +1842,7 @@ fn run_link(
 /// approval, so a refused claimant leaves it usable until expiry.
 #[allow(clippy::too_many_arguments)]
 fn handle_claim(
-    mut stream: TcpStream,
+    mut stream: Link,
     peer_addr: SocketAddr,
     identity: &Identity,
     keys: &StaticKeys,
@@ -2037,9 +2038,9 @@ fn run_join(
             ) {
                 Ok(_) => {
                     let base_dial = Arc::clone(&dial);
-                    Arc::new(move |addr: SocketAddr| -> std::io::Result<TcpStream> {
+                    Arc::new(move |addr: SocketAddr| -> std::io::Result<Link> {
                         if rhydesk_cli::is_mesh_address(addr.ip()) {
-                            mesh.dial_tcp(addr)
+                            mesh.dial_tcp(addr).map(Link::tcp)
                         } else {
                             base_dial(addr)
                         }
@@ -2148,7 +2149,7 @@ fn race_join_connects(
     candidates: &[SocketAddr],
     cancel: &AtomicBool,
     dial: &Arc<JoinDial>,
-) -> Result<(SocketAddr, TcpStream), Vec<String>> {
+) -> Result<(SocketAddr, Link), Vec<String>> {
     let (tx, rx) = mpsc::channel();
     for &addr in candidates {
         let tx = tx.clone();
@@ -2209,7 +2210,7 @@ fn attempt_join(
 /// first and hand the winning stream here (task rd57).
 #[allow(clippy::too_many_arguments)]
 fn join_over_stream(
-    mut stream: TcpStream,
+    mut stream: Link,
     addr: SocketAddr,
     identity: &Identity,
     keys: &StaticKeys,
@@ -2299,7 +2300,7 @@ fn join_over_stream(
 }
 
 /// Refuse a claim before the handshake with one generic message, no oracle.
-fn refuse(stream: &mut TcpStream, reason: &str) {
+fn refuse(stream: &mut Link, reason: &str) {
     let error = HostError {
         v: PREFACE_VERSION,
         error: reason.to_string(),
@@ -2334,7 +2335,7 @@ fn fail_join(state: &Arc<Mutex<LinkState>>, reason: &str, tried: &[SocketAddr]) 
 }
 
 /// Send one JSON outcome over the session, ignoring a broken pipe.
-fn send_outcome(session: &mut Session<TcpStream>, outcome: &SessionOutcome) {
+fn send_outcome(session: &mut Session<Link>, outcome: &SessionOutcome) {
     if let Ok(reply) = serde_json::to_vec(outcome) {
         let _ = session.send(&reply);
     }
@@ -2541,7 +2542,7 @@ mod tests {
         let env = ClaimEnv::new(
             Arc::new(|| SystemClock.now_unix_secs()),
             Arc::new(|duration: Duration| std::thread::sleep(duration)),
-            Arc::new(|_addr: SocketAddr| -> std::io::Result<TcpStream> {
+            Arc::new(|_addr: SocketAddr| -> std::io::Result<Link> {
                 Err(std::io::Error::new(
                     std::io::ErrorKind::ConnectionRefused,
                     "nothing answers",
@@ -2611,6 +2612,7 @@ mod tests {
                 };
                 let peer = stream.peer_addr().unwrap_or(addr);
                 stream.set_read_timeout(Some(Duration::from_secs(30))).ok();
+                let stream = rhydesk_transport::Link::tcp(stream);
                 let result = handle_claim(
                     stream,
                     peer,
@@ -2637,7 +2639,7 @@ mod tests {
         let env = ClaimEnv::new(
             Arc::new(move || ticking.get()),
             Arc::new(move |duration: Duration| waiting.advance(duration.as_secs().max(1))),
-            Arc::new(move |target: SocketAddr| -> std::io::Result<TcpStream> {
+            Arc::new(move |target: SocketAddr| -> std::io::Result<Link> {
                 if dialing.get() < BASE_SECS + LATE_HOST_SECS {
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::HostUnreachable,
@@ -3042,7 +3044,7 @@ mod tests {
                 None,
             )
             .unwrap();
-        let mut other_stream = TcpStream::connect(host_addr).unwrap();
+        let mut other_stream = std::net::TcpStream::connect(host_addr).unwrap();
         other_stream
             .set_read_timeout(Some(Duration::from_secs(30)))
             .unwrap();
@@ -3291,7 +3293,7 @@ mod tests {
         // The IPv4 dial lands on the dual-stack listener's port: the "::"
         // socket carries IPV6_V6ONLY off, so 127.0.0.1 arrives as a mapped
         // address on Linux and Windows alike.
-        let stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let stream = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
         drop(stream);
         wallet_link_cancel().unwrap();
         machine::set_data_dir_override(None);

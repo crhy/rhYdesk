@@ -26,7 +26,6 @@
 //! crate, direct calls into libX11 and libc.
 
 use std::ffi::CString;
-use std::net::TcpStream;
 use std::os::raw;
 use std::path::Path;
 use std::ptr;
@@ -37,7 +36,7 @@ use rhydesk_daemon::protocol::{
     KIND_INPUT, KIND_WARNING, WARNING_MAX_BYTES,
 };
 use rhydesk_session::{ClipboardSync, DecodedFrame, StreamCodec, VideoDecoder, PUMP_INTERVAL};
-use rhydesk_transport::{Session, TransportError};
+use rhydesk_transport::{Link, Session, TransportError};
 
 use crate::connect::session_error;
 use crate::CliError;
@@ -539,7 +538,7 @@ impl Window {
     /// text on it and reports local copies to the peer.
     pub fn pump(
         &mut self,
-        session: &mut Session<TcpStream>,
+        session: &mut Session<Link>,
         session_fd: raw::c_int,
         control: bool,
         save: Option<&Path>,
@@ -725,7 +724,7 @@ impl Window {
         &mut self,
         event: &mut XEventUnion,
         control: bool,
-        session: &mut Session<TcpStream>,
+        session: &mut Session<Link>,
     ) -> Result<bool, CliError> {
         let mut keysym = 0u32;
         let mut text = String::new();
@@ -1553,8 +1552,9 @@ mod tests {
     /// Connect, hello, handshake and request consent; returns the live
     /// session. Panics with the host's refusal reason when the hello or the
     /// consent does not approve.
-    fn establish(fixture: &Fixture, scope: &[&str]) -> Session<TcpStream> {
-        let mut stream = TcpStream::connect(fixture.addr).expect("the daemon listens");
+    fn establish(fixture: &Fixture, scope: &[&str]) -> Session<Link> {
+        let mut stream =
+            Link::tcp(std::net::TcpStream::connect(fixture.addr).expect("the daemon listens"));
         stream
             .set_read_timeout(Some(Duration::from_secs(30)))
             .expect("the read timeout sets");
@@ -1629,7 +1629,7 @@ mod tests {
 
     /// Receive frames until the first complete one decodes; returns it. The
     /// wait is bounded by an `Instant` deadline, never a fixed sleep.
-    fn first_decoded_frame(session: &mut Session<TcpStream>) -> DecodedFrame {
+    fn first_decoded_frame(session: &mut Session<Link>) -> DecodedFrame {
         let mut assembler = FrameAssembler::new();
         let mut decoder: Option<Decoder> = None;
         let mut message = Vec::new();

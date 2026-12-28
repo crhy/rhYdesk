@@ -33,8 +33,10 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::io::{self, Read};
-use std::net::{IpAddr, SocketAddr, TcpStream};
+use std::net::{IpAddr, SocketAddr};
 use std::time::Instant;
+
+use rhydesk_transport::Link;
 
 use serde::{Deserialize, Serialize};
 
@@ -1157,7 +1159,7 @@ impl Default for ConnectionLimiter {
 /// the whole read: a slow sender that trickles bytes never keeps a connection
 /// alive past it (task rz2 step 5). Each slice gets the remaining time as its
 /// read timeout, and the deadline itself ends the wait.
-pub fn read_exact_by(stream: &mut TcpStream, buf: &mut [u8], deadline: Instant) -> io::Result<()> {
+pub fn read_exact_by(stream: &mut Link, buf: &mut [u8], deadline: Instant) -> io::Result<()> {
     let mut filled = 0;
     while filled < buf.len() {
         let now = Instant::now();
@@ -1178,7 +1180,7 @@ pub fn read_exact_by(stream: &mut TcpStream, buf: &mut [u8], deadline: Instant) 
 /// [`read_bounded`] against a stream with an absolute deadline: the declared
 /// length and the whole body must arrive before `deadline`.
 pub fn read_bounded_deadline(
-    stream: &mut TcpStream,
+    stream: &mut Link,
     max: usize,
     deadline: Instant,
 ) -> Result<Vec<u8>, CoreError> {
@@ -1893,7 +1895,7 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(100));
             }
         });
-        let mut stream = TcpStream::connect(addr).unwrap();
+        let mut stream = Link::tcp(std::net::TcpStream::connect(addr).unwrap());
         let deadline = Instant::now() + Duration::from_millis(600);
         let result = read_bounded_deadline(&mut stream, 8192, deadline);
         assert!(

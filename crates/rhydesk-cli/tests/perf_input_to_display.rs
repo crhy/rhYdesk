@@ -451,7 +451,7 @@ fn host_app(
 /// The viewer's side of the run: send the queued keystrokes, decode what
 /// arrives, blit it, and note when the marker for a keystroke appears.
 fn viewer_loop(
-    mut session: Session<TcpStream>,
+    mut session: Session<rhydesk_transport::Link>,
     mut window: SendViewerWindow,
     probes: Vec<(i32, i32)>,
     queue: Arc<Mutex<VecDeque<Instant>>>,
@@ -538,15 +538,16 @@ fn establish(
     controller: &Identity,
     host_key: &[u8; 32],
     host_static: &[u8; 32],
-) -> Session<TcpStream> {
-    let mut stream = TcpStream::connect(addr).expect("the daemon listens");
+) -> Session<rhydesk_transport::Link> {
+    let mut stream =
+        rhydesk_transport::Link::tcp(TcpStream::connect(addr).expect("the daemon listens"));
     // The narrow end of the capacity step: a small receive buffer makes the
     // host's sends block as soon as the viewer stops draining, which is what a
     // 2 Mbit/s link does to a 30 fps stream of full-screen frames.
     let buffer: libc::c_int = RCV_BUFFER_BYTES;
     let set = unsafe {
         libc::setsockopt(
-            stream.as_raw_fd(),
+            stream.as_tcp().unwrap().as_raw_fd(),
             libc::SOL_SOCKET,
             libc::SO_RCVBUF,
             &buffer as *const libc::c_int as *const libc::c_void,

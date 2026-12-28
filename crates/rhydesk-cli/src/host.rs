@@ -13,7 +13,9 @@
 //! a refused or failed claimant leaves the invitation usable until expiry.
 
 use std::io::Write;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+
+use rhydesk_transport::Link;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -316,6 +318,7 @@ pub fn run_share(
         stream.set_nodelay(true)?;
         writeln!(out, "claim from {peer_addr}")?;
         out.flush()?;
+        let stream = Link::tcp(stream);
         match handle_claim(
             stream, peer_addr, &identity, &keys, &book, &clock, data_dir, out,
         ) {
@@ -437,7 +440,7 @@ fn claim_scope(permissions: Permissions) -> ScopeFlags {
 
 #[allow(clippy::too_many_arguments)]
 fn handle_claim(
-    mut stream: TcpStream,
+    mut stream: Link,
     peer_addr: SocketAddr,
     identity: &Identity,
     keys: &StaticKeys,
@@ -651,7 +654,7 @@ fn handle_claim(
 /// receipt. No stdin prompt and no new invitation: the claimed key is the
 /// authorization subject, and the handshake proves the device holds it.
 fn handle_receipt(
-    stream: &mut TcpStream,
+    stream: &mut Link,
     identity: &Identity,
     keys: &StaticKeys,
     access: &mut Access,
@@ -728,7 +731,7 @@ fn redeem_reason(error: &RedeemError) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::net::TcpListener;
+    use std::net::{TcpListener, TcpStream};
 
     #[test]
     fn redeem_reason_names_every_failure() {
@@ -836,7 +839,14 @@ mod tests {
 
         let mut out: Vec<u8> = Vec::new();
         let outcome = handle_claim(
-            server, peer_addr, &identity, &keys, &book, &clock, &dir, &mut out,
+            Link::tcp(server),
+            peer_addr,
+            &identity,
+            &keys,
+            &book,
+            &clock,
+            &dir,
+            &mut out,
         )
         .unwrap();
         assert!(
@@ -879,7 +889,14 @@ mod tests {
 
         let mut out: Vec<u8> = Vec::new();
         let outcome = handle_claim(
-            server, peer_addr, &identity, &keys, &book, &clock, &dir, &mut out,
+            Link::tcp(server),
+            peer_addr,
+            &identity,
+            &keys,
+            &book,
+            &clock,
+            &dir,
+            &mut out,
         )
         .unwrap();
         assert!(

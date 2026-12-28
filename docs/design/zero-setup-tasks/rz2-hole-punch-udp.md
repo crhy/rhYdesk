@@ -1,9 +1,9 @@
 # rz2 — Hole punching over UDP (QUIC), the biggest lever
 
 **One evening.** Most people are behind a home NAT with no global IPv6 and no
-UPnP. Today rhYdesk is TCP-only, which hole-punches on ~64% of NATs
-(Ford/Srisuresh/Kegel, USENIX ATC 2005). UDP hole punching reaches ~82%. This
-closes that gap for the majority.
+UPnP. Today rhYdesk is TCP-only. UDP hole punching reaches symmetric routers
+TCP cannot, so it closes that gap for the majority (zero-setup.md §6 dropped the
+old Ford 2005 percentages; the bench measures this network's own NAT kinds).
 
 ## Scope
 - Add `quinn` (crates.io `0.11.12`, checked 2026-12-25) as a workspace dependency;
@@ -16,9 +16,15 @@ closes that gap for the majority.
   desktop data (`DESIGN.md:65`). Never fall back to a relay silently.
 
 ## Bench case that must turn green
-Add a `holepunch` scenario to `scripts/netlab.sh`: two **symmetric** NATs (the
-hardest case), no IPv6, no UPnP. The phone carries each side's observed external
-address. The session must establish over UDP hole punching.
+Add a `holepunch` scenario to `scripts/netlab.sh`: a **cone** router on one side
+and a **symmetric** (new port per destination) router on the other, no IPv6, no
+UPnP. The phone carries each side's observed external address. The session must
+establish over UDP hole punching.
+
+Two symmetric routers on both sides cannot be opened at all — their mappings
+never meet, and no program changes that without a relay
+([../direct-p2p.md](../direct-p2p.md) §5). A `symmetric_symmetric` bench row
+stays red and says so in one sentence.
 
 ```
 bash scripts/netlab.sh --selftest   # holepunch PASS
