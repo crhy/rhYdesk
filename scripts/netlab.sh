@@ -39,6 +39,16 @@ fi
 if [ ! -x "$DAEMON" ]; then
   RUSTC=/usr/bin/rustc RUSTDOC=/usr/bin/rustdoc /usr/bin/cargo build -p rhydesk-daemon
 fi
+# The private DHT for the meeting scenario (task dp5 step 5): a bench binary of
+# N frostwire nodes, seeded from each other, never from the public DHT.
+DHTNET="$REPO/target/debug/rhydesk-dht-net"
+if [ ! -x "$DHTNET" ]; then
+  RUSTC=/usr/bin/rustc RUSTDOC=/usr/bin/rustdoc /usr/bin/cargo build -p rhydesk-meeting --bin rhydesk-dht-net
+fi
+PROBE="$REPO/target/debug/rhydesk-meeting-probe"
+if [ ! -x "$PROBE" ]; then
+  RUSTC=/usr/bin/rustc RUSTDOC=/usr/bin/rustdoc /usr/bin/cargo build -p rhydesk-meeting --bin rhydesk-meeting-probe
+fi
 
 # ---------------------------------------------------------------- namespaces
 ns_start() {
@@ -994,9 +1004,150 @@ p2p_probe() {
   ns_kill_all
 }
 
+# ---------------------------------------------------------------- meeting point (task dp5 step 5)
+# Twenty private DHT nodes on five networks (four each), so the outside-address
+# quorum - three different networks agreeing - can be met inside the bench. The
+# hosts seed their meeting clients from these and never touch the public DHT.
+DHT_NODES="10.77.0.20:6881,10.77.0.21:6881,10.77.0.22:6881,10.77.0.23:6881,10.78.0.20:6881,10.78.0.21:6881,10.78.0.22:6881,10.78.0.23:6881,10.79.0.20:6881,10.79.0.21:6881,10.79.0.22:6881,10.79.0.23:6881,10.80.0.20:6881,10.80.0.21:6881,10.80.0.22:6881,10.80.0.23:6881,10.81.0.20:6881,10.81.0.21:6881,10.81.0.22:6881,10.81.0.23:6881"
+MEET_PORT=41000
+MEET_SHARE_PORT=21000
+
+# sc_meeting: host and client each behind their own closed ordinary router (one
+# outside port, strict filtering, nothing forwarded), no phone, no helper. The
+# private DHT sits in the internet namespace; the routers reach its subnets
+# through the internet gateway.
+sc_meeting() {
+  for n in internet rhost rclient host client; do ns_start "$n"; done
+  setup_internet
+  # The DHT nodes bind their own addresses, so every one of them is assigned to
+  # the internet bridge; the four extra /24s put them on five different networks,
+  # which is what the outside-address quorum counts.
+  local node_addrs
+  node_addrs=$(printf '%s' "$DHT_NODES" | tr ',' '\n' | cut -d: -f1 | sed 's|$|/32 dev br0|;s|^|ip addr add |')
+  nsx internet "
+    ip addr add 10.78.0.1/24 dev br0
+    ip addr add 10.79.0.1/24 dev br0
+    ip addr add 10.80.0.1/24 dev br0
+    ip addr add 10.81.0.1/24 dev br0
+    $node_addrs
+  "
+  wan_link veth-ir rhost
+  wire rhost leth host eth0
+  wan_link veth-cr rclient
+  wire rclient leth client eth0
+  p2p_router rhost 10.77.0.2 10.10.1.5 fixed strict
+  p2p_router rclient 10.77.0.3 10.20.1.5 fixed strict
+  nsx rhost "ip route replace default via 10.77.0.1"
+  nsx rclient "ip route replace default via 10.77.0.1"
+  node_base host 10.10.1.5 10.10.1.1 -
+  node_base client 10.20.1.5 10.20.1.1 -
+  nsx internet "nohup $DHTNET $DHT_NODES >$LOGS/dht-net.log 2>&1 &"
+  sleep 1
+}
+
+# renumber_wan <ns> <newwan> <nodeip> <map> <filt>: give a router a new outside
+# address after pairing, so the pair's remembered routes go stale and the
+# meeting note is what finds them again.
+renumber_wan() {
+  local ns=$1 wan=$2 node=$3 map=$4 filt=$5
+  nsx "$ns" "ip addr flush dev weth; ip addr flush dev leth"
+  p2p_router "$ns" "$wan" "$node" "$map" "$filt"
+  nsx "$ns" "ip route replace default via 10.77.0.1"
+}
+
+# run_meeting: pair once, change both addresses, then connect through the
+# meeting note within fifteen seconds. Prints the connect time and the idle cost
+# (traffic per day, CPU) of the meeting point.
+run_meeting() {
+  ns_kill_all
+  sc_meeting
+  local DH="$BUILD/data/meeting" HH="$BUILD/home/meeting"
+  local CD="$BUILD/data/meeting-client" CH="$BUILD/home/meeting-client"
+  rm -rf "$DH" "$HH" "$CD" "$CH"
+  mkdir -p "$DH/rhydesk" "$HH/rt" "$CD/rhydesk" "$CH/rt"
+  # The meeting setting on for both sides; the private DHT is the routers.
+  echo '{"meeting": true}' > "$DH/rhydesk/router.json"
+  echo '{"meeting": true}' > "$CD/rhydesk/router.json"
+  local ENV="RHYDESK_DHT_ROUTERS=$DHT_NODES"
+
+  nsx host "env $ENV XDG_DATA_HOME=$DH HOME=$HH XDG_RUNTIME_DIR=$HH/rt $CLI init" >/dev/null 2>&1
+  nsx client "env $ENV XDG_DATA_HOME=$CD HOME=$CH XDG_RUNTIME_DIR=$CH/rt $CLI init" >/dev/null 2>&1
+  nsx host "env $ENV XDG_DATA_HOME=$DH HOME=$HH XDG_RUNTIME_DIR=$HH/rt $CLI share --port $MEET_SHARE_PORT --name hostpc --timeout 300" >"$LOGS/meeting-share.log" 2>&1 &
+  local t=0
+  while ! grep -q "listening on" "$LOGS/meeting-share.log" 2>/dev/null && [ $t -lt 100 ]; do sleep 0.2; t=$((t+1)); done
+  sleep 0.5
+  local qr
+  qr=$(sed -n 's/^qr: //p' "$LOGS/meeting-share.log" | head -1)
+  nsx client "env $ENV XDG_DATA_HOME=$CD HOME=$CH XDG_RUNTIME_DIR=$CH/rt $CLI add '$qr' --host 10.77.0.2:$MEET_SHARE_PORT --name clientpc" >"$LOGS/meeting-add.log" 2>&1
+  local dev_id
+  dev_id=$(sed -n 's/^paired with .* (\(.*\))/\1/p' "$LOGS/meeting-add.log" | head -1)
+  local target=${dev_id:-hostpc}
+
+  # The host daemon serves, with its meeting client on; its first refresh lands
+  # the note in the private DHT at once.
+  nsx host "env $ENV XDG_DATA_HOME=$DH HOME=$HH XDG_RUNTIME_DIR=$HH/rt $DAEMON --port $MEET_PORT" >"$LOGS/meeting-daemon.log" 2>&1 &
+  sleep 4
+  # What the host's own meeting client sees: the outside address the nodes agree
+  # on, and whether a peer's note is there yet.
+  nsx host "env $ENV $PROBE $DHT_NODES $MEET_PORT" >"$LOGS/meeting-probe-host.log" 2>&1
+
+  # Both addresses change: the host and the client each get a new outside
+  # address, and the host daemon restarts so its meeting client republishes the
+  # note under the new address. The remembered routes are now stale.
+  renumber_wan rhost 10.77.0.8 10.10.1.5 fixed strict
+  renumber_wan rclient 10.77.0.9 10.20.1.5 fixed strict
+  nsx host "pkill -x rhydeskd 2>/dev/null; true" >/dev/null 2>&1
+  nsx host "for i in \$(seq 1 100); do ss -lnup | grep -q ':$MEET_PORT ' || break; sleep 0.1; done" >/dev/null 2>&1
+  nsx host "env $ENV XDG_DATA_HOME=$DH HOME=$HH XDG_RUNTIME_DIR=$HH/rt $DAEMON --port $MEET_PORT" >"$LOGS/meeting-daemon2.log" 2>&1 &
+  sleep 4
+  nsx client "env $ENV $PROBE $DHT_NODES $MEET_PORT" >"$LOGS/meeting-probe-client.log" 2>&1
+
+  # Connect by device id, no --host: the stale remembered route and the meeting
+  # note's candidate are raced; the note is what finds the new address.
+  local start=$SECONDS
+  nsx client "env $ENV XDG_DATA_HOME=$CD HOME=$CH XDG_RUNTIME_DIR=$CH/rt $CLI connect $target --port $MEET_PORT" >"$LOGS/meeting-connect.log" 2>&1 &
+  local ct=0
+  while ! grep -qE "connected to|error|Could not reach" "$LOGS/meeting-connect.log" 2>/dev/null && [ $ct -lt 40 ]; do sleep 0.5; ct=$((ct+1)); done
+  local secs=$((SECONDS - start))
+  if grep -q "connected to" "$LOGS/meeting-connect.log" 2>/dev/null; then
+    echo "meeting: connected in ${secs}s (budget 15s)"
+  else
+    echo "meeting: FAILED in ${secs}s - $(tail -1 "$LOGS/meeting-connect.log" 2>/dev/null)"
+  fi
+
+  # Idle cost: leave the pair connected and idle for 130 s - one whole refresh
+  # cycle - count the bytes each side's interface moved and the daemon's CPU,
+  # then scale to a day.
+  local IDLE=130
+  local hb0 hc0
+  hb0=$(nsx host "cat /sys/class/net/eth0/statistics/tx_bytes" 2>/dev/null || echo 0)
+  hc0=$(nsx client "cat /sys/class/net/eth0/statistics/tx_bytes" 2>/dev/null || echo 0)
+  local hp
+  hp=$(nsx host "pgrep -x rhydeskd | head -1" 2>/dev/null || echo "")
+  local hc0u=0 hc0s=0
+  if [ -n "$hp" ]; then
+    read -r _ _ _ _ _ _ _ _ _ _ _ _ hc0u hc0s _ < <(nsx host "cat /proc/$hp/stat" 2>/dev/null) || true
+  fi
+  sleep $IDLE
+  local hb1 hc1
+  hb1=$(nsx host "cat /sys/class/net/eth0/statistics/tx_bytes" 2>/dev/null || echo 0)
+  hc1=$(nsx client "cat /sys/class/net/eth0/statistics/tx_bytes" 2>/dev/null || echo 0)
+  local htx=$((hb1 - hb0)) ctx=$((hc1 - hc0))
+  echo "meeting idle ${IDLE}s: host tx ${htx}B, client tx ${ctx}B -> per day $(( (htx + ctx) * 86400 / IDLE ))B"
+  if [ -n "$hp" ]; then
+    local hc1u hc1s
+    read -r _ _ _ _ _ _ _ _ _ _ _ _ hc1u hc1s _ < <(nsx host "cat /proc/$hp/stat" 2>/dev/null) || true
+    local ticks=$(( (hc1u + hc1s) - (hc0u + hc0s) ))
+    # ${IDLE} s of wall time at 100 Hz: ticks are hundredths of a second of CPU.
+    echo "meeting idle CPU: ${ticks} ticks / $((IDLE * 100)) = $(( ticks * 100 / (IDLE * 100) ))% of one core"
+  fi
+  ns_kill_all
+}
+
 # ---------------------------------------------------------------- main
 case "${1:-}" in
   --selftest) check_selftest ;;
+  --meeting) run_meeting ;;
   --table) run_table_all ;;
   --p2p) run_p2p ;;
   --p2p-one)

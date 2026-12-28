@@ -99,6 +99,9 @@ static TICKETS: Mutex<()> = Mutex::new(());
 const MESH_KEYS_PER_HOUR: usize = 10;
 /// The rate-limit window in seconds (qr3c).
 const MESH_KEY_WINDOW_SECS: u64 = 3600;
+/// Where our own knocks start their nonce counter: above the largest candidate
+/// list an opener reads back, so its answer is never taken for one of its own.
+const KNOCK_NOUNCE_BASE: u32 = 1024;
 
 /// The name a stranger gave itself, fit for a list: at most 40 characters, no
 /// control characters and none that turn the writing direction around.
@@ -349,9 +352,7 @@ impl DaemonHub {
             .collect();
         let meeting_hub = self.clone();
         let on_found = Arc::new(move |device: DeviceId, found: Vec<SocketAddr>| {
-            for addr in found {
-                meeting_hub.open_toward(&device, addr);
-            }
+            meeting_hub.open_toward(&device, &found);
         });
         let meetings = crate::meeting::start_all(
             &self.data_dir,
@@ -706,7 +707,7 @@ impl DaemonHub {
     /// up. The socket is only sent from: reading it would take QUIC packets away
     /// from the listener. The knocks carry `device`'s key, so the peer's filter
     /// accepts them.
-    pub fn open_toward(&self, device: &DeviceId, addr: std::net::SocketAddr) {
+    pub fn open_toward(&self, device: &DeviceId, addrs: &[std::net::SocketAddr]) {
         let key = match self.knock_key_for(device) {
             Some(key) => key,
             None => return,
@@ -719,24 +720,35 @@ impl DaemonHub {
             },
         };
         let hub = self.clone();
+        let addrs = addrs.to_vec();
         std::thread::spawn(move || {
             let start = std::time::Instant::now();
             let mut round = 0u32;
             while start.elapsed() < std::time::Duration::from_millis(rhydesk_quic::OPEN_MAX_MS) {
                 let nonce = {
                     let mut nonce = [0u8; 12];
-                    nonce[..4].copy_from_slice(&round.to_be_bytes());
+                    // The opener on the other end reads the first four bytes of a
+                    // knock answer as the index of the candidate that answered, so
+                    // our own knocks start above the largest candidate list: the
+                    // peer records the address ours arrived on instead of taking it
+                    // for one of its own.
+                    nonce[..4].copy_from_slice(&(round + KNOCK_NOUNCE_BASE).to_be_bytes());
                     nonce
                 };
                 let stamp = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .map(|d| d.as_millis() as u64 / 1000)
                     .unwrap_or(0);
-                let source = socket.local_addr().unwrap_or(addr);
-                let _ = socket.send_to(
-                    &rhydesk_quic::knock::build_knock(&key, source, stamp, nonce),
-                    addr,
-                );
+                // Every candidate is knocked from the one socket on the service
+                // port, so the knock that reaches the peer is the reply of the
+                // flow its own opener left from: its router takes it as established.
+                let source = socket.local_addr().unwrap_or(addrs[0]);
+                for addr in addrs.iter().copied() {
+                    let _ = socket.send_to(
+                        &rhydesk_quic::knock::build_knock(&key, source, stamp, nonce),
+                        addr,
+                    );
+                }
                 round = round.wrapping_add(1);
                 let waited = if start.elapsed()
                     < std::time::Duration::from_millis(rhydesk_quic::FIRST_PHASE_MS)

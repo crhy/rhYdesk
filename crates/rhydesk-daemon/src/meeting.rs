@@ -18,10 +18,17 @@ use x25519_dalek::{PublicKey, StaticSecret};
 
 use rhydesk_meeting::client::{system_clock, MeetingClient, Refresh, Refreshed};
 
-/// How often a paired computer refreshes its note: publish ours and look for
-/// the peer's. A pair that just paired finds each other on the first refresh;
-/// after that the label changes hourly, so refreshing keeps the note fresh.
+/// How often a paired computer refreshes its note once it has found the peer:
+/// publish ours and look for theirs. The label changes hourly, so two minutes
+/// keeps the note fresh without asking much of the DHT.
 const REFRESH_EVERY: Duration = Duration::from_secs(120);
+/// How often while the pair has not found each other yet: a computer that is
+/// still looking refreshes every couple of seconds, so a peer that published a
+/// new address is picked up at once and the note carries the outside address
+/// the DHT nodes agree on (which the first refresh cannot know yet).
+const LOOKING_EVERY: Duration = Duration::from_secs(2);
+/// How long one refresh waits for its answer before the loop goes on.
+const REPLY_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// The DHT bootstrap nodes a meeting client seeds from: the public mainline
 /// routers, or `RHYDESK_DHT_ROUTERS` when set, so a test seeds a private net.
@@ -97,16 +104,31 @@ pub fn start_pair(
                 Ok(client) => client,
                 Err(_) => return,
             };
+            println!(
+                "meeting: client for {} started, {} routers",
+                peer_id.short_fingerprint(),
+                routers.len()
+            );
             let (tx, rx) = mpsc::channel(16);
             let runner = tokio::spawn(async move {
                 let mut client = client;
                 client.run(rx).await;
             });
-            let mut tick = tokio::time::interval(REFRESH_EVERY);
             let mut external: Option<IpAddr> = None;
             let mut last_found: Vec<SocketAddr> = Vec::new();
+            // How many reads in a row have returned the same candidate list. The
+            // pair publishes its note in two steps (the interface addresses first,
+            // the outside address once the DHT nodes agree on it), so the list
+            // keeps changing for a few seconds after the first find; only once it
+            // has settled does the refresh drop to the idle cadence.
+            let mut stable = 0usize;
             loop {
-                tick.tick().await;
+                tokio::time::sleep(if last_found.is_empty() || stable < 2 {
+                    LOOKING_EVERY
+                } else {
+                    REFRESH_EVERY
+                })
+                .await;
                 // Publish our candidates, plus the outside address the DHT nodes
                 // agree on at the service port once it is trusted.
                 let mut publish = candidates.clone();
@@ -128,14 +150,30 @@ pub fn start_pair(
                 if tx.send(command).await.is_err() {
                     break;
                 }
-                if let Ok(refreshed) = reply_rx.await {
-                    if external.is_none() {
-                        external = refreshed.external;
+                // A refresh whose answer never arrives must not stall the loop:
+                // the next one goes out on the same schedule.
+                let refreshed = match tokio::time::timeout(REPLY_TIMEOUT, reply_rx).await {
+                    Ok(Ok(refreshed)) => refreshed,
+                    _ => continue,
+                };
+                if external.is_none() {
+                    external = refreshed.external;
+                    if let Some(addr) = external {
+                        println!(
+                            "meeting: outside address agreed for {}: {}",
+                            peer_id.short_fingerprint(),
+                            addr
+                        );
                     }
-                    if !refreshed.candidates.is_empty() && refreshed.candidates != last_found {
+                }
+                if !refreshed.candidates.is_empty() {
+                    if refreshed.candidates != last_found {
                         last_found = refreshed.candidates.clone();
                         *sink.lock().unwrap() = refreshed.candidates.clone();
+                        stable = 0;
                         on_found(peer_id, refreshed.candidates);
+                    } else {
+                        stable += 1;
                     }
                 }
             }

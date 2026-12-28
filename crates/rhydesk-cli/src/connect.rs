@@ -10,7 +10,7 @@
 //! frame statistics and forwards typed text so a headless client still works.
 
 use std::io::{BufRead, Write};
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 #[cfg(all(unix, not(target_os = "android")))]
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
@@ -48,8 +48,8 @@ pub struct ConnectOptions {
 
 /// The candidates from the peer's meeting note (design direct-p2p.md §6.4):
 /// while the meeting setting is on, look for the peer's sealed note in the DHT
-/// and return the addresses it carries, within the fifteen-second budget. Empty
-/// while the setting is off, or when no note of the peer was found.
+/// and return the addresses it carries, within sixteen seconds. Empty while the
+/// setting is off, or when no note of the peer was found.
 fn meeting_candidates(
     data_dir: &Path,
     identity: &Identity,
@@ -63,12 +63,14 @@ fn meeting_candidates(
     let shared = x25519_dalek::StaticSecret::from(*secret)
         .diffie_hellman(&x25519_dalek::PublicKey::from(*record.static_key()))
         .to_bytes();
-    let own: Vec<SocketAddr> = rhydesk_core::iface::interface_addresses()
-        .iter()
-        .map(|ip| SocketAddr::new(*ip, port))
-        .collect();
     let local_id = identity.device_id().as_bytes().to_vec();
     let peer_id = record.device_id().as_bytes().to_vec();
+    let routers = rhydesk_meeting::client::routers();
+    eprintln!(
+        "meeting: looking for {} under {} routers",
+        record.device_id(),
+        routers.len()
+    );
     let handle = std::thread::spawn(move || {
         let runtime = match tokio::runtime::Builder::new_multi_thread()
             .enable_all()
@@ -90,28 +92,55 @@ fn meeting_candidates(
                 Ok(client) => client,
                 Err(_) => return Vec::new(),
             };
+            // Warm the client first, so the outside address the DHT nodes agree
+            // on is known before the first note goes out: the peer's knock then
+            // reaches this computer from outside its own router at once.
+            let external0 = client.warm().await;
             let (tx, rx) = tokio::sync::mpsc::channel(4);
             let runner = tokio::spawn(async move { client.run(rx).await });
-            let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
-            let now_secs = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_secs())
-                .unwrap_or(0);
-            let command = Refresh {
-                shared,
-                local_id,
-                peer_id,
-                candidates: own,
-                now_secs,
-                reply: reply_tx,
-            };
-            if tx.send(command).await.is_err() {
-                return Vec::new();
+            // Two refreshes. The first learns the peer's candidates; the second
+            // republishes our note with the outside address beside the interface
+            // addresses, in case the first went out before the vote agreed.
+            let mut external: Option<IpAddr> = external0;
+            let mut found: Vec<SocketAddr> = Vec::new();
+            for budget in [8u64, 8] {
+                let mut own: Vec<SocketAddr> = rhydesk_core::iface::interface_addresses()
+                    .iter()
+                    .map(|ip| SocketAddr::new(*ip, port))
+                    .collect();
+                if let Some(addr) = external {
+                    let candidate = SocketAddr::new(addr, port);
+                    if !own.contains(&candidate) {
+                        own.push(candidate);
+                    }
+                }
+                let now_secs = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+                let command = Refresh {
+                    shared,
+                    local_id: local_id.clone(),
+                    peer_id: peer_id.clone(),
+                    candidates: own,
+                    now_secs,
+                    reply: reply_tx,
+                };
+                if tx.send(command).await.is_err() {
+                    break;
+                }
+                if let Ok(Ok(refreshed)) =
+                    tokio::time::timeout(Duration::from_secs(budget), reply_rx).await
+                {
+                    if external.is_none() {
+                        external = refreshed.external;
+                    }
+                    if !refreshed.candidates.is_empty() {
+                        found = refreshed.candidates;
+                    }
+                }
             }
-            let found = match tokio::time::timeout(Duration::from_secs(15), reply_rx).await {
-                Ok(Ok(refreshed)) => refreshed.candidates,
-                _ => Vec::new(),
-            };
             runner.abort();
             found
         })
@@ -144,6 +173,12 @@ pub fn run_connect(
         ),
         Err(_) => Vec::new(),
     };
+    if !meeting.is_empty() {
+        eprintln!(
+            "meeting: the note carried {} candidates: {meeting:?}",
+            meeting.len()
+        );
+    }
 
     // Task rz2 step 6: when the host cannot be reached, a normal person gets a
     // plain sentence, not a socket error. The technical detail still follows on

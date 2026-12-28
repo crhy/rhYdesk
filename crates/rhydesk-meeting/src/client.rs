@@ -8,7 +8,7 @@
 //! only a candidate, the knock decides.
 
 use std::collections::{HashMap, HashSet};
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -29,6 +29,11 @@ use crate::meeting::{hours_around, open_note, seal_note, MeetingKeys};
 
 /// How long one publish or lookup waits for the DHT before giving up.
 pub const OP_TIMEOUT: Duration = Duration::from_secs(8);
+/// How long the client lets its bootstrap fill the routing table before it takes
+/// the first command: a DHT with no nodes answers a lookup at once with nothing,
+/// so a refresh sent before that finds no note even when one is stored. Bounded,
+/// so a net that never answers only costs the wait.
+const BOOTSTRAP_WAIT: Duration = Duration::from_secs(3);
 /// How often the drive loop wakes to let the DHT run its timers.
 const TICK: Duration = Duration::from_millis(50);
 /// The biggest datagram the client reads (the crate reads 2048).
@@ -143,6 +148,9 @@ pub struct MeetingClient {
     clock: Arc<dyn Clock + Send + Sync>,
     pending: HashMap<u64, Pending>,
     aggregates: Vec<Aggregate>,
+    /// Whether the bootstrap warm-up has already run, so the drive loop does not
+    /// wait through it twice when the caller warmed the client itself.
+    warmed: bool,
 }
 
 impl MeetingClient {
@@ -169,6 +177,7 @@ impl MeetingClient {
             clock,
             pending: HashMap::new(),
             aggregates: Vec::new(),
+            warmed: false,
         })
     }
 
@@ -181,11 +190,32 @@ impl MeetingClient {
         self.voter.external_address()
     }
 
+    /// What the DHT knows, for the bench: the nodes in our routing table and the
+    /// messages we have sent and received.
+    #[must_use]
+    pub fn dht_size(&self) -> (usize, u64, u64) {
+        let nodes = self
+            .dht
+            .node(self.socket_id)
+            .map(|node| node.size().0)
+            .unwrap_or(0);
+        let counters = self.dht.node_counters();
+        (nodes, counters.get_peers_in, counters.get_in)
+    }
+
     /// Run the client until the command channel closes: read the socket, feed
     /// the DHT, send what it has, handle its events (the address votes and the
     /// operation results), and let its timers run on the tick.
     pub async fn run(&mut self, mut cmds: mpsc::Receiver<Refresh>) {
         let mut buf = vec![0u8; RECV_BUFFER];
+        // Let the bootstrap fill the routing table and let the DHT nodes report
+        // our outside address, so the first refresh asks nodes that know
+        // something and the address vote has reached its quorum. Bounded by
+        // BOOTSTRAP_WAIT, so a net that never answers only costs the wait. A
+        // caller that warmed the client itself skips this.
+        if !self.warmed {
+            self.warm().await;
+        }
         let mut tick = tokio::time::interval(TICK);
         loop {
             tokio::select! {
@@ -209,6 +239,49 @@ impl MeetingClient {
         }
     }
 
+    /// Run the bootstrap warm-up on its own: pump the DHT until the routing
+    /// table has nodes and the address vote has reached its quorum, bounded by
+    /// [`BOOTSTRAP_WAIT`]. Returns the outside address the nodes agree on, so a
+    /// caller can publish it with the first note. Marks the client warmed, so
+    /// [`Self::run`] does not wait through it again.
+    pub async fn warm(&mut self) -> Option<IpAddr> {
+        let mut buf = vec![0u8; RECV_BUFFER];
+        let start = tokio::time::Instant::now();
+        let mut tick = tokio::time::interval(TICK);
+        while start.elapsed() < BOOTSTRAP_WAIT {
+            tokio::select! {
+                received = self.socket.recv_from(&mut buf) => {
+                    let Ok((n, peer)) = received else { break };
+                    let now = self.now();
+                    self.dht.incoming_packet(self.socket_id, peer, &buf[..n], now);
+                    self.pump(now);
+                }
+                _ = tick.tick() => {
+                    let now = self.now();
+                    self.dht.poll(now);
+                    self.pump(now);
+                }
+            }
+        }
+        self.warmed = true;
+        self.voter.external_address()
+    }
+
+    /// Drive the client one cycle outside its command loop, for the bench: run
+    /// the timers, send what the DHT has and take what arrived on the socket.
+    pub async fn pump_now(&mut self) {
+        let mut buf = vec![0u8; RECV_BUFFER];
+        if let Ok(Ok((n, peer))) = tokio::time::timeout(TICK, self.socket.recv_from(&mut buf)).await
+        {
+            let now = self.now();
+            self.dht
+                .incoming_packet(self.socket_id, peer, &buf[..n], now);
+        }
+        let now = self.now();
+        self.dht.poll(now);
+        self.pump(now);
+    }
+
     /// Store our note for the current hour and look for the peer's note for
     /// the hours around it; send what it found on the reply channel.
     fn refresh(&mut self, cmd: Refresh) {
@@ -219,7 +292,11 @@ impl MeetingClient {
         let item = Item::signed(
             Entry::Str(frame.to_vec()),
             &own.salt(),
-            SequenceNumber((cmd.now_secs / 60) as i64),
+            // The sequence moves with the clock, so a newer note from either end
+            // always replaces an older one stored under the same key (BEP 44 keeps
+            // the higher sequence); a minute index would let two publishes inside
+            // one minute tie and the stale note would win.
+            SequenceNumber(cmd.now_secs as i64),
             &pk,
             &sk,
         )
@@ -352,13 +429,25 @@ pub fn system_clock() -> SharedClock {
     Arc::new(SystemClock::new())
 }
 
-/// The public mainline DHT routers a meeting client seeds from.
+/// The public mainline DHT routers a meeting client seeds from. They are names,
+/// not addresses: the mainline routers move, so the list is resolved when a
+/// client is built.
 const PUBLIC_ROUTERS: &[&str] = &[
     "router.bittorrent.com:6881",
     "router.utorrent.com:6881",
     "dht.transmissionbt.com:6881",
     "dht.libtorrent.org:25401",
 ];
+
+/// One entry of the router list, resolved: an address stays as it is, a name is
+/// looked up and every address it answers with is taken. An entry that does not
+/// resolve drops out.
+fn resolve(entry: &str) -> Vec<SocketAddr> {
+    entry
+        .to_socket_addrs()
+        .map(|addrs| addrs.collect())
+        .unwrap_or_default()
+}
 
 /// The DHT bootstrap nodes a meeting client seeds from: the public mainline
 /// routers, or the comma-separated `host:port` list in `RHYDESK_DHT_ROUTERS`
@@ -367,15 +456,16 @@ const PUBLIC_ROUTERS: &[&str] = &[
 #[must_use]
 pub fn routers() -> Vec<SocketAddr> {
     let list = std::env::var("RHYDESK_DHT_ROUTERS").unwrap_or_default();
-    let entries: Vec<&str> = if list.trim().is_empty() {
-        PUBLIC_ROUTERS.to_vec()
+    let entries: Vec<String> = if list.trim().is_empty() {
+        PUBLIC_ROUTERS.iter().map(|&r| r.to_string()).collect()
     } else {
         list.split(',')
             .map(str::trim)
             .filter(|s| !s.is_empty())
+            .map(str::to_string)
             .collect()
     };
-    entries.iter().filter_map(|r| r.parse().ok()).collect()
+    entries.iter().flat_map(|entry| resolve(entry)).collect()
 }
 
 #[cfg(test)]
@@ -441,14 +531,26 @@ mod tests {
             "the environment list is used, spaces trimmed"
         );
         std::env::remove_var("RHYDESK_DHT_ROUTERS");
-        let defaulted = routers();
         assert_eq!(
-            defaulted.len(),
             PUBLIC_ROUTERS.len(),
-            "the public routers are the default"
+            4,
+            "the public mainline routers are the default"
         );
-        assert!(defaulted
-            .iter()
-            .all(|r| r.port() == 6881 || r.port() == 25401));
+    }
+
+    /// An entry is resolved: an address stays as it is, a name is looked up. The
+    /// public routers are names, so this is what makes them reachable at all.
+    #[test]
+    fn an_entry_is_resolved_whether_it_is_a_name_or_an_address() {
+        assert_eq!(
+            resolve("10.77.0.20:6881"),
+            vec!["10.77.0.20:6881".parse().unwrap()]
+        );
+        let resolved = resolve("localhost:6881");
+        assert!(
+            resolved.contains(&SocketAddr::from(([127, 0, 0, 1], 6881))),
+            "a name is looked up, not parsed: {resolved:?}"
+        );
+        assert!(resolve("no-such-host.rhydesk.invalid:6881").is_empty());
     }
 }
