@@ -113,14 +113,19 @@ struct Parsed {
 }
 
 fn parse(data: &[u8]) -> Option<Parsed> {
-    if data.len() != KNOCK_LEN || data[..2] != KNOCK_MAGIC || data[2] != KNOCK_VERSION {
+    // quinn hands the filter its whole receive buffer (a GSO batch), so the
+    // datagram is the front of it, not its full length. A knock is the first
+    // 57 bytes; the magic and version identify it, and the bytes past the knock
+    // are receive-buffer padding QUIC ignores.
+    if data.len() < KNOCK_LEN || data[..2] != KNOCK_MAGIC || data[2] != KNOCK_VERSION {
         return None;
     }
+    let head = &data[..KNOCK_LEN];
     let mut nonce = [0u8; 12];
-    nonce.copy_from_slice(&data[3..15]);
-    let stamp = u64::from_le_bytes(data[15..23].try_into().ok()?);
+    nonce.copy_from_slice(&head[3..15]);
+    let stamp = u64::from_le_bytes(head[15..23].try_into().ok()?);
     Some(Parsed {
-        header: data[..41].try_into().ok()?,
+        header: head[..41].try_into().ok()?,
         nonce,
         stamp,
     })
@@ -247,12 +252,17 @@ struct FilterState {
 /// The filter itself: wraps the one shared UDP socket below QUIC. Packets from
 /// an address that has not knocked validly never reach QUIC and get no answer;
 /// a valid knock is answered (never larger than the knock) and forwarded.
+///
+/// The keys can change while the filter runs: a host that starts with no paired
+/// device has no key, so it answers nobody until a pairing adds one
+/// ([`KnockFilter::set_keys`]). A stranger never gets the QUIC path open, not
+/// even before the first pairing (task dp2 repair: the empty-key hole).
 pub struct KnockFilter {
     inner: Mutex<Option<Arc<dyn AsyncUdpSocket>>>,
     /// A duplicate of the same socket, for sending the knock answer from the
     /// same port while the driver task reads.
     answer: std::net::UdpSocket,
-    keys: Vec<KnockKey>,
+    keys: Arc<Mutex<Vec<KnockKey>>>,
     clock: Arc<dyn Clock>,
     state: Mutex<FilterState>,
 }
@@ -266,11 +276,37 @@ impl std::fmt::Debug for KnockFilter {
 impl KnockFilter {
     /// Wrap `inner` (the runtime's view of the one shared socket) with `answer`
     /// (a duplicate of the same socket for sending answers). `keys` are the
-    /// pair(s) whose knocks are accepted.
+    /// pair(s) whose knocks are accepted; an empty list means no one may knock
+    /// and the QUIC path answers nobody until [`KnockFilter::set_keys`] adds a
+    /// key.
     pub fn new(
         inner: Arc<dyn AsyncUdpSocket>,
         answer: std::net::UdpSocket,
         keys: Vec<KnockKey>,
+        clock: Arc<dyn Clock>,
+    ) -> Self {
+        KnockFilter {
+            inner: Mutex::new(Some(inner)),
+            answer,
+            keys: Arc::new(Mutex::new(keys)),
+            clock,
+            state: Mutex::new(FilterState::default()),
+        }
+    }
+
+    /// Replace the accepted keys, so a pairing that lands after the listener
+    /// started is honoured: the next knock from a paired device passes.
+    pub fn set_keys(&self, keys: Vec<KnockKey>) {
+        *self.keys.lock().unwrap_or_else(|e| e.into_inner()) = keys;
+    }
+
+    /// The same filter on a shared key list every filter built from it reads:
+    /// the daemon updates that one list when a pairing lands, and every socket
+    /// behind the listener sees the new key at once.
+    pub fn with_keys(
+        inner: Arc<dyn AsyncUdpSocket>,
+        answer: std::net::UdpSocket,
+        keys: Arc<Mutex<Vec<KnockKey>>>,
         clock: Arc<dyn Clock>,
     ) -> Self {
         KnockFilter {
@@ -288,13 +324,13 @@ impl KnockFilter {
 
     /// One datagram in, filtered: `true` when QUIC should see it. A valid knock
     /// is answered on the way through; anything else from an unmarked source is
-    /// dropped with nothing sent back.
+    /// dropped with nothing sent back. With no key yet, nobody may knock and
+    /// every packet is dropped: a stranger never gets the QUIC path open, not
+    /// even before the first pairing.
     fn filter_datagram(&self, data: &[u8], from: SocketAddr) -> bool {
-        // With no paired key yet there is no one who can knock, so the QUIC path
-        // is open (the dp1 behaviour) until a key arrives; once a key exists a
-        // stranger gets silence until a valid knock.
-        if self.keys.is_empty() {
-            return true;
+        let keys = self.keys.lock().unwrap_or_else(|e| e.into_inner());
+        if keys.is_empty() {
+            return false;
         }
         let now = self.clock.now_secs();
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -313,25 +349,30 @@ impl KnockFilter {
         if state.replay.was_seen(from, &parsed.nonce) {
             return false;
         }
-        let expected = mac(&self.keys[0], &parsed);
-        let got = &data[41..KNOCK_LEN];
-        if got.len() != 16 || !constant_time_eq(got, &expected) {
+        // Any accepted key authenticates the knock: a host paired with several
+        // devices accepts each one's key, not only the first.
+        let matched = keys.iter().find(|key| {
+            let expected = mac(key, &parsed);
+            let got = &data[41..KNOCK_LEN];
+            got.len() == 16 && constant_time_eq(got, &expected)
+        });
+        let Some(matched) = matched else {
             return false;
-        }
+        };
         state.knocked.mark(from);
         state.replay.remember(from, parsed.nonce);
         drop(state);
-        self.answer_knock(&parsed, from);
+        self.answer_knock(&parsed, from, matched);
         true
     }
 
     /// The answer to a valid knock: the same 57 bytes, the nonce echoed, and a
     /// MAC over the header, so the knocker knows the pair holds the key. Never
     /// larger than the knock.
-    fn answer_knock(&self, parsed: &Parsed, from: SocketAddr) {
+    fn answer_knock(&self, parsed: &Parsed, from: SocketAddr, key: &KnockKey) {
         let mut out = Vec::with_capacity(KNOCK_LEN);
         out.extend_from_slice(&parsed.header);
-        out.extend_from_slice(&mac(&self.keys[0], parsed));
+        out.extend_from_slice(&mac(key, parsed));
         let _ = self.answer.send_to(&out, from);
     }
 }
@@ -508,7 +549,7 @@ mod tests {
         KnockFilter {
             inner: Mutex::new(Some(dummy_inner())),
             answer: loopback_answer(),
-            keys,
+            keys: Arc::new(Mutex::new(keys)),
             clock,
             state: Mutex::new(FilterState::default()),
         }
@@ -536,6 +577,73 @@ mod tests {
         initial[0] = 0xc3;
         assert!(!filter.filter_datagram(&initial, stranger));
         assert!(!filter.state.lock().unwrap().knocked.contains(stranger));
+    }
+
+    /// Task dp2 repair: an unpaired host has no key, so it answers nobody - a
+    /// stranger's packets are dropped, not forwarded to QUIC. The empty-key
+    /// hole that left the QUIC path open until the first pairing is closed.
+    #[test]
+    fn an_unpaired_host_answers_nobody() {
+        let answer = loopback_answer();
+        answer.set_nonblocking(true).unwrap();
+        let filter = KnockFilter {
+            inner: Mutex::new(Some(dummy_inner())),
+            answer: answer.try_clone().unwrap(),
+            keys: Arc::new(Mutex::new(vec![])),
+            clock: Arc::new(FakeClock::new(1000)),
+            state: Mutex::new(FilterState::default()),
+        };
+        let stranger: SocketAddr = "10.0.0.99:5000".parse().unwrap();
+        assert!(!filter.filter_datagram(&[0xde; KNOCK_LEN], stranger));
+        let mut initial = vec![0u8; KNOCK_LEN];
+        initial[0] = 0xc3;
+        assert!(!filter.filter_datagram(&initial, stranger));
+        assert!(!filter.state.lock().unwrap().knocked.contains(stranger));
+        // Nothing was sent back either: the answer socket holds nothing.
+        let mut buf = [0u8; 64];
+        assert!(matches!(
+            answer.recv(&mut buf),
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock
+        ));
+    }
+
+    /// A pairing that lands after the listener started is honoured: set_keys
+    /// adds the pair's key and the next valid knock passes.
+    #[test]
+    fn a_key_added_after_start_is_honoured() {
+        let (a_key, b_key) = pair_keys();
+        let filter = filter_with(Arc::new(FakeClock::new(1000)), vec![]);
+        let from: SocketAddr = "10.0.0.7:4000".parse().unwrap();
+        // Before the key arrives: silence.
+        assert!(!filter.filter_datagram(&knock(&a_key, from, 1000, 9), from));
+        // The pairing adds the peer's key.
+        filter.set_keys(vec![b_key]);
+        assert!(filter.filter_datagram(&knock(&a_key, from, 1000, 9), from));
+        assert!(filter.state.lock().unwrap().knocked.contains(from));
+    }
+
+    /// A host paired with several devices accepts each one's key, not only the
+    /// first: a knock from the second paired device passes.
+    #[test]
+    fn a_knock_from_any_paired_device_passes() {
+        let a = StaticSecret::from([1u8; 32]);
+        let b = StaticSecret::from([2u8; 32]);
+        let c = StaticSecret::from([3u8; 32]);
+        let a_pub = PublicKey::from(&a);
+        let b_pub = PublicKey::from(&b);
+        let c_pub = PublicKey::from(&c);
+        let host_keys = vec![
+            KnockKey::from_statics(&a.to_bytes(), &b_pub.to_bytes()),
+            KnockKey::from_statics(&a.to_bytes(), &c_pub.to_bytes()),
+        ];
+        let filter = filter_with(Arc::new(FakeClock::new(1000)), host_keys);
+        // Device C knocks: its key is the second one, and the answer is MACed
+        // under C's key, which C can verify with its own secret.
+        let c_key = KnockKey::from_statics(&c.to_bytes(), &a_pub.to_bytes());
+        let from: SocketAddr = "10.0.0.8:4001".parse().unwrap();
+        let packet = knock(&c_key, from, 1000, 5);
+        assert!(filter.filter_datagram(&packet, from));
+        assert!(filter.state.lock().unwrap().knocked.contains(from));
     }
 
     #[test]
@@ -654,7 +762,7 @@ mod tests {
         let filter = KnockFilter {
             inner: Mutex::new(Some(dummy_inner())),
             answer: answer.try_clone().unwrap(),
-            keys: vec![b_key],
+            keys: Arc::new(Mutex::new(vec![b_key])),
             clock: Arc::clone(&clock),
             state: Mutex::new(FilterState::default()),
         };
