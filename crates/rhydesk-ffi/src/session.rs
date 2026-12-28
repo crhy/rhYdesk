@@ -64,13 +64,20 @@ pub const SESSION_PHASE_RECONNECTING: &str = "reconnecting";
 /// The session failed; `error` says why, in plain language.
 pub const SESSION_PHASE_FAILED: &str = "failed";
 
-/// The bounded reconnect budget (task rd28): a lost session tries to come
-/// back this many times before the session ends.
-const RECONNECT_ATTEMPTS: usize = 3;
+/// The reconnect window (task rk11 step 10): a lost session keeps trying for
+/// two minutes - a short Wi-Fi outage ends nowhere - with the pause between
+/// attempts growing from [`RECONNECT_DELAY`] to [`RECONNECT_MAX_PAUSE`]. A
+/// refusal by the host stays final and ends the session at once.
+const RECONNECT_WINDOW: Duration = Duration::from_secs(120);
 
-/// The wait between reconnect attempts (task rd28), slept in short slices
-/// so a disconnect is noticed quickly.
+/// The first pause between reconnect attempts (task rd28), doubled each
+/// attempt and capped by [`RECONNECT_MAX_PAUSE`], slept in short slices so a
+/// disconnect is noticed quickly.
 const RECONNECT_DELAY: Duration = Duration::from_millis(500);
+
+/// The longest pause between reconnect attempts (task rk11 step 10): the
+/// growing pause stops here, so a long outage is retried steadily.
+const RECONNECT_MAX_PAUSE: Duration = Duration::from_secs(5);
 
 /// The input queue bound (task rd28): queued input beyond this evicts the
 /// oldest, so a stalled session never grows the queue without bound.
@@ -557,6 +564,7 @@ fn run_session(
                     &cancel,
                     &inputs_queue,
                     &clipboard,
+                    &SystemReconnectClock,
                 ) {
                     Reconnect::Resumed(next) => established = *next,
                     Reconnect::Ended(error) => {
@@ -602,11 +610,37 @@ enum Reconnect {
     Ended(CoreError),
 }
 
-/// Re-establish a dropped session (task rd28): wait out the delay in slices
-/// so a disconnect is noticed quickly, then establish again — the phase stays
-/// reconnecting while this tries, and the progress callback is inert so the
-/// app keeps showing the reconnecting state. A final refusal ends the session
-/// at once; otherwise the bounded budget is spent and the last error stands.
+/// The clock the reconnect loop reads and sleeps on (task rk11 step 10): the
+/// session thread uses the real monotonic clock; a test injects one whose time
+/// moves forward at once, so the two-minute window costs no real seconds.
+pub(crate) trait ReconnectClock: Send + Sync {
+    /// A monotonic instant, comparable across calls.
+    fn now(&self) -> Instant;
+    /// Wait for `delay`: the real clock sleeps; a test clock only advances its
+    /// own time and returns at once.
+    fn sleep(&self, delay: Duration);
+}
+
+/// The real monotonic clock of the session thread.
+struct SystemReconnectClock;
+
+impl ReconnectClock for SystemReconnectClock {
+    fn now(&self) -> Instant {
+        Instant::now()
+    }
+    fn sleep(&self, delay: Duration) {
+        std::thread::sleep(delay);
+    }
+}
+
+/// Re-establish a dropped session (task rd28, window by task rk11 step 10):
+/// wait out the pause in slices so a disconnect is noticed quickly, then
+/// establish again - the phase stays reconnecting while this tries, and the
+/// progress callback is inert so the app keeps showing the reconnecting state.
+/// The pause grows from [`RECONNECT_DELAY`] to [`RECONNECT_MAX_PAUSE`] and the
+/// loop keeps trying for [`RECONNECT_WINDOW`], so a short outage ends nowhere.
+/// A final refusal ends the session at once; a disconnect ends it at once; when
+/// the window runs out the last error stands.
 #[allow(clippy::too_many_arguments)]
 fn reconnect(
     computers: &mut Computers,
@@ -617,13 +651,23 @@ fn reconnect(
     cancel: &AtomicBool,
     inputs_queue: &Arc<Mutex<InputQueue>>,
     clipboard: &Arc<Mutex<ClipboardHandle>>,
+    clock: &dyn ReconnectClock,
 ) -> Reconnect {
     let mut last_error = None;
-    for _attempt in 0..RECONNECT_ATTEMPTS {
-        set_reconnecting(state);
-        if sleep_slices(RECONNECT_DELAY, cancel) {
+    let mut pause = RECONNECT_DELAY;
+    let window_end = clock.now() + RECONNECT_WINDOW;
+    loop {
+        if cancel.load(Ordering::Relaxed) {
             return Reconnect::Ended(CoreError::Argument("disconnected".into()));
         }
+        if clock.now() >= window_end {
+            break;
+        }
+        set_reconnecting(state);
+        if sleep_slices(pause, cancel, clock) {
+            return Reconnect::Ended(CoreError::Argument("disconnected".into()));
+        }
+        pause = (pause * 2).min(RECONNECT_MAX_PAUSE);
         match establish_with_dial(
             computers,
             identity,
@@ -665,14 +709,14 @@ fn reconnect(
 
 /// Sleep for `delay` in short slices so the cancel flag is noticed quickly
 /// (task rd28). Returns whether the caller disconnected during the wait.
-fn sleep_slices(delay: Duration, cancel: &AtomicBool) -> bool {
+fn sleep_slices(delay: Duration, cancel: &AtomicBool, clock: &dyn ReconnectClock) -> bool {
     let mut remaining = delay;
     while !remaining.is_zero() {
         if cancel.load(Ordering::Relaxed) {
             return true;
         }
         let nap = remaining.min(Duration::from_millis(50));
-        std::thread::sleep(nap);
+        clock.sleep(nap);
         remaining = remaining.saturating_sub(nap);
     }
     cancel.load(Ordering::Relaxed)
@@ -1227,7 +1271,7 @@ mod tests {
     use rhydesk_session::Encoder;
     use rhydesk_transport::{accept, Session, SessionConfig};
     use std::net::{TcpListener, TcpStream};
-    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::{AtomicU64, AtomicUsize};
     use std::sync::mpsc;
     use std::time::Instant;
 
@@ -1643,9 +1687,12 @@ mod tests {
     }
 
     /// The fake host's parameters for the reconnect tests (task rd28).
-    /// `second_gate` holds the host's second connection until the test sends
-    /// on it (qr4b step 8): the reconnecting state then lasts as long as the
-    /// test needs to see it, instead of racing the 500 ms reconnect window.
+    /// `first_gate` holds the host's first connection open until the test sends
+    /// on it (task rk11 step 9b): on a slow machine the host would otherwise
+    /// close the first session before the test has seen the viewing state and
+    /// the first frame. `second_gate` holds the host's second connection until
+    /// the test sends on it (qr4b step 8): the reconnecting state then lasts as
+    /// long as the test needs to see it, instead of racing the reconnect window.
     struct FakeReconnectHost {
         identity: Identity,
         keys: StaticKeys,
@@ -1655,6 +1702,7 @@ mod tests {
         second_frame: Option<Vec<u8>>,
         input_seen: Option<mpsc::Sender<InputEvent>>,
         connections: Arc<AtomicUsize>,
+        first_gate: mpsc::Receiver<()>,
         second_gate: mpsc::Receiver<()>,
     }
 
@@ -1676,6 +1724,7 @@ mod tests {
             second_frame,
             input_seen,
             connections,
+            first_gate,
             second_gate,
         } = setup;
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1701,6 +1750,13 @@ mod tests {
                     session.send(&message).unwrap();
                     // Approve, send the frame, then close: the session loss.
                     session.send(&first_frame).unwrap();
+                    // Task rk11 step 9b: hold the connection open until the
+                    // test has seen the viewing state and the first frame -
+                    // on a slow machine the close would otherwise race ahead
+                    // of the test's first poll.
+                    first_gate
+                        .recv()
+                        .expect("the test releases the first connection");
                     drop(session);
                     continue;
                 }
@@ -2286,6 +2342,7 @@ mod tests {
         let host_device = DeviceId::from_public_key(&host_public);
         let connections = Arc::new(AtomicUsize::new(0));
         let (input_tx, input_rx) = mpsc::channel();
+        let (first_gate_tx, first_gate_rx) = mpsc::channel();
         let (gate_tx, gate_rx) = mpsc::channel();
         let (host_addr, host) = fake_two_connection_host(FakeReconnectHost {
             identity: host_identity,
@@ -2296,6 +2353,7 @@ mod tests {
             second_frame: Some(test_frame(22)),
             input_seen: Some(input_tx),
             connections: Arc::clone(&connections),
+            first_gate: first_gate_rx,
             second_gate: gate_rx,
         });
         pair_host(&dir, host_device, host_public, host_static, host_addr);
@@ -2306,6 +2364,10 @@ mod tests {
         });
         let image = spin_until_value("the first frame", || session_frame().unwrap());
         assert_eq!(image.seq, 11);
+
+        // Task rk11 step 9b: the test has seen the viewing state and the first
+        // frame, so the host may now close the first connection.
+        first_gate_tx.send(()).unwrap();
 
         // The host closed the session: the state walks through reconnecting.
         spin_until("the session reconnects", || {
@@ -2366,6 +2428,7 @@ mod tests {
         let host_device = DeviceId::from_public_key(&host_public);
         let connections = Arc::new(AtomicUsize::new(0));
         let (input_tx, _input_rx) = mpsc::channel();
+        let (first_gate_tx, first_gate_rx) = mpsc::channel();
         let (gate_tx, gate_rx) = mpsc::channel();
         let (host_addr, host) = fake_two_connection_host(FakeReconnectHost {
             identity: host_identity,
@@ -2376,6 +2439,7 @@ mod tests {
             second_frame: None,
             input_seen: Some(input_tx),
             connections: Arc::clone(&connections),
+            first_gate: first_gate_rx,
             second_gate: gate_rx,
         });
         pair_host(&dir, host_device, host_public, host_static, host_addr);
@@ -2385,6 +2449,10 @@ mod tests {
             session_status().unwrap().phase == SESSION_PHASE_VIEWING
         });
         spin_until_value("the frame", || session_frame().unwrap());
+
+        // Task rk11 step 9b: the viewing state and the frame were seen, so the
+        // host may close the first connection now.
+        first_gate_tx.send(()).unwrap();
 
         // qr4b step 8: release the host's second connection so the refusal
         // arrives; the host held it until now.
@@ -2410,6 +2478,273 @@ mod tests {
         disconnect_session().unwrap();
         assert_eq!(session_status().unwrap().phase, SESSION_PHASE_IDLE);
         host.join().unwrap();
+        cleanup(&dir);
+    }
+
+    /// A clock whose time the test moves forward itself (task rk11 step 10):
+    /// `sleep` records the pause and advances the fake now at once, so the
+    /// two-minute window costs no real seconds.
+    struct FakeReconnectClock {
+        base: Instant,
+        now_ms: AtomicU64,
+        slept_ms: AtomicU64,
+    }
+
+    impl FakeReconnectClock {
+        fn new() -> Self {
+            Self {
+                base: Instant::now(),
+                now_ms: AtomicU64::new(0),
+                slept_ms: AtomicU64::new(0),
+            }
+        }
+
+        /// The milliseconds the reconnect loop has slept so far.
+        fn elapsed_ms(&self) -> u64 {
+            self.slept_ms.load(Ordering::Relaxed)
+        }
+    }
+
+    impl ReconnectClock for FakeReconnectClock {
+        fn now(&self) -> Instant {
+            self.base
+                + std::time::Duration::from_millis(self.now_ms.load(Ordering::Relaxed))
+        }
+        fn sleep(&self, delay: Duration) {
+            let ms = delay.as_millis() as u64;
+            self.now_ms.fetch_add(ms, Ordering::Relaxed);
+            self.slept_ms.fetch_add(ms, Ordering::Relaxed);
+        }
+    }
+
+    /// What one fake-host connection does (task rk11 step 10): `Full(frame)`
+    /// approves and sends the frame, then closes - the session loss a reconnect
+    /// survives; `Silent` completes the handshake and closes before consenting -
+    /// the retryable establish loss.
+    #[derive(Clone)]
+    enum HostMove {
+        Full(Vec<u8>),
+        Silent,
+    }
+
+    /// A fake host that takes `plan` connections in order on one listener:
+    /// each entry runs [`fake_host_connection`] and then does its move. The
+    /// connections counter is returned so the test can count the attempts.
+    fn fake_outage_host(
+        identity: &Identity,
+        keys: &StaticKeys,
+        scopes: Vec<String>,
+        plan: Vec<HostMove>,
+    ) -> (
+        std::net::SocketAddr,
+        Arc<AtomicUsize>,
+        std::thread::JoinHandle<()>,
+    ) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let connections = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&connections);
+        let thread_identity = identity.clone();
+        let thread_keys = StaticKeys::from_secret_bytes(*keys.secret());
+        let handle = std::thread::spawn(move || {
+            for move_ in plan {
+                let mut session =
+                    fake_host_connection(&listener, &thread_identity, &thread_keys, &counter);
+                match move_ {
+                    HostMove::Full(frame) => {
+                        let mut message = vec![KIND_CONSENT];
+                        message.extend_from_slice(
+                            &serde_json::to_vec(&ConsentResult::approved(&scopes)).unwrap(),
+                        );
+                        session.send(&message).unwrap();
+                        session.send(&frame).unwrap();
+                        drop(session);
+                    }
+                    HostMove::Silent => drop(session),
+                }
+            }
+        });
+        (format!("127.0.0.1:{port}").parse().unwrap(), connections, handle)
+    }
+
+    /// The pieces [`reconnect`] needs, wired to `dir`'s vault and a paired
+    /// record for `host_addr` (task rk11 step 10 tests).
+    fn reconnect_setup(
+        dir: &Path,
+        host_addr: std::net::SocketAddr,
+        host_identity: &Identity,
+        host_keys: &StaticKeys,
+    ) -> (Arc<Mutex<SessionState>>, AtomicBool, Arc<Mutex<InputQueue>>, Arc<Mutex<ClipboardHandle>>, Computers, Identity, StaticKeys, ClientOptions) {
+        let host_public = *host_identity.public_key().as_bytes();
+        let host_static = *host_keys.public();
+        let host_device = DeviceId::from_public_key(&host_public);
+        pair_host(dir, host_device, host_public, host_static, host_addr);
+        let (identity, mut secret) = load_identity(dir).unwrap();
+        let keys = StaticKeys::from_secret_bytes(secret);
+        secret.zeroize();
+        let computers = Computers::open(dir).unwrap();
+        let state = Arc::new(Mutex::new(SessionState {
+            phase: SESSION_PHASE_VIEWING.to_string(),
+            alias: None,
+            device_id: None,
+            route: None,
+            granted: Vec::new(),
+            control: false,
+            clipboard: false,
+            clipboard_note: None,
+            warning: None,
+            error: None,
+            system: None,
+        }));
+        let cancel = AtomicBool::new(false);
+        let inputs = Arc::new(Mutex::new(InputQueue::new()));
+        let clipboard = Arc::new(Mutex::new(ClipboardHandle::new()));
+        let options = ClientOptions {
+            name: "Road".to_string(),
+            host: None,
+            port: None,
+            rate_hz: None,
+            width: None,
+            height: None,
+            i444: true,
+            ticket: None,
+            self_name: String::new(),
+            mesh_join: None,
+        };
+        (state, cancel, inputs, clipboard, computers, identity, keys, options)
+    }
+
+    /// Task rk11 step 10: a short outage inside the two-minute window ends
+    /// nowhere - the pause grows (500 ms, 1 s, 2 s, 4 s) and the fourth attempt
+    /// resumes the session. The old 3 x 500 ms budget would have ended it at
+    /// the third failure.
+    #[test]
+    fn a_short_outage_inside_the_window_does_not_end_the_session() {
+        let _lock = run_lock();
+        let dir = temp_dir("outage-short");
+        crate::api::complete_first_run_in(dir.to_path_buf(), "Phone").unwrap();
+        let host_identity = Identity::generate();
+        let host_keys = StaticKeys::generate();
+        let (host_addr, connections, host) = fake_outage_host(
+            &host_identity,
+            &host_keys,
+            vec!["view".to_string(), "control".to_string()],
+            vec![
+                HostMove::Silent,
+                HostMove::Silent,
+                HostMove::Silent,
+                HostMove::Full(test_frame(33)),
+            ],
+        );
+        let (state, cancel, inputs, clipboard, mut computers, identity, keys, options) =
+            reconnect_setup(&dir, host_addr, &host_identity, &host_keys);
+        let clock = FakeReconnectClock::new();
+        let outcome = reconnect(
+            &mut computers,
+            &identity,
+            &keys,
+            &options,
+            &state,
+            &cancel,
+            &inputs,
+            &clipboard,
+            &clock,
+        );
+        match outcome {
+            Reconnect::Resumed(_) => {}
+            Reconnect::Ended(error) => panic!("the outage did not resume: {error}"),
+        }
+        assert_eq!(
+            clock.elapsed_ms(),
+            7_500,
+            "the pauses grew 500 ms, 1 s, 2 s, 4 s"
+        );
+        assert_eq!(connections.load(Ordering::Relaxed), 4);
+        assert_eq!(state.lock().unwrap().phase, SESSION_PHASE_VIEWING);
+        host.join().unwrap();
+        cleanup(&dir);
+    }
+
+    /// Task rk11 step 10: when the host never comes back the session keeps
+    /// trying for the whole two-minute window with the pause capped at 5 s, and
+    /// then ends with the last error. The fake clock makes the window cost no
+    /// real time: 27 attempts, 122.5 s of pauses (500 ms doubling to the 5 s
+    /// cap). A fixed 500 ms retry would have spent 240 attempts instead.
+    #[test]
+    fn the_window_exhausts_with_pauses_capped_at_five_seconds() {
+        let _lock = run_lock();
+        let dir = temp_dir("outage-window");
+        crate::api::complete_first_run_in(dir.to_path_buf(), "Phone").unwrap();
+        let host_identity = Identity::generate();
+        let host_keys = StaticKeys::generate();
+        let (host_addr, connections, host) = fake_outage_host(
+            &host_identity,
+            &host_keys,
+            vec!["view".to_string(), "control".to_string()],
+            vec![HostMove::Silent; 27],
+        );
+        let (state, cancel, inputs, clipboard, mut computers, identity, keys, options) =
+            reconnect_setup(&dir, host_addr, &host_identity, &host_keys);
+        let clock = FakeReconnectClock::new();
+        let outcome = reconnect(
+            &mut computers,
+            &identity,
+            &keys,
+            &options,
+            &state,
+            &cancel,
+            &inputs,
+            &clipboard,
+            &clock,
+        );
+        match outcome {
+            Reconnect::Ended(error) => assert_eq!(
+                error.to_string(),
+                "protocol error: host closed before consenting",
+                "the window ran out and the last error stands"
+            ),
+            Reconnect::Resumed(_) => panic!("the host never came back"),
+        }
+        assert_eq!(clock.elapsed_ms(), 122_500, "the pauses filled the window");
+        assert_eq!(connections.load(Ordering::Relaxed), 27);
+        host.join().unwrap();
+        cleanup(&dir);
+    }
+
+    /// Task rk11 step 10: the person can cancel at once - a disconnect ends the
+    /// reconnect immediately, with no pause slept and no attempt spent.
+    #[test]
+    fn a_cancel_ends_the_reconnect_at_once() {
+        let _lock = run_lock();
+        let dir = temp_dir("outage-cancel");
+        crate::api::complete_first_run_in(dir.to_path_buf(), "Phone").unwrap();
+        let host_addr: std::net::SocketAddr = "127.0.0.1:1".parse().unwrap();
+        let host_identity = Identity::generate();
+        let host_keys = StaticKeys::generate();
+        let (state, cancel, inputs, clipboard, mut computers, identity, keys, options) =
+            reconnect_setup(&dir, host_addr, &host_identity, &host_keys);
+        cancel.store(true, Ordering::Relaxed);
+        let clock = FakeReconnectClock::new();
+        let outcome = reconnect(
+            &mut computers,
+            &identity,
+            &keys,
+            &options,
+            &state,
+            &cancel,
+            &inputs,
+            &clipboard,
+            &clock,
+        );
+        match outcome {
+            Reconnect::Ended(error) => assert_eq!(
+                error.to_string(),
+                "invalid input: disconnected",
+                "the cancel ends the session in plain words"
+            ),
+            Reconnect::Resumed(_) => panic!("the cancel ended the reconnect"),
+        }
+        assert_eq!(clock.elapsed_ms(), 0, "no pause was slept after the cancel");
         cleanup(&dir);
     }
 
