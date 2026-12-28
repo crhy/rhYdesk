@@ -20,8 +20,9 @@ use rhydesk_transport::{connect, Link, Session, SessionConfig, StaticKeys, Trans
 
 use crate::protocol::{
     message_kind, read_bounded, write_bounded, ConsentResult, EndpointList, Hello, HelloAck,
-    SessionRequest, TicketMessage, CONSENT_TIMEOUT_SECS, ENDPOINTS_MAX_BYTES, HELLO_MAX_BYTES,
-    HELLO_VERSION, KIND_CONSENT, KIND_ENDPOINTS, KIND_REQUEST, KIND_TICKET,
+    Observed, SessionRequest, TicketMessage, CONSENT_TIMEOUT_SECS, ENDPOINTS_MAX_BYTES,
+    HELLO_MAX_BYTES, HELLO_VERSION, KIND_CONSENT, KIND_ENDPOINTS, KIND_OBSERVED, KIND_REQUEST,
+    KIND_TICKET,
 };
 use crate::routes::{
     connect_bounded, interface_addresses, manual_route_candidates, RouteResolver,
@@ -294,7 +295,7 @@ pub fn establish_with_dial(
     let (tx, rx) = std::sync::mpsc::channel();
     let mut handles = Vec::new();
     let secret_bytes = *keys.secret();
-    for addr in candidates {
+    for addr in candidates.iter().copied() {
         let tx = tx.clone();
         let identity_c = identity.clone();
         let keys_c = StaticKeys::from_secret_bytes(secret_bytes);
@@ -317,6 +318,79 @@ pub fn establish_with_dial(
             );
             let _ = tx.send((addr, result));
         }));
+    }
+
+    // Design §5: open the way before the race reaches it. The client knocks the
+    // host's UDP candidates so the host's knock filter marks the path, then runs
+    // the handshake on the candidate whose UDP answered. This runs beside the
+    // race, so a host that answers quickly is reached by the opener's route and a
+    // host that does not answer costs nothing extra. The knock key is the pair's
+    // shared key from their pinned static keys, the same one the host derives.
+    let knock_key = rhydesk_quic::KnockKey::from_statics(&secret_bytes, record.static_key());
+    {
+        let tx = tx.clone();
+        let identity_c = identity.clone();
+        let keys_c = StaticKeys::from_secret_bytes(secret_bytes);
+        let pinned_key_c = pinned_key;
+        let static_key_c = *record.static_key();
+        let ticket_c = options.ticket.clone();
+        let self_name_c = options.self_name.clone();
+        let candidates_c = candidates.clone();
+        // The opener's socket is the one the session dials on afterwards, so it
+        // binds the service port when that port is free: the host's router then
+        // sees the dial on the same outside port its own knock left from, which
+        // is the established state a strict router waits for (design §5). An
+        // ephemeral port is the fallback when something else holds it.
+        let service_port = options.port.unwrap_or(crate::DEFAULT_PORT);
+        std::thread::spawn(move || {
+            let socket =
+                match std::net::UdpSocket::bind((std::net::Ipv4Addr::UNSPECIFIED, service_port)) {
+                    Ok(socket) => socket,
+                    Err(_) => match std::net::UdpSocket::bind((std::net::Ipv4Addr::UNSPECIFIED, 0))
+                    {
+                        Ok(socket) => socket,
+                        Err(_) => return,
+                    },
+                };
+            let mut opener = rhydesk_quic::Opener::new(
+                socket,
+                candidates_c,
+                knock_key,
+                std::sync::Arc::new(rhydesk_quic::opening::SystemClock),
+            );
+            let winner = opener.run();
+            // The address the host's knock arrived on is the outside address the
+            // host mapped us to, which its candidate list cannot carry: behind a
+            // router that takes a new port per destination, that is the only
+            // address which reaches it (design §6). It wins over a candidate when
+            // both are known.
+            let observed = opener.observed();
+            if let Some(target) = observed.or(winner) {
+                // Dial on the very socket the knocks left from, so the host's
+                // knock filter has already marked this source and the QUIC Initial
+                // passes it (a fresh socket would carry a different source).
+                let socket = std::sync::Arc::new(std::sync::Mutex::new(Some(opener.into_socket())));
+                let dial_c = move |addr: SocketAddr| -> std::io::Result<Link> {
+                    let mut held = socket.lock().unwrap();
+                    let taken = held
+                        .take()
+                        .ok_or_else(|| std::io::Error::other("the opener socket is used"))?;
+                    rhydesk_quic::dial_on_socket(addr, taken).map(Link::quic)
+                };
+                let result = handshake_candidate(
+                    target,
+                    &identity_c,
+                    &keys_c,
+                    &pinned_key_c,
+                    &static_key_c,
+                    ticket_c.as_deref(),
+                    &self_name_c,
+                    false,
+                    &dial_c,
+                );
+                let _ = tx.send((target, result));
+            }
+        });
     }
     drop(tx);
 
@@ -449,6 +523,11 @@ pub fn establish_with_dial(
     let mut request = vec![KIND_REQUEST];
     request.extend_from_slice(&serde_json::to_vec(&request_json)?);
     session.send(&request)?;
+    // Task dp2 step 5: tell the host the UDP address it is seen from (the host's
+    // address as this client dialled it), so the host remembers the route the
+    // path answered on. Sent after the request so an older host still reads the
+    // request first; best effort - a failed send never fails the session.
+    let _ = session.send(&Observed::message(addr));
     progress(ConnectPhase::WaitingForApproval);
 
     // The host's consent decision; the host may prompt a human for up to
@@ -464,6 +543,14 @@ pub fn establish_with_dial(
                 let kind = message_kind(&buffer)?;
                 if kind == KIND_ENDPOINTS {
                     collect_endpoint_hints(&buffer, &mut hints)?;
+                    continue;
+                }
+                // Task dp2 step 5: the host reports the UDP address it sees this
+                // client from; remember it as a route for the next opening.
+                if kind == KIND_OBSERVED {
+                    if let Some(observed) = Observed::parse(&buffer) {
+                        hints.push(observed);
+                    }
                     continue;
                 }
                 break;

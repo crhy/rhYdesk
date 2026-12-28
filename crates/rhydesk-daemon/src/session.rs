@@ -39,11 +39,11 @@ use crate::notify::SessionMode;
 use crate::protocol::{
     clipboard_messages, clipboard_payload, endpoint_hints, hex_decode, message_kind,
     read_bounded_deadline, write_bounded, ClipboardReassembler, ConsentResult, EndpointList, Frame,
-    Hello, HelloAck, InputEvent, MeshReply, MeshRequest, SessionRequest, TicketMessage, Warning,
-    ENDPOINTS_MAX_BYTES, HELLO_MAX_BYTES, HELLO_VERSION, KIND_CLIPBOARD, KIND_CONSENT,
+    Hello, HelloAck, InputEvent, MeshReply, MeshRequest, Observed, SessionRequest, TicketMessage,
+    Warning, ENDPOINTS_MAX_BYTES, HELLO_MAX_BYTES, HELLO_VERSION, KIND_CLIPBOARD, KIND_CONSENT,
     KIND_ENDPOINTS, KIND_FRAME, KIND_INPUT, KIND_KEYFRAME, KIND_MESH_REPLY, KIND_MESH_REQUEST,
-    KIND_REQUEST, KIND_TICKET, KIND_WARNING, MESH_REQUEST_MAX_BYTES, TICKET_MESSAGE_MAX_BYTES,
-    WARNING_MAX_BYTES,
+    KIND_OBSERVED, KIND_REQUEST, KIND_TICKET, KIND_WARNING, MESH_REQUEST_MAX_BYTES,
+    TICKET_MESSAGE_MAX_BYTES, WARNING_MAX_BYTES,
 };
 use crate::source::{FrameSource, FrameWakeSender, InputSink, PumpWake};
 use crate::ui::{HostUi, ReplaceDecision, ReplaceRequest};
@@ -485,8 +485,38 @@ pub fn handle_connection(
     // offers nothing, and a failed send never fails the session.
     offer_endpoint_hints(&mut session, service_port);
 
-    // The controller's request, then the host's consent decision.
-    session.recv(&mut buffer)?;
+    // Task dp2 step 5: tell the controller the UDP address it is seen from, so
+    // the next opening can aim at the address the path actually answered on.
+    // Best effort - a failed send never fails the session.
+    let _ = session.send(&Observed::message(peer_addr));
+
+    // Task dp2 step 5: open from this side too (design direct-p2p.md §5). The
+    // peer is seen from its WAN address on the pairing connection, and the UDP
+    // service is the same address at the service port, so the knock goes there:
+    // the peer's router then has an established entry for our traffic before the
+    // peer dials us, which is what a strict router waits for.
+    hub.open_toward(std::net::SocketAddr::new(peer_addr.ip(), service_port));
+
+    // The controller's request, then the host's consent decision. A controller
+    // that reports its own observed address first (dp2 step 5) has it remembered
+    // as a route before the request is read. A quiet wake (WouldBlock) resumes
+    // on the next call, as in the client's consent loop and the session pump.
+    loop {
+        match session.recv(&mut buffer) {
+            Ok(()) => {}
+            Err(TransportError::Io(error)) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                continue;
+            }
+            Err(error) => return Err(error.into()),
+        }
+        if message_kind(&buffer)? == KIND_OBSERVED {
+            if let Some(addr) = Observed::parse(&buffer) {
+                hub.remember_observed(device, addr);
+            }
+            continue;
+        }
+        break;
+    }
     if message_kind(&buffer)? != KIND_REQUEST {
         return Err(DaemonError::Protocol("expected a session request".into()));
     }
@@ -1074,6 +1104,15 @@ fn pump(
                 Ok(true) => {
                     let kind = message_kind(&message)?;
                     match kind {
+                        // Task dp2 step 5: the controller reports the UDP address
+                        // it is seen from; remember it as a route for the next
+                        // opening, so the path the session answered on is aimed at
+                        // again.
+                        KIND_OBSERVED => {
+                            if let Some(addr) = Observed::parse(&message) {
+                                hub.remember_observed(*device, addr);
+                            }
+                        }
                         KIND_INPUT => {
                             if scope.has(ScopeFlag::Control) {
                                 let event = InputEvent::decode(&message[1..])?;

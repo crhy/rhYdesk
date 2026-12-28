@@ -1270,7 +1270,7 @@ mod tests {
     use super::*;
     use rhydesk_core::protocol::{
         hex_decode, read_bounded, write_bounded, ConsentResult, Frame, Hello, HelloAck,
-        HELLO_MAX_BYTES, HELLO_VERSION, KIND_CONSENT, KIND_REQUEST, KIND_TICKET,
+        HELLO_MAX_BYTES, HELLO_VERSION, KIND_CONSENT, KIND_OBSERVED, KIND_REQUEST, KIND_TICKET,
     };
     use rhydesk_daemon::control::{Hello as DaemonHello, MeshReply, UiCommand, CONTROL_TOKEN_FILE};
     use rhydesk_directory::{
@@ -1608,6 +1608,12 @@ mod tests {
                 let event = loop {
                     match session.recv(&mut buffer) {
                         Ok(()) => {
+                            // The controller sends its observed address right
+                            // after the request, so it can ride ahead of the
+                            // input.
+                            if message_kind(&buffer).unwrap() == KIND_OBSERVED {
+                                continue;
+                            }
                             assert_eq!(message_kind(&buffer).unwrap(), KIND_INPUT);
                             break InputEvent::decode(&buffer[1..]).unwrap();
                         }
@@ -1692,6 +1698,26 @@ mod tests {
             }
         }
         assert_eq!(message_kind(&buffer).unwrap(), KIND_REQUEST);
+        // The controller sends its observed address right after the request
+        // (task dp2 step 5). Consume it before the caller acts, so a host that
+        // closes at once does not turn the observed send into a reset. The
+        // read timeout is short, so the first quiet wake ends the drain.
+        loop {
+            match session.recv(&mut buffer) {
+                Ok(()) => {
+                    if message_kind(&buffer).unwrap() == KIND_OBSERVED {
+                        continue;
+                    }
+                    break;
+                }
+                Err(TransportError::Io(error))
+                    if error.kind() == std::io::ErrorKind::WouldBlock =>
+                {
+                    break
+                }
+                Err(_) => break,
+            }
+        }
         session
     }
 
@@ -1780,6 +1806,11 @@ mod tests {
                         let event = loop {
                             match session.recv(&mut buffer) {
                                 Ok(()) => {
+                                    // The controller's observed address can ride
+                                    // ahead of the input (task dp2 step 5).
+                                    if message_kind(&buffer).unwrap() == KIND_OBSERVED {
+                                        continue;
+                                    }
                                     assert_eq!(message_kind(&buffer).unwrap(), KIND_INPUT);
                                     break InputEvent::decode(&buffer[1..]).unwrap();
                                 }
