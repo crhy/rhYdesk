@@ -1051,7 +1051,9 @@ mod tests {
         crate::api::complete_first_run_in(computer_dir.to_path_buf(), "Office PC").unwrap();
         crate::api::complete_first_run_in(phone_dir.to_path_buf(), "Pixel").unwrap();
 
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let listener =
+            rhydesk_core::dualstack::Listeners::from(TcpListener::bind("127.0.0.1:0").unwrap())
+                .unwrap();
         let addr = listener.local_addr().unwrap();
         let state = start_link_in(
             &computer_dir,

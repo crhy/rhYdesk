@@ -38,6 +38,16 @@ impl Listeners {
         Ok(Listeners { listeners })
     }
 
+    /// One already-bound listener wrapped the way [`Listeners::bind`] yields
+    /// them (non-blocking): the FFI entry that receives a single `TcpListener`
+    /// from Dart and the tests that bind their own loopback listener use it.
+    pub fn from(listener: TcpListener) -> io::Result<Listeners> {
+        listener.set_nonblocking(true)?;
+        Ok(Listeners {
+            listeners: vec![listener],
+        })
+    }
+
     /// The address of the first listener; both carry the same port.
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
         self.listeners

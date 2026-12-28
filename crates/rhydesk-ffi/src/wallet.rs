@@ -1368,19 +1368,23 @@ pub(crate) fn wallet_import_file_in(dir: &Path, path: &Path) -> Result<ImportInf
 #[frb(sync)]
 pub fn wallet_link_start() -> Result<LinkState, FfiError> {
     let dir = machine::data_dir()?;
-    let listener = TcpListener::bind(("0.0.0.0", 0)).map_err(FfiError::new)?;
-    let addr = listener.local_addr().map_err(FfiError::new)?;
+    // Task rk11 step 5 (rz2b rejection): the link listener is dual-stack like
+    // the daemon's and the CLI's - one IPv6 socket with IPV6_V6ONLY off, or the
+    // two-listener fallback - so a phone on either stack reaches the same port.
+    let listeners =
+        rhydesk_core::dualstack::Listeners::bind(0).map_err(FfiError::new)?;
+    let addr = listeners.local_addr().map_err(FfiError::new)?;
     let hints = interface_addresses()
         .into_iter()
         .map(|ip| EndpointHint::new(ip, addr.port()))
         .collect();
-    start_link_in(&dir, listener, hints)
+    start_link_in(&dir, listeners, hints)
 }
 
 /// Start a link against an explicit listener and hints (tests).
 pub(crate) fn start_link_in(
     dir: &Path,
-    listener: TcpListener,
+    listeners: rhydesk_core::dualstack::Listeners,
     hints: Vec<EndpointHint>,
 ) -> Result<LinkState, FfiError> {
     cancel_link_run()?;
@@ -1406,9 +1410,9 @@ pub(crate) fn start_link_in(
             },
         )
         .map_err(FfiError::new)?;
-    start_link_with_invitation_in(
+    start_link_with_listeners_in(
         dir.to_path_buf(),
-        listener,
+        listeners,
         Arc::new(identity),
         Arc::new(keys),
         book,
@@ -1420,10 +1424,25 @@ pub(crate) fn start_link_in(
 /// mesh-join tests drive the host side of the join race against a version-3
 /// invitation carrying the owner's mesh invite, so the book that issued it -
 /// and consumes the claim - rides along. The enrollment integration test
-/// (issue #27) drives it against a real owner.
+/// (issue #27) drives it against a real owner. The listener arrives as the
+/// single `TcpListener` the bridge carries and is wrapped the way
+/// [`rhydesk_core::dualstack::Listeners`] yields them.
 pub fn start_link_with_invitation_in(
     dir: PathBuf,
     listener: TcpListener,
+    identity: Arc<Identity>,
+    keys: Arc<StaticKeys>,
+    book: InvitationBook,
+    invitation: Invitation,
+) -> Result<LinkState, FfiError> {
+    let listeners = rhydesk_core::dualstack::Listeners::from(listener).map_err(FfiError::new)?;
+    start_link_with_listeners_in(dir, listeners, identity, keys, book, invitation)
+}
+
+/// The link body over one or two listeners (task rk11 step 5).
+fn start_link_with_listeners_in(
+    dir: PathBuf,
+    listeners: rhydesk_core::dualstack::Listeners,
     identity: Arc<Identity>,
     keys: Arc<StaticKeys>,
     book: InvitationBook,
@@ -1452,7 +1471,7 @@ pub fn start_link_with_invitation_in(
     let handle = std::thread::spawn(move || {
         run_link(
             dir_owned,
-            listener,
+            listeners,
             identity,
             keys,
             book,
@@ -1691,7 +1710,7 @@ fn link_code(invitation: &Invitation) -> String {
 fn mesh_window(
     dir: &Path,
     identity: &Identity,
-    listener: &TcpListener,
+    listeners: &rhydesk_core::dualstack::Listeners,
 ) -> Option<rhydesk_mesh::PairingWindow> {
     let (binary, config) = rhydesk_mesh::mesh_owner_for_invite(dir).ok()??;
     let mut phones = rhydesk_mesh::phone_nodes(&binary, &config, rhydesk_mesh::HEADSCALE_SHA256)
@@ -1700,7 +1719,7 @@ fn mesh_window(
         .map(|phone| phone.username)
         .collect::<Vec<_>>();
     phones.dedup();
-    let port = listener.local_addr().ok()?.port();
+    let port = listeners.local_addr().ok()?.port();
     rhydesk_mesh::PairingWindow::open(dir, &SystemClock, &phones, identity.device_id(), port).ok()
 }
 
@@ -1718,7 +1737,7 @@ fn keep_open(window: &mut Option<rhydesk_mesh::PairingWindow>) {
 #[allow(clippy::too_many_arguments)]
 fn run_link(
     dir: PathBuf,
-    listener: TcpListener,
+    listeners: rhydesk_core::dualstack::Listeners,
     identity: Arc<Identity>,
     keys: Arc<StaticKeys>,
     book: InvitationBook,
@@ -1728,11 +1747,9 @@ fn run_link(
     cancel: Arc<AtomicBool>,
 ) {
     let deadline = Instant::now() + Duration::from_secs(LINK_WINDOW_SECS);
-    if listener.set_nonblocking(true).is_err() {
-        fail(&state, "the listener cannot accept");
-        return;
-    }
-    let mut mesh_window = mesh_window(&dir, &identity, &listener);
+    // The listeners are non-blocking from `Listeners::bind`/`from`, so the
+    // loop below polls them with its single sleep.
+    let mut mesh_window = mesh_window(&dir, &identity, &listeners);
     let phone: (VerifyingKey, [u8; 32]);
     loop {
         if cancel.load(Ordering::Relaxed) {
@@ -1744,7 +1761,7 @@ fn run_link(
             return;
         }
         keep_open(&mut mesh_window);
-        match listener.accept() {
+        match listeners.accept() {
             Ok((stream, peer_addr)) => {
                 stream.set_nonblocking(false).ok();
                 stream
@@ -1777,7 +1794,7 @@ fn run_link(
     let (phone_key, phone_static) = phone;
     while !cancel.load(Ordering::Relaxed) {
         keep_open(&mut mesh_window);
-        match listener.accept() {
+        match listeners.accept() {
             Ok((stream, _peer)) => {
                 stream.set_nonblocking(false).ok();
                 stream
@@ -2366,6 +2383,7 @@ fn import_delivery(dir: &Path, raw: &[u8]) -> DeliveryOutcome {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rhydesk_core::dualstack::Listeners;
     use rhydesk_core::iface::route_addresses;
     #[cfg(unix)]
     use rhydesk_core::protocol::{
@@ -3227,7 +3245,7 @@ mod tests {
         let _lock = run_lock();
         let dir = temp_dir("link-invite");
         crate::api::complete_first_run_in(dir.to_path_buf(), "Studio PC").unwrap();
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let listener = Listeners::from(TcpListener::bind("127.0.0.1:0").unwrap()).unwrap();
         let addr = listener.local_addr().unwrap();
         let hints = vec![EndpointHint::new(
             IpAddr::from(Ipv4Addr::LOCALHOST),
@@ -3253,6 +3271,33 @@ mod tests {
         cleanup(&dir);
     }
 
+    /// Task rk11 step 5 (rz2b rejection): `wallet_link_start` carries the same
+    /// explicit dual-stack listener as the daemon's and the CLI's - one IPv6
+    /// socket with `IPV6_V6ONLY` off, or the two-listener fallback - so an IPv4
+    /// dial on the link port is answered.
+    #[test]
+    fn the_wallet_link_listener_answers_an_ipv4_dial() {
+        let _lock = run_lock();
+        let dir = temp_dir("link-dualstack");
+        crate::api::complete_first_run_in(dir.to_path_buf(), "Studio PC").unwrap();
+        machine::set_data_dir_override(Some(dir.to_path_buf()));
+        let state = wallet_link_start().unwrap();
+        let invitation = decode_qr(state.qr_text.as_deref().unwrap()).unwrap();
+        let port = invitation
+            .hints()
+            .first()
+            .map(|hint| hint.port())
+            .expect("the link QR carries an endpoint hint with the listener port");
+        // The IPv4 dial lands on the dual-stack listener's port: the "::"
+        // socket carries IPV6_V6ONLY off, so 127.0.0.1 arrives as a mapped
+        // address on Linux and Windows alike.
+        let stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        drop(stream);
+        wallet_link_cancel().unwrap();
+        machine::set_data_dir_override(None);
+        cleanup(&dir);
+    }
+
     #[test]
     fn the_full_link_round_trip_links_the_phone_and_delivers_a_bundle() {
         let _lock = run_lock();
@@ -3272,7 +3317,7 @@ mod tests {
             wallet_add_qr_in(&phone_dir, &encode_qr(&invitation, &desktop_identity), None).unwrap();
 
         // The computer starts the link on loopback with an explicit hint.
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let listener = Listeners::from(TcpListener::bind("127.0.0.1:0").unwrap()).unwrap();
         let addr = listener.local_addr().unwrap();
         let hints = vec![EndpointHint::new(
             IpAddr::from(Ipv4Addr::LOCALHOST),
@@ -3359,7 +3404,7 @@ mod tests {
         crate::api::complete_first_run_in(desktop_dir.to_path_buf(), "Studio PC").unwrap();
         crate::api::complete_first_run_in(phone_dir.to_path_buf(), "Pixel").unwrap();
 
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let listener = Listeners::from(TcpListener::bind("127.0.0.1:0").unwrap()).unwrap();
         let addr = listener.local_addr().unwrap();
         let hints = vec![EndpointHint::new(
             IpAddr::from(Ipv4Addr::LOCALHOST),
@@ -3437,7 +3482,7 @@ mod tests {
 
         // The host listens on every interface, so the phone can reach it on
         // the mesh address as well as on loopback.
-        let listener = TcpListener::bind("0.0.0.0:0").unwrap();
+        let listener = Listeners::from(TcpListener::bind("0.0.0.0:0").unwrap()).unwrap();
         let addr = listener.local_addr().unwrap();
 
         // The QR lists the LAN hint first, as a real host's getifaddrs order
@@ -3496,7 +3541,7 @@ mod tests {
         crate::api::complete_first_run_in(desktop_dir.to_path_buf(), "Studio PC").unwrap();
         crate::api::complete_first_run_in(phone_dir.to_path_buf(), "Pixel").unwrap();
 
-        let listener = TcpListener::bind("0.0.0.0:0").unwrap();
+        let listener = Listeners::from(TcpListener::bind("0.0.0.0:0").unwrap()).unwrap();
         let addr = listener.local_addr().unwrap();
         let mesh_addr = route_addresses()
             .into_iter()
@@ -3560,7 +3605,7 @@ mod tests {
         crate::api::complete_first_run_in(phone_dir.to_path_buf(), "Pixel").unwrap();
 
         // The real host the phone must end up linked to.
-        let host = TcpListener::bind("127.0.0.1:0").unwrap();
+        let host = Listeners::from(TcpListener::bind("127.0.0.1:0").unwrap()).unwrap();
         let host_addr = host.local_addr().unwrap();
 
         // A dead end: it accepts the TCP connect and closes at once, so a
@@ -3617,7 +3662,7 @@ mod tests {
         crate::api::complete_first_run_in(desktop_dir.to_path_buf(), "Studio PC").unwrap();
         crate::api::complete_first_run_in(phone_dir.to_path_buf(), "Pixel").unwrap();
 
-        let listener = TcpListener::bind("0.0.0.0:0").unwrap();
+        let listener = Listeners::from(TcpListener::bind("0.0.0.0:0").unwrap()).unwrap();
         let addr = listener.local_addr().unwrap();
         // The QR carries a dead LAN hint and the reachable one; the race
         // dials both and the reachable one answers.
