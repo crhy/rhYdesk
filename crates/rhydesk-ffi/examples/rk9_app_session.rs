@@ -8,26 +8,42 @@
 //!                 shape, but against the real daemon binary).
 //! The app directory is `--dir`, the host's `--host-dir`, the daemon's port
 //! `--port`. Prints the session phase as it moves and stays up so the clipboard
-//! worker keeps serving paste requests.
+//! worker keeps serving paste requests. The X11 viewer and clipboard worker are
+//! Linux-only, so the body builds only there; elsewhere the binary is empty.
 
+#[cfg(target_os = "linux")]
 use std::os::fd::AsRawFd;
+#[cfg(target_os = "linux")]
 use std::path::PathBuf;
+#[cfg(target_os = "linux")]
 use std::sync::Arc;
+#[cfg(target_os = "linux")]
 use std::time::Duration;
 
+#[cfg(target_os = "linux")]
 use rhydesk_cli::viewer::Window;
+#[cfg(target_os = "linux")]
 use rhydesk_core::client::{establish_with_dial, ClientOptions};
+#[cfg(target_os = "linux")]
 use rhydesk_daemon::load_identity;
+#[cfg(target_os = "linux")]
 use rhydesk_directory::{Computers, GrantStore, PeerRecord, Platform, ScopeFlag, ScopeFlags};
+#[cfg(target_os = "linux")]
 use rhydesk_ffi::{complete_first_run_in, connect_computer, session_status, set_data_dir_override};
+#[cfg(target_os = "linux")]
 use rhydesk_identity::{DeviceId, Identity, Vault};
+#[cfg(target_os = "linux")]
 use rhydesk_transport::StaticKeys;
+
+#[cfg(target_os = "linux")]
 struct SendWindow(Window);
 
 // SAFETY: the window is only used by the one thread it is moved into.
+#[cfg(target_os = "linux")]
 unsafe impl Send for SendWindow {}
 
 /// The viewer's side of the run: pump the window until the session ends.
+#[cfg(target_os = "linux")]
 fn pump_viewer(mut window: SendWindow, mut established: rhydesk_core::client::Established) -> u64 {
     let session = &mut established.session;
     let fd = established.viewer_stream.as_raw_fd();
@@ -38,6 +54,12 @@ fn pump_viewer(mut window: SendWindow, mut established: rhydesk_core::client::Es
 }
 
 fn main() {
+    #[cfg(target_os = "linux")]
+    linux_main();
+}
+
+#[cfg(target_os = "linux")]
+fn linux_main() {
     let mut dir = PathBuf::new();
     let mut host_dir = PathBuf::new();
     let mut port: u16 = 0;
