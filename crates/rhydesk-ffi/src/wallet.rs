@@ -1575,11 +1575,12 @@ where
     let name = machine_name(dir);
     let state = Arc::new(Mutex::new(LinkState {
         phase: LINK_PHASE_WAITING.to_string(),
-        // A Share QR pairs this phone directly. Only a Wallet link
-        // keeps a delivery listener open after the claim.
-        host_device_id: invitation.permissions().is_empty().then(|| {
-            DeviceId::from_public_key(invitation.host_public_key().as_bytes()).to_string()
-        }),
+        // The host's device id is always kept: a Share QR pairs this phone
+        // directly, and the handoff names the host with it (issue #39 step 2).
+        // Only a Wallet link keeps a delivery listener open after the claim.
+        host_device_id: Some(
+            DeviceId::from_public_key(invitation.host_public_key().as_bytes()).to_string(),
+        ),
         host_name: Some(invitation.display_name().to_string()),
         ..Default::default()
     }));
@@ -3391,6 +3392,40 @@ mod tests {
         assert_eq!(link_status().phase, LINK_PHASE_IDLE);
         cleanup(&desktop_dir);
         cleanup(&computer_dir);
+        cleanup(&phone_dir);
+    }
+
+    /// Issue #39 step 2: a phone linked to a computer by a Quick Share QR
+    /// (view, control, clipboard - never empty permissions) keeps the host's
+    /// device id, so the handoff button can name the host and pass the
+    /// computer on. The old gate kept it only for a Wallet link, which hid
+    /// the button for exactly the QR a person scans.
+    #[test]
+    fn a_quick_share_qr_link_keeps_the_host_device_id_for_the_handoff() {
+        let _lock = run_lock();
+        let desktop_dir = temp_dir("handoff-desktop");
+        let phone_dir = temp_dir("handoff-phone");
+        crate::api::complete_first_run_in(phone_dir.to_path_buf(), "Pixel").unwrap();
+
+        let (desktop_identity, invitation) = issue_host_invitation(
+            &desktop_dir,
+            "Studio PC",
+            vec![EndpointHint::new(IpAddr::from(Ipv4Addr::LOCALHOST), 4444)],
+        );
+        let qr = encode_qr(&invitation, &desktop_identity);
+        let join = join_link_in(&phone_dir, &qr, None).unwrap();
+        assert_eq!(join.phase, LINK_PHASE_WAITING);
+
+        let host_device_id = join_status().host_device_id;
+        assert!(
+            host_device_id.is_some(),
+            "a Quick Share QR link must keep the host's device id for the handoff"
+        );
+        assert_eq!(
+            host_device_id.as_deref(),
+            Some(desktop_identity.device_id().to_string().as_str())
+        );
+        cleanup(&desktop_dir);
         cleanup(&phone_dir);
     }
 
