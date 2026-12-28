@@ -188,6 +188,10 @@ pub struct DaemonHub {
     /// the router over the network and can block for seconds, so it runs off
     /// the accept loop; this flag keeps one open at a time.
     router_ensuring: Arc<AtomicBool>,
+    /// The meeting-point clients, one per paired computer, started while the
+    /// meeting setting is on (task dp5). Empty while it is off, so nothing is
+    /// bound and not one packet leaves.
+    meeting: Arc<Mutex<Vec<crate::meeting::PairMeeting>>>,
 }
 
 impl DaemonHub {
@@ -237,6 +241,7 @@ impl DaemonHub {
             router: Arc::new(Mutex::new(None)),
             limiter: Arc::new(Mutex::new(ConnectionLimiter::new())),
             router_ensuring: Arc::new(AtomicBool::new(false)),
+            meeting: Arc::new(Mutex::new(Vec::new())),
         }
     }
 
@@ -331,6 +336,19 @@ impl DaemonHub {
                 *lock_state(&self.knock_keys_shared, "knock keys") = Some(shared);
             }
         }
+        // Task dp5: while the meeting setting is on, a meeting client per paired
+        // computer stores our sealed note in the mainline DHT and looks for the
+        // peer's, so a pair that lost each other's address finds it again; while
+        // it is off, nothing is bound and not one packet leaves.
+        let meetings = crate::meeting::start_all(
+            &self.data_dir,
+            self.keys.secret(),
+            self.identity.device_id(),
+            &self.meeting_peers(),
+            vec![listener.local_addr()?],
+            &crate::meeting::routers(),
+        );
+        *lock_state(&self.meeting, "meeting clients") = meetings;
         while !self.stop.load(Ordering::Relaxed) {
             self.watch_access();
             self.service_close_request();
@@ -567,6 +585,21 @@ impl DaemonHub {
                         rhydesk_quic::KnockKey::from_statics(&secret, record.static_key())
                     })
             })
+    }
+
+    /// The paired computers a meeting client serves (task dp5): each with a
+    /// pinned static key, as (device id, pinned X25519 key).
+    pub fn meeting_peers(&self) -> Vec<(DeviceId, [u8; 32])> {
+        Computers::open(self.data_dir.clone())
+            .map(|computers| {
+                computers
+                    .list()
+                    .iter()
+                    .filter(|record| !record.static_key().iter().all(|&byte| byte == 0))
+                    .map(|record| (record.device_id(), *record.static_key()))
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 
     /// The current grant for `device`, checked against the hub's clock: fails

@@ -418,28 +418,56 @@ fn natpmp_close_at(gw: Ipv4Addr, port: u16, internal: u16) -> Result<(), RouterE
 /// missing or malformed record is OFF (task rz2b step 4): Claude switches it on
 /// for everybody only after an outside review. An explicit `{"opening": true}`
 /// turns it on; an explicit `{"opening": false}` keeps it off.
+///
+/// The meeting-point setting (`{"meeting": bool}`, task dp5) lives in the same
+/// record and is OFF by default: while it is off, not one packet leaves for the
+/// meeting point.
 #[derive(serde::Deserialize)]
 struct RouterSettings {
     #[serde(default = "default_opening")]
     opening: bool,
+    #[serde(default = "default_meeting")]
+    meeting: bool,
 }
 
 fn default_opening() -> bool {
     false
 }
 
-pub fn opening(data_dir: &std::path::Path) -> bool {
+fn default_meeting() -> bool {
+    false
+}
+
+fn read_settings(data_dir: &std::path::Path) -> (bool, bool) {
     std::fs::read(data_dir.join(ROUTER_FILE))
         .ok()
         .and_then(|contents| serde_json::from_slice::<RouterSettings>(&contents).ok())
-        .map(|settings| settings.opening)
-        .unwrap_or(false)
+        .map(|settings| (settings.opening, settings.meeting))
+        .unwrap_or((false, false))
+}
+
+pub fn opening(data_dir: &std::path::Path) -> bool {
+    read_settings(data_dir).0
+}
+
+/// The meeting-point setting: OFF unless `router.json` says `{"meeting": true}`.
+pub fn meeting(data_dir: &std::path::Path) -> bool {
+    read_settings(data_dir).1
 }
 
 pub fn set_opening(data_dir: &std::path::Path, on: bool) -> io::Result<()> {
+    let (_, meeting) = read_settings(data_dir);
     std::fs::write(
         data_dir.join(ROUTER_FILE),
-        format!("{{\"opening\": {on}}}\n"),
+        format!("{{\"opening\": {on}, \"meeting\": {meeting}}}\n"),
+    )
+}
+
+pub fn set_meeting(data_dir: &std::path::Path, on: bool) -> io::Result<()> {
+    let (opening, _) = read_settings(data_dir);
+    std::fs::write(
+        data_dir.join(ROUTER_FILE),
+        format!("{{\"opening\": {opening}, \"meeting\": {on}}}\n"),
     )
 }
 
@@ -628,6 +656,27 @@ eth0\t0001A8C0\t00000000\t0001\t0\t0\t100\t00FFFFFF\t0\t0\t0\n";
         assert!(!opening(&dir));
         std::fs::write(dir.join(ROUTER_FILE), b"{not json").unwrap();
         assert!(!opening(&dir), "malformed record: off");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_meeting_setting_defaults_to_off_and_the_two_settings_stay_independent() {
+        // Task dp5: the meeting point is OFF by default; while it is off, not
+        // one packet leaves for it. Turning one setting on keeps the other.
+        let dir = std::env::temp_dir().join(format!("rhYdesk-meeting-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(!meeting(&dir), "no record: off");
+        set_meeting(&dir, true).unwrap();
+        assert!(meeting(&dir));
+        assert!(!opening(&dir), "meeting on does not turn opening on");
+        set_opening(&dir, true).unwrap();
+        assert!(opening(&dir));
+        assert!(meeting(&dir), "opening on keeps meeting on");
+        set_meeting(&dir, false).unwrap();
+        assert!(!meeting(&dir));
+        assert!(opening(&dir), "meeting off keeps opening on");
+        std::fs::write(dir.join(ROUTER_FILE), b"{not json").unwrap();
+        assert!(!meeting(&dir), "malformed record: off");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

@@ -33,6 +33,9 @@ rhydesk-session = { path = "../rhydesk-session" }
 rhydesk-transport = { path = "../rhydesk-transport" }
 # The QUIC link (task dp1 step 5): the host listens on UDP at the same port.
 rhydesk-quic = { path = "../rhydesk-quic" }
+# The meeting point (task dp5): a sealed note in the mainline DHT so a pair that
+# lost each other's address finds it again; off until rhY decides.
+rhydesk-meeting = { path = "../rhydesk-meeting" }
 # The embedded mesh client (task rk3m): the host joins the owner's Headscale
 # in-process; without libtailscale for the platform it reports the gap.
 rhydesk-tsnet = { path = "../rhydesk-tsnet" }
@@ -48,6 +51,10 @@ maxminddb = "0.34"
 # fills it and the comparison against the stored token is constant time.
 rand_core = { version = "0.6", features = ["std"] }
 subtle = "2.6"
+# The meeting point's DHT client runs on tokio (task dp5); the pair's shared
+# secret is an X25519 ECDH over the pinned static keys.
+tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "sync", "macros"] }
+x25519-dalek = { version = "2.0", features = ["static_secrets"] }
 # The supervisor's flock(2), sigaction and kill (task rd37); already in the
 # tree through rhydesk-core.
 libc = "0.2"

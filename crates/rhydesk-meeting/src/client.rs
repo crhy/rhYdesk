@@ -140,7 +140,7 @@ pub struct MeetingClient {
     socket: UdpSocket,
     socket_id: SocketId,
     voter: ExternalVoter,
-    clock: Arc<dyn Clock>,
+    clock: Arc<dyn Clock + Send + Sync>,
     pending: HashMap<u64, Pending>,
     aggregates: Vec<Aggregate>,
 }
@@ -151,7 +151,7 @@ impl MeetingClient {
     pub fn bind(
         socket: UdpSocket,
         routers: &[SocketAddr],
-        clock: Arc<dyn Clock>,
+        clock: Arc<dyn Clock + Send + Sync>,
     ) -> Result<Self, std::io::Error> {
         let local = socket.local_addr()?;
         let now = clock.now();
@@ -344,7 +344,7 @@ impl MeetingClient {
 }
 
 /// The system clock for production; a test injects its own.
-pub type SharedClock = Arc<dyn Clock>;
+pub type SharedClock = Arc<dyn Clock + Send + Sync>;
 
 /// The system clock.
 #[must_use]
