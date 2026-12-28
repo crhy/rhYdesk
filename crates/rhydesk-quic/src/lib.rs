@@ -20,6 +20,13 @@ use std::sync::mpsc;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
+pub mod candidates;
+pub mod knock;
+pub mod opening;
+pub use candidates::{sanitize, SendBudget, MAX_CANDIDATES, MAX_SENDS_PER_LIST};
+pub use knock::{KnockFilter, KnockKey, SystemClock};
+pub use opening::{Opener, OPEN_INTERVAL_MS, OPEN_MAX_MS, SLOW_PHASE_MS};
+
 use quinn::crypto::rustls::QuicClientConfig;
 use quinn::{
     ClientConfig, Connection, Endpoint, RecvStream, SendStream, ServerConfig, TokioRuntime,
@@ -372,6 +379,53 @@ pub fn listen_udp(port: u16) -> std::io::Result<UdpListener> {
                     quinn::EndpointConfig::default(),
                     Some(server_config()),
                     socket,
+                    quinn_runtime(),
+                )
+                .expect("the endpoint binds");
+                loop {
+                    let Some(incoming) = endpoint.accept().await else {
+                        break;
+                    };
+                    let tx = tx.clone();
+                    runtime().spawn(async move {
+                        if let Ok(connection) = incoming.await {
+                            if let Ok((send, recv)) = connection.accept_bi().await {
+                                let _ = tx.send(bridge(connection, send, recv));
+                            }
+                        }
+                    });
+                }
+            });
+        }
+    });
+    Ok(UdpListener { rx })
+}
+
+/// Listen on UDP at `port` behind the knock filter (design §3): a stranger
+/// gets silence and QUIC sees nothing until a valid knock from the pair whose
+/// `keys` are given. `clock` sets the knock's time window.
+pub fn listen_udp_knocked(
+    port: u16,
+    keys: Vec<KnockKey>,
+    clock: Arc<dyn knock::Clock>,
+) -> std::io::Result<UdpListener> {
+    let sockets = udp_sockets(port)?;
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        for socket in sockets {
+            let tx = tx.clone();
+            let keys = keys.clone();
+            let clock = Arc::clone(&clock);
+            runtime().spawn(async move {
+                let (inner, answer) = match knock::knock_socket(socket, quinn_runtime()) {
+                    Ok(pair) => pair,
+                    Err(_) => return,
+                };
+                let filter = Arc::new(KnockFilter::new(inner, answer, keys, clock));
+                let endpoint = Endpoint::new_with_abstract_socket(
+                    quinn::EndpointConfig::default(),
+                    Some(server_config()),
+                    filter,
                     quinn_runtime(),
                 )
                 .expect("the endpoint binds");
