@@ -78,6 +78,7 @@ pub fn probe_route(
         ticket: false,
         name: None,
         mesh_only: false,
+        mux: false,
         probe: true,
     };
     let hello_bytes = match serde_json::to_vec(&hello) {

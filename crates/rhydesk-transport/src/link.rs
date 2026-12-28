@@ -37,6 +37,15 @@ pub trait QuicLink: Read + Write + Send + Debug {
     /// Another stream of the same connection, for the watchers and the cut.
     fn duplicate(&self) -> std::io::Result<Box<dyn QuicLink>>;
 
+    /// Open a new stream of the same connection with a send priority (task dp4,
+    /// design direct-p2p.md §8): higher priority streams transmit before lower
+    /// ones, so input rides above video and clipboard rides below.
+    fn side(&self, priority: i32) -> std::io::Result<Box<dyn QuicLink>>;
+
+    /// Accept the next incoming stream of the same connection (task dp4): the
+    /// peer's side streams arrive here, tagged by their first byte.
+    fn accept_side(&self) -> std::io::Result<Box<dyn QuicLink>>;
+
     /// The connection's exporter value for this stream's label and context
     /// (design direct-p2p.md §2). Both ends derive the same one, so a man in
     /// the middle who ends QUIC on both sides gets two different ones.
@@ -129,6 +138,26 @@ impl Link {
         match self {
             Self::Tcp(stream) => Ok(Self::Tcp(stream.try_clone()?)),
             Self::Quic(stream) => Ok(Self::Quic(stream.duplicate()?)),
+        }
+    }
+
+    /// Open a side stream of the same QUIC connection with a send priority
+    /// (task dp4). A TCP connection has one stream and no priorities, so it
+    /// answers with the one stream it has: the session never asks for sides on
+    /// TCP, and an old viewer never does either.
+    pub fn side(&self, priority: i32) -> std::io::Result<Link> {
+        match self {
+            Self::Tcp(stream) => Ok(Self::Tcp(stream.try_clone()?)),
+            Self::Quic(stream) => Ok(Self::Quic(stream.side(priority)?)),
+        }
+    }
+
+    /// Accept the next incoming side stream of the same QUIC connection
+    /// (task dp4). On TCP this is the one stream again.
+    pub fn accept_side(&self) -> std::io::Result<Link> {
+        match self {
+            Self::Tcp(stream) => Ok(Self::Tcp(stream.try_clone()?)),
+            Self::Quic(stream) => Ok(Self::Quic(stream.accept_side()?)),
         }
     }
 

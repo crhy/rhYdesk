@@ -3055,6 +3055,7 @@ mod tests {
             ticket: false,
             name: None,
             mesh_only: false,
+            mux: false,
             probe: false,
         };
         write_bounded(
