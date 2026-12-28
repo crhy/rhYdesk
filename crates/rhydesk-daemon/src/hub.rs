@@ -1621,7 +1621,7 @@ mod tests {
         );
 
         // The old viewer's hello: only v and public_key, the exact bytes.
-        let mut stream = TcpStream::connect(&addr).unwrap();
+        let mut stream = TcpStream::connect(addr).unwrap();
         stream
             .set_read_timeout(Some(Duration::from_secs(30)))
             .unwrap();
@@ -1688,7 +1688,7 @@ mod tests {
         }
 
         // A viewer that announces its system (issue #5) gets the host's answer.
-        let mut stream = TcpStream::connect(&addr).unwrap();
+        let mut stream = TcpStream::connect(addr).unwrap();
         stream
             .set_read_timeout(Some(Duration::from_secs(30)))
             .unwrap();

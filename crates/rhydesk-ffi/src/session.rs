@@ -2570,6 +2570,18 @@ mod tests {
         )
     }
 
+    /// What [`reconnect_setup`] hands the test (task rk11 step 10).
+    struct ReconnectSetup {
+        state: Arc<Mutex<SessionState>>,
+        cancel: AtomicBool,
+        inputs: Arc<Mutex<InputQueue>>,
+        clipboard: Arc<Mutex<ClipboardHandle>>,
+        computers: Computers,
+        identity: Identity,
+        keys: StaticKeys,
+        options: ClientOptions,
+    }
+
     /// The pieces [`reconnect`] needs, wired to `dir`'s vault and a paired
     /// record for `host_addr` (task rk11 step 10 tests).
     fn reconnect_setup(
@@ -2577,16 +2589,7 @@ mod tests {
         host_addr: std::net::SocketAddr,
         host_identity: &Identity,
         host_keys: &StaticKeys,
-    ) -> (
-        Arc<Mutex<SessionState>>,
-        AtomicBool,
-        Arc<Mutex<InputQueue>>,
-        Arc<Mutex<ClipboardHandle>>,
-        Computers,
-        Identity,
-        StaticKeys,
-        ClientOptions,
-    ) {
+    ) -> ReconnectSetup {
         let host_public = *host_identity.public_key().as_bytes();
         let host_static = *host_keys.public();
         let host_device = DeviceId::from_public_key(&host_public);
@@ -2623,9 +2626,16 @@ mod tests {
             self_name: String::new(),
             mesh_join: None,
         };
-        (
-            state, cancel, inputs, clipboard, computers, identity, keys, options,
-        )
+        ReconnectSetup {
+            state,
+            cancel,
+            inputs,
+            clipboard,
+            computers,
+            identity,
+            keys,
+            options,
+        }
     }
 
     /// Task rk11 step 10: a short outage inside the two-minute window ends
@@ -2650,8 +2660,16 @@ mod tests {
                 HostMove::Full(test_frame(33)),
             ],
         );
-        let (state, cancel, inputs, clipboard, mut computers, identity, keys, options) =
-            reconnect_setup(&dir, host_addr, &host_identity, &host_keys);
+        let ReconnectSetup {
+            state,
+            cancel,
+            inputs,
+            clipboard,
+            mut computers,
+            identity,
+            keys,
+            options,
+        } = reconnect_setup(&dir, host_addr, &host_identity, &host_keys);
         let clock = FakeReconnectClock::new();
         let outcome = reconnect(
             &mut computers,
@@ -2697,8 +2715,16 @@ mod tests {
             vec!["view".to_string(), "control".to_string()],
             vec![HostMove::Silent; 27],
         );
-        let (state, cancel, inputs, clipboard, mut computers, identity, keys, options) =
-            reconnect_setup(&dir, host_addr, &host_identity, &host_keys);
+        let ReconnectSetup {
+            state,
+            cancel,
+            inputs,
+            clipboard,
+            mut computers,
+            identity,
+            keys,
+            options,
+        } = reconnect_setup(&dir, host_addr, &host_identity, &host_keys);
         let clock = FakeReconnectClock::new();
         let outcome = reconnect(
             &mut computers,
@@ -2735,8 +2761,16 @@ mod tests {
         let host_addr: std::net::SocketAddr = "127.0.0.1:1".parse().unwrap();
         let host_identity = Identity::generate();
         let host_keys = StaticKeys::generate();
-        let (state, cancel, inputs, clipboard, mut computers, identity, keys, options) =
-            reconnect_setup(&dir, host_addr, &host_identity, &host_keys);
+        let ReconnectSetup {
+            state,
+            cancel,
+            inputs,
+            clipboard,
+            mut computers,
+            identity,
+            keys,
+            options,
+        } = reconnect_setup(&dir, host_addr, &host_identity, &host_keys);
         cancel.store(true, Ordering::Relaxed);
         let clock = FakeReconnectClock::new();
         let outcome = reconnect(
