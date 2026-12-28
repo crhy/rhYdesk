@@ -23,7 +23,7 @@ use std::sync::Arc;
 
 #[cfg(not(target_os = "android"))]
 use rhydesk_daemon::desktop::{
-    DesktopFrameSource, DesktopInputSink, VIDEO_BITRATE_KBPS, VIDEO_INTERVAL,
+    DesktopFrameSource, DesktopInputSink, InputWake, VIDEO_BITRATE_KBPS, VIDEO_INTERVAL,
 };
 use rhydesk_daemon::{
     consent::CONSENT_TIMEOUT_SECS,
@@ -217,9 +217,13 @@ fn run(args: &[String]) -> Result<(), DaemonError> {
     // and XTEST input injection. When the display cannot be opened, the null
     // seams keep the session loop honest. Android has no display to capture and
     // no local input to inject; the null seams are all it serves.
+    // One wake shared by both (task tr1): injected input ends the capture
+    // thread's wait, so a keystroke is grabbed by the next frame.
+    #[cfg(not(target_os = "android"))]
+    let input_wake = Arc::new(InputWake::default());
     #[cfg(not(target_os = "android"))]
     let source: Arc<dyn FrameSource> = {
-        let desktop = Arc::new(DesktopFrameSource::new());
+        let desktop = Arc::new(DesktopFrameSource::with_input_wake(Arc::clone(&input_wake)));
         match desktop.start(
             None,
             rhydesk_session::VideoCodec::Vp9,
@@ -236,7 +240,8 @@ fn run(args: &[String]) -> Result<(), DaemonError> {
     #[cfg(target_os = "android")]
     let source: Arc<dyn FrameSource> = Arc::new(NullFrameSource);
     #[cfg(not(target_os = "android"))]
-    let sink: Arc<dyn InputSink> = match DesktopInputSink::open(None) {
+    let sink: Arc<dyn InputSink> = match DesktopInputSink::open_with(None, Arc::clone(&input_wake))
+    {
         Ok(desktop) => Arc::new(desktop),
         Err(error) => {
             eprintln!("cannot inject input ({error}); input is ignored");
