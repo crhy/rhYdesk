@@ -2507,8 +2507,7 @@ mod tests {
 
     impl ReconnectClock for FakeReconnectClock {
         fn now(&self) -> Instant {
-            self.base
-                + std::time::Duration::from_millis(self.now_ms.load(Ordering::Relaxed))
+            self.base + std::time::Duration::from_millis(self.now_ms.load(Ordering::Relaxed))
         }
         fn sleep(&self, delay: Duration) {
             let ms = delay.as_millis() as u64;
@@ -2564,7 +2563,11 @@ mod tests {
                 }
             }
         });
-        (format!("127.0.0.1:{port}").parse().unwrap(), connections, handle)
+        (
+            format!("127.0.0.1:{port}").parse().unwrap(),
+            connections,
+            handle,
+        )
     }
 
     /// The pieces [`reconnect`] needs, wired to `dir`'s vault and a paired
@@ -2574,7 +2577,16 @@ mod tests {
         host_addr: std::net::SocketAddr,
         host_identity: &Identity,
         host_keys: &StaticKeys,
-    ) -> (Arc<Mutex<SessionState>>, AtomicBool, Arc<Mutex<InputQueue>>, Arc<Mutex<ClipboardHandle>>, Computers, Identity, StaticKeys, ClientOptions) {
+    ) -> (
+        Arc<Mutex<SessionState>>,
+        AtomicBool,
+        Arc<Mutex<InputQueue>>,
+        Arc<Mutex<ClipboardHandle>>,
+        Computers,
+        Identity,
+        StaticKeys,
+        ClientOptions,
+    ) {
         let host_public = *host_identity.public_key().as_bytes();
         let host_static = *host_keys.public();
         let host_device = DeviceId::from_public_key(&host_public);
@@ -2611,7 +2623,9 @@ mod tests {
             self_name: String::new(),
             mesh_join: None,
         };
-        (state, cancel, inputs, clipboard, computers, identity, keys, options)
+        (
+            state, cancel, inputs, clipboard, computers, identity, keys, options,
+        )
     }
 
     /// Task rk11 step 10: a short outage inside the two-minute window ends

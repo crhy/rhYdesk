@@ -1303,8 +1303,14 @@ mod tests {
             self_name: String::new(),
             mesh_join: None,
         };
-        let established = establish(&mut computers, &client_identity, &client_keys, options.clone(), &mut |_| {})
-            .unwrap();
+        let established = establish(
+            &mut computers,
+            &client_identity,
+            &client_keys,
+            options.clone(),
+            &mut |_| {},
+        )
+        .unwrap();
         assert!(established.control, "the known control scope is read");
         assert!(established.clipboard, "the known clipboard scope is read");
         let error = match establish(

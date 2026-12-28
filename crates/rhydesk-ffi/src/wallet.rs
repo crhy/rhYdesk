@@ -1371,8 +1371,7 @@ pub fn wallet_link_start() -> Result<LinkState, FfiError> {
     // Task rk11 step 5 (rz2b rejection): the link listener is dual-stack like
     // the daemon's and the CLI's - one IPv6 socket with IPV6_V6ONLY off, or the
     // two-listener fallback - so a phone on either stack reaches the same port.
-    let listeners =
-        rhydesk_core::dualstack::Listeners::bind(0).map_err(FfiError::new)?;
+    let listeners = rhydesk_core::dualstack::Listeners::bind(0).map_err(FfiError::new)?;
     let addr = listeners.local_addr().map_err(FfiError::new)?;
     let hints = interface_addresses()
         .into_iter()

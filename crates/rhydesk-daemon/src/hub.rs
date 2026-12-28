@@ -1604,15 +1604,13 @@ mod tests {
                 *host.device_id(),
                 *controller.device_id(),
                 "Road laptop",
-                ScopeFlags::from_flags([
-                    ScopeFlag::View,
-                    ScopeFlag::Control,
-                    ScopeFlag::Clipboard,
-                ]),
+                ScopeFlags::from_flags([ScopeFlag::View, ScopeFlag::Control, ScopeFlag::Clipboard]),
                 None,
             )
             .unwrap();
-        let ui = Arc::new(FixedHostUi::new(ConsentDecision::approved(view_and_control())));
+        let ui = Arc::new(FixedHostUi::new(ConsentDecision::approved(
+            view_and_control(),
+        )));
         let (hub, addr) = spawn_hub(
             &dir,
             host,
