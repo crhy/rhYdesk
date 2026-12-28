@@ -88,6 +88,10 @@ pub struct ClientOptions {
     /// The callback joins the owner's mesh with the ticket's key and returns a
     /// dial function for the host's mesh address.
     pub mesh_join: Option<MeshJoinCallback>,
+    /// Candidates from the peer's meeting note (design direct-p2p.md §6.4): the
+    /// addresses the peer published in the DHT, raced and knocked beside the
+    /// remembered routes. Sanitised and capped like any list from outside.
+    pub meeting: Vec<SocketAddr>,
 }
 
 /// What [`establish`] is doing right now, so the caller can show progress while
@@ -650,7 +654,15 @@ fn connect_candidates(
     // The peer's manual routes (task rd17): user-supplied reachable addresses,
     // resolved here — a DNS name with a bounded DNS wait (design 04).
     resolver.user_routes(&manual_route_candidates(record));
-    let candidates = resolver.service_candidates(port);
+    let mut candidates = resolver.service_candidates(port);
+    // The meeting note's candidates (design direct-p2p.md §6.4): the addresses
+    // the peer published in the DHT. Untrusted like any list from outside, so
+    // sanitised and capped; raced and knocked beside the remembered routes.
+    for addr in rhydesk_quic::sanitize(&options.meeting) {
+        if !candidates.contains(&addr) {
+            candidates.push(addr);
+        }
+    }
     if candidates.is_empty() {
         return Err(CoreError::Argument(format!(
             "no route for {}: pair it first or pass --host",
@@ -902,6 +914,7 @@ mod tests {
             ticket: None,
             self_name: String::new(),
             mesh_join: None,
+            meeting: Vec::new(),
         };
         assert_eq!(
             connect_candidates(&record, &options).unwrap(),
@@ -924,6 +937,7 @@ mod tests {
             ticket: None,
             self_name: String::new(),
             mesh_join: None,
+            meeting: Vec::new(),
         };
         let candidates = connect_candidates(&record, &options).unwrap();
         assert!(candidates.contains(&addr("10.0.0.5:3000")));
@@ -941,6 +955,7 @@ mod tests {
             ticket: None,
             self_name: String::new(),
             mesh_join: None,
+            meeting: Vec::new(),
         };
         assert_eq!(
             connect_candidates(&record, &options).unwrap(),
@@ -985,6 +1000,7 @@ mod tests {
             ticket: None,
             self_name: String::new(),
             mesh_join: None,
+            meeting: Vec::new(),
         };
         assert_eq!(
             connect_candidates(&record, &options).unwrap(),
@@ -1003,6 +1019,7 @@ mod tests {
             ticket: None,
             self_name: String::new(),
             mesh_join: None,
+            meeting: Vec::new(),
         };
         assert_eq!(
             connect_candidates(&record, &options).unwrap(),
@@ -1090,11 +1107,49 @@ mod tests {
             ticket: None,
             self_name: String::new(),
             mesh_join: None,
+            meeting: Vec::new(),
         };
         assert!(matches!(
             connect_candidates(&record, &options),
             Err(CoreError::Argument(_))
         ));
+    }
+
+    /// The meeting note's candidates join the race beside the remembered routes
+    /// (design direct-p2p.md §6.4): sanitised like any list from outside, so a
+    /// duplicate appears once and a loopback address is dropped.
+    #[test]
+    fn meeting_candidates_join_the_race() {
+        let key = [4u8; 32];
+        let device_id = DeviceId::from_public_key(&key);
+        let record = PeerRecord::new(device_id, key, [8u8; 32], "Road", "Road", Platform::Linux);
+        let host: SocketAddr = "10.20.1.5:21001".parse().unwrap();
+        let meeting: SocketAddr = "10.77.0.2:21001".parse().unwrap();
+        let loopback: SocketAddr = "127.0.0.1:21001".parse().unwrap();
+        let options = ClientOptions {
+            name: "Road".into(),
+            host: Some(host),
+            port: None,
+            rate_hz: None,
+            width: None,
+            height: None,
+            i444: false,
+            ticket: None,
+            self_name: String::new(),
+            mesh_join: None,
+            meeting: vec![meeting, meeting, loopback],
+        };
+        let candidates = connect_candidates(&record, &options).unwrap();
+        assert!(candidates.contains(&host), "the manual host is in the race");
+        assert_eq!(
+            candidates.iter().filter(|a| **a == meeting).count(),
+            1,
+            "the meeting candidate appears once"
+        );
+        assert!(
+            !candidates.contains(&loopback),
+            "a loopback meeting candidate is dropped"
+        );
     }
 
     /// A fake host on 127.0.0.1 mirroring the daemon's side of the flow: the
@@ -1211,6 +1266,7 @@ mod tests {
                 ticket: None,
                 self_name: String::new(),
                 mesh_join: None,
+                meeting: Vec::new(),
             },
             &mut |phase| phases.push(phase),
         )
@@ -1300,6 +1356,7 @@ mod tests {
                 ticket: None,
                 self_name: "Road laptop".into(),
                 mesh_join: None,
+                meeting: Vec::new(),
             },
             &mut |_| {},
         )
@@ -1402,6 +1459,7 @@ mod tests {
             ticket: None,
             self_name: String::new(),
             mesh_join: None,
+            meeting: Vec::new(),
         };
         let established = establish(
             &mut computers,
@@ -1560,6 +1618,7 @@ mod tests {
                 ticket: Some(ticket.signed_bytes().to_vec()),
                 self_name: String::new(),
                 mesh_join: Some(mesh_join),
+                meeting: Vec::new(),
             },
             &mut |_| {},
         )
@@ -1712,6 +1771,7 @@ mod tests {
                 ticket: Some(ticket.signed_bytes().to_vec()),
                 self_name: String::new(),
                 mesh_join: Some(mesh_join),
+                meeting: Vec::new(),
             },
             &mut |_| {},
             dial,
@@ -1765,6 +1825,7 @@ mod tests {
                 ticket: None,
                 self_name: String::new(),
                 mesh_join: None,
+                meeting: Vec::new(),
             },
             &mut |phase| phases.push(phase),
         ) {

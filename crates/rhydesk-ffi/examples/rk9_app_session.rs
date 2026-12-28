@@ -137,6 +137,7 @@ fn linux_main() {
                 ticket: None,
                 self_name: String::new(),
                 mesh_join: None,
+                meeting: Vec::new(),
             },
             &mut |_| {},
             Arc::new(|addr: std::net::SocketAddr| {

@@ -155,6 +155,7 @@ fn an_unknown_kind_between_frames_is_ignored_and_both_frames_arrive() {
             ticket: None,
             self_name: String::new(),
             mesh_join: None,
+            meeting: Vec::new(),
         },
         &mut |_| {},
         std::sync::Arc::new(|addr: std::net::SocketAddr| {

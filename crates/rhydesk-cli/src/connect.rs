@@ -15,11 +15,14 @@ use std::net::SocketAddr;
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
+use std::time::Duration;
 
 use rhydesk_core::client::{self, ClientOptions};
 use rhydesk_core::CoreError;
 use rhydesk_daemon::protocol::{message_kind, Frame, InputEvent, KIND_FRAME, KIND_INPUT};
-use rhydesk_directory::Computers;
+use rhydesk_directory::{Computers, PeerRecord};
+use rhydesk_identity::Identity;
+use rhydesk_meeting::client::{system_clock, MeetingClient, Refresh};
 use rhydesk_transport::{Link, Session, StaticKeys, TransportError};
 use zeroize::Zeroize;
 
@@ -43,6 +46,79 @@ pub struct ConnectOptions {
     pub save_frame: Option<PathBuf>,
 }
 
+/// The candidates from the peer's meeting note (design direct-p2p.md §6.4):
+/// while the meeting setting is on, look for the peer's sealed note in the DHT
+/// and return the addresses it carries, within the fifteen-second budget. Empty
+/// while the setting is off, or when no note of the peer was found.
+fn meeting_candidates(
+    data_dir: &Path,
+    identity: &Identity,
+    secret: &[u8; 32],
+    record: &PeerRecord,
+    port: u16,
+) -> Vec<SocketAddr> {
+    if !rhydesk_core::router::meeting(data_dir) {
+        return Vec::new();
+    }
+    let shared = x25519_dalek::StaticSecret::from(*secret)
+        .diffie_hellman(&x25519_dalek::PublicKey::from(*record.static_key()))
+        .to_bytes();
+    let own: Vec<SocketAddr> = rhydesk_core::iface::interface_addresses()
+        .iter()
+        .map(|ip| SocketAddr::new(*ip, port))
+        .collect();
+    let local_id = identity.device_id().as_bytes().to_vec();
+    let peer_id = record.device_id().as_bytes().to_vec();
+    let handle = std::thread::spawn(move || {
+        let runtime = match tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+        {
+            Ok(runtime) => runtime,
+            Err(_) => return Vec::new(),
+        };
+        runtime.block_on(async move {
+            let socket = match tokio::net::UdpSocket::bind("0.0.0.0:0").await {
+                Ok(socket) => socket,
+                Err(_) => return Vec::new(),
+            };
+            let mut client = match MeetingClient::bind(
+                socket,
+                &rhydesk_meeting::client::routers(),
+                system_clock(),
+            ) {
+                Ok(client) => client,
+                Err(_) => return Vec::new(),
+            };
+            let (tx, rx) = tokio::sync::mpsc::channel(4);
+            let runner = tokio::spawn(async move { client.run(rx).await });
+            let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+            let now_secs = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let command = Refresh {
+                shared,
+                local_id,
+                peer_id,
+                candidates: own,
+                now_secs,
+                reply: reply_tx,
+            };
+            if tx.send(command).await.is_err() {
+                return Vec::new();
+            }
+            let found = match tokio::time::timeout(Duration::from_secs(15), reply_rx).await {
+                Ok(Ok(refreshed)) => refreshed.candidates,
+                _ => Vec::new(),
+            };
+            runner.abort();
+            found
+        })
+    });
+    handle.join().unwrap_or_default()
+}
+
 /// Run `rhydesk connect`: resolve the peer, race its routes, handshake, request,
 /// and pump.
 pub fn run_connect(
@@ -54,6 +130,20 @@ pub fn run_connect(
     let keys = StaticKeys::from_secret_bytes(static_secret);
     static_secret.zeroize();
     let mut computers = Computers::open(data_dir)?;
+
+    // Task dp5: while the meeting setting is on, look for the peer's sealed note
+    // in the DHT and race its candidates beside the remembered routes, so a pair
+    // that lost each other's address finds it again. Empty while it is off.
+    let meeting = match client::select_peer(&computers, &options.name) {
+        Ok(record) => meeting_candidates(
+            data_dir,
+            &identity,
+            keys.secret(),
+            &record,
+            options.port.unwrap_or(rhydesk_core::DEFAULT_PORT),
+        ),
+        Err(_) => Vec::new(),
+    };
 
     // Task rz2 step 6: when the host cannot be reached, a normal person gets a
     // plain sentence, not a socket error. The technical detail still follows on
@@ -87,6 +177,7 @@ pub fn run_connect(
                 // it at this connection.
                 self_name: crate::claimant_name(data_dir),
                 mesh_join: None,
+                meeting,
             }
         },
         // The CLI prints nothing while connecting; the phases are for the

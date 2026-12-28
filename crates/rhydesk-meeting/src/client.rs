@@ -352,6 +352,32 @@ pub fn system_clock() -> SharedClock {
     Arc::new(SystemClock::new())
 }
 
+/// The public mainline DHT routers a meeting client seeds from.
+const PUBLIC_ROUTERS: &[&str] = &[
+    "router.bittorrent.com:6881",
+    "router.utorrent.com:6881",
+    "dht.transmissionbt.com:6881",
+    "dht.libtorrent.org:25401",
+];
+
+/// The DHT bootstrap nodes a meeting client seeds from: the public mainline
+/// routers, or the comma-separated `host:port` list in `RHYDESK_DHT_ROUTERS`
+/// when that is set, so a test stands up a private net instead and never
+/// contacts the public DHT.
+#[must_use]
+pub fn routers() -> Vec<SocketAddr> {
+    let list = std::env::var("RHYDESK_DHT_ROUTERS").unwrap_or_default();
+    let entries: Vec<&str> = if list.trim().is_empty() {
+        PUBLIC_ROUTERS.to_vec()
+    } else {
+        list.split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect()
+    };
+    entries.iter().filter_map(|r| r.parse().ok()).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -398,5 +424,31 @@ mod tests {
             );
         }
         assert_eq!(voter.external_address(), None);
+    }
+
+    /// The routers come from `RHYDESK_DHT_ROUTERS` when it is set, so a test
+    /// seeds a private net; the public mainline routers are the default.
+    #[test]
+    fn the_routers_come_from_the_environment_when_it_is_set() {
+        std::env::set_var("RHYDESK_DHT_ROUTERS", "10.77.0.20:6881, 10.78.0.21:6881");
+        let listed = routers();
+        assert_eq!(
+            listed,
+            vec![
+                "10.77.0.20:6881".parse().unwrap(),
+                "10.78.0.21:6881".parse().unwrap(),
+            ],
+            "the environment list is used, spaces trimmed"
+        );
+        std::env::remove_var("RHYDESK_DHT_ROUTERS");
+        let defaulted = routers();
+        assert_eq!(
+            defaulted.len(),
+            PUBLIC_ROUTERS.len(),
+            "the public routers are the default"
+        );
+        assert!(defaulted
+            .iter()
+            .all(|r| r.port() == 6881 || r.port() == 25401));
     }
 }

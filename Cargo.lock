@@ -2375,6 +2375,7 @@ dependencies = [
  "rhydesk-discovery",
  "rhydesk-identity",
  "rhydesk-invite",
+ "rhydesk-meeting",
  "rhydesk-mesh",
  "rhydesk-session",
  "rhydesk-status",
@@ -2383,6 +2384,8 @@ dependencies = [
  "serde_json",
  "subtle",
  "thiserror 2.0.21",
+ "tokio",
+ "x25519-dalek",
  "zeroize",
 ]
 

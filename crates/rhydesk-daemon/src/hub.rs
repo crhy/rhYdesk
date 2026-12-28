@@ -339,14 +339,29 @@ impl DaemonHub {
         // Task dp5: while the meeting setting is on, a meeting client per paired
         // computer stores our sealed note in the mainline DHT and looks for the
         // peer's, so a pair that lost each other's address finds it again; while
-        // it is off, nothing is bound and not one packet leaves.
+        // it is off, nothing is bound and not one packet leaves. The note carries
+        // our interface addresses at the service port, plus the outside address
+        // the DHT nodes agree on once three networks concur; when a refresh finds
+        // the peer's new candidates we open the way to them (design §5).
+        let candidates: Vec<SocketAddr> = crate::iface::interface_addresses()
+            .iter()
+            .map(|ip| SocketAddr::new(*ip, service_port))
+            .collect();
+        let meeting_hub = self.clone();
+        let on_found = Arc::new(move |device: DeviceId, found: Vec<SocketAddr>| {
+            for addr in found {
+                meeting_hub.open_toward(&device, addr);
+            }
+        });
         let meetings = crate::meeting::start_all(
             &self.data_dir,
             self.keys.secret(),
             self.identity.device_id(),
             &self.meeting_peers(),
-            vec![listener.local_addr()?],
+            candidates,
+            service_port,
             &crate::meeting::routers(),
+            on_found,
         );
         *lock_state(&self.meeting, "meeting clients") = meetings;
         while !self.stop.load(Ordering::Relaxed) {
@@ -4420,6 +4435,7 @@ mod tests {
                 ticket,
                 self_name: self_name.to_string(),
                 mesh_join: None,
+                meeting: Vec::new(),
             },
             &mut |_| {},
             std::sync::Arc::new(|addr: SocketAddr| Ok(Link::tcp(TcpStream::connect(addr)?))),
@@ -8771,6 +8787,7 @@ mod tests {
                 ticket: Some(ticket.signed_bytes().to_vec()),
                 self_name: "Road laptop".into(),
                 mesh_join: Some(mesh_join),
+                meeting: Vec::new(),
             },
             &mut |_| {},
         )
@@ -9128,6 +9145,7 @@ mod tests {
                 ticket: Some(ticket.signed_bytes().to_vec()),
                 self_name: "Road laptop".into(),
                 mesh_join: Some(mesh_join),
+                meeting: Vec::new(),
             },
             &mut |_| {},
             Arc::new(|addr: SocketAddr| Link::tcp(TcpStream::connect(addr))),

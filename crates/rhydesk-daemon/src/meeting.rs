@@ -7,7 +7,7 @@
 //! behind `PairMeeting::candidates`, for the knock path to open the way to.
 //! While the setting is off, nothing is bound and not one packet leaves.
 
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -18,24 +18,15 @@ use x25519_dalek::{PublicKey, StaticSecret};
 
 use rhydesk_meeting::client::{system_clock, MeetingClient, Refresh, Refreshed};
 
-/// The public mainline DHT bootstrap nodes a meeting client seeds from. The
-/// meeting point rides the same DHT the BitTorrent mainline uses; it is never
-/// touched by the tests, which stand up a private net instead.
-const ROUTERS: &[&str] = &[
-    "router.bittorrent.com:6881",
-    "router.utorrent.com:6881",
-    "dht.transmissionbt.com:6881",
-    "dht.libtorrent.org:25401",
-];
-
 /// How often a paired computer refreshes its note: publish ours and look for
 /// the peer's. A pair that just paired finds each other on the first refresh;
 /// after that the label changes hourly, so refreshing keeps the note fresh.
 const REFRESH_EVERY: Duration = Duration::from_secs(120);
 
-/// The public mainline DHT bootstrap nodes a meeting client seeds from.
+/// The DHT bootstrap nodes a meeting client seeds from: the public mainline
+/// routers, or `RHYDESK_DHT_ROUTERS` when set, so a test seeds a private net.
 pub fn routers() -> Vec<SocketAddr> {
-    ROUTERS.iter().filter_map(|r| r.parse().ok()).collect()
+    rhydesk_meeting::client::routers()
 }
 
 /// The wall-clock seconds now.
@@ -72,15 +63,21 @@ impl PairMeeting {
 }
 
 /// Start the meeting client for one paired device on its own runtime: bind a
-/// UDP socket, seed the DHT from the public routers, and refresh every
-/// `REFRESH_EVERY`, storing the peer's candidates behind `candidates`.
+/// UDP socket, seed the DHT from `routers`, and refresh every `REFRESH_EVERY`.
+/// Each refresh publishes our note (the given candidates plus, once the DHT
+/// nodes agree on it, our outside address at `service_port`) and looks for the
+/// peer's. The peer's candidates are stored behind `candidates` and handed to
+/// `on_found` when they change, so the daemon can open the way to them.
+#[allow(clippy::too_many_arguments)]
 pub fn start_pair(
     secret: &[u8; 32],
     local_id: DeviceId,
     peer_id: DeviceId,
     peer_static: &[u8; 32],
     candidates: Vec<SocketAddr>,
+    service_port: u16,
     routers: &[SocketAddr],
+    on_found: Arc<dyn Fn(DeviceId, Vec<SocketAddr>) + Send + Sync>,
 ) -> PairMeeting {
     let shared = shared_secret(secret, peer_static);
     let found = Arc::new(Mutex::new(Vec::new()));
@@ -106,14 +103,25 @@ pub fn start_pair(
                 client.run(rx).await;
             });
             let mut tick = tokio::time::interval(REFRESH_EVERY);
+            let mut external: Option<IpAddr> = None;
+            let mut last_found: Vec<SocketAddr> = Vec::new();
             loop {
                 tick.tick().await;
+                // Publish our candidates, plus the outside address the DHT nodes
+                // agree on at the service port once it is trusted.
+                let mut publish = candidates.clone();
+                if let Some(addr) = external {
+                    let candidate = SocketAddr::new(addr, service_port);
+                    if !publish.contains(&candidate) {
+                        publish.push(candidate);
+                    }
+                }
                 let (reply_tx, reply_rx) = oneshot::channel::<Refreshed>();
                 let command = Refresh {
                     shared,
                     local_id: local_id.as_bytes().to_vec(),
                     peer_id: peer_id.as_bytes().to_vec(),
-                    candidates: candidates.clone(),
+                    candidates: publish,
                     now_secs: unix_now(),
                     reply: reply_tx,
                 };
@@ -121,7 +129,14 @@ pub fn start_pair(
                     break;
                 }
                 if let Ok(refreshed) = reply_rx.await {
-                    *sink.lock().unwrap() = refreshed.candidates;
+                    if external.is_none() {
+                        external = refreshed.external;
+                    }
+                    if !refreshed.candidates.is_empty() && refreshed.candidates != last_found {
+                        last_found = refreshed.candidates.clone();
+                        *sink.lock().unwrap() = refreshed.candidates.clone();
+                        on_found(peer_id, refreshed.candidates);
+                    }
                 }
             }
             runner.abort();
@@ -135,13 +150,16 @@ pub fn start_pair(
 
 /// Start a meeting client for every paired computer while the setting is on;
 /// empty while it is off, so nothing is bound and not one packet leaves.
+#[allow(clippy::too_many_arguments)]
 pub fn start_all(
     data_dir: &std::path::Path,
     secret: &[u8; 32],
     local_id: &DeviceId,
     peers: &[(DeviceId, [u8; 32])],
     candidates: Vec<SocketAddr>,
+    service_port: u16,
     routers: &[SocketAddr],
+    on_found: Arc<dyn Fn(DeviceId, Vec<SocketAddr>) + Send + Sync>,
 ) -> Vec<PairMeeting> {
     if !rhydesk_core::router::meeting(data_dir) {
         return Vec::new();
@@ -155,7 +173,9 @@ pub fn start_all(
                 *id,
                 peer_static,
                 candidates.clone(),
+                service_port,
                 routers,
+                Arc::clone(&on_found),
             )
         })
         .collect()
@@ -178,7 +198,17 @@ mod tests {
         // No router.json: the meeting point is off by default.
         assert!(!rhydesk_core::router::meeting(&dir));
         let peers = vec![(device(1), [2u8; 32]), (device(2), [3u8; 32])];
-        let started = start_all(&dir, &[9u8; 32], &device(0), &peers, vec![], &[]);
+        let on_found = Arc::new(|_: DeviceId, _: Vec<SocketAddr>| {});
+        let started = start_all(
+            &dir,
+            &[9u8; 32],
+            &device(0),
+            &peers,
+            vec![],
+            21001,
+            &[],
+            on_found,
+        );
         assert!(started.is_empty(), "off: no meeting client is started");
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -192,7 +222,17 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         rhydesk_core::router::set_meeting(&dir, true).unwrap();
         let peers = vec![(device(1), [2u8; 32]), (device(2), [3u8; 32])];
-        let started = start_all(&dir, &[9u8; 32], &device(0), &peers, vec![], &[]);
+        let on_found = Arc::new(|_: DeviceId, _: Vec<SocketAddr>| {});
+        let started = start_all(
+            &dir,
+            &[9u8; 32],
+            &device(0),
+            &peers,
+            vec![],
+            21001,
+            &[],
+            on_found,
+        );
         assert_eq!(started.len(), 2, "on: one client per paired computer");
         std::fs::remove_dir_all(&dir).unwrap();
     }

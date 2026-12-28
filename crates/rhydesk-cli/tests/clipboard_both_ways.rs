@@ -177,6 +177,7 @@ fn clipboard_text_pastes_on_the_other_computer_in_both_directions() {
             ticket: None,
             self_name: String::new(),
             mesh_join: None,
+            meeting: Vec::new(),
         },
         &mut |_| {},
         std::sync::Arc::new(|addr: std::net::SocketAddr| {
