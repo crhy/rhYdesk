@@ -198,6 +198,12 @@ not there, three options, cheapest first:
   dead, so UDP must be an addition, never a replacement. Speed: QUIC removes
   TCP head-of-line blocking; for a desktop session the difference is small
   either way.
+- **Finding each other when both sides are closed.** Hole punching needs at least
+  one side to have a reachable address. When both computers sit behind closed
+  routers and no helper is present, the meeting point — a sealed note in the
+  public BitTorrent DHT under a label only the pair can compute — is what lets
+  them find each other again after an address change. It is built and **OFF** by
+  default; see [meeting-point.md](meeting-point.md).
 - **Decision:** keep Noise-over-TCP for pairing and claims (it works everywhere
   TCP works), add QUIC/UDP for the session transport where a path exists. Hole
   punching over UDP raises the reachable share beyond what TCP alone reaches.
