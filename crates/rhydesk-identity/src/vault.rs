@@ -65,8 +65,8 @@ pub fn ensure_private_dir(directory: &Path, create: bool) -> Result<(), VaultErr
                         format!("{} is not a directory", directory.display()),
                     )));
                 }
-                let c_path = std::ffi::CString::new(directory.as_os_str().as_bytes())
-                    .map_err(|_| {
+                let c_path =
+                    std::ffi::CString::new(directory.as_os_str().as_bytes()).map_err(|_| {
                         VaultError::Io(io::Error::new(
                             io::ErrorKind::InvalidInput,
                             "directory path contains a NUL byte",

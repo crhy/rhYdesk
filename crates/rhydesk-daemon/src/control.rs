@@ -1349,16 +1349,14 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
 
         let dir = testutil::temp_dir("control-token-dir");
-        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755))
-            .unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
         let hub = hub_in(&dir);
         let server = spawn(0, hub.clone(), crate::mesh::MeshControl::inert()).unwrap();
         assert!(!server.token.is_empty());
 
         let mode = std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
         assert_eq!(
-            mode,
-            0o700,
+            mode, 0o700,
             "writing the control token repairs a loose data directory"
         );
         testutil::cleanup(&dir);
