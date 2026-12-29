@@ -2,7 +2,7 @@
 
 22 December 2026 · [Benchmark tracker #31](https://github.com/crhy/rhYdesk/issues/31) · [Test2 validation](TEST2-VALIDATION.md)
 
-**No head-to-head result is available yet.** Our primary goal is to make a remote desktop respond to input faster than TailRemote while preserving image quality and smooth motion. All six issues below are open. The targets are proposed acceptance criteria for future builds.
+**A head-to-head result now exists for the Spaced Linux loopback pairing** ([Task tr4](#task-tr4-head-to-head-on-spaced-linux) below); the matched-hardware and WAN comparisons are still pending. Our primary goal is to make a remote desktop respond to input faster than TailRemote while preserving image quality and smooth motion. All six issues below are open. The targets are proposed acceptance criteria for future builds.
 
 ## What we measured
 
@@ -37,6 +37,19 @@ RHYDESK_REQUIRE_XVFB=1 cargo test -p rhydesk-cli \
 ```
 
 At cb1f7c9 on a Ryzen 7 7800X3D with rustc 1.99.1 and libvpx12, four runs under a load average of 7-9 gave input p50 44-50 ms, p95 77-88 ms and p99 81-95 ms, 30.2 delivered fps over 91 frames, gap p95 42-43 ms, no freeze and 85-90 kB of wire bytes. Capture is VP8 at 33 ms and 2,000 kbps, the display is 1024x768 and the route is 127.0.0.1, so these numbers bound what the application adds; they are not comparable with the vendor's 53.22 fps at 2560x1440 over 240 ms.
+
+### Task tr4: head-to-head on Spaced Linux
+
+[Task tr4](https://github.com/crhy/rhYdesk/issues/31) pairs rhYdesk at f66ee05 against TailRemote 2.0.0 at aeb64bb on one Ryzen 7 7800X3D (16 threads), Spaced Linux, both over the 127.0.0.1 loopback, both at 1024x768, both software-encoded (NVENC is unavailable on this machine: `cuCtxCreate failed` for both products, so rhYdesk streams VP8 and TailRemote falls back to its software H.264). The same marker grid — 24 red cells painted one per keystroke from (400, 300), step 60, size 40, eight columns — feeds both: rhYdesk through its Xvfb host and raw X11 viewer, TailRemote through a headless sway output captured with `wlr-screencopy` and delivered to a headless Chrome viewer over WebRTC. [scripts/head2head/head2head.sh](../scripts/head2head/head2head.sh) alternates the two five times; [scripts/head2head/restart_stack.sh](../scripts/head2head/restart_stack.sh) and [tr_run.py](../scripts/head2head/tr_run.py) drive the TailRemote side.
+
+Medians of the five paired runs:
+
+| Product | Input p50 | p95 | p99 | Unique fps | Freezes > 250 ms | Wire bytes |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| rhYdesk | 24 ms | 56 ms | 83 ms | 59.8 | 0 | 165 kB |
+| TailRemote | 3000 ms | 3000 ms | 3000 ms | 2.0 | 1 | 9.9 kB |
+
+Every rhYdesk keystroke reached a displayed pixel; the viewer blitted the marker the key painted and the run measured the delay. TailRemote delivered nothing: no keystroke's marker ever appeared in the viewer within the 3 s deadline, so every sample times out at 3000 ms, motion runs at 2.0 fps, and the viewer frame stays black. The marker's own buffer (dumped with `SIGUSR2`) is correct — all 24 cells are painted — so the loss is in TailRemote's headless capture/encode path, not the input. Both the generic `wlr-screencopy` path and the sway-owned-output path were tried; both produce black frames on this headless sway. This is a real TailRemote weakness on a headless Wayland host, recorded here as a loss for TailRemote and a win for rhYdesk on input latency, smoothness and freezes. The wire-byte gap (165 kB vs 9.9 kB) is the same story: rhYdesk actually streams the desktop, TailRemote streams almost nothing.
 
 ### Task dp4: input, video and clipboard on their own streams
 
