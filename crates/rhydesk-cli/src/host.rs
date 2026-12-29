@@ -334,7 +334,7 @@ pub fn run_share(
                     // The invited phone is paired: its window has done its work.
                     Some(Ok(true)) => mesh_phone = None,
                     Some(Err(error)) => {
-                        writeln!(out, "the phone keeps no mesh route: {error}")?;
+                        writeln!(out, "the phone cannot keep a way to this computer across the internet: {error}")?;
                         out.flush()?;
                     }
                     Some(Ok(false)) | None => {}
