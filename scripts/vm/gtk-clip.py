@@ -99,7 +99,9 @@ def main() -> int:
             clipboard.set_text(command[4:], -1)
             answer("set=ok")
         elif command == "get":
-            text = clipboard.text
+            # wait_for_text, not the .text property: this PyGObject has no
+            # Clipboard.text attribute (the gate's copy check died on it).
+            text = clipboard.wait_for_text()
             answer(f"clip={text if text is not None else ''}")
         else:
             answer(f"unknown={command}")
