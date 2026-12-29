@@ -7,7 +7,7 @@ use thiserror::Error;
 
 use crate::clock::{Clock, SystemClock};
 use crate::export::{AddressBook, AddressBookEntry};
-use crate::peer::PeerRecord;
+use crate::peer::{PeerRecord, RouteEntry, RouteKind};
 use crate::rename::{validate_name, RenameError};
 use crate::route::{parse_route, RouteError};
 use crate::store::{read_json, write_json, StoreError, FORMAT_VERSION};
@@ -209,16 +209,48 @@ impl Computers {
     }
 
     /// Record a last good route, most recent first; the list never exceeds
-    /// eight entries.
+    /// eight entries. The route log (task dp3 step 3) records it with the
+    /// current time and the kind `observed`: learned from a live session.
     pub fn add_route(&mut self, device_id: &DeviceId, route: &str) -> Result<(), ComputersError> {
+        self.remember_route(device_id, route, RouteKind::Observed)
+    }
+
+    /// Record a working address handed over by the phone or a paired device
+    /// (design direct-p2p.md §6.2 and §6.3), with the kind `given`. Same bound
+    /// and newest-first order as [`Computers::add_route`].
+    pub fn add_route_given(
+        &mut self,
+        device_id: &DeviceId,
+        route: &str,
+    ) -> Result<(), ComputersError> {
+        self.remember_route(device_id, route, RouteKind::Given)
+    }
+
+    fn remember_route(
+        &mut self,
+        device_id: &DeviceId,
+        route: &str,
+        kind: RouteKind,
+    ) -> Result<(), ComputersError> {
         let route = route.trim();
         if route.is_empty() {
             return Err(ComputersError::EmptyRoute);
         }
+        let now = self.clock.now_unix_secs();
         let record = self.find_mut(device_id)?;
         record.routes.retain(|existing| existing != route);
         record.routes.insert(0, route.to_string());
         record.routes.truncate(MAX_ROUTES);
+        record.route_log.retain(|entry| entry.addr != route);
+        record.route_log.insert(
+            0,
+            RouteEntry {
+                addr: route.to_string(),
+                when: now,
+                kind,
+            },
+        );
+        record.route_log.truncate(MAX_ROUTES);
         self.persist()
     }
 
@@ -744,6 +776,44 @@ mod tests {
 
         let reloaded = open(&dir);
         assert_eq!(reloaded.get(&studio).unwrap().routes().to_vec(), routes);
+        testutil::cleanup(&dir);
+    }
+
+    /// Task dp3 step 3: the route log remembers the last working addresses with
+    /// their time and kind, newest first, at most eight, and forget clears them.
+    #[test]
+    fn the_route_log_keeps_time_and_kind_newest_first_and_forget_clears_it() {
+        let dir = testutil::temp_dir("route-log");
+        let mut computers = open(&dir);
+        let studio = device_id(1);
+        computers.add(record(1, "Studio")).unwrap();
+        computers.add_route(&studio, "10.0.0.5:21118").unwrap();
+        computers
+            .add_route_given(&studio, "10.0.0.6:21118")
+            .unwrap();
+
+        let log = computers.get(&studio).unwrap().route_log().to_vec();
+        assert_eq!(log.len(), 2);
+        // Newest first: the handed-over route is at the front.
+        assert_eq!(log[0].addr, "10.0.0.6:21118");
+        assert_eq!(log[0].kind, RouteKind::Given);
+        assert_eq!(log[0].when, 1000);
+        assert_eq!(log[1].addr, "10.0.0.5:21118");
+        assert_eq!(log[1].kind, RouteKind::Observed);
+
+        // Capped at eight, newest first.
+        for index in 1..=9 {
+            computers
+                .add_route(&studio, &format!("10.1.0.{index}:21118"))
+                .unwrap();
+        }
+        let log = computers.get(&studio).unwrap().route_log().to_vec();
+        assert_eq!(log.len(), 8);
+        assert_eq!(log[0].addr, "10.1.0.9:21118");
+
+        // Forgetting the pairing clears the log with the record.
+        computers.forget(&studio).unwrap();
+        assert!(computers.get(&studio).is_none());
         testutil::cleanup(&dir);
     }
 

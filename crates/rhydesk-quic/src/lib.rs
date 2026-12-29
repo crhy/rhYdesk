@@ -403,12 +403,14 @@ pub fn listen_udp(port: u16) -> std::io::Result<UdpListener> {
 
 /// Listen on UDP at `port` behind the knock filter (design §3): a stranger
 /// gets silence and QUIC sees nothing until a valid knock from the pair whose
-/// `keys` are given. `clock` sets the knock's time window.
+/// `keys` are given. `clock` sets the knock's time window. Returns the listener
+/// and the shared key list, so the daemon can add a key when a pairing lands
+/// after the listener started: every filter built here reads that one list.
 pub fn listen_udp_knocked(
     port: u16,
     keys: Vec<KnockKey>,
     clock: Arc<dyn knock::Clock>,
-) -> std::io::Result<UdpListener> {
+) -> std::io::Result<(UdpListener, Arc<std::sync::Mutex<Vec<KnockKey>>>)> {
     let sockets = udp_sockets(port)?;
     listen_udp_knocked_on(sockets, keys, clock)
 }
@@ -419,19 +421,21 @@ pub fn listen_udp_knocked_on(
     sockets: Vec<UdpSocket>,
     keys: Vec<KnockKey>,
     clock: Arc<dyn knock::Clock>,
-) -> std::io::Result<UdpListener> {
+) -> std::io::Result<(UdpListener, Arc<std::sync::Mutex<Vec<KnockKey>>>)> {
     let (tx, rx) = mpsc::channel();
+    let keys_shared: Arc<std::sync::Mutex<Vec<KnockKey>>> = Arc::new(std::sync::Mutex::new(keys));
+    let returned = Arc::clone(&keys_shared);
     std::thread::spawn(move || {
         for socket in sockets {
             let tx = tx.clone();
-            let keys = keys.clone();
+            let shared = Arc::clone(&keys_shared);
             let clock = Arc::clone(&clock);
             runtime().spawn(async move {
                 let (inner, answer) = match knock::knock_socket(socket, quinn_runtime()) {
                     Ok(pair) => pair,
                     Err(_) => return,
                 };
-                let filter = Arc::new(KnockFilter::new(inner, answer, keys, clock));
+                let filter = Arc::new(KnockFilter::with_keys(inner, answer, shared, clock));
                 let endpoint = Endpoint::new_with_abstract_socket(
                     quinn::EndpointConfig::default(),
                     Some(server_config()),
@@ -455,7 +459,7 @@ pub fn listen_udp_knocked_on(
             });
         }
     });
-    Ok(UdpListener { rx })
+    Ok((UdpListener { rx }, returned))
 }
 
 /// A second handle on one bound UDP socket (design direct-p2p.md §5): the

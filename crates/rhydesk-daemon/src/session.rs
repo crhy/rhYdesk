@@ -495,7 +495,10 @@ pub fn handle_connection(
     // service is the same address at the service port, so the knock goes there:
     // the peer's router then has an established entry for our traffic before the
     // peer dials us, which is what a strict router waits for.
-    hub.open_toward(std::net::SocketAddr::new(peer_addr.ip(), service_port));
+    hub.open_toward(
+        &device,
+        std::net::SocketAddr::new(peer_addr.ip(), service_port),
+    );
 
     // The controller's request, then the host's consent decision. A controller
     // that reports its own observed address first (dp2 step 5) has it remembered

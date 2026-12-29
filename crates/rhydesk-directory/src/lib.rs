@@ -45,7 +45,7 @@ pub use computers::{Computers, ComputersError};
 pub use export::{AddressBook, AddressBookEntry};
 pub use grant::{Grant, ScopeFlag, ScopeFlags};
 pub use grant_store::{GrantStore, GrantStoreError};
-pub use peer::{PeerRecord, Platform};
+pub use peer::{PeerRecord, Platform, RouteEntry, RouteKind};
 pub use plan::{PlannedClient, RevokePlan};
 pub use rename::{validate_name, RenameError};
 pub use route::{parse_route, ManualRoute, RouteError, MAX_ROUTE_LEN};

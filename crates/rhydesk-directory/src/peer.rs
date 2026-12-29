@@ -34,6 +34,26 @@ impl fmt::Display for Platform {
     }
 }
 
+/// How a remembered working address was learned (design direct-p2p.md §6).
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RouteKind {
+    /// Learned from a live session: the address the peer answered on.
+    Observed,
+    /// Handed over by the phone or a paired device while pairing or reconnecting
+    /// (design §6.2 and §6.3): addresses only, never session data.
+    Given,
+}
+
+/// One remembered working address (task dp3 step 3): where it is, when it last
+/// worked, and how it was learned. Kept newest first, at most [`MAX_ROUTES`].
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct RouteEntry {
+    pub addr: String,
+    pub when: u64,
+    pub kind: RouteKind,
+}
+
 /// One computer in the outgoing list (design sections 01 and 06,
 /// "Records and recovery"): what the local machine knows about a peer it can
 /// connect to. Stored in `computers.json`.
@@ -56,6 +76,11 @@ pub struct PeerRecord {
     pub(crate) platform: Platform,
     pub(crate) pinned: bool,
     pub(crate) routes: Vec<String>,
+    /// The last working addresses with their time and kind (task dp3 step 3),
+    /// newest first, at most eight. Additive: an older computer file without it
+    /// loads with an empty log. Cleared when the pairing is removed.
+    #[serde(default)]
+    pub(crate) route_log: Vec<RouteEntry>,
     #[serde(default)]
     pub(crate) manual_routes: Vec<String>,
     pub(crate) last_authenticated: Option<u64>,
@@ -103,6 +128,7 @@ impl PeerRecord {
             platform,
             pinned: false,
             routes: Vec::new(),
+            route_log: Vec::new(),
             manual_routes: Vec::new(),
             last_authenticated: None,
             grant_ref: None,
@@ -152,6 +178,12 @@ impl PeerRecord {
     /// The last good routes, most recent first, at most eight.
     pub fn routes(&self) -> &[String] {
         &self.routes
+    }
+
+    /// The last working addresses with their time and kind (task dp3 step 3),
+    /// newest first, at most eight.
+    pub fn route_log(&self) -> &[RouteEntry] {
+        &self.route_log
     }
 
     /// The manual routes the user supplied for this peer, in the order added
