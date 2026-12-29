@@ -31,6 +31,8 @@ rhydesk-identity = { path = "../rhydesk-identity" }
 rhydesk-directory = { path = "../rhydesk-directory" }
 rhydesk-session = { path = "../rhydesk-session" }
 rhydesk-transport = { path = "../rhydesk-transport" }
+# The QUIC link (task dp1 step 5): the host listens on UDP at the same port.
+rhydesk-quic = { path = "../rhydesk-quic" }
 # The embedded mesh client (task rk3m): the host joins the owner's Headscale
 # in-process; without libtailscale for the platform it reports the gap.
 rhydesk-tsnet = { path = "../rhydesk-tsnet" }

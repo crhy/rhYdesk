@@ -13,7 +13,7 @@
 
 use std::collections::HashMap;
 use std::io;
-use std::net::{IpAddr, Shutdown, SocketAddr, TcpStream};
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
@@ -26,7 +26,7 @@ use rhydesk_directory::{
     SystemClock, Ticket, TicketEpoch, TicketError,
 };
 use rhydesk_identity::{DeviceId, Identity};
-use rhydesk_transport::StaticKeys;
+use rhydesk_transport::{Link, StaticKeys};
 
 use crate::attempts::{warning_for, Attempt, AttemptLog, Gate};
 use crate::block::BlockList;
@@ -66,7 +66,7 @@ pub struct ActiveSession {
     /// unblocks the pump at once, so a stop, a revoke or an expiry lands in
     /// well under 300 ms even while the pump is blocked on a send over a slow
     /// link.
-    pub stream: TcpStream,
+    pub stream: Link,
     /// Set by the session thread when its pump ends (issue #40 step 1): the
     /// slot still holds the session until `unregister` runs, so a reconnect
     /// from the same device in that window replaces its own dead session
@@ -137,7 +137,11 @@ pub struct DaemonHub {
     /// Sessions arriving over the embedded mesh (task rk3m): the tailnet
     /// listener hands them over one by one, and the accept loop below picks
     /// them up between LAN polls. `None` when the machine is not on a mesh.
-    mesh: Arc<Mutex<Option<mpsc::Receiver<TcpStream>>>>,
+    mesh: Arc<Mutex<Option<mpsc::Receiver<Link>>>>,
+    /// Sessions arriving over UDP at the same port as TCP (task dp1 step 5):
+    /// the QUIC listener hands them over one by one, and the accept loop picks
+    /// them up between polls. `None` when the port has no UDP listener.
+    udp: Arc<Mutex<Option<rhydesk_quic::UdpListener>>>,
     /// The seven-day record of refused connection attempts (issue #40 step 2).
     attempts: Arc<AttemptLog>,
     /// The offline place lookup (issue #40 step 3): the user's city database
@@ -206,6 +210,7 @@ impl DaemonHub {
             unattended_snapshot: Arc::new(Mutex::new(None)),
             notifier: Arc::new(Mutex::new(None)),
             mesh: Arc::new(Mutex::new(None)),
+            udp: Arc::new(Mutex::new(None)),
             attempts,
             place,
             blocks,
@@ -283,6 +288,12 @@ impl DaemonHub {
         // with no local address, so the port is given to each session rather
         // than read from its stream.
         let service_port = listener.local_addr()?.port();
+        // Task dp1 step 5: the same port number over UDP, while incoming
+        // connections are on. A host that cannot bind it simply has no QUIC
+        // way; the TCP listener below still answers.
+        if let Ok(udp) = rhydesk_quic::listen_udp(service_port) {
+            *lock_state(&self.udp, "udp listener") = Some(udp);
+        }
         while !self.stop.load(Ordering::Relaxed) {
             self.watch_access();
             self.service_close_request();
@@ -291,14 +302,15 @@ impl DaemonHub {
                     // The dual-stack listener delivers an IPv4 peer as a mapped
                     // address; carry the plain form into the session.
                     let peer_addr = rhydesk_core::unmapped(peer_addr);
+                    let stream = Link::tcp(stream);
                     // Task rz2b step 3: the per-address limit is applied in
                     // `handle_connection`, once the hello has proved whether the
                     // peer holds a paired key - a paired device is never counted,
                     // a stranger is. The accept loop itself stays open so the
                     // owner's own reconnects are never dropped here.
-                    stream.set_nonblocking(false)?;
+                    stream.set_blocking(true)?;
                     // Input and frame tails must not wait on Nagle.
-                    stream.set_nodelay(true)?;
+                    stream.set_nodelay()?;
                     let hub = self.clone();
                     let ui = Arc::clone(&ui);
                     let source = Arc::clone(&source);
@@ -318,6 +330,18 @@ impl DaemonHub {
                     });
                 }
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    // A QUIC session next, so a UDP peer is served as soon as
+                    // the TCP listener has nothing waiting.
+                    if let Some(stream) = self.take_udp_session() {
+                        self.serve_quic(
+                            stream,
+                            service_port,
+                            Arc::clone(&ui),
+                            Arc::clone(&source),
+                            Arc::clone(&sink),
+                        );
+                        continue;
+                    }
                     // A mesh session first, so a tailnet peer is served as
                     // soon as the LAN listener has nothing waiting.
                     if let Some(stream) = self.take_mesh_session() {
@@ -357,13 +381,47 @@ impl DaemonHub {
     /// Hand the hub the embedded mesh's sessions (task rk3m): every tailnet
     /// peer that dials this machine joins the same one-controller-at-a-time
     /// queue as the LAN ones, with the same consent.
-    pub fn set_mesh_listener(&self, receiver: mpsc::Receiver<TcpStream>) {
+    pub fn set_mesh_listener(&self, receiver: mpsc::Receiver<Link>) {
         let mut mesh = lock_state(&self.mesh, "mesh listener");
         *mesh = Some(receiver);
     }
 
+    /// The next QUIC session, if one has arrived (task dp1 step 5).
+    fn take_udp_session(&self) -> Option<Link> {
+        let udp = lock_state(&self.udp, "udp listener");
+        udp.as_ref()
+            .and_then(|listener| listener.next())
+            .map(Link::quic)
+    }
+
+    /// Run one QUIC session on its own thread, exactly as the TCP path does:
+    /// same hello, same consent, same one-controller-at-a-time rule.
+    fn serve_quic(
+        &self,
+        stream: Link,
+        service_port: u16,
+        ui: Arc<dyn HostUi>,
+        source: Arc<dyn FrameSource>,
+        sink: Arc<dyn InputSink>,
+    ) {
+        stream.set_blocking(true).ok();
+        stream.set_nodelay().ok();
+        let peer = stream.peer_addr();
+        let hub = self.clone();
+        let ui = Arc::clone(&ui);
+        let source = Arc::clone(&source);
+        let sink = Arc::clone(&sink);
+        thread::spawn(move || {
+            if let Err(error) =
+                session::handle_connection(stream, peer, service_port, hub, ui, source, sink)
+            {
+                println!("quic session from {peer} failed: {error}");
+            }
+        });
+    }
+
     /// The next mesh session, if one has arrived (task rk3m).
-    fn take_mesh_session(&self) -> Option<TcpStream> {
+    fn take_mesh_session(&self) -> Option<Link> {
         let mesh = lock_state(&self.mesh, "mesh listener");
         mesh.as_ref().and_then(|receiver| receiver.try_recv().ok())
     }
@@ -374,14 +432,14 @@ impl DaemonHub {
     /// end; the session is authorised by its identity key, as always.
     fn serve_mesh(
         &self,
-        stream: TcpStream,
+        stream: Link,
         service_port: u16,
         ui: Arc<dyn HostUi>,
         source: Arc<dyn FrameSource>,
         sink: Arc<dyn InputSink>,
     ) {
-        stream.set_nonblocking(false).ok();
-        stream.set_nodelay(true).ok();
+        stream.set_blocking(true).ok();
+        stream.set_nodelay().ok();
         let hub = self.clone();
         let ui = Arc::clone(&ui);
         let source = Arc::clone(&source);
@@ -952,7 +1010,7 @@ impl DaemonHub {
         device: DeviceId,
         name: String,
         stop: mpsc::Sender<()>,
-        stream: TcpStream,
+        stream: Link,
         done: Arc<AtomicBool>,
         warnings: mpsc::Sender<Warning>,
     ) -> Result<(), DaemonError> {
@@ -1267,7 +1325,7 @@ impl DaemonHub {
 /// effort; the signal alone still ends the session.
 fn signal_close(active: &ActiveSession) {
     let _ = active.stop.send(());
-    let _ = active.stream.shutdown(Shutdown::Both);
+    let _ = active.stream.shutdown();
 }
 
 /// Whether a connection from `peer` started on this computer: only an address
@@ -1319,7 +1377,7 @@ mod tests {
     // The whole-chain test (issue #39 step 6): the phone's wallet builds and
     // imports real bundles; its entry comes from a real invitation.
     use rhydesk_invite::{EndpointHint, FakeClock, InvitationBook, IssueSpec, Mode, Permissions};
-    use rhydesk_transport::{connect, Session, SessionConfig, StaticKeys, TransportError};
+    use rhydesk_transport::{connect, Link, Session, SessionConfig, StaticKeys, TransportError};
     use rhydesk_wallet::{import, import_qr_text, Selection, Wallet};
 
     use crate::attempts::AttemptReason;
@@ -1485,8 +1543,23 @@ mod tests {
         host_key: VerifyingKey,
         host_static: &[u8; 32],
         scope: &[&str],
-    ) -> Result<(Session<TcpStream>, ConsentResult), String> {
-        let stream = TcpStream::connect(addr).map_err(|error| error.to_string())?;
+    ) -> Result<(Session<Link>, ConsentResult), String> {
+        let stream = Link::tcp(TcpStream::connect(addr).map_err(|error| error.to_string())?);
+        establish_on(stream, controller, host_key, host_static, scope)
+    }
+
+    /// Connect over the QUIC way (task dp1 step 5): the hub listens on UDP at
+    /// the TCP port, so the same address dials over QUIC and the session runs
+    /// the same hello, ack and handshake, with the exporter value in the
+    /// prologue (design §2).
+    fn establish_quic(
+        addr: &SocketAddr,
+        controller: &Identity,
+        host_key: VerifyingKey,
+        host_static: &[u8; 32],
+        scope: &[&str],
+    ) -> Result<(Session<Link>, ConsentResult), String> {
+        let stream = Link::quic(rhydesk_quic::dial(*addr).map_err(|error| error.to_string())?);
         establish_on(stream, controller, host_key, host_static, scope)
     }
 
@@ -1495,12 +1568,12 @@ mod tests {
     /// so a session established over the mesh tailnet is byte-for-byte the
     /// same flow.
     fn establish_on(
-        mut stream: TcpStream,
+        mut stream: Link,
         controller: &Identity,
         host_key: VerifyingKey,
         host_static: &[u8; 32],
         scope: &[&str],
-    ) -> Result<(Session<TcpStream>, ConsentResult), String> {
+    ) -> Result<(Session<Link>, ConsentResult), String> {
         stream
             .set_read_timeout(Some(Duration::from_secs(30)))
             .map_err(|error| error.to_string())?;
@@ -1522,7 +1595,11 @@ mod tests {
         let mut session = connect(
             controller,
             &StaticKeys::generate(),
-            &SessionConfig::new(host_key).with_remote_static_key(host_static),
+            &SessionConfig::new(host_key)
+                .with_remote_static_key(host_static)
+                // The QUIC exporter value joins the prologue on a QUIC link
+                // (design §2); nothing extra on TCP.
+                .with_prologue_extra(stream.prologue_extra()),
             stream,
         )
         .map_err(|error| error.to_string())?;
@@ -1540,7 +1617,7 @@ mod tests {
         Ok((session, consent))
     }
 
-    fn writehello(stream: &mut TcpStream, hello: &Hello) -> Result<(), String> {
+    fn writehello(stream: &mut Link, hello: &Hello) -> Result<(), String> {
         crate::protocol::write_bounded(
             stream,
             &serde_json::to_vec(hello).map_err(|e| e.to_string())?,
@@ -1549,13 +1626,13 @@ mod tests {
         .map_err(|error| error.to_string())
     }
 
-    fn readack(stream: &mut TcpStream) -> Result<HelloAck, String> {
+    fn readack(stream: &mut Link) -> Result<HelloAck, String> {
         let bytes = crate::protocol::read_bounded(stream, HELLO_MAX_BYTES)
             .map_err(|error| error.to_string())?;
         serde_json::from_slice(&bytes).map_err(|e| e.to_string())
     }
 
-    fn recv_consent(session: &mut Session<TcpStream>) -> Result<ConsentResult, String> {
+    fn recv_consent(session: &mut Session<Link>) -> Result<ConsentResult, String> {
         let mut buffer = Vec::new();
         loop {
             session
@@ -1572,7 +1649,7 @@ mod tests {
         serde_json::from_slice(&buffer[1..]).map_err(|e| e.to_string())
     }
 
-    fn send_input(session: &mut Session<TcpStream>, event: &InputEvent) {
+    fn send_input(session: &mut Session<Link>, event: &InputEvent) {
         let mut message = vec![KIND_INPUT];
         message.extend_from_slice(&serde_json::to_vec(event).unwrap());
         session.send(&message).unwrap();
@@ -1621,7 +1698,7 @@ mod tests {
         );
 
         // The old viewer's hello: only v and public_key, the exact bytes.
-        let mut stream = TcpStream::connect(addr).unwrap();
+        let mut stream = Link::tcp(TcpStream::connect(addr).unwrap());
         stream
             .set_read_timeout(Some(Duration::from_secs(30)))
             .unwrap();
@@ -1688,7 +1765,7 @@ mod tests {
         }
 
         // A viewer that announces its system (issue #5) gets the host's answer.
-        let mut stream = TcpStream::connect(addr).unwrap();
+        let mut stream = Link::tcp(TcpStream::connect(addr).unwrap());
         stream
             .set_read_timeout(Some(Duration::from_secs(30)))
             .unwrap();
@@ -2287,7 +2364,7 @@ mod tests {
             );
         });
 
-        let stream = TcpStream::connect(addr).expect("the phone must reach the daemon");
+        let stream = Link::tcp(TcpStream::connect(addr).expect("the phone must reach the daemon"));
         let (mut session, _consent) =
             establish_on(stream, &phone, host_key, &host_public, &["view", "control"])
                 .expect("the session must establish");
@@ -2733,7 +2810,7 @@ mod tests {
         )));
         let (_hub, addr) = spawn_hub(&dir, host, &host_keys, ui, Arc::new(NullFrameSource), sink);
 
-        let mut stream = TcpStream::connect(addr).unwrap();
+        let mut stream = Link::tcp(TcpStream::connect(addr).unwrap());
         stream
             .set_read_timeout(Some(Duration::from_secs(30)))
             .unwrap();
@@ -2760,7 +2837,7 @@ mod tests {
         )));
         let (_hub, addr) = spawn_hub(&dir, host, &host_keys, ui, Arc::new(NullFrameSource), sink);
 
-        let mut stream = TcpStream::connect(addr).unwrap();
+        let mut stream = Link::tcp(TcpStream::connect(addr).unwrap());
         stream
             .set_read_timeout(Some(Duration::from_secs(30)))
             .unwrap();
@@ -2808,7 +2885,7 @@ mod tests {
         )));
         let (_hub, addr) = spawn_hub(&dir, host, &host_keys, ui, Arc::new(NullFrameSource), sink);
 
-        let mut stream = TcpStream::connect(addr).unwrap();
+        let mut stream = Link::tcp(TcpStream::connect(addr).unwrap());
         stream
             .set_read_timeout(Some(Duration::from_secs(30)))
             .unwrap();
@@ -3143,8 +3220,34 @@ mod tests {
         host_static: &[u8; 32],
         scope: &[&str],
         ticket_hex: &str,
-    ) -> Result<(Session<TcpStream>, ConsentResult), String> {
-        let mut stream = TcpStream::connect(addr).map_err(|error| error.to_string())?;
+    ) -> Result<(Session<Link>, ConsentResult), String> {
+        let stream = Link::tcp(TcpStream::connect(addr).map_err(|error| error.to_string())?);
+        establish_with_ticket_on(stream, controller, host_key, host_static, scope, ticket_hex)
+    }
+
+    /// Connect over the QUIC way with a phone ticket (task dp1 step 5): the
+    /// same hello, ack, handshake and ticket message as the TCP way, with the
+    /// exporter value in the prologue as the QUIC link requires (design §2).
+    fn establish_with_ticket_quic(
+        addr: &SocketAddr,
+        controller: &Identity,
+        host_key: VerifyingKey,
+        host_static: &[u8; 32],
+        scope: &[&str],
+        ticket_hex: &str,
+    ) -> Result<(Session<Link>, ConsentResult), String> {
+        let stream = Link::quic(rhydesk_quic::dial(*addr).map_err(|error| error.to_string())?);
+        establish_with_ticket_on(stream, controller, host_key, host_static, scope, ticket_hex)
+    }
+
+    fn establish_with_ticket_on(
+        mut stream: Link,
+        controller: &Identity,
+        host_key: VerifyingKey,
+        host_static: &[u8; 32],
+        scope: &[&str],
+        ticket_hex: &str,
+    ) -> Result<(Session<Link>, ConsentResult), String> {
         stream
             .set_read_timeout(Some(Duration::from_secs(30)))
             .map_err(|error| error.to_string())?;
@@ -3164,7 +3267,9 @@ mod tests {
         let mut session = connect(
             controller,
             &StaticKeys::generate(),
-            &SessionConfig::new(host_key).with_remote_static_key(host_static),
+            &SessionConfig::new(host_key)
+                .with_remote_static_key(host_static)
+                .with_prologue_extra(stream.prologue_extra()),
             stream,
         )
         .map_err(|error| error.to_string())?;
@@ -3367,12 +3472,12 @@ mod tests {
             mesh_only: false,
             probe: false,
         };
-        let mut stream_a = TcpStream::connect(addr).unwrap();
+        let mut stream_a = Link::tcp(TcpStream::connect(addr).unwrap());
         stream_a
             .set_read_timeout(Some(Duration::from_secs(30)))
             .unwrap();
         writehello(&mut stream_a, &hello).unwrap();
-        let mut stream_b = TcpStream::connect(addr).unwrap();
+        let mut stream_b = Link::tcp(TcpStream::connect(addr).unwrap());
         stream_b
             .set_read_timeout(Some(Duration::from_secs(30)))
             .unwrap();
@@ -3586,6 +3691,87 @@ mod tests {
         );
 
         let (_, consent) = establish_with_ticket(
+            &addr,
+            &device,
+            host_key,
+            &host_static,
+            &["view"],
+            &ticket_hex,
+        )
+        .unwrap();
+        assert!(!consent.is_approved());
+        assert!(
+            consent
+                .reason
+                .as_deref()
+                .is_some_and(|reason| reason.contains("revoked")),
+            "{consent:?}"
+        );
+
+        hub.stop();
+        testutil::cleanup(&dir);
+    }
+
+    /// Task dp1 step 7: a revoked device stays out over the QUIC way too - the
+    /// ticket is valid, the device is not, and the host refuses as on TCP.
+    #[test]
+    fn a_revoked_device_stays_out_over_quic() {
+        let dir = testutil::temp_dir("ticket-revoked-device-quic");
+        let host = Identity::generate();
+        let host_key = host.public_key();
+        let host_keys = StaticKeys::generate();
+        let host_static = *host_keys.public();
+        let phone = Identity::generate();
+        let device = Identity::generate();
+
+        let store = GrantStore::open(&dir).unwrap();
+        store
+            .issue_standing(
+                *host.device_id(),
+                *phone.device_id(),
+                "Phone",
+                ScopeFlags::VIEW,
+                None,
+                None,
+            )
+            .unwrap();
+        store
+            .issue_standing(
+                *host.device_id(),
+                *device.device_id(),
+                "Road laptop",
+                ScopeFlags::VIEW,
+                None,
+                None,
+            )
+            .unwrap();
+        store.revoke(device.device_id()).unwrap();
+
+        let mut ticket_id_bytes = [0u8; 16];
+        ticket_id_bytes[0] = 63;
+        let ticket = Ticket::issue(
+            TicketId::from_bytes(ticket_id_bytes),
+            &phone,
+            *host.device_id(),
+            ScopeFlags::VIEW,
+            None,
+            SystemClock.now_unix_secs(),
+            None,
+        );
+        let ticket_hex = hex_encode(ticket.signed_bytes());
+
+        let (tx, _rx) = mpsc::channel();
+        let ui = Arc::new(FixedHostUi::new(ConsentDecision::denied("the host asked")));
+        let (hub, addr) = spawn_hub(
+            &dir,
+            host.clone(),
+            &host_keys,
+            ui,
+            Arc::new(NullFrameSource),
+            Arc::new(ChannelSink { tx }),
+        );
+
+        let (_, consent) = establish_with_ticket_quic(
             &addr,
             &device,
             host_key,
@@ -3890,7 +4076,7 @@ mod tests {
         )
         .unwrap();
         use std::io::Read;
-        let mut stream = TcpStream::connect(addr).unwrap();
+        let mut stream = Link::tcp(TcpStream::connect(addr).unwrap());
         stream
             .set_read_timeout(Some(Duration::from_secs(30)))
             .unwrap();
@@ -3979,7 +4165,7 @@ mod tests {
                 mesh_join: None,
             },
             &mut |_| {},
-            std::sync::Arc::new(TcpStream::connect),
+            std::sync::Arc::new(|addr: SocketAddr| Ok(Link::tcp(TcpStream::connect(addr)?))),
         )
         .map_err(|error| error.to_string());
         testutil::cleanup(&client_dir);
@@ -4954,7 +5140,7 @@ mod tests {
         );
 
         use std::io::Read;
-        let mut stream = TcpStream::connect(addr).unwrap();
+        let mut stream = Link::tcp(TcpStream::connect(addr).unwrap());
         stream
             .set_read_timeout(Some(Duration::from_secs(30)))
             .unwrap();
@@ -5080,6 +5266,111 @@ mod tests {
         assert!(
             matches!(result, Err(TransportError::Closed)),
             "revoking must close the live session, got {result:?}"
+        );
+
+        hub.stop();
+        testutil::cleanup(&dir);
+    }
+
+    /// Task dp1 step 7: revoking acts at once on the QUIC way too - the same
+    /// close, on the link the session actually runs on.
+    #[test]
+    fn revoking_closes_the_live_session_over_quic() {
+        let dir = testutil::temp_dir("revoke-mid-quic");
+        let host = Identity::generate();
+        let host_key = host.public_key();
+        let host_keys = StaticKeys::generate();
+        let controller = Identity::generate();
+        let controller_id = *controller.device_id();
+
+        GrantStore::open(&dir)
+            .unwrap()
+            .issue(
+                *host.device_id(),
+                controller_id,
+                "Road laptop",
+                view_and_control(),
+                None,
+            )
+            .unwrap();
+
+        let ui = Arc::new(FixedHostUi::new(ConsentDecision::approved(
+            view_and_control(),
+        )));
+        let sink = Arc::new(RecordingSink::new());
+        let (hub, addr) = spawn_hub(&dir, host, &host_keys, ui, Arc::new(NullFrameSource), sink);
+
+        let (mut session, consent) = establish_quic(
+            &addr,
+            &controller,
+            host_key,
+            host_keys.public(),
+            &["view", "control"],
+        )
+        .unwrap();
+        assert!(consent.is_approved());
+
+        hub.revoke_now(controller_id);
+        let mut buffer = Vec::new();
+        let result = session.recv(&mut buffer);
+        assert!(
+            matches!(result, Err(TransportError::Closed)),
+            "revoking must close the live QUIC session, got {result:?}"
+        );
+
+        hub.stop();
+        testutil::cleanup(&dir);
+    }
+
+    /// Task dp1 step 7: Stop acts at once on the QUIC way too - the hub cut
+    /// the live session, and the controller sees the close at once.
+    #[test]
+    fn stopping_closes_the_live_session_over_quic() {
+        let dir = testutil::temp_dir("stop-mid-quic");
+        let host = Identity::generate();
+        let host_key = host.public_key();
+        let host_keys = StaticKeys::generate();
+        let controller = Identity::generate();
+
+        GrantStore::open(&dir)
+            .unwrap()
+            .issue(
+                *host.device_id(),
+                *controller.device_id(),
+                "Road laptop",
+                view_and_control(),
+                None,
+            )
+            .unwrap();
+
+        let ui = Arc::new(FixedHostUi::new(ConsentDecision::approved(
+            view_and_control(),
+        )));
+        let sink = Arc::new(RecordingSink::new());
+        let (hub, addr) = spawn_hub(&dir, host, &host_keys, ui, Arc::new(NullFrameSource), sink);
+
+        let (mut session, consent) = establish_quic(
+            &addr,
+            &controller,
+            host_key,
+            host_keys.public(),
+            &["view", "control"],
+        )
+        .unwrap();
+        assert!(consent.is_approved());
+
+        let started = Instant::now();
+        hub.stop_active();
+        let mut buffer = Vec::new();
+        let result = session.recv(&mut buffer);
+        let elapsed = started.elapsed();
+        assert!(
+            matches!(result, Err(TransportError::Closed)),
+            "stopping must close the live QUIC session, got {result:?}"
+        );
+        assert!(
+            elapsed < Duration::from_millis(300),
+            "stopping took {elapsed:?}; the task bounds it at 300 ms"
         );
 
         hub.stop();
@@ -5244,7 +5535,7 @@ mod tests {
 
         // A second controller is refused at hello while the first is live.
         let second = Identity::generate();
-        let mut stream = TcpStream::connect(addr).unwrap();
+        let mut stream = Link::tcp(TcpStream::connect(addr).unwrap());
         stream
             .set_read_timeout(Some(Duration::from_secs(30)))
             .unwrap();
@@ -5305,7 +5596,7 @@ mod tests {
             sink,
         );
 
-        let mut stream = TcpStream::connect(addr).unwrap();
+        let mut stream = Link::tcp(TcpStream::connect(addr).unwrap());
         stream
             .set_read_timeout(Some(Duration::from_secs(30)))
             .unwrap();
@@ -5417,7 +5708,7 @@ mod tests {
             sink,
         );
 
-        let mut stream = TcpStream::connect(addr).unwrap();
+        let mut stream = Link::tcp(TcpStream::connect(addr).unwrap());
         stream
             .set_read_timeout(Some(Duration::from_secs(30)))
             .unwrap();
@@ -5479,7 +5770,7 @@ mod tests {
         );
 
         use std::io::Read;
-        let mut stream = TcpStream::connect(addr).unwrap();
+        let mut stream = Link::tcp(TcpStream::connect(addr).unwrap());
         stream
             .set_read_timeout(Some(Duration::from_secs(30)))
             .unwrap();
@@ -5637,7 +5928,7 @@ mod tests {
         assert!(consent.is_approved());
 
         // The second owner device connects; the host dismisses the calm line.
-        let mut stream = TcpStream::connect(addr).unwrap();
+        let mut stream = Link::tcp(TcpStream::connect(addr).unwrap());
         stream
             .set_read_timeout(Some(Duration::from_secs(30)))
             .unwrap();
@@ -5731,7 +6022,7 @@ mod tests {
         .unwrap();
         assert!(consent.is_approved());
 
-        let mut stream = TcpStream::connect(addr).unwrap();
+        let mut stream = Link::tcp(TcpStream::connect(addr).unwrap());
         stream
             .set_read_timeout(Some(Duration::from_secs(30)))
             .unwrap();
@@ -6053,7 +6344,7 @@ mod tests {
 
         // The stranger is refused before the handshake: silence, no byte back.
         use std::io::Read;
-        let mut stranger_stream = TcpStream::connect(addr).unwrap();
+        let mut stranger_stream = Link::tcp(TcpStream::connect(addr).unwrap());
         stranger_stream
             .set_read_timeout(Some(Duration::from_secs(30)))
             .unwrap();
@@ -6154,7 +6445,7 @@ mod tests {
 
         // The claimant sends the granted device's public key and its name, then
         // vanishes: no handshake, no proof.
-        let mut stream = TcpStream::connect(addr).unwrap();
+        let mut stream = Link::tcp(TcpStream::connect(addr).unwrap());
         let hello = Hello {
             v: HELLO_VERSION,
             public_key: hex_encode(claimant.public_key().as_bytes()),
@@ -6293,7 +6584,7 @@ mod tests {
         let lan_addr = SocketAddr::from((lan, addr.port()));
 
         use std::io::Read;
-        let mut stream = TcpStream::connect(lan_addr).unwrap();
+        let mut stream = Link::tcp(TcpStream::connect(lan_addr).unwrap());
         stream
             .set_read_timeout(Some(Duration::from_secs(30)))
             .unwrap();
@@ -6392,13 +6683,13 @@ mod tests {
         let mesh_addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         for (visitor, blocked) in [(&blocked_visitor, true), (&free_visitor, false)] {
-            let stream = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            let stream = Link::tcp(TcpStream::connect(listener.local_addr().unwrap()).unwrap());
             let (server, _) = listener.accept().unwrap();
             let thread_hub = hub.clone();
             let thread_ui = Arc::clone(&ui);
             std::thread::spawn(move || {
                 let _ = crate::session::handle_connection(
-                    server,
+                    Link::tcp(server),
                     mesh_addr,
                     addr.port(),
                     thread_hub,
@@ -7243,7 +7534,7 @@ mod tests {
             .revoke(&controller_id)
             .unwrap();
         use std::io::Read;
-        let mut stream = TcpStream::connect(addr).unwrap();
+        let mut stream = Link::tcp(TcpStream::connect(addr).unwrap());
         stream
             .set_read_timeout(Some(Duration::from_secs(30)))
             .unwrap();
@@ -7432,7 +7723,7 @@ mod tests {
     struct ReleaseSetup {
         hub: DaemonHub,
         addr: SocketAddr,
-        session: Session<TcpStream>,
+        session: Session<Link>,
         applied: mpsc::Receiver<InputEvent>,
         released: mpsc::Receiver<()>,
         host_device: DeviceId,
@@ -8407,7 +8698,7 @@ mod tests {
         let phone_keys = StaticKeys::generate();
         let host_key = VerifyingKey::from_bytes(entry.public_key())
             .expect("the wallet's host key must be a verifying key");
-        let dial = |addr: SocketAddr| TcpStream::connect(addr);
+        let dial = |addr: SocketAddr| Link::tcp(TcpStream::connect(addr));
         let (mut session, _peer) = rhydesk_core::client::handshake_candidate(
             addr_a,
             &phone,
@@ -8550,7 +8841,7 @@ mod tests {
                 mesh_join: Some(mesh_join),
             },
             &mut |_| {},
-            Arc::new(|addr: SocketAddr| TcpStream::connect(addr)),
+            Arc::new(|addr: SocketAddr| Link::tcp(TcpStream::connect(addr))),
         )
         .expect("the client must reach the host over the mesh with the ticket's key");
 
@@ -8931,8 +9222,9 @@ mod tests {
 
         // The app joins host A through the daemon's control channel (step 5: the
         // asker hears the result in one line).
-        let mut app =
-            TcpStream::connect(control_a.addr).expect("the app must reach the control channel");
+        let mut app = Link::tcp(
+            TcpStream::connect(control_a.addr).expect("the app must reach the control channel"),
+        );
         write_control_hello(&mut app, &control_a.token, crate::control::Role::Command);
         control_send(
             &mut app,
@@ -8987,8 +9279,9 @@ mod tests {
 
         // The app dials host B through its own daemon (step 4): one reply line,
         // then the connection is relayed to host B and the app uses that stream.
-        let mut dialer =
-            TcpStream::connect(control_a.addr).expect("the app must reach the control channel");
+        let mut dialer = Link::tcp(
+            TcpStream::connect(control_a.addr).expect("the app must reach the control channel"),
+        );
         write_control_hello(&mut dialer, &control_a.token, crate::control::Role::Command);
         control_send(
             &mut dialer,

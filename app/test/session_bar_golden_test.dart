@@ -72,6 +72,8 @@ SessionState viewing() => const SessionState(
   clipboard: false,
   // Issue #5: the peer runs Spaced, so the bar draws its mark on the screen.
   system: 'linux:spaced:debian',
+  // Task dp1 step 6: the session runs over QUIC, so the bar shows its way.
+  way: 'Direct (UDP)',
 );
 
 /// Mount the session overlay alone at an exact size in the given theme, already

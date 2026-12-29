@@ -114,6 +114,9 @@ pub struct SessionState {
     /// computers list carries, so the session bar draws the peer's logo. `None`
     /// from a peer before that field.
     pub system: Option<String>,
+    /// The way the session runs (task dp1 step 6): `"Direct (UDP)"` or
+    /// `"Direct (TCP)"`, once connected. `None` before the session settles.
+    pub way: Option<String>,
 }
 
 impl Default for SessionState {
@@ -130,6 +133,7 @@ impl Default for SessionState {
             warning: None,
             error: None,
             system: None,
+            way: None,
         }
     }
 }
@@ -449,14 +453,14 @@ fn run_session(
             crate::meshjoin::ensure_mesh_joined(&dir, &mesh, login_server, auth_key, &hostname)
                 .map_err(|error| CoreError::Protocol(error.message()))?;
             joined_c.store(true, Ordering::Relaxed);
-            Ok(
-                Arc::new(move |addr: std::net::SocketAddr| mesh.dial_tcp(addr))
-                    as Arc<
-                        dyn Fn(std::net::SocketAddr) -> std::io::Result<std::net::TcpStream>
-                            + Send
-                            + Sync,
-                    >,
-            )
+            Ok(Arc::new(move |addr: std::net::SocketAddr| {
+                mesh.dial_tcp(addr).map(rhydesk_transport::Link::tcp)
+            })
+                as Arc<
+                    dyn Fn(std::net::SocketAddr) -> std::io::Result<rhydesk_transport::Link>
+                        + Send
+                        + Sync,
+                >)
         });
     let options = ClientOptions {
         name,
@@ -621,7 +625,10 @@ pub(crate) trait ReconnectClock: Send + Sync {
     fn sleep(&self, delay: Duration);
 }
 
-/// The real monotonic clock of the session thread.
+/// The real monotonic clock of the session thread. Never crosses the bridge,
+/// so the code generator skips it (flutter_rust_bridge cannot parse a unit
+/// struct otherwise).
+#[frb(opaque)]
 struct SystemReconnectClock;
 
 impl ReconnectClock for SystemReconnectClock {
@@ -749,6 +756,8 @@ fn set_viewing(
         .host_system
         .as_ref()
         .map(crate::api::system_word);
+    // Task dp1 step 6: the way the session runs, for the session details.
+    current.way = Some(established.way.to_string());
     drop(current);
     let mut handle = clipboard.lock().unwrap();
     handle
@@ -2610,6 +2619,7 @@ mod tests {
             warning: None,
             error: None,
             system: None,
+            way: None,
         }));
         let cancel = AtomicBool::new(false);
         let inputs = Arc::new(Mutex::new(InputQueue::new()));

@@ -222,6 +222,14 @@ class SessionBar extends StatelessWidget {
                             controlling: controlling,
                             compact: compactChip,
                           ),
+                          // Task dp1 step 6: the way the session runs, once it
+                          // has settled — "Direct (UDP)" or "Direct (TCP)". The
+                          // compact bar (below 480 px) has no room for it, as
+                          // it has none for the logo below 320 px.
+                          if (!compactChip && session.way != null) ...[
+                            const SizedBox(width: 8),
+                            WayChip(way: session.way!),
+                          ],
                           if (!narrow) ...[
                             SizedBox(width: compactChip ? 4 : 6),
                             ClipboardChip(
@@ -521,6 +529,38 @@ class ModeChip extends StatelessWidget {
             fontSize: 11,
             fontWeight: FontWeight.w600,
             color: foreground,
+            height: 1.2,
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// The way chip (task dp1 step 6): the way the session runs — "Direct (UDP)"
+/// or "Direct (TCP)" — beside the mode chip, the same glass as the clipboard
+/// note. The compact bar hides it; the bar never wraps.
+class WayChip extends StatelessWidget {
+  const WayChip({super.key, required this.way});
+
+  final String way;
+
+  @override
+  Widget build(BuildContext context) {
+    return Semantics(
+      label: 'Way: $way',
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+        decoration: BoxDecoration(
+          color: const Color(0x24FFFFFF),
+          borderRadius: BorderRadius.circular(8),
+        ),
+        child: Text(
+          way,
+          style: const TextStyle(
+            fontSize: 11,
+            fontWeight: FontWeight.w600,
+            color: Colors.white,
             height: 1.2,
           ),
         ),

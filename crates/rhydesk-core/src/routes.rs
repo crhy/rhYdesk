@@ -24,10 +24,12 @@
 use std::io;
 use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
 use std::sync::mpsc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rhydesk_directory::{parse_route, ManualRoute, PeerRecord};
 use rhydesk_invite::EndpointHint;
+use rhydesk_quic;
+use rhydesk_transport::Link;
 
 // The interface enumeration lives in this core crate, which offers the same
 // addresses as post-handshake endpoint hints; the daemon and the CLI re-export
@@ -91,22 +93,54 @@ pub fn manual_route_candidates(record: &PeerRecord) -> Vec<SocketAddr> {
     out
 }
 
-/// Connect to `addr` with a bounded wait: the std connect is unbounded, so a
-/// dead candidate would hold the whole resolve. The connect runs on a helper
-/// thread and is abandoned when the timeout lands; the thread ends on its own
-/// when the OS gives up on the connect.
-pub fn connect_bounded(addr: SocketAddr, timeout: Duration) -> io::Result<TcpStream> {
+/// How long UDP gets before TCP joins the race (design direct-p2p.md §1): a
+/// host that answers on UDP is preferred, and one that does not costs only
+/// this much before the TCP way starts.
+pub const UDP_HEAD_START: Duration = Duration::from_millis(250);
+
+/// Connect to `addr` with a bounded wait, racing the QUIC way and the TCP way
+/// (design direct-p2p.md §1): UDP starts first and has [`UDP_HEAD_START`] to
+/// answer, TCP joins after that, and the first one that connects wins while
+/// the loser is closed by dropping its link. A host that only speaks TCP - an
+/// older version - is reached over TCP as always.
+pub fn connect_bounded(addr: SocketAddr, timeout: Duration) -> io::Result<Link> {
     let (tx, rx) = mpsc::channel();
+    let udp_tx = tx.clone();
     std::thread::spawn(move || {
-        let _ = tx.send(TcpStream::connect(addr));
+        let _ = udp_tx.send(rhydesk_quic::dial(addr).map(Link::quic));
     });
-    match rx.recv_timeout(timeout) {
-        // Session records are latency-bound (input, the tail of each frame):
-        // never let Nagle hold them back for an acknowledgement.
-        Ok(result) => result.and_then(|stream| stream.set_nodelay(true).map(|()| stream)),
-        Err(_) => Err(io::Error::new(
+
+    let started = Instant::now();
+    // UDP first, for its head start: a host that answers on UDP is preferred.
+    if let Ok(Ok(link)) = rx.recv_timeout(UDP_HEAD_START) {
+        return Ok(link);
+    }
+
+    // No answer on UDP yet: the TCP way joins, and the first one to connect
+    // wins. The loser is closed by dropping its link.
+    let tcp_tx = tx.clone();
+    std::thread::spawn(move || {
+        let _ = tcp_tx.send(TcpStream::connect(addr).and_then(|stream| {
+            // Session records are latency-bound (input, the tail of each
+            // frame): never let Nagle hold them back.
+            stream.set_nodelay(true).map(|()| Link::tcp(stream))
+        }));
+    });
+
+    let left = timeout.saturating_sub(started.elapsed());
+    match rx.recv_timeout(left) {
+        Ok(Ok(link)) => Ok(link),
+        Ok(Err(_)) => Err(io::Error::new(
+            io::ErrorKind::NotConnected,
+            format!("no way to {addr}"),
+        )),
+        Err(mpsc::RecvTimeoutError::Timeout) => Err(io::Error::new(
             io::ErrorKind::TimedOut,
             format!("connect to {addr} timed out"),
+        )),
+        Err(mpsc::RecvTimeoutError::Disconnected) => Err(io::Error::new(
+            io::ErrorKind::NotConnected,
+            format!("no way to {addr}"),
         )),
     }
 }
@@ -380,7 +414,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let peer = listener.local_addr().unwrap();
         let stream = connect_bounded(peer, Duration::from_secs(5)).unwrap();
-        assert!(stream.local_addr().is_ok());
+        assert!(stream.as_tcp().unwrap().local_addr().is_ok());
     }
 
     #[test]
@@ -388,7 +422,10 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let peer = listener.local_addr().unwrap();
         let stream = connect_bounded(peer, Duration::from_secs(5)).unwrap();
-        assert!(stream.nodelay().unwrap(), "TCP_NODELAY must be set");
+        assert!(
+            stream.as_tcp().unwrap().nodelay().unwrap(),
+            "TCP_NODELAY must be set"
+        );
     }
 
     #[test]
@@ -399,5 +436,30 @@ mod tests {
         // running beside this one.
         let dead = SocketAddr::from(([127, 0, 0, 1], 1));
         assert!(connect_bounded(dead, Duration::from_secs(5)).is_err());
+    }
+
+    /// Task dp1 step 7: a host that does not answer on UDP costs only the head
+    /// start; the TCP way joins and wins, and the session runs on it.
+    #[test]
+    fn udp_blocked_falls_back_to_tcp_in_under_one_second() {
+        // A UDP socket that is bound and never reads: the QUIC packets go
+        // nowhere, so the QUIC way never answers within the head start.
+        let udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let peer = udp.local_addr().unwrap();
+        let listener = TcpListener::bind(peer).unwrap();
+        let accept = std::thread::spawn(move || listener.accept().ok());
+
+        let started = Instant::now();
+        let stream = connect_bounded(peer, Duration::from_secs(5)).unwrap();
+        assert!(
+            stream.as_quic().is_none(),
+            "the blocked UDP way must lose to TCP"
+        );
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "the fallback took {elapsed:?}; the task bounds it at 1 s"
+        );
+        assert!(accept.join().unwrap().is_some());
     }
 }
