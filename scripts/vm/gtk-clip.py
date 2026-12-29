@@ -71,7 +71,12 @@ def main() -> int:
             answer(f"plain={plain.get_text()}")
         elif command == "focus":
             focused = window.get_focus()
-            answer("focus=" + ("password" if focused is password else "plain"))
+            if focused is password:
+                answer("focus=password")
+            elif focused is plain:
+                answer("focus=plain")
+            else:
+                answer("focus=none")
         elif command == "focuspassword":
             password.grab_focus()
             answer("focusset=password")

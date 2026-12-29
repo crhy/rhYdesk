@@ -24,16 +24,18 @@
 #   S6       the host reboots and its daemon comes back by itself (sysvinit, one
 #            daemon per user); the laptop reconnects, and a 60 s network cut
 #            leaves the session recovered or plainly ended with no stuck keys.
-# Evidence lands in build/reinstall-gate/, and a PASS line is written only when
-# every check holds. The VM disks live under /media/rhy/data and a cleanup trap
-# removes them, unless KEEP_WORKDIR=1 leaves them in place.
+# Evidence lands in build/reinstall-gate/<run stamp>/ (every run keeps its own
+# dated directory; nothing is deleted at start), and a PASS line is written only
+# when every check holds. The VM disks live under /media/rhy/data and a cleanup
+# trap removes them, unless KEEP_WORKDIR=1 leaves them in place.
 #
 # Usage: bash scripts/vm/reinstall-gate.sh
 set -u
 
 REPO_ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 VM_SCRIPTS="$REPO_ROOT/scripts/vm"
-EVIDENCE="$REPO_ROOT/build/reinstall-gate"
+EVIDENCE_BASE="$REPO_ROOT/build/reinstall-gate"
+EVIDENCE="$EVIDENCE_BASE/$(date +%Y%m%d-%H%M%S)"
 WORKDIR="${RHYDESK_VM_WORKDIR:-/media/rhy/data/rhYdesk-vms/rk12-gate}"
 CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-/media/rhy/data/rhydesk-target}"
 
@@ -76,8 +78,8 @@ HOST_PID=""
 LAP1_PID=""
 LAP2_PID=""
 
-rm -rf "$EVIDENCE"
 mkdir -p "$EVIDENCE" || { echo "cannot create $EVIDENCE" >&2; exit 1; }
+ln -sfn "$(basename "$EVIDENCE")" "$EVIDENCE_BASE/latest"
 GATE_LOG="$EVIDENCE/gate.log"
 : >"$GATE_LOG"
 
@@ -511,6 +513,9 @@ log "S5: Shift, Shift+Tab, copy both ways, resize and full screen"
 as_user_host 'python3 /tmp/key-state.py Shift_L > /tmp/rk12-keys-before.txt 2>&1' >/dev/null 2>&1 || true
 LAP2_XAUTH=$(XAUTHORITY_OF ssh_lap2)
 HOST_XAUTH=$(XAUTHORITY_OF ssh_host)
+log "S5: xauth host='$HOST_XAUTH' laptop='$LAP2_XAUTH'"
+ssh_host "DISPLAY=:0 XAUTHORITY=$HOST_XAUTH xdotool getdisplaygeometry 2>&1" >>"$GATE_LOG" 2>&1 || true
+as_user_host "DISPLAY=:0 XAUTHORITY=$HOST_XAUTH xdotool getdisplaygeometry 2>&1" >>"$GATE_LOG" 2>&1 || true
 ssh_lap2 "DISPLAY=:0 XAUTHORITY=$LAP2_XAUTH python3 /tmp/xwin-list.py" >"$WORKDIR/wins-lap2-before" 2>/dev/null \
     || fail "S5: window listing on the laptop failed"
 python3 "$VM_SCRIPTS/qmp-screendump.py" "$WORKDIR/qmp-lap2.sock" "$EVIDENCE/desktop-lap2-pre.ppm" >>"$GATE_LOG" 2>&1 \
@@ -582,6 +587,7 @@ paste_into() {
 ssh_host "DISPLAY=:0 XAUTHORITY=$HOST_XAUTH xdotool windowactivate --sync $HOST_GTK_WIN >/dev/null 2>&1 || true
     DISPLAY=:0 XAUTHORITY=$HOST_XAUTH xdotool mousemove $((GX + GW/2)) $PL_Y click 1 >/dev/null 2>&1 || true" >/dev/null 2>&1
 sleep 1
+log "S5: after click: active=$(ssh_host "DISPLAY=:0 XAUTHORITY=$HOST_XAUTH xdotool getactivewindow getwindowname 2>&1") mouse=$(ssh_host "DISPLAY=:0 XAUTHORITY=$HOST_XAUTH xdotool getmouselocation 2>&1")"
 gtk_cmd ssh_host /tmp/rk12-gtk focusplain
 sleep 1
 paste_into kbdtest
@@ -670,6 +676,7 @@ if [ "$FOCUS" != password ]; then
         gtk_cmd ssh_host /tmp/rk12-gtk focus
         gtk_wait ssh_host /tmp/rk12-gtk 20 "focus=" || true
         FOCUS=$(grep -o 'focus=.*' <<<"$GTK_OUT" | tail -1 | sed 's/^focus=//')
+        log "S5: shift-tab attempt $_: focus=$FOCUS"
         [ "$FOCUS" = password ] && break
     done
 fi
