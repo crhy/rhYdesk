@@ -181,6 +181,15 @@ gtk_wait() {  # sshfn dir marker tries; sets GTK_OUT
     return 1
 }
 
+xclip_probe() {  # sshfn: the machine's real X clipboard text, read outside the helper
+    "$1" 'python3 - <<PY 2>/dev/null
+import gi; gi.require_version("Gtk", "3.0")
+from gi.repository import Gtk, Gdk
+c = Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD)
+print(repr(c.wait_for_text()))
+PY'
+}
+
 find_viewer() {  # sshfn baseline_file
     "$1" "DISPLAY=:0 XAUTHORITY=$(XAUTHORITY_OF "$1") python3 /tmp/xwin-list.py 2>/dev/null" 2>/dev/null | awk -F '\t' '
         NR == FNR { seen[$1] = 1; next }
@@ -716,7 +725,17 @@ for _ in 1 2 3 4 5; do
     gtk_wait ssh_host /tmp/rk12-gtk 30 "clip=$LAP_COPY_TEXT" && break
     sleep 2
 done
-gtk_wait ssh_host /tmp/rk12-gtk 10 "clip=$LAP_COPY_TEXT" || fail "S5: the host's clipboard answer never came"
+gtk_wait ssh_host /tmp/rk12-gtk 10 "clip=$LAP_COPY_TEXT" || {
+    echo "--- host X clipboard:" >>"$GATE_LOG"
+    xclip_probe ssh_host >>"$GATE_LOG" 2>&1
+    echo "--- laptop X clipboard:" >>"$GATE_LOG"
+    xclip_probe ssh_lap2 >>"$GATE_LOG" 2>&1
+    echo "--- host daemon log:" >>"$GATE_LOG"
+    ssh_host 'tail -8 /tmp/rhydeskd.log' >>"$GATE_LOG" 2>&1
+    echo "--- laptop connect2 log:" >>"$GATE_LOG"
+    ssh_lap2 'tail -8 /tmp/rk12-connect2.log' >>"$GATE_LOG" 2>&1
+    fail "S5: the host's clipboard answer never came"
+}
 GOT_CLIP=$(grep -o 'clip=.*' <<<"$GTK_OUT" | tail -1 | sed 's/^clip=//')
 [ "$GOT_CLIP" = "$LAP_COPY_TEXT" ] || fail "S5: laptop copy did not reach the host ('$GOT_CLIP')"
 log "S5: the laptop's copy reached the host"
