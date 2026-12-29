@@ -14,10 +14,13 @@
 //! value into its prologue, so a man in the middle with two different exporter
 //! values fails the handshake.
 
-use std::io::{Read, Write};
-use std::net::UdpSocket;
+use std::future::Future;
+use std::io::{IoSliceMut, Read, Write};
+use std::net::{SocketAddr, UdpSocket};
+use std::pin::Pin;
 use std::sync::mpsc;
 use std::sync::{Arc, OnceLock};
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 pub mod candidates;
@@ -29,8 +32,8 @@ pub use opening::{Opener, FIRST_PHASE_MS, OPEN_INTERVAL_MS, OPEN_MAX_MS, SLOW_PH
 
 use quinn::crypto::rustls::QuicClientConfig;
 use quinn::{
-    ClientConfig, Connection, Endpoint, RecvStream, SendStream, ServerConfig, TokioRuntime,
-    TransportConfig,
+    AsyncTimer, AsyncUdpSocket, ClientConfig, Connection, Endpoint, RecvStream, Runtime,
+    SendStream, ServerConfig, TransportConfig, UdpPoller,
 };
 
 /// The runtime every QUIC operation runs on: one thread of its own, built once
@@ -46,9 +49,127 @@ fn runtime() -> &'static tokio::runtime::Runtime {
     })
 }
 
-/// The runtime handle quinn drives its sockets and timers with.
-fn quinn_runtime() -> Arc<TokioRuntime> {
-    Arc::new(TokioRuntime)
+/// The runtime handle quinn drives its sockets and timers with: this crate's
+/// own runtime, so the endpoint drivers, timers and socket polls live on the
+/// one thread of its own and never compete with the process's global tokio
+/// runtime. On quinn's `TokioRuntime` every endpoint driver task lands on the
+/// global runtime, and under a saturated machine - a full workspace test run,
+/// a busy daemon - those workers thrash: a handshake waits past the idle
+/// timeout and dies with `TimedOut` (task rf1). Spawning on `runtime()` keeps
+/// QUIC self-contained, as the crate doc says it is.
+fn quinn_runtime() -> Arc<dyn Runtime> {
+    Arc::new(OwnRuntime)
+}
+
+#[derive(Debug)]
+struct OwnRuntime;
+
+impl Runtime for OwnRuntime {
+    fn new_timer(&self, t: std::time::Instant) -> Pin<Box<dyn AsyncTimer>> {
+        Box::pin(OwnTimer(tokio::time::sleep_until(t.into())))
+    }
+
+    fn spawn(&self, future: Pin<Box<dyn Future<Output = ()> + Send>>) {
+        runtime().spawn(future);
+    }
+
+    fn wrap_udp_socket(&self, sock: UdpSocket) -> std::io::Result<Arc<dyn AsyncUdpSocket>> {
+        Ok(Arc::new(OwnSocket {
+            inner: quinn::udp::UdpSocketState::new((&sock).into())?,
+            io: tokio::net::UdpSocket::from_std(sock)?,
+        }))
+    }
+
+    fn now(&self) -> std::time::Instant {
+        tokio::time::Instant::now().into_std()
+    }
+}
+
+/// A sleep as quinn's timer: `Sleep` is `!Unpin`, so the projection is the
+/// field itself - a single-field newtype with no `Drop` and no self-reference.
+#[derive(Debug)]
+struct OwnTimer(tokio::time::Sleep);
+
+impl AsyncTimer for OwnTimer {
+    fn reset(self: Pin<&mut Self>, t: std::time::Instant) {
+        // A single-field newtype with no `Drop`: the pin projects straight
+        // through to the `Sleep` field, which is `!Unpin`.
+        let pinned: Pin<&mut tokio::time::Sleep> =
+            unsafe { Pin::new_unchecked(&mut self.get_unchecked_mut().0) };
+        pinned.reset(t.into());
+    }
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context) -> Poll<()> {
+        let pinned: Pin<&mut tokio::time::Sleep> =
+            unsafe { Pin::new_unchecked(&mut self.get_unchecked_mut().0) };
+        Future::poll(pinned, cx)
+    }
+}
+
+#[derive(Debug)]
+struct OwnSocket {
+    inner: quinn::udp::UdpSocketState,
+    io: tokio::net::UdpSocket,
+}
+
+impl AsyncUdpSocket for OwnSocket {
+    fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn UdpPoller>> {
+        Box::pin(OwnPoller { sock: self })
+    }
+
+    fn try_send(&self, transmit: &quinn::udp::Transmit) -> std::io::Result<()> {
+        self.io.try_io(tokio::io::Interest::WRITABLE, || {
+            self.inner.send((&self.io).into(), transmit)
+        })
+    }
+
+    fn poll_recv(
+        &self,
+        cx: &mut Context,
+        bufs: &mut [IoSliceMut<'_>],
+        meta: &mut [quinn::udp::RecvMeta],
+    ) -> Poll<std::io::Result<usize>> {
+        loop {
+            match self.io.poll_recv_ready(cx) {
+                Poll::Ready(Ok(())) => {}
+                Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
+                Poll::Pending => return Poll::Pending,
+            }
+            if let Ok(count) =
+                self.io.try_io(tokio::io::Interest::READABLE, || self.inner.recv((&self.io).into(), bufs, meta))
+            {
+                return Poll::Ready(Ok(count));
+            }
+        }
+    }
+
+    fn local_addr(&self) -> std::io::Result<SocketAddr> {
+        self.io.local_addr()
+    }
+
+    fn may_fragment(&self) -> bool {
+        self.inner.may_fragment()
+    }
+
+    fn max_transmit_segments(&self) -> usize {
+        self.inner.max_gso_segments()
+    }
+
+    fn max_receive_segments(&self) -> usize {
+        self.inner.gro_segments()
+    }
+}
+
+#[derive(Debug)]
+struct OwnPoller {
+    sock: Arc<OwnSocket>,
+}
+
+impl UdpPoller for OwnPoller {
+    fn poll_writable(self: Pin<&mut Self>, cx: &mut Context) -> Poll<std::io::Result<()>> {
+        let this = self.get_mut();
+        this.sock.io.poll_send_ready(cx)
+    }
 }
 
 /// A self-signed certificate for one endpoint: QUIC needs one, and the Noise
