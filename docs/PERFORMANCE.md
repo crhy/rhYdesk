@@ -29,7 +29,7 @@ done
 
 ### Loopback harness
 
-[crates/rhydesk-cli/tests/perf_input_to_display.rs](../crates/rhydesk-cli/tests/perf_input_to_display.rs) measures the whole chain on one machine: a real daemon hub on a private host Xvfb, a raw X11 viewer window on a private viewer Xvfb and one loopback session between them. A keystroke is timestamped where the controller hands it to the session; the run waits until the marker that keystroke painted is the red pixel the viewer blitted, then repeats for 24 keystrokes and 3 seconds of moving block. It reports input p50/p95/p99, delivered frames per second, gap p95/p99, freezes over 250 ms, wire bytes and host queue drops, and prints one [CSV](performance-results.csv) row.
+[crates/rhydesk-cli/tests/perf_input_to_display.rs](../crates/rhydesk-cli/tests/perf_input_to_display.rs) measures the whole chain on one machine: a real daemon hub on a private host Xvfb, a raw X11 viewer window on a private viewer Xvfb and one loopback session between them. A keystroke is timestamped where the controller hands it to the session; the run waits until the marker that keystroke painted is the red pixel the viewer blitted, then repeats for 24 keystrokes and 3 seconds of moving block. It reports input p50/p95/p99, delivered frames per second, gap p95/p99, the age of the frame on the window when it was shown, freezes over 250 ms, wire bytes and host queue drops, and prints one [CSV](performance-results.csv) row.
 
 ```sh
 RHYDESK_REQUIRE_XVFB=1 cargo test -p rhydesk-cli \
@@ -37,6 +37,35 @@ RHYDESK_REQUIRE_XVFB=1 cargo test -p rhydesk-cli \
 ```
 
 At cb1f7c9 on a Ryzen 7 7800X3D with rustc 1.99.1 and libvpx12, four runs under a load average of 7-9 gave input p50 44-50 ms, p95 77-88 ms and p99 81-95 ms, 30.2 delivered fps over 91 frames, gap p95 42-43 ms, no freeze and 85-90 kB of wire bytes. Capture is VP8 at 33 ms and 2,000 kbps, the display is 1024x768 and the route is 127.0.0.1, so these numbers bound what the application adds; they are not comparable with the vendor's 53.22 fps at 2560x1440 over 240 ms.
+
+### Task dp4: input, video and clipboard on their own streams
+
+[Task dp4](https://github.com/crhy/rhYdesk/issues/34) runs the session's classes on separate streams of one QUIC connection: input on the highest priority, one stream per video frame, clipboard on the lowest ([design §8](design/direct-p2p.md), [session.rs](../crates/rhydesk-daemon/src/session.rs)). A controller that never announced `mux`, and TCP, keep the single stream task dp1 shipped. The [mux test](../crates/rhydesk-daemon/tests/mux_streams.rs) runs the same backlog of eight 400 kB frames and the same keystroke on all three routes: the key waited for 0 frames muxed and 1 on the other two, and landed in 2.1 ms while a 20 MB clipboard copy was still going.
+
+The numbers below are medians of five runs of the [harness](../crates/rhydesk-cli/tests/perf_input_to_display.rs) on loopback at 1024x768, VP8 at 20 Mbps, 24 keystrokes then 3 s of motion. Without root the namespace qdisc is out of reach, so the harness shapes the link itself: `RHYDESK_DELAY_MS`, `RHYDESK_JITTER_MS` and `RHYDESK_LOSS_PERMILLE` delay, spread and drop frames after they leave the host, which is what a constrained link does to the viewer's read pace.
+
+| Link | Transport | Input p50 | p95 | p99 | Unique fps | Shown frame age p95 | Wire bytes | Recovery after the narrow step |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| none | TCP, one stream | 22 ms | 31 ms | 37 ms | 61.6 | 0 ms | 1.15 MB | 18.0 s |
+| none | QUIC, muxed | 21 ms | 33 ms | 45 ms | 61.1 | 0 ms | 3.37 MB | 0 ms |
+| 60 ms, 10 ms jitter, 1% loss | TCP | 87 ms | 108 ms | 110 ms | 61.6 | 9 ms | 1.14 MB | 17.8 s |
+| 60 ms, 10 ms jitter, 1% loss | QUIC | 82 ms | 97 ms | 104 ms | 59.9 | 4 ms | 3.32 MB | 0 ms |
+| 100 ms, 0.5% loss | TCP | 123 ms | 138 ms | 141 ms | 61.1 | 4 ms | 1.16 MB | 18.1 s |
+| 100 ms, 0.5% loss | QUIC | 123 ms | 133 ms | 137 ms | 60.4 | 0 ms | 3.32 MB | 0 ms |
+| 240 ms | TCP | 266 ms | 278 ms | 282 ms | 61.8 | 3 ms | 1.15 MB | 17.8 s |
+| 240 ms | QUIC | 264 ms | 272 ms | 277 ms | 60.9 | 0 ms | 3.29 MB | 0 ms |
+
+Input p95 is 2-10% lower on the muxed link once the link is delayed, and the frame on the window is never older than the link itself. On a clean loopback the two are a wash, within run-to-run noise. The cost is wire bytes: the muxed host keeps its 20 Mbps bitrate because its queue never ages - stale frames are dropped instead of queued - so it sends about three times what the single stream sends while the viewer reads at 2 Mbit/s. The single stream's host narrows to the 250 kbps floor and then takes about 18 s to climb back, which misses the one second target in [#34](https://github.com/crhy/rhYdesk/issues/34); the muxed host never narrows, so it recovers immediately and pays in bytes.
+
+The sender's congestion controller makes no measurable difference here. Three runs each, medians:
+
+| Link | Cubic | BBR | New Reno |
+| --- | ---: | ---: | ---: |
+| none, input p95 | 34 ms | 32 ms | 34 ms |
+| 60 ms, 1% loss, input p95 | 98 ms | 95 ms | 94 ms |
+| 240 ms, input p95 | 276 ms | 272 ms | 274 ms |
+
+The spread is inside the run-to-run noise, and the harness drops frames after quinn has already sent them, so the controller only ever sees a lossless path. A real loss response needs a qdisc, which needs root, or a socket small enough to overflow.
 
 ### Competitor reference
 

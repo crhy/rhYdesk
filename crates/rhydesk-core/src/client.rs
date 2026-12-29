@@ -217,6 +217,9 @@ fn join_mesh_with_ticket(
         name: None,
         mesh_only: false,
         probe: false,
+        // A mesh key request asks nothing of the classes, so it stays on the
+        // one stream it arrived on.
+        mux: false,
     };
     write_bounded(&mut stream, &serde_json::to_vec(&hello)?, HELLO_MAX_BYTES)?;
     let ack_bytes = read_bounded(&mut stream, HELLO_MAX_BYTES)?;
@@ -751,6 +754,9 @@ pub fn handshake_candidate(
         name: None,
         mesh_only,
         probe: false,
+        // On a QUIC connection the classes run on separate streams (task dp4);
+        // the daemon reads this to know whether sides follow. TCP always says no.
+        mux: stream.as_quic().is_some(),
     };
     write_bounded(&mut stream, &serde_json::to_vec(&hello)?, HELLO_MAX_BYTES)?;
     let ack_bytes = read_bounded(&mut stream, HELLO_MAX_BYTES)?;

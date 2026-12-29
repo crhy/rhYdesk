@@ -171,6 +171,7 @@ fn an_unknown_kind_between_frames_is_ignored_and_both_frames_arrive() {
             true,
             None,
             false,
+            None,
         )
         .expect("the viewer pumps");
     assert_eq!(
