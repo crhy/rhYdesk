@@ -555,9 +555,9 @@ gtk_cmd ssh_host /tmp/rk12-gtk clear
 HOST_GTK_WIN=$(ssh_host "DISPLAY=:0 XAUTHORITY=$HOST_XAUTH wmctrl -l -p 2>/dev/null | grep -i 'rk12 GTK' | awk '{print \$1; exit}'")
 [ -n "$HOST_GTK_WIN" ] || fail "S5: the GTK helper's window is not on the host"
 # The desktop's own rhYdesk window sits over the helper's fields and takes the
-# clicks and keys; move it to the lower right and raise the helper above it.
+# clicks and keys; close it (the daemon is a separate service) and raise the helper.
 RH_WIN=$(ssh_host "DISPLAY=:0 XAUTHORITY=$HOST_XAUTH wmctrl -l -p 2>/dev/null | grep -i 'rhYdesk' | grep -v 'GTK' | awk '{print \$1; exit}'")
-[ -n "$RH_WIN" ] && ssh_host "DISPLAY=:0 XAUTHORITY=$HOST_XAUTH wmctrl -i -r $RH_WIN -e 0,560,400,400,300 >/dev/null 2>&1" >/dev/null 2>&1
+[ -n "$RH_WIN" ] && ssh_host "DISPLAY=:0 XAUTHORITY=$HOST_XAUTH wmctrl -i -r $RH_WIN -c >/dev/null 2>&1" >/dev/null 2>&1
 ssh_host "DISPLAY=:0 XAUTHORITY=$HOST_XAUTH wmctrl -i -r $HOST_GTK_WIN -b add,above >/dev/null 2>&1" >/dev/null 2>&1
 GEO=$(ssh_host "DISPLAY=:0 XAUTHORITY=$HOST_XAUTH xdotool getwindowgeometry --shell $HOST_GTK_WIN" \
     | awk -F= '/^X=/{x=$2} /^Y=/{y=$2} /^WIDTH=/{w=$2} END{print x, y, w}')
