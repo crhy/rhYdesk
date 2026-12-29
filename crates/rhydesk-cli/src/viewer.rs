@@ -31,12 +31,13 @@ use std::path::Path;
 use std::ptr;
 
 use rhydesk_daemon::protocol::{
-    clipboard_messages, clipboard_payload, message_kind, ClipboardReassembler, FrameAssembler,
-    InputEvent, MouseButton, Warning, CODEC_H264, CODEC_VP8, CODEC_VP9, KIND_CLIPBOARD, KIND_FRAME,
-    KIND_INPUT, KIND_WARNING, WARNING_MAX_BYTES,
+    clipboard_messages, clipboard_payload, message_kind, ClipboardReassembler, Frame,
+    FrameAssembler, InputEvent, MouseButton, Warning, CODEC_H264, CODEC_VP8, CODEC_VP9,
+    KIND_CLIPBOARD, KIND_FRAME, KIND_INPUT, KIND_WARNING, SIDE_CLIPBOARD, SIDE_INPUT,
+    SIDE_PRIORITY_CLIPBOARD, SIDE_PRIORITY_INPUT, SIDE_VIDEO, WARNING_MAX_BYTES,
 };
 use rhydesk_session::{ClipboardSync, DecodedFrame, StreamCodec, VideoDecoder, PUMP_INTERVAL};
-use rhydesk_transport::{Link, Session, TransportError};
+use rhydesk_transport::{write_record, Link, Session, TransportError};
 
 use crate::connect::session_error;
 use crate::CliError;
@@ -359,6 +360,218 @@ enum ViewerAction {
     Close,
 }
 
+/// One thing that arrived on a QUIC session's side streams (task dp4, design
+/// direct-p2p.md §8): a whole video frame the host sent on its own stream, or
+/// clipboard text the host sent on its own lowest-priority stream.
+pub enum FrameFeedItem {
+    /// A complete frame, assembled from the stream that carried it.
+    Frame(Frame),
+    /// Text the host copied, reassembled from its chunks.
+    Text(String),
+}
+
+/// The streams a QUIC session runs the classes on (task dp4): frames and
+/// clipboard text arrive on streams the host opened, and a reader thread hands
+/// them to the poll loop through `fd`, so the loop never waits on one stream.
+pub struct ViewerSides {
+    /// The pipe the reader signals and the channel the frames travel on.
+    pub feed: FrameFeed,
+    /// Input leaves on this stream, the highest priority: a key never waits
+    /// behind a frame.
+    pub input: Link,
+}
+
+/// A reader thread's handoff: `fd` is a pipe the thread writes one byte to per
+/// delivered item, so the poll loop wakes on it.
+pub struct FrameFeed {
+    /// The pipe's read end, polled beside the X connection and the session.
+    pub fd: raw::c_int,
+    /// The items the thread delivered.
+    pub rx: std::sync::mpsc::Receiver<FrameFeedItem>,
+}
+
+impl ViewerSides {
+    /// Open the session's side streams on a QUIC connection (task dp4): input on
+    /// the highest priority, clipboard on the lowest, and a reader thread that
+    /// takes the streams the host opens - one per video frame, plus its own
+    /// clipboard stream - assembles each frame and hands it to the poll loop.
+    pub fn open(link: &Link) -> Result<Self, CliError> {
+        let input = link.side(SIDE_PRIORITY_INPUT)?;
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut pipe = [0i32; 2];
+        // SAFETY: pipe2 with O_NONBLOCK is available on every Unix this runs on;
+        // the two descriptors are the pipe's read and write ends.
+        let rc = unsafe { libc::pipe2(pipe.as_mut_ptr(), libc::O_NONBLOCK) };
+        if rc != 0 {
+            return Err(CliError::Io(std::io::Error::last_os_error()));
+        }
+        let wake_fd = pipe[1];
+        let reader = link.duplicate()?;
+        std::thread::spawn(move || {
+            let stream = reader;
+            let mut assembler = FrameAssembler::new();
+            let mut clipboard_reassembler = ClipboardReassembler::default();
+            let mut record = Vec::new();
+            loop {
+                let Ok(mut accepted) = stream.accept_side() else {
+                    return;
+                };
+                // The first record says what the stream carries.
+                let Some(len) = read_side_record(&mut accepted, &mut record) else {
+                    return;
+                };
+                record.truncate(len);
+                let class = record[0];
+                record.drain(..1);
+                match class {
+                    // The first record is the class's first message too, so it
+                    // joins the stream's own reads instead of being dropped.
+                    SIDE_VIDEO => {
+                        if feed_video(&record, &mut assembler, &tx, wake_fd).is_err() {
+                            return;
+                        }
+                        while let Some(len) = read_side_record(&mut accepted, &mut record) {
+                            record.truncate(len);
+                            // Every record on a side stream carries the class.
+                            record.drain(..1);
+                            if feed_video(&record, &mut assembler, &tx, wake_fd).is_err() {
+                                return;
+                            }
+                        }
+                    }
+                    SIDE_CLIPBOARD => {
+                        if feed_clipboard(&record, &mut clipboard_reassembler, &tx, wake_fd)
+                            .is_err()
+                        {
+                            return;
+                        }
+                        while let Some(len) = read_side_record(&mut accepted, &mut record) {
+                            record.truncate(len);
+                            record.drain(..1);
+                            if feed_clipboard(&record, &mut clipboard_reassembler, &tx, wake_fd)
+                                .is_err()
+                            {
+                                return;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        });
+        Ok(Self {
+            feed: FrameFeed { fd: pipe[0], rx },
+            input,
+        })
+    }
+}
+
+/// Hand one video record to the assembler and, when the frame is complete, to
+/// the poll loop (task dp4).
+fn feed_video(
+    record: &[u8],
+    assembler: &mut FrameAssembler,
+    tx: &std::sync::mpsc::Sender<FrameFeedItem>,
+    wake_fd: raw::c_int,
+) -> Result<(), CliError> {
+    if let Ok(Some(frame)) = assembler.feed(record) {
+        notify(tx, wake_fd, FrameFeedItem::Frame(frame))?;
+    }
+    Ok(())
+}
+
+/// Hand one clipboard record to the reassembler and, when the copy is whole, to
+/// the poll loop (task dp4).
+fn feed_clipboard(
+    record: &[u8],
+    reassembler: &mut ClipboardReassembler,
+    tx: &std::sync::mpsc::Sender<FrameFeedItem>,
+    wake_fd: raw::c_int,
+) -> Result<(), CliError> {
+    if let Ok(payload) = clipboard_payload(record) {
+        if let Some(text) = reassembler.push(payload) {
+            notify(tx, wake_fd, FrameFeedItem::Text(text))?;
+        }
+    }
+    Ok(())
+}
+
+/// Read one record off a side stream, returning its length, or `None` when the
+/// stream ended (task dp4): the host finishes a frame's stream when it drops it,
+/// which is how a frame the viewer waited for too long is cancelled.
+fn read_side_record(stream: &mut Link, record: &mut Vec<u8>) -> Option<usize> {
+    rhydesk_transport::read_record(stream, record).ok()
+}
+
+/// Hand one item to the poll loop and wake it through the pipe.
+fn notify(
+    tx: &std::sync::mpsc::Sender<FrameFeedItem>,
+    fd: raw::c_int,
+    item: FrameFeedItem,
+) -> Result<(), CliError> {
+    if tx.send(item).is_err() {
+        return Err(CliError::Io(std::io::Error::new(
+            std::io::ErrorKind::BrokenPipe,
+            "the viewer's poll loop ended",
+        )));
+    }
+    // SAFETY: the pipe is non-blocking and its buffer holds far more than one
+    // byte; a full buffer means the loop has not drained it yet.
+    let byte = [1u8];
+    unsafe {
+        libc::write(fd, byte.as_ptr().cast(), 1);
+    };
+    Ok(())
+}
+
+/// Send the events this pass collected (task dp4): a run of mouse movements
+/// keeps only its newest position, so a slow link carries where the pointer is
+/// now and not every place it passed through, while keys, buttons and text keep
+/// their order - a movement followed by a click still arrives in that order.
+/// On a QUIC session the events ride the input stream, the highest priority, so
+/// they never wait behind a frame; on TCP they ride the session as before.
+fn flush_input(
+    session: &mut Session<Link>,
+    sides: Option<&mut ViewerSides>,
+    pending: &mut Vec<InputEvent>,
+) -> Result<(), CliError> {
+    if pending.is_empty() {
+        return Ok(());
+    }
+    let mut out: Vec<InputEvent> = Vec::with_capacity(pending.len());
+    for event in pending.drain(..) {
+        if matches!(event, InputEvent::PointerMove { .. }) {
+            if let Some(last) = out.last_mut() {
+                if matches!(last, InputEvent::PointerMove { .. }) {
+                    *last = event;
+                    continue;
+                }
+            }
+        }
+        out.push(event);
+    }
+    match sides {
+        Some(sides) => {
+            for event in out {
+                let mut encoded = vec![KIND_INPUT];
+                encoded.extend_from_slice(&serde_json::to_vec(&event)?);
+                let mut record = Vec::with_capacity(1 + encoded.len());
+                record.push(SIDE_INPUT);
+                record.extend_from_slice(&encoded);
+                write_record(&mut sides.input, &record)?;
+            }
+        }
+        None => {
+            for event in out {
+                let mut encoded = vec![KIND_INPUT];
+                encoded.extend_from_slice(&serde_json::to_vec(&event)?);
+                session.send(&encoded)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Maps X events to protocol input, holding the pointer-dedup state.
 struct InputRouter {
     wm_delete: u64,
@@ -535,7 +748,8 @@ impl Window {
     /// `save` names a path that receives every decoded frame as a PPM image;
     /// `clipboard` starts the session's clipboard worker on this window's
     /// display (issue #20), which polls the desktop clipboard, puts the peer's
-    /// text on it and reports local copies to the peer.
+    /// text on it and reports local copies to the peer; `sides` are the QUIC
+    /// session's side streams (task dp4), when the session runs them.
     pub fn pump(
         &mut self,
         session: &mut Session<Link>,
@@ -543,6 +757,7 @@ impl Window {
         control: bool,
         save: Option<&Path>,
         clipboard: bool,
+        mut sides: Option<&mut ViewerSides>,
     ) -> Result<u64, CliError> {
         let mut assembler = FrameAssembler::new();
         let mut decoder: Option<(u8, VideoDecoder)> = None;
@@ -554,11 +769,18 @@ impl Window {
         // Task rk3b step 6: a copy over the single-message bound arrives as
         // several chunks; the reassembler collects them into one text.
         let mut clipboard_reassembler = ClipboardReassembler::default();
+        // Task dp4: mouse movement keeps only the newest position of a burst, so
+        // a slow link carries where the pointer is now and not every place it
+        // passed through; keys, buttons and text keep their order.
+        let mut pending_input: Vec<InputEvent> = Vec::new();
         let wait_ms: raw::c_int = if worker.is_some() {
             PUMP_INTERVAL.as_millis() as raw::c_int
         } else {
             -1
         };
+        // Three descriptors, whichever are absent carry -1 and poll reports
+        // POLLNVAL for them: the X connection is always there, the session
+        // socket only on TCP, the frame pipe only on a QUIC session (task dp4).
         let mut fds = [
             PollFd {
                 fd: self.fd,
@@ -570,15 +792,33 @@ impl Window {
                 events: POLLIN,
                 revents: 0,
             },
+            PollFd {
+                fd: sides.as_ref().map_or(-1, |sides| sides.feed.fd),
+                events: POLLIN,
+                revents: 0,
+            },
         ];
+        let nfds: raw::c_ulong = 3;
 
         loop {
             // A copy on this computer leaves for the peer while the session
             // holds clipboard: one message when it fits, several chunked ones
             // up to the 1 MB total when it does not (task rk3b step 6).
             if let Some(text) = worker.as_ref().and_then(ClipboardSync::take_local_change) {
-                for encoded in clipboard_messages(&text)? {
-                    session.send(&encoded)?;
+                if let Some(sides) = sides.as_deref_mut() {
+                    // One stream per copy, finished when the copy ends, so the
+                    // reader thread moves on to the next frame.
+                    let mut stream = sides.input.side(SIDE_PRIORITY_CLIPBOARD)?;
+                    for encoded in clipboard_messages(&text)? {
+                        let mut record = Vec::with_capacity(1 + encoded.len());
+                        record.push(SIDE_CLIPBOARD);
+                        record.extend_from_slice(&encoded);
+                        write_record(&mut stream, &record)?;
+                    }
+                } else {
+                    for encoded in clipboard_messages(&text)? {
+                        session.send(&encoded)?;
+                    }
                 }
             }
 
@@ -587,17 +827,18 @@ impl Window {
                 let mut event = XEventUnion { kind: 0 };
                 // SAFETY: an event is pending, so XNextEvent will not block.
                 unsafe { XNextEvent(self.display, &mut event) };
-                if !self.handle_event(&mut event, control, session)? {
+                if !self.handle_event(&mut event, control, &mut pending_input)? {
                     break;
                 }
             }
             if self.closed {
                 break;
             }
+            flush_input(session, sides.as_deref_mut(), &mut pending_input)?;
 
-            // Wait for the X connection or the session socket.
-            // SAFETY: fds points at two valid descriptors.
-            let ready = unsafe { poll(fds.as_mut_ptr(), 2, wait_ms) };
+            // Wait for the X connection, the session socket and the frame pipe.
+            // SAFETY: fds points at `nfds` valid descriptors.
+            let ready = unsafe { poll(fds.as_mut_ptr(), nfds, wait_ms) };
             if ready < 0 {
                 return Err(CliError::Io(std::io::Error::last_os_error()));
             }
@@ -605,7 +846,12 @@ impl Window {
             // with records still buffered is drained first, so the last frames
             // the peer sent before closing are blitted (task dp2 step 5).
             if (fds[0].revents & (POLLERR | POLLHUP) != 0 && fds[0].revents & POLLIN == 0)
-                || (fds[1].revents & (POLLERR | POLLHUP) != 0 && fds[1].revents & POLLIN == 0)
+                || (fds[1].fd >= 0
+                    && fds[1].revents & (POLLERR | POLLHUP) != 0
+                    && fds[1].revents & POLLIN == 0)
+                || (fds[2].fd >= 0
+                    && fds[2].revents & (POLLERR | POLLHUP) != 0
+                    && fds[2].revents & POLLIN == 0)
             {
                 break;
             }
@@ -616,21 +862,50 @@ impl Window {
                 let mut event = XEventUnion { kind: 0 };
                 // SAFETY: the fd is readable, so an event is available.
                 unsafe { XNextEvent(self.display, &mut event) };
-                if !self.handle_event(&mut event, control, session)? {
+                if !self.handle_event(&mut event, control, &mut pending_input)? {
                     break;
                 }
                 while !self.closed && unsafe { XPending(self.display) } > 0 {
                     let mut event = XEventUnion { kind: 0 };
                     // SAFETY: an event is pending.
                     unsafe { XNextEvent(self.display, &mut event) };
-                    if !self.handle_event(&mut event, control, session)? {
+                    if !self.handle_event(&mut event, control, &mut pending_input)? {
                         break;
                     }
                 }
+                flush_input(session, sides.as_deref_mut(), &mut pending_input)?;
             }
 
             if self.closed {
                 break;
+            }
+
+            // Task dp4: frames and clipboard text the host sent on their own
+            // streams arrive through the reader thread's pipe. The loop blits
+            // them here and never waits on a single stream, so a frame the host
+            // cancelled costs nothing but the stream it rode.
+            if fds[2].fd >= 0 && fds[2].revents & POLLIN != 0 {
+                let mut pipe = [0u8; 64];
+                // SAFETY: the pipe is non-blocking and readable, so this read
+                // returns what is buffered.
+                let read = unsafe { libc::read(fds[2].fd, pipe.as_mut_ptr().cast(), pipe.len()) };
+                if read > 0 {
+                    if let Some(sides) = sides.as_deref_mut() {
+                        while let Ok(item) = sides.feed.rx.try_recv() {
+                            match item {
+                                FrameFeedItem::Text(text) => {
+                                    if let Some(worker) = worker.as_ref() {
+                                        worker.set_remote(text);
+                                    }
+                                }
+                                FrameFeedItem::Frame(frame) => {
+                                    frames += 1;
+                                    self.show_frame(&mut decoder, frame, save)?;
+                                }
+                            }
+                        }
+                    }
+                }
             }
 
             if fds[1].revents & POLLIN != 0 {
@@ -679,35 +954,7 @@ impl Window {
                         }
                         if let Some(frame) = assembler.feed(&message).map_err(session_error)? {
                             frames += 1;
-                            // The host may switch codec when a session starts
-                            // (H.264 on NVENC hosts): follow each frame's codec.
-                            if decoder.as_ref().map(|(codec, _)| *codec) != Some(frame.codec) {
-                                let Some(codec) = stream_codec(frame.codec) else {
-                                    return Err(CliError::Protocol(format!(
-                                        "unknown frame codec {}",
-                                        frame.codec
-                                    )));
-                                };
-                                decoder = Some((frame.codec, VideoDecoder::new(codec)?));
-                            }
-                            // A frame whose reference frame was dropped from
-                            // the daemon's queue is undecodable. Skip it and
-                            // don't end the session, wait for the next keyframe
-                            // (VP8/VP9 outputs one periodically; H.264 streams recover
-                            // within one intra-refresh period).
-                            if let Ok(decoded) = decoder
-                                .as_mut()
-                                .expect("decoder set above")
-                                .1
-                                .decode(&frame.bytes)
-                            {
-                                if let Some(screen) = decoded.last() {
-                                    self.blit(screen)?;
-                                    if let Some(path) = save {
-                                        save_frame(path, screen)?;
-                                    }
-                                }
-                            }
+                            self.show_frame(&mut decoder, frame, save)?;
                         }
                     }
                     Err(TransportError::Closed) => break,
@@ -720,13 +967,48 @@ impl Window {
         Ok(frames)
     }
 
+    /// Decode and blit one whole frame: the host may switch codec when a
+    /// session starts (H.264 on NVENC hosts), so each frame's codec is followed,
+    /// and a frame whose reference was dropped from the daemon's queue is
+    /// skipped, never fatal (issue #17).
+    fn show_frame(
+        &mut self,
+        decoder: &mut Option<(u8, VideoDecoder)>,
+        frame: Frame,
+        save: Option<&Path>,
+    ) -> Result<(), CliError> {
+        if decoder.as_ref().map(|(codec, _)| *codec) != Some(frame.codec) {
+            let Some(codec) = stream_codec(frame.codec) else {
+                return Err(CliError::Protocol(format!(
+                    "unknown frame codec {}",
+                    frame.codec
+                )));
+            };
+            *decoder = Some((frame.codec, VideoDecoder::new(codec)?));
+        }
+        if let Ok(decoded) = decoder
+            .as_mut()
+            .expect("decoder set above")
+            .1
+            .decode(&frame.bytes)
+        {
+            if let Some(screen) = decoded.last() {
+                self.blit(screen)?;
+                if let Some(path) = save {
+                    save_frame(path, screen)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Handle one X event, sending input when granted. Returns false when the
     /// viewer should close.
     fn handle_event(
         &mut self,
         event: &mut XEventUnion,
         control: bool,
-        session: &mut Session<Link>,
+        pending_input: &mut Vec<InputEvent>,
     ) -> Result<bool, CliError> {
         let mut keysym = 0u32;
         let mut text = String::new();
@@ -759,9 +1041,7 @@ impl Window {
             }
             Some(ViewerAction::Input(input)) => {
                 if control {
-                    let mut encoded = vec![KIND_INPUT];
-                    encoded.extend_from_slice(&serde_json::to_vec(&input)?);
-                    session.send(&encoded)?;
+                    pending_input.push(input);
                 }
                 Ok(true)
             }
@@ -1568,6 +1848,7 @@ mod tests {
             ticket: false,
             name: None,
             mesh_only: false,
+            mux: false,
             probe: false,
         };
         write_bounded(
