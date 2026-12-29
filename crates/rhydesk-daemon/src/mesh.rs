@@ -21,6 +21,8 @@
 //! the same state.
 
 use std::net::TcpStream;
+
+use rhydesk_transport::Link;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc;
@@ -179,7 +181,7 @@ const FIRST_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(60);
 pub struct MeshRun {
     pub member: MeshMember,
     pub node: Arc<Node>,
-    pub sessions: mpsc::Receiver<TcpStream>,
+    pub sessions: mpsc::Receiver<Link>,
 }
 
 /// Bring the node up on its state directory within `timeout`, then listen on
@@ -224,7 +226,7 @@ fn bring_up(
     let (sessions_tx, sessions_rx) = mpsc::channel();
     thread::spawn(move || {
         while let Ok(stream) = listener.accept() {
-            if sessions_tx.send(stream).is_err() {
+            if sessions_tx.send(Link::tcp(stream)).is_err() {
                 break;
             }
         }

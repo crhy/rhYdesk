@@ -46,7 +46,7 @@ unsafe impl Send for SendWindow {}
 #[cfg(target_os = "linux")]
 fn pump_viewer(mut window: SendWindow, mut established: rhydesk_core::client::Established) -> u64 {
     let session = &mut established.session;
-    let fd = established.viewer_stream.as_raw_fd();
+    let fd = established.viewer_stream.as_tcp().unwrap().as_raw_fd();
     window
         .0
         .pump(session, fd, true, None, true)
@@ -139,7 +139,11 @@ fn linux_main() {
                 mesh_join: None,
             },
             &mut |_| {},
-            Arc::new(std::net::TcpStream::connect),
+            Arc::new(|addr: std::net::SocketAddr| {
+                Ok(rhydesk_transport::Link::tcp(std::net::TcpStream::connect(
+                    addr,
+                )?))
+            }),
         )
         .expect("the session establishes");
         println!(

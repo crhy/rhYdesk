@@ -35,8 +35,8 @@ struct SendViewerWindow(Window);
 unsafe impl Send for SendViewerWindow {}
 
 fn pump_viewer(mut window: SendViewerWindow, mut established: Established) -> u64 {
-    let session: &mut Session<std::net::TcpStream> = &mut established.session;
-    let fd = established.viewer_stream.as_raw_fd();
+    let session: &mut Session<rhydesk_transport::Link> = &mut established.session;
+    let fd = established.viewer_stream.as_tcp().unwrap().as_raw_fd();
     window
         .0
         .pump(session, fd, true, None, true)
@@ -154,7 +154,11 @@ fn the_refused_stranger_prints_exactly_one_warning_line() {
             mesh_join: None,
         },
         &mut |_| {},
-        std::sync::Arc::new(std::net::TcpStream::connect),
+        std::sync::Arc::new(|addr: std::net::SocketAddr| {
+            Ok(rhydesk_transport::Link::tcp(std::net::TcpStream::connect(
+                addr,
+            )?))
+        }),
     )
     .expect("the session establishes");
 
@@ -203,7 +207,11 @@ fn the_refused_stranger_prints_exactly_one_warning_line() {
                 mesh_join: None,
             },
             &mut |_| {},
-            std::sync::Arc::new(std::net::TcpStream::connect),
+            std::sync::Arc::new(|addr: std::net::SocketAddr| {
+                Ok(rhydesk_transport::Link::tcp(std::net::TcpStream::connect(
+                    addr,
+                )?))
+            }),
         )
         .is_err(),
         "the stranger was not refused"

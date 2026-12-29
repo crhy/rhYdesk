@@ -18,7 +18,7 @@
 //! session, and teardown always releases input, hides the strip and
 //! unregisters.
 
-use std::net::{Shutdown, SocketAddr, TcpStream};
+use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::Arc;
@@ -30,7 +30,7 @@ use rhydesk_identity::{DeviceId, VerifyingKey};
 #[cfg(any(target_os = "windows", all(unix, not(target_os = "android"))))]
 use rhydesk_session::ClipboardSync;
 use rhydesk_session::PUMP_INTERVAL;
-use rhydesk_transport::{accept, read_record, Session, SessionConfig, TransportError};
+use rhydesk_transport::{accept, read_record, Link, Session, SessionConfig, TransportError};
 
 use crate::attempts::{Attempt, AttemptReason};
 use crate::consent::{parse_scope_names, scope_names, ConsentDecision, ConsentRequest};
@@ -105,7 +105,7 @@ fn peer_label(peer_addr: SocketAddr) -> String {
 
 /// Run one controller session to completion over `stream`.
 pub fn handle_connection(
-    mut stream: TcpStream,
+    mut stream: Link,
     peer_addr: SocketAddr,
     service_port: u16,
     hub: DaemonHub,
@@ -113,7 +113,7 @@ pub fn handle_connection(
     source: Arc<dyn FrameSource>,
     sink: Arc<dyn InputSink>,
 ) -> Result<(), DaemonError> {
-    stream.set_nonblocking(false)?;
+    stream.set_blocking(true)?;
     stream.set_read_timeout(Some(STREAM_TIMEOUT))?;
 
     // The bounded plaintext hello: the controller claims its identity key.
@@ -311,9 +311,9 @@ pub fn handle_connection(
     // while the pump is blocked on a send over a slow link (task rd22). A
     // second duplicate feeds the session's socket watcher (task rd33), and a
     // third cuts the watcher at session end.
-    let control = stream.try_clone()?;
-    let watch = stream.try_clone()?;
-    let watch_cut = stream.try_clone()?;
+    let control = stream.duplicate()?;
+    let mut watch = stream.duplicate()?;
+    let watch_cut = stream.duplicate()?;
     // The daemon's own port, given by the caller: a mesh session arrives on a
     // tsnet socketpair, which has no local address of its own. The endpoint
     // hints name concrete addresses at this port.
@@ -325,7 +325,7 @@ pub fn handle_connection(
     let mut session = accept(
         hub.identity(),
         hub.static_keys(),
-        &SessionConfig::new(verifying_key),
+        &SessionConfig::new(verifying_key).with_prologue_extra(stream.prologue_extra()),
         stream,
     )?;
 
@@ -685,7 +685,7 @@ pub fn handle_connection(
     // Detach the wake sender and end the socket watcher: its read returns at
     // once and the thread joins cleanly (task rd33).
     source.set_wake(None);
-    let _ = watch_cut.shutdown(Shutdown::Both);
+    let _ = watch_cut.shutdown();
     let _ = watcher.join();
     match outcome {
         Ok(()) => println!(
@@ -704,7 +704,7 @@ pub fn handle_connection(
 /// Send the host's endpoint hints, best effort (design 04). A host with no
 /// usable interface, an over-long list or a broken stream simply offers
 /// nothing; the session continues either way.
-fn offer_endpoint_hints(session: &mut Session<TcpStream>, service_port: u16) {
+fn offer_endpoint_hints(session: &mut Session<Link>, service_port: u16) {
     let hints = endpoint_hints(&crate::iface::interface_addresses(), service_port);
     if hints.is_empty() {
         return;
@@ -771,13 +771,13 @@ struct Negotiated {
 /// closed inside.
 #[allow(clippy::too_many_arguments)]
 fn consent_phase(
-    session: &mut Session<TcpStream>,
+    session: &mut Session<Link>,
     request: &SessionRequest,
     name: &str,
     device: DeviceId,
     hub: &DaemonHub,
     ui: &dyn HostUi,
-    stream: TcpStream,
+    stream: Link,
     peer_addr: SocketAddr,
 ) -> Result<Option<Negotiated>, DaemonError> {
     let requested = match parse_scope_names(&request.scope) {
@@ -955,7 +955,7 @@ fn record_busy(
 /// each, so a stop, a revoke and input stay responsive under load.
 #[allow(clippy::too_many_arguments)]
 fn pump(
-    session: &mut Session<TcpStream>,
+    session: &mut Session<Link>,
     rights: &SessionRights,
     device: &DeviceId,
     hub: &DaemonHub,
@@ -1202,7 +1202,7 @@ fn pump(
 /// Send one frame in bounded chunks, ending the send at the next chunk when a
 /// stop lands mid-frame (task rd22).
 fn send_frame(
-    session: &mut Session<TcpStream>,
+    session: &mut Session<Link>,
     frame: Frame,
     stop_rx: &mpsc::Receiver<()>,
     tally: &mut SessionTally,
@@ -1229,7 +1229,7 @@ fn send_frame(
 /// duplicate's read budget before spawning this thread, and the hub's cut or
 /// the session-end cut ends it - and the end of the stream is reported as
 /// [`PumpWake::End`].
-fn watch_stream(mut watch: TcpStream, wake_tx: FrameWakeSender) {
+fn watch_stream(mut watch: Link, wake_tx: FrameWakeSender) {
     let mut record = Vec::new();
     loop {
         match read_record(&mut watch, &mut record) {
@@ -1271,7 +1271,7 @@ fn transport_fault(stop_rx: &mpsc::Receiver<()>, error: TransportError) -> Resul
 /// messages up to the 1 MB total. An old peer takes the chunks as separate
 /// texts (last wins) - not a silent loss; copies over the total stay local at
 /// the worker, which flags them for the session bar.
-fn send_clipboard(session: &mut Session<TcpStream>, text: &str) -> Result<(), DaemonError> {
+fn send_clipboard(session: &mut Session<Link>, text: &str) -> Result<(), DaemonError> {
     for message in clipboard_messages(text)? {
         session.send(&message)?;
     }
@@ -1279,10 +1279,7 @@ fn send_clipboard(session: &mut Session<TcpStream>, text: &str) -> Result<(), Da
 }
 
 /// Send the session decision to the controller, framed with its kind byte.
-fn send_consent(
-    session: &mut Session<TcpStream>,
-    result: &ConsentResult,
-) -> Result<(), DaemonError> {
+fn send_consent(session: &mut Session<Link>, result: &ConsentResult) -> Result<(), DaemonError> {
     let mut message = vec![KIND_CONSENT];
     message.extend_from_slice(&serde_json::to_vec(result)?);
     session.send(&message)?;
@@ -1293,7 +1290,7 @@ fn send_consent(
 /// who tried, from where, from what place, and why it was refused. Bounded like
 /// every other message; a warning too large to ride one message is dropped -
 /// the host's own screen still shows it.
-fn send_warning(session: &mut Session<TcpStream>, warning: &Warning) -> Result<(), DaemonError> {
+fn send_warning(session: &mut Session<Link>, warning: &Warning) -> Result<(), DaemonError> {
     let mut message = vec![KIND_WARNING];
     message.extend_from_slice(&serde_json::to_vec(warning)?);
     if message.len() > WARNING_MAX_BYTES {
@@ -1304,7 +1301,7 @@ fn send_warning(session: &mut Session<TcpStream>, warning: &Warning) -> Result<(
 }
 
 /// Refuse a hello before the handshake.
-fn refuse(stream: &mut TcpStream, reason: &str) -> Result<(), DaemonError> {
+fn refuse(stream: &mut Link, reason: &str) -> Result<(), DaemonError> {
     let ack = serde_json::to_vec(&HelloAck::refused(reason))?;
     write_bounded(stream, &ack, HELLO_MAX_BYTES)?;
     println!("hello refused: {reason}");
@@ -1325,7 +1322,7 @@ fn refuse(stream: &mut TcpStream, reason: &str) -> Result<(), DaemonError> {
 fn refuse_attempt(
     ui: &dyn HostUi,
     hub: &DaemonHub,
-    stream: &mut TcpStream,
+    stream: &mut Link,
     peer_addr: SocketAddr,
     claimed: Option<String>,
     reason: AttemptReason,

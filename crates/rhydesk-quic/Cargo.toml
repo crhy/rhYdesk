@@ -1,0 +1,17 @@
+[package]
+name = "rhydesk-quic"
+description = "QUIC link for rhYdesk sessions: quinn over UDP behind the same link interface as TCP"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+socket2 = "0.6"
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
+rcgen = "0.14"
+rhydesk-transport = { path = "../rhydesk-transport" }
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "net", "time", "sync", "macros"] }
+
+[dev-dependencies]
+rhydesk-identity = { path = "../rhydesk-identity" }

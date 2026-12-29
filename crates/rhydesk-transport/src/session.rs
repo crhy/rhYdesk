@@ -1,5 +1,5 @@
 use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpStream};
+use std::net::SocketAddr;
 use std::time::Duration;
 
 use rhydesk_identity::{DeviceId, Identity, Signature, VerifyingKey};
@@ -8,6 +8,7 @@ use snow::{params::NoiseParams, Builder, TransportState};
 
 use crate::error::TransportError;
 use crate::keys::{StaticKeys, STATIC_KEY_LEN};
+use crate::link::Link;
 use crate::phrase::verification_phrase;
 
 /// Domain separator mixed into every handshake prologue.
@@ -72,6 +73,10 @@ pub struct SessionConfig {
     pub invitation_id: Option<InvitationId>,
     /// Rekey after this many data messages; defaults to [`REKEY_AFTER`].
     pub rekey_after: u64,
+    /// Bytes the carrier adds to the prologue (design direct-p2p.md §2): on a
+    /// QUIC link the exporter value, so a man in the middle who ends QUIC on
+    /// both sides gets two different prologues and the handshake fails.
+    pub prologue_extra: Vec<u8>,
 }
 
 impl SessionConfig {
@@ -84,6 +89,7 @@ impl SessionConfig {
             remote_static_key: None,
             invitation_id: None,
             rekey_after: REKEY_AFTER,
+            prologue_extra: Vec::new(),
         }
     }
 
@@ -91,6 +97,12 @@ impl SessionConfig {
     /// initiator). Returns the config so call sites stay readable.
     pub fn with_remote_static_key(mut self, remote_static_key: &[u8; STATIC_KEY_LEN]) -> Self {
         self.remote_static_key = Some(*remote_static_key);
+        self
+    }
+
+    /// Add the carrier's bytes to the prologue (design direct-p2p.md §2).
+    pub fn with_prologue_extra(mut self, prologue_extra: Vec<u8>) -> Self {
+        self.prologue_extra = prologue_extra;
         self
     }
 }
@@ -339,7 +351,7 @@ impl<R: Read + Write> Session<R> {
     }
 }
 
-impl Session<TcpStream> {
+impl Session<Link> {
     /// Shorten or clear the stream's read timeout so a pump can interleave
     /// sends with reads (task rd26): a short budget wakes a quiet session
     /// often enough to deliver controller input while the host is idle.
@@ -375,10 +387,10 @@ pub fn dial(
     identity: &Identity,
     keys: &StaticKeys,
     config: &SessionConfig,
-) -> Result<Session<TcpStream>, TransportError> {
-    let stream = TcpStream::connect(addr)?;
+) -> Result<Session<Link>, TransportError> {
+    let stream = std::net::TcpStream::connect(addr)?;
     stream.set_nodelay(true)?;
-    connect(identity, keys, config, stream)
+    connect(identity, keys, config, Link::tcp(stream))
 }
 
 fn handshake<R: Read + Write>(
@@ -389,7 +401,7 @@ fn handshake<R: Read + Write>(
     initiator: bool,
 ) -> Result<Session<R>, TransportError> {
     let params: NoiseParams = PATTERN.parse()?;
-    let prologue = build_prologue(config.invitation_id);
+    let prologue = build_prologue(config);
     // XK: the initiator must pin the responder's static key before the first
     // flight, so the handshake authenticates that exact host. The responder has
     // nothing to pin and learns the initiator's key from the handshake.
@@ -462,13 +474,14 @@ fn handshake<R: Read + Write>(
     })
 }
 
-fn build_prologue(invitation_id: Option<InvitationId>) -> Vec<u8> {
-    let mut prologue = Vec::with_capacity(PROLOGUE.len() + ID_LEN);
+fn build_prologue(config: &SessionConfig) -> Vec<u8> {
+    let mut prologue = Vec::with_capacity(PROLOGUE.len() + ID_LEN + config.prologue_extra.len());
     prologue.extend_from_slice(PROLOGUE);
-    match invitation_id {
+    match config.invitation_id {
         Some(id) => prologue.extend_from_slice(id.as_bytes()),
         None => prologue.extend_from_slice(&[0u8; ID_LEN]),
     }
+    prologue.extend_from_slice(&config.prologue_extra);
     prologue
 }
 
@@ -651,6 +664,7 @@ mod tests {
         MAX_FRAME_BYTES, REKEY_AFTER,
     };
     use crate::phrase::{verification_phrase, PHRASE_WORD_COUNT};
+    use crate::Link;
     use rhydesk_identity::{Identity, VerifyingKey};
     use rhydesk_invite::{InvitationId, ID_LEN};
     use std::io::Write;
@@ -658,15 +672,15 @@ mod tests {
     use std::thread;
     use std::time::{Duration, Instant};
 
-    fn tcp_pair() -> (TcpStream, TcpStream) {
+    fn tcp_pair() -> (Link, Link) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let (tx, rx) = std::sync::mpsc::channel();
         let handle = thread::spawn(move || {
             let (stream, _) = listener.accept().unwrap();
-            tx.send(stream).unwrap();
+            tx.send(Link::tcp(stream)).unwrap();
         });
-        let client = TcpStream::connect(addr).unwrap();
+        let client = Link::tcp(TcpStream::connect(addr).unwrap());
         let server = rx.recv().unwrap();
         handle.join().unwrap();
         (client, server)
@@ -682,6 +696,7 @@ mod tests {
             remote_static_key: None,
             invitation_id: invitation,
             rekey_after: rekey,
+            prologue_extra: Vec::new(),
         }
     }
 
@@ -693,8 +708,8 @@ mod tests {
         b_keys: StaticKeys,
         b_config: SessionConfig,
     ) -> (
-        Result<Session<TcpStream>, TransportError>,
-        Result<Session<TcpStream>, TransportError>,
+        Result<Session<Link>, TransportError>,
+        Result<Session<Link>, TransportError>,
     ) {
         let (client, server) = tcp_pair();
         let handle = thread::spawn(move || accept(&b_id, &b_keys, &b_config, server));
@@ -707,7 +722,7 @@ mod tests {
     /// `WouldBlock` and hands out at most five bytes per successful read: what
     /// a read timeout over a slow link does to a large record.
     struct ChoppyStream {
-        inner: TcpStream,
+        inner: Link,
         choppy: std::sync::Arc<std::sync::atomic::AtomicBool>,
         block_next: bool,
     }

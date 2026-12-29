@@ -10,7 +10,7 @@
 //! frame statistics and forwards typed text so a headless client still works.
 
 use std::io::{BufRead, Write};
-use std::net::{SocketAddr, TcpStream};
+use std::net::SocketAddr;
 #[cfg(all(unix, not(target_os = "android")))]
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
@@ -20,7 +20,7 @@ use rhydesk_core::client::{self, ClientOptions};
 use rhydesk_core::CoreError;
 use rhydesk_daemon::protocol::{message_kind, Frame, InputEvent, KIND_FRAME, KIND_INPUT};
 use rhydesk_directory::Computers;
-use rhydesk_transport::{Session, StaticKeys, TransportError};
+use rhydesk_transport::{Link, Session, StaticKeys, TransportError};
 use zeroize::Zeroize;
 
 #[cfg(all(unix, not(target_os = "android")))]
@@ -123,7 +123,7 @@ pub fn run_connect(
     let frames = if let Ok(mut window) = viewer::Window::open(None) {
         window.pump(
             &mut established.session,
-            established.viewer_stream.as_raw_fd(),
+            established.viewer_stream.as_tcp().unwrap().as_raw_fd(),
             established.control,
             options.save_frame.as_deref(),
             established.clipboard,
@@ -143,7 +143,7 @@ pub fn run_connect(
 /// The headless fallback: warn that --save-frame needs the window viewer,
 /// explain the terminal viewer, then pump stdin lines until the session ends.
 fn terminal_fallback(
-    session: &mut Session<TcpStream>,
+    session: &mut Session<Link>,
     options: &ConnectOptions,
     out: &mut impl Write,
 ) -> Result<u64, CliError> {
@@ -167,10 +167,7 @@ fn terminal_fallback(
 
 /// The headless fallback viewer: forward stdin lines as text input and print
 /// frame statistics until the session ends. Returns how many frames arrived.
-fn terminal_viewer(
-    session: &mut Session<TcpStream>,
-    out: &mut impl Write,
-) -> Result<u64, CliError> {
+fn terminal_viewer(session: &mut Session<Link>, out: &mut impl Write) -> Result<u64, CliError> {
     // A reader thread turns stdin lines into input events without blocking the
     // frame loop; the loop forwards them and prints frame statistics.
     let (tx, rx) = mpsc::channel::<String>();
