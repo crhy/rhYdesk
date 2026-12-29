@@ -577,6 +577,15 @@ pub fn read_record<R: Read>(stream: &mut R, buf: &mut Vec<u8>) -> Result<usize, 
     read_frame(stream, buf)
 }
 
+/// Write one length-prefixed record on a raw stream (task dp4): the daemon and
+/// the viewer run the session's side streams (input, video, clipboard) on this
+/// framing, the same one the Noise session uses, so a side stream carries whole
+/// rhYdesk messages and nothing half-read. QUIC encrypts the bytes; the framing
+/// only marks message boundaries.
+pub fn write_record<W: Write>(stream: &mut W, bytes: &[u8]) -> Result<(), TransportError> {
+    write_frame(stream, bytes)
+}
+
 fn read_frame<R: Read>(stream: &mut R, buf: &mut Vec<u8>) -> Result<usize, TransportError> {
     let mut len_buf = [0u8; LENGTH_PREFIX];
     stream.read_exact(&mut len_buf).map_err(peer_end)?;
