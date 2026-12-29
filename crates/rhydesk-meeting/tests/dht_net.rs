@@ -31,12 +31,22 @@ struct Node {
     addr: SocketAddr,
 }
 
+/// The buffer every node socket gets: the default loopback buffers (a few
+/// hundred kB) overflow when a saturated machine delivers the DHT's query
+/// bursts late, and `round` drops what it cannot send or receive - a note then
+/// never converges and the test fails on its own setup, not on the DHT (task
+/// rf1). 8 MiB each way absorbs the bursts.
+const SOCKET_BUFFER: usize = 8 * 1024 * 1024;
+
 fn build_net(count: usize, clock: &ManualClock) -> Vec<Node> {
     let sockets: Vec<UdpSocket> = (0..count)
         .map(|i| {
             let s = UdpSocket::bind(format!("127.{}.0.1:0", i + 1)).unwrap();
             s.set_nonblocking(true).unwrap();
-            s
+            let raw = socket2::Socket::from(s);
+            raw.set_recv_buffer_size(SOCKET_BUFFER).unwrap();
+            raw.set_send_buffer_size(SOCKET_BUFFER).unwrap();
+            raw.into()
         })
         .collect();
     let addrs: Vec<SocketAddr> = sockets.iter().map(|s| s.local_addr().unwrap()).collect();

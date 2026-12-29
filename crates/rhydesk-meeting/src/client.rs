@@ -440,13 +440,23 @@ const PUBLIC_ROUTERS: &[&str] = &[
 ];
 
 /// One entry of the router list, resolved: an address stays as it is, a name is
-/// looked up and every address it answers with is taken. An entry that does not
-/// resolve drops out.
+/// looked up and every address it answers with is taken. A lookup that fails or
+/// comes back empty - the resolver busy under load - is retried a bounded
+/// number of times, so a router name is not silently dropped from the list; an
+/// entry that never resolves drops out.
 fn resolve(entry: &str) -> Vec<SocketAddr> {
-    entry
-        .to_socket_addrs()
-        .map(|addrs| addrs.collect())
-        .unwrap_or_default()
+    for attempt in 0..3 {
+        if let Ok(addrs) = entry.to_socket_addrs() {
+            let addrs: Vec<SocketAddr> = addrs.collect();
+            if !addrs.is_empty() {
+                return addrs;
+            }
+        }
+        if attempt < 2 {
+            std::thread::sleep(Duration::from_millis(150));
+        }
+    }
+    Vec::new()
 }
 
 /// The DHT bootstrap nodes a meeting client seeds from: the public mainline
