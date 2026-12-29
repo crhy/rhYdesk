@@ -2455,6 +2455,7 @@ name = "rhydesk-identity"
 version = "0.1.0"
 dependencies = [
  "ed25519-dalek",
+ "libc",
  "rand_core 0.6.4",
  "serde",
  "serde_json",
