@@ -135,9 +135,9 @@ impl AsyncUdpSocket for OwnSocket {
                 Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
                 Poll::Pending => return Poll::Pending,
             }
-            if let Ok(count) =
-                self.io.try_io(tokio::io::Interest::READABLE, || self.inner.recv((&self.io).into(), bufs, meta))
-            {
+            if let Ok(count) = self.io.try_io(tokio::io::Interest::READABLE, || {
+                self.inner.recv((&self.io).into(), bufs, meta)
+            }) {
                 return Poll::Ready(Ok(count));
             }
         }
