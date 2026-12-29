@@ -152,6 +152,7 @@ fn the_refused_stranger_prints_exactly_one_warning_line() {
             ticket: None,
             self_name: String::new(),
             mesh_join: None,
+            meeting: Vec::new(),
         },
         &mut |_| {},
         std::sync::Arc::new(|addr: std::net::SocketAddr| {
@@ -205,6 +206,7 @@ fn the_refused_stranger_prints_exactly_one_warning_line() {
                 ticket: None,
                 self_name: String::new(),
                 mesh_join: None,
+                meeting: Vec::new(),
             },
             &mut |_| {},
             std::sync::Arc::new(|addr: std::net::SocketAddr| {

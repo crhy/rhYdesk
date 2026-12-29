@@ -99,6 +99,9 @@ static TICKETS: Mutex<()> = Mutex::new(());
 const MESH_KEYS_PER_HOUR: usize = 10;
 /// The rate-limit window in seconds (qr3c).
 const MESH_KEY_WINDOW_SECS: u64 = 3600;
+/// Where our own knocks start their nonce counter: above the largest candidate
+/// list an opener reads back, so its answer is never taken for one of its own.
+const KNOCK_NOUNCE_BASE: u32 = 1024;
 
 /// The name a stranger gave itself, fit for a list: at most 40 characters, no
 /// control characters and none that turn the writing direction around.
@@ -188,6 +191,10 @@ pub struct DaemonHub {
     /// the router over the network and can block for seconds, so it runs off
     /// the accept loop; this flag keeps one open at a time.
     router_ensuring: Arc<AtomicBool>,
+    /// The meeting-point clients, one per paired computer, started while the
+    /// meeting setting is on (task dp5). Empty while it is off, so nothing is
+    /// bound and not one packet leaves.
+    meeting: Arc<Mutex<Vec<crate::meeting::PairMeeting>>>,
 }
 
 impl DaemonHub {
@@ -237,6 +244,7 @@ impl DaemonHub {
             router: Arc::new(Mutex::new(None)),
             limiter: Arc::new(Mutex::new(ConnectionLimiter::new())),
             router_ensuring: Arc::new(AtomicBool::new(false)),
+            meeting: Arc::new(Mutex::new(Vec::new())),
         }
     }
 
@@ -331,6 +339,32 @@ impl DaemonHub {
                 *lock_state(&self.knock_keys_shared, "knock keys") = Some(shared);
             }
         }
+        // Task dp5: while the meeting setting is on, a meeting client per paired
+        // computer stores our sealed note in the mainline DHT and looks for the
+        // peer's, so a pair that lost each other's address finds it again; while
+        // it is off, nothing is bound and not one packet leaves. The note carries
+        // our interface addresses at the service port, plus the outside address
+        // the DHT nodes agree on once three networks concur; when a refresh finds
+        // the peer's new candidates we open the way to them (design §5).
+        let candidates: Vec<SocketAddr> = crate::iface::interface_addresses()
+            .iter()
+            .map(|ip| SocketAddr::new(*ip, service_port))
+            .collect();
+        let meeting_hub = self.clone();
+        let on_found = Arc::new(move |device: DeviceId, found: Vec<SocketAddr>| {
+            meeting_hub.open_toward(&device, &found);
+        });
+        let meetings = crate::meeting::start_all(
+            &self.data_dir,
+            self.keys.secret(),
+            self.identity.device_id(),
+            &self.meeting_peers(),
+            candidates,
+            service_port,
+            &crate::meeting::routers(),
+            on_found,
+        );
+        *lock_state(&self.meeting, "meeting clients") = meetings;
         while !self.stop.load(Ordering::Relaxed) {
             self.watch_access();
             self.service_close_request();
@@ -569,6 +603,21 @@ impl DaemonHub {
             })
     }
 
+    /// The paired computers a meeting client serves (task dp5): each with a
+    /// pinned static key, as (device id, pinned X25519 key).
+    pub fn meeting_peers(&self) -> Vec<(DeviceId, [u8; 32])> {
+        Computers::open(self.data_dir.clone())
+            .map(|computers| {
+                computers
+                    .list()
+                    .iter()
+                    .filter(|record| !record.static_key().iter().all(|&byte| byte == 0))
+                    .map(|record| (record.device_id(), *record.static_key()))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
     /// The current grant for `device`, checked against the hub's clock: fails
     /// when there is no grant, it is revoked, or it has expired. The session
     /// pump re-evaluates its rights with this on every pass, so a grant change
@@ -658,7 +707,7 @@ impl DaemonHub {
     /// up. The socket is only sent from: reading it would take QUIC packets away
     /// from the listener. The knocks carry `device`'s key, so the peer's filter
     /// accepts them.
-    pub fn open_toward(&self, device: &DeviceId, addr: std::net::SocketAddr) {
+    pub fn open_toward(&self, device: &DeviceId, addrs: &[std::net::SocketAddr]) {
         let key = match self.knock_key_for(device) {
             Some(key) => key,
             None => return,
@@ -671,24 +720,35 @@ impl DaemonHub {
             },
         };
         let hub = self.clone();
+        let addrs = addrs.to_vec();
         std::thread::spawn(move || {
             let start = std::time::Instant::now();
             let mut round = 0u32;
             while start.elapsed() < std::time::Duration::from_millis(rhydesk_quic::OPEN_MAX_MS) {
                 let nonce = {
                     let mut nonce = [0u8; 12];
-                    nonce[..4].copy_from_slice(&round.to_be_bytes());
+                    // The opener on the other end reads the first four bytes of a
+                    // knock answer as the index of the candidate that answered, so
+                    // our own knocks start above the largest candidate list: the
+                    // peer records the address ours arrived on instead of taking it
+                    // for one of its own.
+                    nonce[..4].copy_from_slice(&(round + KNOCK_NOUNCE_BASE).to_be_bytes());
                     nonce
                 };
                 let stamp = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .map(|d| d.as_millis() as u64 / 1000)
                     .unwrap_or(0);
-                let source = socket.local_addr().unwrap_or(addr);
-                let _ = socket.send_to(
-                    &rhydesk_quic::knock::build_knock(&key, source, stamp, nonce),
-                    addr,
-                );
+                // Every candidate is knocked from the one socket on the service
+                // port, so the knock that reaches the peer is the reply of the
+                // flow its own opener left from: its router takes it as established.
+                let source = socket.local_addr().unwrap_or(addrs[0]);
+                for addr in addrs.iter().copied() {
+                    let _ = socket.send_to(
+                        &rhydesk_quic::knock::build_knock(&key, source, stamp, nonce),
+                        addr,
+                    );
+                }
                 round = round.wrapping_add(1);
                 let waited = if start.elapsed()
                     < std::time::Duration::from_millis(rhydesk_quic::FIRST_PHASE_MS)
@@ -4393,6 +4453,7 @@ mod tests {
                 ticket,
                 self_name: self_name.to_string(),
                 mesh_join: None,
+                meeting: Vec::new(),
             },
             &mut |_| {},
             std::sync::Arc::new(|addr: SocketAddr| Ok(Link::tcp(TcpStream::connect(addr)?))),
@@ -8756,6 +8817,7 @@ mod tests {
                 ticket: Some(ticket.signed_bytes().to_vec()),
                 self_name: "Road laptop".into(),
                 mesh_join: Some(mesh_join),
+                meeting: Vec::new(),
             },
             &mut |_| {},
         )
@@ -9113,6 +9175,7 @@ mod tests {
                 ticket: Some(ticket.signed_bytes().to_vec()),
                 self_name: "Road laptop".into(),
                 mesh_join: Some(mesh_join),
+                meeting: Vec::new(),
             },
             &mut |_| {},
             Arc::new(|addr: SocketAddr| Link::tcp(TcpStream::connect(addr))),

@@ -476,6 +476,7 @@ fn run_session(
         ticket,
         self_name,
         mesh_join: Some(mesh_join),
+        meeting: Vec::new(),
     };
     let mut progress = |phase: ConnectPhase| {
         let mut current = state.lock().unwrap();
@@ -2666,6 +2667,7 @@ mod tests {
             ticket: None,
             self_name: String::new(),
             mesh_join: None,
+            meeting: Vec::new(),
         };
         ReconnectSetup {
             state,

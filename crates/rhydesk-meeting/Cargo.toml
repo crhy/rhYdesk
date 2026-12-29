@@ -1,0 +1,32 @@
+[package]
+name = "rhydesk-meeting"
+description = "The meeting point (design direct-p2p.md section 6.4): a sealed note in the BitTorrent mainline DHT"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "rhydesk-dht-net"
+path = "src/bin/dht_net.rs"
+
+[[bin]]
+name = "rhydesk-meeting-probe"
+path = "src/bin/meeting_probe.rs"
+
+[dependencies]
+rhydesk-identity = { path = "../rhydesk-identity" }
+chacha20poly1305 = { version = "0.10", default-features = false, features = ["alloc"] }
+hkdf = "0.12"
+sha1 = "0.11"
+sha2 = "0.10"
+thiserror = "2"
+zeroize = "1"
+ed25519-dalek = "2.2"
+x25519-dalek = { version = "2.0", features = ["static_secrets", "zeroize"] }
+frostwire-dht = { version = "0.2", features = ["tokio-driver"] }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "sync"] }
+
+[dev-dependencies]
+rand_core = { version = "0.6", features = ["std"] }
+socket2 = "0.6"

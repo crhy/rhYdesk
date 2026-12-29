@@ -503,7 +503,7 @@ pub fn handle_connection(
     // peer dials us, which is what a strict router waits for.
     hub.open_toward(
         &device,
-        std::net::SocketAddr::new(peer_addr.ip(), service_port),
+        &[std::net::SocketAddr::new(peer_addr.ip(), service_port)],
     );
 
     // The controller's request, then the host's consent decision. A controller
