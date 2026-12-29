@@ -20,6 +20,13 @@ use std::sync::mpsc;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
+pub mod candidates;
+pub mod knock;
+pub mod opening;
+pub use candidates::{sanitize, SendBudget, MAX_CANDIDATES, MAX_SENDS_PER_LIST};
+pub use knock::{KnockFilter, KnockKey, SystemClock};
+pub use opening::{Opener, FIRST_PHASE_MS, OPEN_INTERVAL_MS, OPEN_MAX_MS, SLOW_PHASE_MS};
+
 use quinn::crypto::rustls::QuicClientConfig;
 use quinn::{
     ClientConfig, Connection, Endpoint, RecvStream, SendStream, ServerConfig, TokioRuntime,
@@ -394,9 +401,80 @@ pub fn listen_udp(port: u16) -> std::io::Result<UdpListener> {
     Ok(UdpListener { rx })
 }
 
+/// Listen on UDP at `port` behind the knock filter (design §3): a stranger
+/// gets silence and QUIC sees nothing until a valid knock from the pair whose
+/// `keys` are given. `clock` sets the knock's time window. Returns the listener
+/// and the shared key list, so the daemon can add a key when a pairing lands
+/// after the listener started: every filter built here reads that one list.
+pub fn listen_udp_knocked(
+    port: u16,
+    keys: Vec<KnockKey>,
+    clock: Arc<dyn knock::Clock>,
+) -> std::io::Result<(UdpListener, Arc<std::sync::Mutex<Vec<KnockKey>>>)> {
+    let sockets = udp_sockets(port)?;
+    listen_udp_knocked_on(sockets, keys, clock)
+}
+
+/// The same listener on sockets already bound, so the daemon can keep a second
+/// handle on one of them and open from the very port it answers on.
+pub fn listen_udp_knocked_on(
+    sockets: Vec<UdpSocket>,
+    keys: Vec<KnockKey>,
+    clock: Arc<dyn knock::Clock>,
+) -> std::io::Result<(UdpListener, Arc<std::sync::Mutex<Vec<KnockKey>>>)> {
+    let (tx, rx) = mpsc::channel();
+    let keys_shared: Arc<std::sync::Mutex<Vec<KnockKey>>> = Arc::new(std::sync::Mutex::new(keys));
+    let returned = Arc::clone(&keys_shared);
+    std::thread::spawn(move || {
+        for socket in sockets {
+            let tx = tx.clone();
+            let shared = Arc::clone(&keys_shared);
+            let clock = Arc::clone(&clock);
+            runtime().spawn(async move {
+                let (inner, answer) = match knock::knock_socket(socket, quinn_runtime()) {
+                    Ok(pair) => pair,
+                    Err(_) => return,
+                };
+                let filter = Arc::new(KnockFilter::with_keys(inner, answer, shared, clock));
+                let endpoint = Endpoint::new_with_abstract_socket(
+                    quinn::EndpointConfig::default(),
+                    Some(server_config()),
+                    filter,
+                    quinn_runtime(),
+                )
+                .expect("the endpoint binds");
+                loop {
+                    let Some(incoming) = endpoint.accept().await else {
+                        break;
+                    };
+                    let tx = tx.clone();
+                    runtime().spawn(async move {
+                        if let Ok(connection) = incoming.await {
+                            if let Ok((send, recv)) = connection.accept_bi().await {
+                                let _ = tx.send(bridge(connection, send, recv));
+                            }
+                        }
+                    });
+                }
+            });
+        }
+    });
+    Ok((UdpListener { rx }, returned))
+}
+
+/// A second handle on one bound UDP socket (design direct-p2p.md §5): the
+/// daemon opens from the very port its listener answers on, so the peer's router
+/// sees our knocks and the session on one outside port. The two handles are
+/// duplicates of one file descriptor, not two binds.
+pub fn dup_udp(socket: UdpSocket) -> std::io::Result<(UdpSocket, UdpSocket)> {
+    let raw = socket2::Socket::from(socket);
+    let clone = raw.try_clone()?;
+    Ok((raw.into(), clone.into()))
+}
+
 /// One dual-stack UDP socket, or an IPv4 and an IPv6 one when the single
 /// socket cannot be bound.
-fn udp_sockets(port: u16) -> std::io::Result<Vec<UdpSocket>> {
+pub fn udp_sockets(port: u16) -> std::io::Result<Vec<UdpSocket>> {
     use socket2::{Domain, Protocol, Socket, Type};
     let socket = Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP))?;
     socket.set_only_v6(false)?;
@@ -429,6 +507,30 @@ pub fn listen(addr: std::net::SocketAddr) -> std::io::Result<QuicStream> {
             .accept_bi()
             .await
             .expect("one stream is accepted");
+        Ok(bridge(connection, send, recv))
+    })
+}
+
+/// Dial `addr` over UDP on a caller-chosen socket (the opener's), so the QUIC
+/// Initial leaves from the same source the knocks did and the host's knock
+/// filter has already marked it.
+pub fn dial_on_socket(
+    addr: std::net::SocketAddr,
+    socket: UdpSocket,
+) -> std::io::Result<QuicStream> {
+    runtime().block_on(async move {
+        let mut endpoint = Endpoint::new(
+            quinn::EndpointConfig::default(),
+            None,
+            socket,
+            quinn_runtime(),
+        )?;
+        endpoint.set_default_client_config(client_config());
+        let connecting = endpoint
+            .connect(addr, "rhYdesk")
+            .expect("the connect starts");
+        let connection = connecting.await.expect("the handshake completes");
+        let (send, recv) = connection.open_bi().await.expect("one stream opens");
         Ok(bridge(connection, send, recv))
     })
 }

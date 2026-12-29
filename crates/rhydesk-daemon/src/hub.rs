@@ -57,6 +57,11 @@ const ACCESS_FILE: &str = "access.json";
 /// Every grant's unattended window, by controller.
 type UnattendedWindows = Vec<(DeviceId, Option<u64>)>;
 
+/// The knock filter's key list, shared with every filter the listener built
+/// (task dp2 repair): the daemon updates it when a pairing lands after the
+/// listener started, so the new pair's knock passes at once.
+type SharedKnockKeys = Arc<Mutex<Vec<rhydesk_quic::KnockKey>>>;
+
 /// The one active controller session.
 pub struct ActiveSession {
     pub device: DeviceId,
@@ -142,6 +147,15 @@ pub struct DaemonHub {
     /// the QUIC listener hands them over one by one, and the accept loop picks
     /// them up between polls. `None` when the port has no UDP listener.
     udp: Arc<Mutex<Option<rhydesk_quic::UdpListener>>>,
+    /// The knock filter's key list, shared with every filter the listener
+    /// built (task dp2 repair): the daemon updates it when a pairing lands
+    /// after the listener started, so the new pair's knock passes at once.
+    knock_keys_shared: Arc<Mutex<Option<SharedKnockKeys>>>,
+    /// A second handle on the listener's UDP socket (design direct-p2p.md §5):
+    /// the daemon opens from the very port it answers on, so the peer's router
+    /// sees our knocks and the session on one outside port. `None` when the port
+    /// has no UDP listener or no second handle could be taken.
+    open_socket: Arc<Mutex<Option<std::net::UdpSocket>>>,
     /// The seven-day record of refused connection attempts (issue #40 step 2).
     attempts: Arc<AttemptLog>,
     /// The offline place lookup (issue #40 step 3): the user's city database
@@ -211,6 +225,8 @@ impl DaemonHub {
             notifier: Arc::new(Mutex::new(None)),
             mesh: Arc::new(Mutex::new(None)),
             udp: Arc::new(Mutex::new(None)),
+            knock_keys_shared: Arc::new(Mutex::new(None)),
+            open_socket: Arc::new(Mutex::new(None)),
             attempts,
             place,
             blocks,
@@ -288,11 +304,32 @@ impl DaemonHub {
         // with no local address, so the port is given to each session rather
         // than read from its stream.
         let service_port = listener.local_addr()?.port();
-        // Task dp1 step 5: the same port number over UDP, while incoming
-        // connections are on. A host that cannot bind it simply has no QUIC
-        // way; the TCP listener below still answers.
-        if let Ok(udp) = rhydesk_quic::listen_udp(service_port) {
-            *lock_state(&self.udp, "udp listener") = Some(udp);
+        // Task dp2 step 1: the same port number over UDP, behind the knock
+        // filter (design direct-p2p.md §3), while incoming connections are on. A
+        // host that cannot bind it simply has no QUIC way; the TCP listener
+        // below still answers. The knock keys are the paired devices' (empty
+        // until one is paired: with no key the filter answers nobody, so a
+        // stranger never gets the QUIC path open - task dp2 repair). The key
+        // list is shared, so a pairing that lands later is honoured at once.
+        let keys = self.knock_keys();
+        if let Ok(mut sockets) = rhydesk_quic::udp_sockets(service_port) {
+            // Keep a second handle on the first socket so opening leaves from the
+            // port the listener answers on (design §5): the peer's router then
+            // has one established entry covering both our knocks and the session.
+            if let Some(first) = sockets.pop() {
+                if let Ok((listening, opening)) = rhydesk_quic::dup_udp(first) {
+                    sockets.push(listening);
+                    *lock_state(&self.open_socket, "opening socket") = Some(opening);
+                }
+            }
+            if let Ok((udp, shared)) = rhydesk_quic::listen_udp_knocked_on(
+                sockets,
+                keys,
+                Arc::new(rhydesk_quic::SystemClock),
+            ) {
+                *lock_state(&self.udp, "udp listener") = Some(udp);
+                *lock_state(&self.knock_keys_shared, "knock keys") = Some(shared);
+            }
         }
         while !self.stop.load(Ordering::Relaxed) {
             self.watch_access();
@@ -494,6 +531,44 @@ impl DaemonHub {
         &self.data_dir
     }
 
+    /// The knock keys (design direct-p2p.md §3): one per paired device, derived
+    /// from this machine's static secret and the device's pinned X25519 public
+    /// key. The knocked QUIC listener accepts a knock from any of them; with no
+    /// paired device yet the list is empty and the filter answers nobody until
+    /// a key arrives (task dp2 repair).
+    pub fn knock_keys(&self) -> Vec<rhydesk_quic::KnockKey> {
+        let secret = *self.keys.secret();
+        Computers::open(self.data_dir.clone())
+            .map(|computers| {
+                computers
+                    .list()
+                    .iter()
+                    .filter(|record| !record.static_key().iter().all(|&byte| byte == 0))
+                    .map(|record| {
+                        rhydesk_quic::KnockKey::from_statics(&secret, record.static_key())
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// The knock key for one paired device (design §3): the pair's shared key
+    /// from this machine's static secret and the device's pinned X25519 key.
+    /// `None` when the device is not paired or holds no static key.
+    pub fn knock_key_for(&self, device: &DeviceId) -> Option<rhydesk_quic::KnockKey> {
+        let secret = *self.keys.secret();
+        Computers::open(self.data_dir.clone())
+            .ok()
+            .and_then(|computers| {
+                computers
+                    .get(device)
+                    .filter(|record| !record.static_key().iter().all(|&byte| byte == 0))
+                    .map(|record| {
+                        rhydesk_quic::KnockKey::from_statics(&secret, record.static_key())
+                    })
+            })
+    }
+
     /// The current grant for `device`, checked against the hub's clock: fails
     /// when there is no grant, it is revoked, or it has expired. The session
     /// pump re-evaluates its rights with this on every pass, so a grant change
@@ -562,6 +637,71 @@ impl DaemonHub {
         if let Ok(mut computers) = Computers::open(self.data_dir.clone()) {
             let _ = computers.set_system(&device, system);
         }
+    }
+
+    /// Remember the UDP address a connected computer is seen from (design
+    /// direct-p2p.md §4 item 5): the observed address becomes a remembered route
+    /// for the next opening, so the path the session actually answered on is
+    /// aimed at again. Best effort - a list that cannot be read changes nothing
+    /// and the session goes on.
+    pub fn remember_observed(&self, device: DeviceId, addr: std::net::SocketAddr) {
+        if let Ok(mut computers) = Computers::open(self.data_dir.clone()) {
+            let _ = computers.add_route(&device, &addr.to_string());
+        }
+    }
+
+    /// Open the way to one address of a paired computer (design
+    /// direct-p2p.md §5: both sides knock, so each router has an established
+    /// entry for the other's traffic before the other dials). The knocks leave
+    /// from the daemon's own listener socket, on the opener's schedule, for at
+    /// most 8 s, on their own thread so the session they belong to is not held
+    /// up. The socket is only sent from: reading it would take QUIC packets away
+    /// from the listener. The knocks carry `device`'s key, so the peer's filter
+    /// accepts them.
+    pub fn open_toward(&self, device: &DeviceId, addr: std::net::SocketAddr) {
+        let key = match self.knock_key_for(device) {
+            Some(key) => key,
+            None => return,
+        };
+        let socket = match lock_state(&self.open_socket, "opening socket").take() {
+            Some(socket) => socket,
+            None => match std::net::UdpSocket::bind((std::net::Ipv4Addr::UNSPECIFIED, 0)) {
+                Ok(socket) => socket,
+                Err(_) => return,
+            },
+        };
+        let hub = self.clone();
+        std::thread::spawn(move || {
+            let start = std::time::Instant::now();
+            let mut round = 0u32;
+            while start.elapsed() < std::time::Duration::from_millis(rhydesk_quic::OPEN_MAX_MS) {
+                let nonce = {
+                    let mut nonce = [0u8; 12];
+                    nonce[..4].copy_from_slice(&round.to_be_bytes());
+                    nonce
+                };
+                let stamp = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis() as u64 / 1000)
+                    .unwrap_or(0);
+                let source = socket.local_addr().unwrap_or(addr);
+                let _ = socket.send_to(
+                    &rhydesk_quic::knock::build_knock(&key, source, stamp, nonce),
+                    addr,
+                );
+                round = round.wrapping_add(1);
+                let waited = if start.elapsed()
+                    < std::time::Duration::from_millis(rhydesk_quic::FIRST_PHASE_MS)
+                {
+                    rhydesk_quic::OPEN_INTERVAL_MS
+                } else {
+                    rhydesk_quic::SLOW_PHASE_MS
+                };
+                std::thread::sleep(std::time::Duration::from_millis(waited));
+            }
+            // Give the handle back for the next opening.
+            *lock_state(&hub.open_socket, "opening socket") = Some(socket);
+        });
     }
 
     /// The name the inbound list knows for `device`, whatever its state: a
@@ -1246,6 +1386,13 @@ impl DaemonHub {
                     Ok(access) => watch.access = Some(access),
                     Err(error) => println!("watch: cannot read the access list: {error}"),
                 }
+                // Task dp2 repair: a pairing writes the access list, so this is
+                // the moment the new pair's knock key exists. Refresh the
+                // filter's shared key list so the new pair's knock passes at
+                // once, and a revoked device's key stops being accepted.
+                if let Some(shared) = lock_state(&self.knock_keys_shared, "knock keys").clone() {
+                    *shared.lock().unwrap_or_else(|e| e.into_inner()) = self.knock_keys();
+                }
             }
         }
 
@@ -1391,7 +1538,8 @@ mod tests {
         hex_encode, ConsentResult, EndpointList, Frame, FrameAssembler, Hello, HelloAck,
         InputEvent, MouseButton, SessionRequest, TicketMessage, Warning, CODEC_VP9,
         HELLO_MAX_BYTES, HELLO_VERSION, KIND_CONSENT, KIND_ENDPOINTS, KIND_FRAME, KIND_INPUT,
-        KIND_KEYFRAME, KIND_REQUEST, KIND_TICKET, KIND_WARNING, MAX_CHUNK_BODY, MAX_ENDPOINTS,
+        KIND_KEYFRAME, KIND_OBSERVED, KIND_REQUEST, KIND_TICKET, KIND_WARNING, MAX_CHUNK_BODY,
+        MAX_ENDPOINTS,
     };
     use crate::source::{
         FrameQueue, FrameSource, InputSink, NoopInputSink, NullFrameSource, RecordingSink,
@@ -1558,8 +1706,40 @@ mod tests {
         host_key: VerifyingKey,
         host_static: &[u8; 32],
         scope: &[&str],
+        controller_keys: &StaticKeys,
     ) -> Result<(Session<Link>, ConsentResult), String> {
-        let stream = Link::quic(rhydesk_quic::dial(*addr).map_err(|error| error.to_string())?);
+        // The real flow (design §5): the controller knocks the host first on the
+        // socket it will dial on, so the host's knock filter marks the source and
+        // the QUIC Initial passes it. The host's knock key comes from the
+        // controller's pinned static key in its computer list.
+        let socket = std::net::UdpSocket::bind((std::net::Ipv4Addr::UNSPECIFIED, 0))
+            .map_err(|error| error.to_string())?;
+        let source = socket.local_addr().map_err(|error| error.to_string())?;
+        let key = rhydesk_quic::KnockKey::from_statics(controller_keys.secret(), host_static);
+        let mut nonce = [0u8; 12];
+        nonce[..4].copy_from_slice(&0u32.to_be_bytes());
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        // The opener keeps knocking during the opening phase (design §5): a few
+        // sends spaced out, so the knock lands once the host's filter is up even
+        // if the listener thread has not bound its UDP socket yet. The clone
+        // shares the same source port, so the marked source covers the dial.
+        let knock_socket = socket.try_clone().map_err(|error| error.to_string())?;
+        let knock = rhydesk_quic::knock::build_knock(&key, source, stamp, nonce);
+        let knock_addr = *addr;
+        std::thread::spawn(move || {
+            for _ in 0..50 {
+                if knock_socket.send_to(&knock, knock_addr).is_err() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        });
+        let stream = Link::quic(
+            rhydesk_quic::dial_on_socket(*addr, socket).map_err(|error| error.to_string())?,
+        );
         establish_on(stream, controller, host_key, host_static, scope)
     }
 
@@ -1639,9 +1819,10 @@ mod tests {
                 .recv(&mut buffer)
                 .map_err(|error| error.to_string())?;
             match buffer.first().copied() {
-                // The host may offer endpoint hints right after the handshake
-                // (design 04); they are not the consent result.
-                Some(KIND_ENDPOINTS) => continue,
+                // The host may offer endpoint hints and its observed address
+                // right after the handshake (design 04); they are not the
+                // consent result.
+                Some(KIND_ENDPOINTS) | Some(KIND_OBSERVED) => continue,
                 Some(KIND_CONSENT) => break,
                 _ => return Err("expected a consent result".to_string()),
             }
@@ -1734,7 +1915,7 @@ mod tests {
         loop {
             session.recv(&mut buffer).unwrap();
             match buffer.first().copied() {
-                Some(KIND_ENDPOINTS) => continue,
+                Some(KIND_ENDPOINTS) | Some(KIND_OBSERVED) => continue,
                 Some(KIND_CONSENT) => break,
                 _ => panic!("expected a consent result"),
             }
@@ -2395,7 +2576,7 @@ mod tests {
                         }
                     }
                     Some(KIND_MESH_REPLY) => panic!("the reply must not precede the frame"),
-                    Some(KIND_ENDPOINTS) => {}
+                    Some(KIND_ENDPOINTS) | Some(KIND_OBSERVED) => {}
                     other => panic!("unexpected message kind {other:?}"),
                 }
             }
@@ -2418,7 +2599,7 @@ mod tests {
                     Some(KIND_FRAME) => {
                         let _ = assembler.feed(&buffer);
                     }
-                    Some(KIND_ENDPOINTS) => {}
+                    Some(KIND_ENDPOINTS) | Some(KIND_OBSERVED) => {}
                     other => panic!("unexpected message kind {other:?}"),
                 }
             }
@@ -2919,8 +3100,8 @@ mod tests {
         session.send(&message).unwrap();
 
         // The host offers its hints right after the handshake when it has a
-        // usable interface; a host without one offers nothing, so the test
-        // accepts either the hints or the consent result.
+        // usable interface, then the address it saw us at, so the test skips
+        // both before the consent result.
         let mut buffer = Vec::new();
         session.recv(&mut buffer).unwrap();
         if buffer.first().copied() == Some(KIND_ENDPOINTS) {
@@ -2932,6 +3113,9 @@ mod tests {
                 assert!(!parsed.ip().is_unspecified());
                 assert_eq!(parsed.port(), addr.port());
             }
+            session.recv(&mut buffer).unwrap();
+        }
+        if buffer.first().copied() == Some(KIND_OBSERVED) {
             session.recv(&mut buffer).unwrap();
         }
         assert_eq!(
@@ -3235,8 +3419,32 @@ mod tests {
         host_static: &[u8; 32],
         scope: &[&str],
         ticket_hex: &str,
+        controller_keys: &StaticKeys,
     ) -> Result<(Session<Link>, ConsentResult), String> {
-        let stream = Link::quic(rhydesk_quic::dial(*addr).map_err(|error| error.to_string())?);
+        let socket = std::net::UdpSocket::bind((std::net::Ipv4Addr::UNSPECIFIED, 0))
+            .map_err(|error| error.to_string())?;
+        let source = socket.local_addr().map_err(|error| error.to_string())?;
+        let key = rhydesk_quic::KnockKey::from_statics(controller_keys.secret(), host_static);
+        let mut nonce = [0u8; 12];
+        nonce[..4].copy_from_slice(&0u32.to_be_bytes());
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let knock_socket = socket.try_clone().map_err(|error| error.to_string())?;
+        let knock = rhydesk_quic::knock::build_knock(&key, source, stamp, nonce);
+        let knock_addr = *addr;
+        std::thread::spawn(move || {
+            for _ in 0..50 {
+                if knock_socket.send_to(&knock, knock_addr).is_err() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        });
+        let stream = Link::quic(
+            rhydesk_quic::dial_on_socket(*addr, socket).map_err(|error| error.to_string())?,
+        );
         establish_with_ticket_on(stream, controller, host_key, host_static, scope, ticket_hex)
     }
 
@@ -3723,6 +3931,7 @@ mod tests {
         let host_static = *host_keys.public();
         let phone = Identity::generate();
         let device = Identity::generate();
+        let device_keys = StaticKeys::generate();
 
         let store = GrantStore::open(&dir).unwrap();
         store
@@ -3746,6 +3955,20 @@ mod tests {
             )
             .unwrap();
         store.revoke(device.device_id()).unwrap();
+
+        // Paired: the host holds the device's static key, so its knock filter
+        // has the pair's key and the device's knock passes (design §3).
+        Computers::open(&dir)
+            .unwrap()
+            .add(PeerRecord::new(
+                *device.device_id(),
+                *device.public_key().as_bytes(),
+                *device_keys.public(),
+                "Road laptop",
+                "Road laptop",
+                Platform::Linux,
+            ))
+            .unwrap();
 
         let mut ticket_id_bytes = [0u8; 16];
         ticket_id_bytes[0] = 63;
@@ -3778,6 +4001,7 @@ mod tests {
             &host_static,
             &["view"],
             &ticket_hex,
+            &device_keys,
         )
         .unwrap();
         assert!(!consent.is_approved());
@@ -5282,6 +5506,7 @@ mod tests {
         let host_keys = StaticKeys::generate();
         let controller = Identity::generate();
         let controller_id = *controller.device_id();
+        let controller_keys = StaticKeys::generate();
 
         GrantStore::open(&dir)
             .unwrap()
@@ -5292,6 +5517,20 @@ mod tests {
                 view_and_control(),
                 None,
             )
+            .unwrap();
+
+        // Paired: the host holds the controller's static key, so its knock
+        // filter has the pair's key and the controller's knock passes.
+        Computers::open(&dir)
+            .unwrap()
+            .add(PeerRecord::new(
+                controller_id,
+                *controller.public_key().as_bytes(),
+                *controller_keys.public(),
+                "Road laptop",
+                "Road laptop",
+                Platform::Linux,
+            ))
             .unwrap();
 
         let ui = Arc::new(FixedHostUi::new(ConsentDecision::approved(
@@ -5306,6 +5545,7 @@ mod tests {
             host_key,
             host_keys.public(),
             &["view", "control"],
+            &controller_keys,
         )
         .unwrap();
         assert!(consent.is_approved());
@@ -5331,6 +5571,7 @@ mod tests {
         let host_key = host.public_key();
         let host_keys = StaticKeys::generate();
         let controller = Identity::generate();
+        let controller_keys = StaticKeys::generate();
 
         GrantStore::open(&dir)
             .unwrap()
@@ -5341,6 +5582,20 @@ mod tests {
                 view_and_control(),
                 None,
             )
+            .unwrap();
+
+        // Paired: the host holds the controller's static key, so its knock
+        // filter has the pair's key and the controller's knock passes.
+        Computers::open(&dir)
+            .unwrap()
+            .add(PeerRecord::new(
+                *controller.device_id(),
+                *controller.public_key().as_bytes(),
+                *controller_keys.public(),
+                "Road laptop",
+                "Road laptop",
+                Platform::Linux,
+            ))
             .unwrap();
 
         let ui = Arc::new(FixedHostUi::new(ConsentDecision::approved(
@@ -5355,6 +5610,7 @@ mod tests {
             host_key,
             host_keys.public(),
             &["view", "control"],
+            &controller_keys,
         )
         .unwrap();
         assert!(consent.is_approved());

@@ -23,6 +23,7 @@
 //! "Instant revoke and new QR").
 
 mod book;
+mod candidate_note;
 mod clock;
 mod envelope;
 mod invitation;
@@ -32,6 +33,10 @@ mod sealed;
 mod words;
 
 pub use book::{InvitationBook, IssueError, RedeemError};
+pub use candidate_note::{
+    open_candidates, seal_candidates, seal_candidates_with, NoteError, CANDIDATE_NOTE_VERSION,
+    MAX_NOTE_CANDIDATES,
+};
 pub use clock::{Clock, FakeClock, MonotonicClock};
 pub use envelope::{
     open, open_envelope_qr, seal, EnvelopeQrError, OpenError, SealedEnvelope, ENVELOPE_QR_PREFIX,

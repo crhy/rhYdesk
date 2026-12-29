@@ -601,10 +601,12 @@ impl Window {
             if ready < 0 {
                 return Err(CliError::Io(std::io::Error::last_os_error()));
             }
-            if fds[0].revents & (POLLERR | POLLHUP) != 0
-                || fds[1].revents & (POLLERR | POLLHUP) != 0
+            // A hung-up socket with nothing left to read ends the viewer; one
+            // with records still buffered is drained first, so the last frames
+            // the peer sent before closing are blitted (task dp2 step 5).
+            if (fds[0].revents & (POLLERR | POLLHUP) != 0 && fds[0].revents & POLLIN == 0)
+                || (fds[1].revents & (POLLERR | POLLHUP) != 0 && fds[1].revents & POLLIN == 0)
             {
-                // The display or the session went away; end the viewer.
                 break;
             }
 
@@ -921,7 +923,8 @@ mod tests {
     use rhydesk_daemon::hub::DaemonHub;
     use rhydesk_daemon::protocol::{
         hex_encode, read_bounded, write_bounded, ConsentResult, Frame, Hello, HelloAck,
-        SessionRequest, HELLO_MAX_BYTES, HELLO_VERSION, KIND_CONSENT, KIND_ENDPOINTS, KIND_REQUEST,
+        SessionRequest, HELLO_MAX_BYTES, HELLO_VERSION, KIND_CONSENT, KIND_ENDPOINTS,
+        KIND_OBSERVED, KIND_REQUEST,
     };
     use rhydesk_daemon::ui::HostUi;
     use rhydesk_directory::{GrantStore, ScopeFlag, ScopeFlags};
@@ -1598,9 +1601,11 @@ mod tests {
         loop {
             match session.recv(&mut buffer) {
                 Ok(()) => {
-                    // The host may offer endpoint hints right after the
-                    // handshake (design 04); they are not the consent result.
-                    if message_kind(&buffer).expect("the kind byte") == KIND_ENDPOINTS {
+                    // The host may offer endpoint hints and its observed
+                    // address right after the handshake (design 04, dp2 step
+                    // 5); they are not the consent result.
+                    let kind = message_kind(&buffer).expect("the kind byte");
+                    if kind == KIND_ENDPOINTS || kind == KIND_OBSERVED {
                         continue;
                     }
                     break;
