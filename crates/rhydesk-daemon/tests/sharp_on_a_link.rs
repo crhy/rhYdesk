@@ -129,7 +129,7 @@ fn watch(mut encoder: VideoEncoder, codec: StreamCodec, link_kbps: u64, cursor: 
             asked = source.stats().keyframes;
             encoder.request_keyframe();
         }
-        if !source.link_is_busy() && still.wants(&image, tick == 0, clock.now()) {
+        if !source.link_is_busy() && still.wants(&image, tick == 0, false, false, clock.now()) {
             for packet in encoder.encode(now as i64, &image).expect("a frame") {
                 outcome.keyframes += usize::from(packet.key);
                 source.push(Frame::new(tick as u32, now, 1, 1, packet.data));

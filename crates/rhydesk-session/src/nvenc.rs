@@ -53,6 +53,8 @@ const RECONFIGURE_PARAMS_VER: u32 = struct_version(1) | (1 << 31);
 const CREATE_INPUT_BUFFER_VER: u32 = struct_version(1);
 const CREATE_BITSTREAM_BUFFER_VER: u32 = struct_version(1);
 const LOCK_INPUT_BUFFER_VER: u32 = struct_version(1);
+const REGISTER_RESOURCE_VER: u32 = struct_version(1);
+const MAP_INPUT_RESOURCE_VER: u32 = struct_version(1);
 const PIC_PARAMS_VER: u32 = struct_version(6) | (1 << 31);
 const LOCK_BITSTREAM_VER: u32 = struct_version(1) | (1 << 31);
 const RC_PARAMS_VER: u32 = struct_version(1);
@@ -182,42 +184,72 @@ fn last_dl_error() -> String {
 type CuResult = c_int;
 type CuDevice = c_int;
 type CuContext = *mut c_void;
+/// A CUDA device pointer (cuda.h `CUdeviceptr`), and a stream (`CUstream`);
+/// the null stream is the context's default, which orders the upload ahead of
+/// the encode that reads it (task tr2).
+type CuDeviceptr = u64;
+type CuStream = *mut c_void;
 
 struct Cuda {
     _lib: Library,
     ctx_push: unsafe extern "C" fn(CuContext) -> CuResult,
     ctx_pop: unsafe extern "C" fn(*mut CuContext) -> CuResult,
     ctx_destroy: unsafe extern "C" fn(CuContext) -> CuResult,
+    mem_alloc: unsafe extern "C" fn(*mut CuDeviceptr, usize) -> CuResult,
+    mem_free: unsafe extern "C" fn(CuDeviceptr) -> CuResult,
+    memcpy_htod_async:
+        unsafe extern "C" fn(CuDeviceptr, *const c_void, usize, CuStream) -> CuResult,
 }
 
 impl Cuda {
     /// Load the driver, create a context on device 0 and leave it un-current.
     fn create_context() -> Result<(Cuda, CuContext)> {
         let lib = Library::open(c"libcuda.so.1")?;
-        // SAFETY: each type below is the CUDA driver API signature of the
-        // named symbol (cuda.h: CUresult is int, CUdevice is int, CUcontext
-        // is a pointer).
-        let (init, device_get, ctx_create, ctx_push, ctx_pop, ctx_destroy) = unsafe {
+        let (
+            init,
+            device_get,
+            ctx_create,
+            ctx_push,
+            ctx_pop,
+            ctx_destroy,
+            mem_alloc,
+            mem_free,
+            memcpy_htod_async,
+        ) =
+            // SAFETY: each type below is the CUDA driver API signature of the
+            // named symbol (cuda.h: CUresult is int, CUdevice is int, CUcontext
+            // is a pointer).
+            unsafe {
             (
-                lib.symbol::<unsafe extern "C" fn(c_uint) -> CuResult>(c"cuInit")?,
-                lib.symbol::<unsafe extern "C" fn(*mut CuDevice, c_int) -> CuResult>(
-                    c"cuDeviceGet",
-                )?,
-                lib.symbol::<unsafe extern "C" fn(*mut CuContext, c_uint, CuDevice) -> CuResult>(
-                    c"cuCtxCreate_v2",
-                )?,
-                lib.symbol::<unsafe extern "C" fn(CuContext) -> CuResult>(c"cuCtxPushCurrent_v2")?,
-                lib.symbol::<unsafe extern "C" fn(*mut CuContext) -> CuResult>(
-                    c"cuCtxPopCurrent_v2",
-                )?,
-                lib.symbol::<unsafe extern "C" fn(CuContext) -> CuResult>(c"cuCtxDestroy_v2")?,
-            )
+                    lib.symbol::<unsafe extern "C" fn(c_uint) -> CuResult>(c"cuInit")?,
+                    lib.symbol::<unsafe extern "C" fn(*mut CuDevice, c_int) -> CuResult>(
+                        c"cuDeviceGet",
+                    )?,
+                    lib.symbol::<unsafe extern "C" fn(*mut CuContext, c_uint, CuDevice) -> CuResult>(
+                        c"cuCtxCreate_v2",
+                    )?,
+                    lib.symbol::<unsafe extern "C" fn(CuContext) -> CuResult>(c"cuCtxPushCurrent_v2")?,
+                    lib.symbol::<unsafe extern "C" fn(*mut CuContext) -> CuResult>(
+                        c"cuCtxPopCurrent_v2",
+                    )?,
+                    lib.symbol::<unsafe extern "C" fn(CuContext) -> CuResult>(c"cuCtxDestroy_v2")?,
+                    lib.symbol::<unsafe extern "C" fn(*mut CuDeviceptr, usize) -> CuResult>(
+                        c"cuMemAlloc_v2",
+                    )?,
+                    lib.symbol::<unsafe extern "C" fn(CuDeviceptr) -> CuResult>(c"cuMemFree_v2")?,
+                    lib.symbol::<
+                        unsafe extern "C" fn(CuDeviceptr, *const c_void, usize, CuStream) -> CuResult,
+                    >(c"cuMemcpyHtoDAsync_v2")?,
+                )
         };
         let cuda = Cuda {
             _lib: lib,
             ctx_push,
             ctx_pop,
             ctx_destroy,
+            mem_alloc,
+            mem_free,
+            memcpy_htod_async,
         };
         let mut device: CuDevice = 0;
         let mut ctx: CuContext = ptr::null_mut();
@@ -285,6 +317,19 @@ pub struct NvencEncoder {
     cu_ctx: CuContext,
     cuda: Cuda,
     _nvenc_lib: Library,
+    /// A CUDA device buffer holding the frame to encode (task tr2): the BGRA
+    /// pixels are uploaded with one async host-to-device DMA on the copy
+    /// engine, and NVENC reads them from video memory, so the per-row CPU copy
+    /// of a 1440p frame (about 14 MiB) leaves the capture thread. `None` when
+    /// the device buffer could not be allocated or registered, and the encoder
+    /// falls back to copying rows into NVENC's locked host input buffer.
+    cu_input: Option<CuDeviceptr>,
+    /// The device buffer's row pitch in bytes: packed BGRA, `width * 4`.
+    cu_pitch: u32,
+    /// The device buffer registered as this session's NVENC input resource;
+    /// re-registered whenever the session reopens (a resource belongs to one
+    /// encoder). `None` when the CUDA path is not in use.
+    reg_res: Option<nv::NV_ENC_REGISTERED_PTR>,
 }
 
 /// Pushes the CUDA context current for the scope's NVENC calls.
@@ -371,10 +416,38 @@ impl NvencEncoder {
             cu_ctx,
             cuda,
             _nvenc_lib: nvenc_lib,
+            cu_input: None,
+            cu_pitch: width * 4,
+            reg_res: None,
         };
         // From here on Drop tears down whatever was created.
+        this.allocate_cuda_input();
         this.open_session(bitrate_kbps)?;
         Ok(this)
+    }
+
+    /// Allocate the CUDA device buffer the encoder uploads frames into (task
+    /// tr2). Best effort: on any CUDA error `cu_input` stays `None` and the
+    /// encoder uses the locked host input buffer's row copy instead, so a
+    /// machine without usable CUDA still encodes.
+    fn allocate_cuda_input(&mut self) {
+        // Task tr2's bench A/B: with RHYDESK_NVENC_HOST=1 the CUDA upload is
+        // skipped and the encoder uses the old locked-host-buffer row copy.
+        if std::env::var_os("RHYDESK_NVENC_HOST").is_some() {
+            return;
+        }
+        let Ok(_ctx) = CtxGuard::push(&self.cuda, self.cu_ctx) else {
+            return;
+        };
+        let bytes = self.width as usize * self.height as usize * 4;
+        let mut ptr: CuDeviceptr = 0;
+        // SAFETY: ptr is a valid out-pointer to a local; the context is current.
+        let rc = unsafe { (self.cuda.mem_alloc)(&mut ptr, bytes) };
+        if rc == 0 {
+            self.cu_input = Some(ptr);
+        } else if std::env::var_os("RHYDESK_NVENC_DEBUG").is_some() {
+            eprintln!("nvenc: cuMemAlloc failed rc={rc}");
+        }
     }
 
     fn open_session(&mut self, bitrate_kbps: u32) -> Result<()> {
@@ -490,6 +563,31 @@ impl NvencEncoder {
         // SAFETY: as above.
         unsafe { nvcall!(self.nvEncCreateBitstreamBuffer(self.encoder, &mut output)) }?;
         self.output = output.bitstreamBuffer;
+        // The device buffer is registered against this fresh session (task
+        // tr2); a failure here leaves the host input buffer in use. A resource
+        // belongs to one encoder, so this runs on every open. Inlined because
+        // the context guard above borrows `self.cuda` while the rest of `self`
+        // is freely mutable.
+        self.reg_res = None;
+        if let Some(dev) = self.cu_input {
+            // SAFETY (zeroed): plain C parameter struct, all-zero is "unset".
+            let mut reg: nv::NV_ENC_REGISTER_RESOURCE = unsafe { std::mem::zeroed() };
+            reg.version = REGISTER_RESOURCE_VER;
+            reg.resourceType =
+                nv::_NV_ENC_INPUT_RESOURCE_TYPE_NV_ENC_INPUT_RESOURCE_TYPE_CUDADEVICEPTR;
+            reg.width = self.width;
+            reg.height = self.height;
+            reg.pitch = self.cu_pitch;
+            reg.resourceToRegister = dev as *mut c_void;
+            reg.bufferFormat = nv::_NV_ENC_BUFFER_FORMAT_NV_ENC_BUFFER_FORMAT_ARGB;
+            reg.bufferUsage = nv::_NV_ENC_BUFFER_USAGE_NV_ENC_INPUT_IMAGE;
+            // SAFETY: the encoder is live and initialized, the context is
+            // current (the guard above), and reg is a versioned param struct.
+            match unsafe { nvcall!(self.nvEncRegisterResource(self.encoder, &mut reg)) } {
+                Ok(()) => self.reg_res = Some(reg.registeredResource),
+                Err(_) => self.reg_res = None,
+            }
+        }
         Ok(())
     }
 
@@ -567,9 +665,22 @@ impl NvencEncoder {
         self.force_keyframe = true;
     }
 
-    /// Encode one packed BGRA frame (`width * height * 4` bytes). With no
-    /// B-frames and no lookahead every call returns exactly one packet.
-    pub fn encode(&mut self, pts_ms: i64, bgra: &[u8]) -> Result<Vec<Packet>> {
+    /// Encode one packed BGRA frame (`width * height * 4` bytes), timing the
+    /// upload into the encoder and the codec pass separately (task tr2). With
+    /// no B-frames and no lookahead every call returns exactly one packet.
+    ///
+    /// With the CUDA input resource registered (the usual case on an NVIDIA
+    /// host), the frame is uploaded by one async host-to-device DMA on the copy
+    /// engine and NVENC reads it from video memory, so the capture thread pays
+    /// only for issuing the copy, not for moving a 1440p frame (about 14 MiB)
+    /// row by row. Without it - no usable CUDA, or the driver refused the
+    /// resource - the rows are copied into NVENC's locked host input buffer as
+    /// before, so the encoder still works on any machine NVENC runs on.
+    pub fn encode_timed(
+        &mut self,
+        pts_ms: i64,
+        bgra: &[u8],
+    ) -> Result<(Vec<Packet>, std::time::Duration, std::time::Duration)> {
         let row = self.width as usize * 4;
         if bgra.len() != row * self.height as usize {
             return Err(SessionError::Backend(format!(
@@ -580,32 +691,71 @@ impl NvencEncoder {
         }
         let _ctx = CtxGuard::push(&self.cuda, self.cu_ctx)?;
 
-        // SAFETY (zeroed): plain C parameter structs, see open_session.
-        let mut lock: nv::NV_ENC_LOCK_INPUT_BUFFER = unsafe { std::mem::zeroed() };
-        lock.version = LOCK_INPUT_BUFFER_VER;
-        lock.inputBuffer = self.input;
-        // SAFETY: self.input is this session's input buffer.
-        unsafe { nvcall!(self.nvEncLockInputBuffer(self.encoder, &mut lock)) }?;
-        let pitch = lock.pitch as usize;
-        let base = lock.bufferDataPtr as *mut u8;
-        for (y, src) in bgra.chunks_exact(row).enumerate() {
-            // SAFETY: the locked buffer holds `height` rows of `pitch >= row`
-            // bytes (NVENC sizes it for the width/height it was created with),
-            // and src is one row of the caller's frame; they do not overlap.
-            unsafe { ptr::copy_nonoverlapping(src.as_ptr(), base.add(y * pitch), row) };
+        let copy_started = std::time::Instant::now();
+        let input_buffer: nv::NV_ENC_INPUT_PTR;
+        let input_pitch: u32;
+        let buffer_fmt: nv::NV_ENC_BUFFER_FORMAT;
+        let mapped: Option<nv::NV_ENC_INPUT_PTR>;
+        if let Some(reg) = self.reg_res {
+            let dev = self
+                .cu_input
+                .expect("a registered resource implies the device buffer exists");
+            // SAFETY: dev is the live device buffer allocated in
+            // allocate_cuda_input; bgra is the caller's frame of exactly
+            // row * height bytes (checked above); the null stream orders the
+            // copy ahead of the encode submitted below on this context.
+            unsafe {
+                (self.cuda.memcpy_htod_async)(
+                    dev,
+                    bgra.as_ptr().cast(),
+                    bgra.len(),
+                    ptr::null_mut(),
+                )
+            };
+            // SAFETY (zeroed): plain C parameter struct, all-zero is "unset".
+            let mut map: nv::NV_ENC_MAP_INPUT_RESOURCE = unsafe { std::mem::zeroed() };
+            map.version = MAP_INPUT_RESOURCE_VER;
+            map.registeredResource = reg;
+            // SAFETY: the encoder is live and the resource belongs to it.
+            unsafe { nvcall!(self.nvEncMapInputResource(self.encoder, &mut map)) }?;
+            mapped = Some(map.mappedResource);
+            input_buffer = map.mappedResource;
+            input_pitch = self.cu_pitch;
+            buffer_fmt = map.mappedBufferFmt;
+        } else {
+            // SAFETY (zeroed): plain C parameter structs, see open_session.
+            let mut lock: nv::NV_ENC_LOCK_INPUT_BUFFER = unsafe { std::mem::zeroed() };
+            lock.version = LOCK_INPUT_BUFFER_VER;
+            lock.inputBuffer = self.input;
+            // SAFETY: self.input is this session's input buffer.
+            unsafe { nvcall!(self.nvEncLockInputBuffer(self.encoder, &mut lock)) }?;
+            let pitch = lock.pitch as usize;
+            let base = lock.bufferDataPtr as *mut u8;
+            for (y, src) in bgra.chunks_exact(row).enumerate() {
+                // SAFETY: the locked buffer holds `height` rows of `pitch >=
+                // row` bytes (NVENC sizes it for the width/height it was
+                // created with), and src is one row of the caller's frame; they
+                // do not overlap.
+                unsafe { ptr::copy_nonoverlapping(src.as_ptr(), base.add(y * pitch), row) };
+            }
+            // SAFETY: balances the lock above.
+            unsafe { nvcall!(self.nvEncUnlockInputBuffer(self.encoder, self.input)) }?;
+            mapped = None;
+            input_buffer = self.input;
+            input_pitch = lock.pitch;
+            buffer_fmt = nv::_NV_ENC_BUFFER_FORMAT_NV_ENC_BUFFER_FORMAT_ARGB;
         }
-        // SAFETY: balances the lock above.
-        unsafe { nvcall!(self.nvEncUnlockInputBuffer(self.encoder, self.input)) }?;
+        let copy = copy_started.elapsed();
 
         // SAFETY (zeroed): plain C parameter struct, see open_session.
         let mut pic: nv::NV_ENC_PIC_PARAMS = unsafe { std::mem::zeroed() };
         pic.version = PIC_PARAMS_VER;
         pic.inputWidth = self.width;
         pic.inputHeight = self.height;
-        pic.inputPitch = lock.pitch;
-        pic.inputBuffer = self.input;
+        pic.inputPitch = input_pitch;
+        pic.inputBuffer = input_buffer;
         pic.outputBitstream = self.output;
-        pic.bufferFmt = nv::_NV_ENC_BUFFER_FORMAT_NV_ENC_BUFFER_FORMAT_ARGB;
+        pic.bufferFmt = buffer_fmt;
         pic.pictureStruct = nv::_NV_ENC_PIC_STRUCT_NV_ENC_PIC_STRUCT_FRAME;
         pic.frameIdx = self.frame_idx;
         pic.inputTimeStamp = pts_ms.max(0) as u64;
@@ -613,6 +763,7 @@ impl NvencEncoder {
             pic.encodePicFlags = nv::_NV_ENC_PIC_FLAGS_NV_ENC_PIC_FLAG_FORCEIDR;
         }
         self.frame_idx = self.frame_idx.wrapping_add(1);
+        let encode_started = std::time::Instant::now();
         // SAFETY: input and output belong to this session; synchronous mode.
         unsafe { nvcall!(self.nvEncEncodePicture(self.encoder, &mut pic)) }?;
 
@@ -638,15 +789,28 @@ impl NvencEncoder {
         let key = bits.pictureType == nv::_NV_ENC_PIC_TYPE_NV_ENC_PIC_TYPE_IDR;
         // SAFETY: balances the lock above; `data` is already copied out.
         unsafe { nvcall!(self.nvEncUnlockBitstream(self.encoder, self.output)) }?;
-        Ok(if data.is_empty() {
-            Vec::new()
-        } else {
-            vec![Packet {
-                data,
-                key,
-                pts: pts_ms,
-            }]
-        })
+        if let Some(mapped_ptr) = mapped {
+            // SAFETY: balances the map above; the encoder is live.
+            unsafe { nvcall!(self.nvEncUnmapInputResource(self.encoder, mapped_ptr)) }?;
+        }
+        Ok((
+            if data.is_empty() {
+                Vec::new()
+            } else {
+                vec![Packet {
+                    data,
+                    key,
+                    pts: pts_ms,
+                }]
+            },
+            copy,
+            encode_started.elapsed(),
+        ))
+    }
+
+    /// Encode one packed BGRA frame, returning its packets.
+    pub fn encode(&mut self, pts_ms: i64, bgra: &[u8]) -> Result<Vec<Packet>> {
+        Ok(self.encode_timed(pts_ms, bgra)?.0)
     }
 
     /// Nothing is ever held back (no B-frames, no lookahead).
@@ -670,6 +834,11 @@ impl Drop for NvencEncoder {
             // null handles (a failed open) are skipped.
             unsafe {
                 if !self.encoder.is_null() {
+                    if let Some(reg) = self.reg_res.take() {
+                        if let Some(f) = self.api.nvEncUnregisterResource {
+                            f(self.encoder, reg);
+                        }
+                    }
                     if !self.input.is_null() {
                         if let Some(f) = self.api.nvEncDestroyInputBuffer {
                             f(self.encoder, self.input);
@@ -683,6 +852,12 @@ impl Drop for NvencEncoder {
                     if let Some(f) = self.api.nvEncDestroyEncoder {
                         f(self.encoder);
                     }
+                }
+                // SAFETY: the device buffer was allocated from this context,
+                // which the guard above made current; free it before the
+                // context is destroyed.
+                if let Some(dev) = self.cu_input.take() {
+                    (self.cuda.mem_free)(dev);
                 }
             }
         }

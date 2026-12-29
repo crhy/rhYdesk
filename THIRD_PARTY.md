@@ -2,7 +2,7 @@
 
 | Project | Licence | What we took | Where |
 |---|---|---|---|
-| [TailRemote](https://github.com/LewisOrton/tailremote) by Lewis Orton, commit f35f252 | AGPL-3.0 | The idea of changing the bitrate on a running NVENC session (`nvEncReconfigureEncoder` without a reset or an IDR) and of starting a session at a high bitrate. The Rust code is our own. | `crates/rhydesk-session/src/nvenc.rs`, `crates/rhydesk-daemon/src/desktop.rs` |
+| [TailRemote](https://github.com/LewisOrton/tailremote) by Lewis Orton, commits f35f252 and aeb64bb | AGPL-3.0 | The idea of changing the bitrate on a running NVENC session (`nvEncReconfigureEncoder` without a reset or an IDR) and of starting a session at a high bitrate, and (task tr2, from `linux/src/encoder/tr_encoder_nvenc.c` at aeb64bb) of registering a CUDA device buffer with the encoder and uploading frames by one async host-to-device DMA instead of copying rows into a locked host buffer. The Rust code is our own. | `crates/rhydesk-session/src/nvenc.rs`, `crates/rhydesk-daemon/src/desktop.rs` |
 
 Looked at and not taken: a rate-control buffer of a quarter second instead of one frame. In
 `crates/rhydesk-daemon/tests/sharp_on_a_link.rs` it was no sharper and made frames later on a slow link.

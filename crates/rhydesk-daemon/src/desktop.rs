@@ -1075,10 +1075,21 @@ pub struct StillScreen {
 
 impl StillScreen {
     /// Whether to encode `pixels`, captured at `now`. `force` is for a frame
-    /// the viewer needs whatever it shows, such as its first.
-    pub fn wants(&mut self, pixels: &[u8], force: bool, now: Instant) -> bool {
+    /// the viewer needs whatever it shows, such as its first. `changed` is what
+    /// the capture backend's change signal answered and `trusted` whether that
+    /// signal really tracks damage (task tr2): when it does and says the screen
+    /// moved, the pixels differ, so the whole-frame comparison against `last` -
+    /// a full frame of memory reads per changed frame at 1440p - is skipped.
+    pub fn wants(
+        &mut self,
+        pixels: &[u8],
+        force: bool,
+        changed: bool,
+        trusted: bool,
+        now: Instant,
+    ) -> bool {
         let within = |since: Option<Instant>, time| since.is_some_and(|at| now - at < time);
-        if force || self.last != pixels {
+        if force || (trusted && changed) || self.last != pixels {
             self.last.clear();
             self.last.extend_from_slice(pixels);
             self.sharpened = Some(0);
@@ -1210,6 +1221,7 @@ impl CaptureWorker {
     ) -> Result<(CaptureOutcome, CaptureTimings), DaemonError> {
         let now = Instant::now();
         let changed = self.capturer.screen_changed();
+        let trusted = self.capturer.change_tracking();
         if !force && !changed && !self.still.settling() {
             if let Some(pixels) = self.still.liveness_pixels(now) {
                 let capture_started = Instant::now();
@@ -1245,7 +1257,7 @@ impl CaptureWorker {
             changes: u64::from(changed),
             ..Default::default()
         };
-        if !self.still.wants(frame.data, force, now) {
+        if !self.still.wants(frame.data, force, changed, trusted, now) {
             return Ok((
                 outcome,
                 CaptureTimings {
@@ -1892,29 +1904,44 @@ mod tests {
         let start = Instant::now();
         let at = |ms| start + Duration::from_millis(ms);
         let mut screen = StillScreen::default();
-        assert!(screen.wants(&[1, 2], false, at(0)), "the first frame");
+        assert!(
+            screen.wants(&[1, 2], false, false, false, at(0)),
+            "the first frame"
+        );
         for frame in 0..SETTLE_FRAMES {
             // However long it takes: a slow link lets few frames through.
             let slow = at(u64::from(frame) * 100);
-            assert!(screen.wants(&[1, 2], false, slow), "still sharpening");
+            assert!(
+                screen.wants(&[1, 2], false, false, false, slow),
+                "still sharpening"
+            );
         }
         let done = u64::from(SETTLE_FRAMES - 1) * 100;
-        assert!(!screen.wants(&[1, 2], false, at(done + 33)), "settled");
-        assert!(!screen.wants(&[1, 2], false, at(done + 990)), "settled");
         assert!(
-            screen.wants(&[1, 2], false, at(done + 1000)),
+            !screen.wants(&[1, 2], false, false, false, at(done + 33)),
+            "settled"
+        );
+        assert!(
+            !screen.wants(&[1, 2], false, false, false, at(done + 990)),
+            "settled"
+        );
+        assert!(
+            screen.wants(&[1, 2], false, false, false, at(done + 1000)),
             "the liveness frame"
         );
-        assert!(!screen.wants(&[1, 2], false, at(done + 1033)));
+        assert!(!screen.wants(&[1, 2], false, false, false, at(done + 1033)));
         assert!(
-            screen.wants(&[1, 3], false, at(done + 1066)),
+            screen.wants(&[1, 3], false, false, false, at(done + 1066)),
             "one changed byte"
         );
         assert!(
-            screen.wants(&[1, 3], false, at(done + 1100)),
+            screen.wants(&[1, 3], false, false, false, at(done + 1100)),
             "sharpening again"
         );
-        assert!(screen.wants(&[1, 3], true, at(done + 1133)), "a new viewer");
+        assert!(
+            screen.wants(&[1, 3], true, false, false, at(done + 1133)),
+            "a new viewer"
+        );
         assert_eq!(screen.sharpened, Some(0), "sharpening for it");
     }
 
