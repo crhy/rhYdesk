@@ -309,7 +309,9 @@ fn write_control_token(dir: &std::path::Path) -> Result<String, crate::DaemonErr
     OsRng.fill_bytes(&mut bytes);
     let token = hex_encode(&bytes);
     let path = dir.join(CONTROL_TOKEN_FILE);
-    std::fs::create_dir_all(dir)?;
+    // The token directory is a secret store's home: created 0700, repaired to
+    // 0700 when it already exists, refused when owned by another user (task tr3).
+    rhydesk_identity::ensure_private_dir(dir, true)?;
     // A new file, private from its first byte: written first and restricted
     // afterwards, another user could open it in between.
     let _ = std::fs::remove_file(&path);
@@ -1333,6 +1335,32 @@ mod tests {
             "a connection with no hello must be closed"
         );
 
+        testutil::cleanup(&dir);
+    }
+
+    /// Task tr3: the control token is a secret and lives in the daemon's data
+    /// directory. A data directory that already exists with group/other bits is
+    /// repaired to 0700 when the token is written - the same check TailRemote
+    /// makes on its settings directory (tr_settings.c
+    /// verify_or_repair_parent_dir).
+    #[cfg(unix)]
+    #[test]
+    fn the_control_token_directory_is_repaired_to_0700() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = testutil::temp_dir("control-token-dir");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+        let hub = hub_in(&dir);
+        let server = spawn(0, hub.clone(), crate::mesh::MeshControl::inert()).unwrap();
+        assert!(!server.token.is_empty());
+
+        let mode = std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+        assert_eq!(
+            mode,
+            0o700,
+            "writing the control token repairs a loose data directory"
+        );
         testutil::cleanup(&dir);
     }
 

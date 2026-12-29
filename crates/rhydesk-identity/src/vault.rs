@@ -45,6 +45,71 @@ pub fn active_sealer() -> Option<Arc<dyn Sealer>> {
     sealer_slot().lock().unwrap().clone()
 }
 
+/// Make `directory` a private home for secrets - the check TailRemote makes on
+/// its settings directory (`tr_settings.c` `verify_or_repair_parent_dir`):
+/// create it with mode 0700 when missing (`create` true), repair a directory
+/// that carries group or other bits back to 0700, and refuse one owned by
+/// another user, whose owner could swap the file between writes. On non-Unix
+/// targets the directory is simply created; the platform matrix carries no
+/// permission model there.
+pub fn ensure_private_dir(directory: &Path, create: bool) -> Result<(), VaultError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::PermissionsExt;
+        match fs::metadata(directory) {
+            Ok(meta) => {
+                if !meta.is_dir() {
+                    return Err(VaultError::Io(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("{} is not a directory", directory.display()),
+                    )));
+                }
+                let c_path = std::ffi::CString::new(directory.as_os_str().as_bytes())
+                    .map_err(|_| {
+                        VaultError::Io(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            "directory path contains a NUL byte",
+                        ))
+                    })?;
+                let mut info: libc::stat = unsafe { std::mem::zeroed() };
+                if unsafe { libc::stat(c_path.as_ptr(), &mut info) } != 0 {
+                    return Err(VaultError::Io(io::Error::last_os_error()));
+                }
+                let owner = unsafe { libc::getuid() };
+                if info.st_uid != owner {
+                    return Err(VaultError::Io(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        format!("{} is owned by another user", directory.display()),
+                    )));
+                }
+                if meta.permissions().mode() & 0o777 != 0o700 {
+                    fs::set_permissions(directory, fs::Permissions::from_mode(0o700))?;
+                }
+                Ok(())
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                if !create {
+                    return Ok(());
+                }
+                let mut builder = fs::DirBuilder::new();
+                builder.recursive(true);
+                builder.mode(0o700);
+                builder.create(directory).map_err(VaultError::Io)
+            }
+            Err(error) => Err(VaultError::Io(error)),
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = create;
+        if !directory.exists() {
+            fs::DirBuilder::new().recursive(true).create(directory)?;
+        }
+        Ok(())
+    }
+}
+
 /// File name of the stored identity inside the vault directory.
 const VAULT_FILE_NAME: &str = "identity.bin";
 
@@ -120,14 +185,10 @@ impl Vault {
         identity: &Identity,
         static_secret: &[u8; STATIC_SECRET_LEN],
     ) -> Result<(), VaultError> {
-        let mut directory = fs::DirBuilder::new();
-        directory.recursive(true);
         // Restrictive permissions are a Unix guarantee; on other targets the
         // store is unsupported (the platform matrix), so the directory is simply
-        // created.
-        #[cfg(unix)]
-        directory.mode(0o700);
-        directory.create(&self.directory)?;
+        // created. A directory that already exists is repaired to 0700 (task tr3).
+        ensure_private_dir(&self.directory, true)?;
 
         let mut secret = identity.secret_bytes();
         let mut contents = Vec::with_capacity(FILE_LEN);
@@ -164,6 +225,10 @@ impl Vault {
     /// rewritten. The version byte is checked before the length, so a version
     /// 1 file reports its version rather than a length mismatch.
     pub fn load(&self) -> Result<(Identity, [u8; STATIC_SECRET_LEN]), VaultError> {
+        // A directory loosened after the save is private again before the
+        // secret is read (task tr3); a missing directory is left to the read,
+        // which reports [`VaultError::Missing`].
+        ensure_private_dir(&self.directory, false)?;
         let mut contents = match fs::read(self.path()) {
             Ok(contents) => contents,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
@@ -334,6 +399,51 @@ mod tests {
 
         let metadata = fs::metadata(vault.path()).unwrap();
         assert_eq!(metadata.permissions().mode() & 0o777, 0o600);
+        cleanup(&dir);
+    }
+
+    /// Task tr3: the vault directory is a secret store's home, so a directory
+    /// that already exists with group/other bits is repaired to 0700 on save
+    /// (TailRemote does the same to its settings directory, tr_settings.c
+    /// verify_or_repair_parent_dir). The file mode alone is not enough: a 0755
+    /// directory lists the vault's name and hands a foreign owner a swap vector.
+    #[cfg(unix)]
+    #[test]
+    fn vault_directory_is_repaired_to_0700_on_save() {
+        let _lock = TEST_LOCK.lock().unwrap();
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = temp_vault_dir("dir-mode");
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+        let vault = Vault::new(&dir);
+        vault
+            .save(&Identity::generate(), &[0x5a; STATIC_SECRET_LEN])
+            .unwrap();
+
+        let mode = fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700, "save repairs a loose vault directory to 0700");
+        cleanup(&dir);
+    }
+
+    /// Task tr3: loading repairs the directory too - a directory loosened
+    /// after the save is private again before the secret is read.
+    #[cfg(unix)]
+    #[test]
+    fn vault_directory_is_repaired_to_0700_on_load() {
+        let _lock = TEST_LOCK.lock().unwrap();
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = temp_vault_dir("dir-mode-load");
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+        let vault = Vault::new(&dir);
+        vault
+            .save(&Identity::generate(), &[0x5a; STATIC_SECRET_LEN])
+            .unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o775)).unwrap();
+
+        let (_loaded, _static) = vault.load().unwrap();
+        let mode = fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700, "load repairs a loosened vault directory");
         cleanup(&dir);
     }
 
