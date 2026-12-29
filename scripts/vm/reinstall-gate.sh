@@ -694,7 +694,7 @@ if [ "$FOCUS" != password ]; then
         gtk_cmd ssh_host /tmp/rk12-gtk focus
         gtk_wait ssh_host /tmp/rk12-gtk 20 "focus=" || true
         FOCUS=$(grep -o 'focus=.*' <<<"$GTK_OUT" | tail -1 | sed 's/^focus=//')
-        log "S5: shift-tab attempt $_: focus=$FOCUS"
+        log "S5: shift-tab attempt $_: focus=$FOCUS active=$(ssh_host "DISPLAY=:0 XAUTHORITY=$HOST_XAUTH xdotool getactivewindow getwindowname 2>&1")"
         [ "$FOCUS" = password ] && break
     done
 fi
