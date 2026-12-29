@@ -30,7 +30,9 @@ use rhydesk_identity::{DeviceId, VerifyingKey};
 #[cfg(any(target_os = "windows", all(unix, not(target_os = "android"))))]
 use rhydesk_session::ClipboardSync;
 use rhydesk_session::PUMP_INTERVAL;
-use rhydesk_transport::{accept, read_record, Link, Session, SessionConfig, TransportError};
+use rhydesk_transport::{
+    accept, read_record, write_record, Link, Session, SessionConfig, TransportError,
+};
 
 use crate::attempts::{Attempt, AttemptReason};
 use crate::consent::{parse_scope_names, scope_names, ConsentDecision, ConsentRequest};
@@ -42,8 +44,9 @@ use crate::protocol::{
     Hello, HelloAck, InputEvent, MeshReply, MeshRequest, Observed, SessionRequest, TicketMessage,
     Warning, ENDPOINTS_MAX_BYTES, HELLO_MAX_BYTES, HELLO_VERSION, KIND_CLIPBOARD, KIND_CONSENT,
     KIND_ENDPOINTS, KIND_FRAME, KIND_INPUT, KIND_KEYFRAME, KIND_MESH_REPLY, KIND_MESH_REQUEST,
-    KIND_OBSERVED, KIND_REQUEST, KIND_TICKET, KIND_WARNING, MESH_REQUEST_MAX_BYTES,
-    TICKET_MESSAGE_MAX_BYTES, WARNING_MAX_BYTES,
+    KIND_OBSERVED, KIND_REQUEST, KIND_TICKET, KIND_WARNING, MESH_REQUEST_MAX_BYTES, SIDE_CLIPBOARD,
+    SIDE_INPUT, SIDE_PRIORITY_CLIPBOARD, SIDE_PRIORITY_VIDEO, SIDE_VIDEO, TICKET_MESSAGE_MAX_BYTES,
+    WARNING_MAX_BYTES,
 };
 use crate::source::{FrameSource, FrameWakeSender, InputSink, PumpWake};
 use crate::ui::{HostUi, ReplaceDecision, ReplaceRequest};
@@ -314,6 +317,9 @@ pub fn handle_connection(
     let control = stream.duplicate()?;
     let mut watch = stream.duplicate()?;
     let watch_cut = stream.duplicate()?;
+    // Task dp4: a fourth duplicate opens the session's side streams (input,
+    // video, clipboard) on the same connection, each at its own priority.
+    let mux_link = stream.duplicate()?;
     // The daemon's own port, given by the caller: a mesh session arrives on a
     // tsnet socketpair, which has no local address of its own. The endpoint
     // hints name concrete addresses at this port.
@@ -684,7 +690,19 @@ pub fn handle_connection(
     // The codec follows what this viewer decodes (H.264 on NVENC hosts).
     source.set_viewer_request(&request);
     source.set_wake(Some(wake_tx.clone()));
-    let watcher = std::thread::spawn(move || watch_stream(watch, wake_tx));
+    let watcher_wake = wake_tx.clone();
+    let watcher = std::thread::spawn(move || watch_stream(watch, watcher_wake));
+
+    // Task dp4 (design direct-p2p.md §8): on a QUIC link the controller runs the
+    // session's classes on separate streams of the same connection. The daemon
+    // takes the two it reads from - input and clipboard - and opens a video
+    // frame's stream when it sends the frame, so input rides above video and a
+    // clipboard copy rides below both.
+    let mut sides = if hello.mux {
+        Some(Sides::new(mux_link, wake_tx.clone())?)
+    } else {
+        None
+    };
 
     let mut tally = SessionTally::default();
     let outcome = pump(
@@ -695,6 +713,7 @@ pub fn handle_connection(
         source.as_ref(),
         sink.as_ref(),
         &mut clipboard,
+        &mut sides,
         &negotiated.stop_rx,
         &negotiated.warnings_rx,
         &wake_rx,
@@ -722,12 +741,12 @@ pub fn handle_connection(
     let _ = watcher.join();
     match outcome {
         Ok(()) => println!(
-            "session with {name} ({device}) ended: {} frames streamed, {} input events dropped, {} ms blocked sending",
-            tally.frames_streamed, tally.dropped_input, tally.sender_block_ms
+            "session with {name} ({device}) ended: {} frames streamed, {} frames dropped as stale, {} input events dropped, {} ms blocked sending",
+            tally.frames_streamed, tally.dropped_frames, tally.dropped_input, tally.sender_block_ms
         ),
         Err(error) => println!(
-            "session with {name} ({device}) failed: {error}, {} frames streamed, {} input events dropped, {} ms blocked sending",
-            tally.frames_streamed, tally.dropped_input, tally.sender_block_ms
+            "session with {name} ({device}) failed: {error}, {} frames streamed, {} frames dropped as stale, {} input events dropped, {} ms blocked sending",
+            tally.frames_streamed, tally.dropped_frames, tally.dropped_input, tally.sender_block_ms
         ),
     }
     let _ = session.close();
@@ -759,6 +778,9 @@ fn offer_endpoint_hints(session: &mut Session<Link>, service_port: u16) {
 #[derive(Default)]
 struct SessionTally {
     frames_streamed: u64,
+    /// Frames dropped as stale on a side-stream session (task dp4): the queue
+    /// held a newer screen, so the older one was never sent.
+    dropped_frames: u64,
     dropped_input: u64,
     sender_block_ms: u64,
 }
@@ -995,6 +1017,7 @@ fn pump(
     source: &dyn FrameSource,
     sink: &dyn InputSink,
     clipboard: &mut Option<ClipboardWorker>,
+    sides: &mut Option<Sides>,
     stop_rx: &mpsc::Receiver<()>,
     warnings_rx: &mpsc::Receiver<Warning>,
     wake_rx: &mpsc::Receiver<PumpWake>,
@@ -1048,7 +1071,12 @@ fn pump(
                 .as_ref()
                 .and_then(|worker| worker.take_local_change())
             {
-                send_clipboard(session, &text)?;
+                match sides {
+                    // Task dp4: the copy rides the lowest-priority stream, so a
+                    // 20 MB clipboard never waits behind video or input.
+                    Some(sides) => send_clipboard_side(sides, &text)?,
+                    None => send_clipboard(session, &text)?,
+                }
             }
         } else {
             clipboard.take();
@@ -1073,7 +1101,12 @@ fn pump(
         }
 
         if scope.has(ScopeFlag::View) {
-            if first_pass {
+            // Task dp4: on a side-stream session only the newest queued frame
+            // rides out, so a frame the controller has not asked for is dropped
+            // instead of written behind the ones it still waits for.
+            if let Some(sides) = sides {
+                send_newest_frame(sides, source, tally)?;
+            } else if first_pass {
                 while let Some(frame) = source.try_frame() {
                     send_frame(session, frame, stop_rx, tally)?;
                 }
@@ -1103,6 +1136,32 @@ fn pump(
                 source.serve_wake();
                 continue;
             }
+            // Task dp4: input and clipboard arrived on their own streams of the
+            // connection, so they are applied at once and never wait behind a
+            // frame the pump is still sending.
+            Ok(PumpWake::Side(class, record)) => match (class, message_kind(&record)?) {
+                (SIDE_INPUT, KIND_INPUT) => {
+                    if scope.has(ScopeFlag::Control) {
+                        let event = InputEvent::decode(&record[1..])?;
+                        sink.apply(&event);
+                    } else {
+                        tally.dropped_input += 1;
+                    }
+                }
+                (SIDE_CLIPBOARD, KIND_CLIPBOARD) => {
+                    if let Some(worker) = clipboard.as_ref() {
+                        let payload = clipboard_payload(&record)?;
+                        if let Some(text) = clipboard_reassembler.push(payload) {
+                            worker.set_remote(text);
+                        }
+                    }
+                }
+                (class, kind) => {
+                    return Err(DaemonError::Protocol(format!(
+                        "side stream {class} carried kind {kind}"
+                    )));
+                }
+            },
             Ok(PumpWake::Record(record)) => match session.recv_record(&record, &mut message) {
                 Ok(true) => {
                     let kind = message_kind(&message)?;
@@ -1262,6 +1321,127 @@ fn send_frame(
         }
     }
     tally.frames_streamed += 1;
+    Ok(())
+}
+
+/// The session's side streams on a QUIC connection (task dp4, design
+/// direct-p2p.md §8): the daemon reads input and clipboard off the two streams
+/// the controller opened, sends clipboard on its own lowest-priority stream, and
+/// opens a stream per video frame at the medium priority. A TCP connection has
+/// one stream and no priorities, so a session there keeps the single stream.
+struct Sides {
+    /// The link frames and clipboard copies open their own streams from.
+    frames: Link,
+}
+
+impl Sides {
+    /// Take the streams the controller opens - input and clipboard, whenever it
+    /// opens them - and read each to its end on its own thread, feeding the
+    /// pump's wake channel so a key lands while a frame is still going out.
+    fn new(link: Link, wake_tx: FrameWakeSender) -> Result<Self, DaemonError> {
+        let frames = link.duplicate()?;
+        std::thread::spawn(move || side_accept_loop(link, wake_tx));
+        Ok(Self { frames })
+    }
+}
+
+/// Take the controller's side streams one at a time and read each to its end.
+/// The first record names the class the stream carries; a stream that never
+/// arrives simply never starts, and the acceptor ends with the connection.
+fn side_accept_loop(link: Link, wake_tx: FrameWakeSender) {
+    loop {
+        let Ok(mut stream) = link.accept_side() else {
+            return;
+        };
+        let _ = stream.set_read_timeout(None);
+        let wake = wake_tx.clone();
+        std::thread::spawn(move || {
+            let mut record = Vec::new();
+            // The first record names the class the stream carries. The
+            // controller's own duplicate arrives here too and carries nothing,
+            // so its reader waits and the acceptor moves on to the next stream.
+            let class = match read_record(&mut stream, &mut record) {
+                Ok(len) if len > 0 => {
+                    record.truncate(len);
+                    let class = record[0];
+                    record.drain(..1);
+                    class
+                }
+                _ => return,
+            };
+            if wake.send(PumpWake::Side(class, record.clone())).is_err() {
+                return;
+            }
+            loop {
+                record.clear();
+                match read_record(&mut stream, &mut record) {
+                    Ok(len) if len > 0 => {
+                        record.truncate(len);
+                        // Every record on a side stream carries the class byte.
+                        record.drain(..1);
+                        if wake.send(PumpWake::Side(class, record.clone())).is_err() {
+                            return;
+                        }
+                    }
+                    _ => return,
+                }
+            }
+        });
+    }
+}
+
+/// Send the newest queued frame on its own stream and drop the older ones
+/// (task dp4): a frame the controller has not asked for is already stale - the
+/// screen has moved on - so the queue is drained to its newest frame rather than
+/// written out in order behind the frames the viewer still waits for.
+fn send_newest_frame(
+    sides: &mut Sides,
+    source: &dyn FrameSource,
+    tally: &mut SessionTally,
+) -> Result<(), DaemonError> {
+    let mut newest = source.try_frame();
+    while let Some(frame) = source.try_frame() {
+        tally.dropped_frames += 1;
+        newest = Some(frame);
+    }
+    match newest {
+        Some(frame) => send_frame_side(sides, frame, tally),
+        None => Ok(()),
+    }
+}
+
+/// Send one frame on a stream of its own at the video priority (task dp4): the
+/// stream ends with the frame, so a frame the viewer has not read yet is dropped
+/// by the link's pacing rather than queued behind the newer ones.
+fn send_frame_side(
+    sides: &mut Sides,
+    frame: Frame,
+    tally: &mut SessionTally,
+) -> Result<(), DaemonError> {
+    let mut stream = sides.frames.side(SIDE_PRIORITY_VIDEO)?;
+    for chunk in frame.chunks() {
+        let mut record = Vec::with_capacity(1 + chunk.len());
+        record.push(SIDE_VIDEO);
+        record.extend_from_slice(&chunk);
+        let started = Instant::now();
+        write_record(&mut stream, &record)?;
+        tally.sender_block_ms += u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    }
+    tally.frames_streamed += 1;
+    Ok(())
+}
+
+/// Send one clipboard copy on a stream of its own at the lowest priority
+/// (task dp4): the copy never waits behind video or input, and a copy that is
+/// still going when the next one starts is simply overtaken.
+fn send_clipboard_side(sides: &mut Sides, text: &str) -> Result<(), DaemonError> {
+    let mut stream = sides.frames.side(SIDE_PRIORITY_CLIPBOARD)?;
+    for message in clipboard_messages(text)? {
+        let mut record = Vec::with_capacity(1 + message.len());
+        record.push(SIDE_CLIPBOARD);
+        record.extend_from_slice(&message);
+        write_record(&mut stream, &record)?;
+    }
     Ok(())
 }
 

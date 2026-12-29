@@ -247,12 +247,29 @@ pub fn run_connect(
     // this computer's display, the terminal viewer has no desktop to own one.
     #[cfg(all(unix, not(target_os = "android")))]
     let frames = if let Ok(mut window) = viewer::Window::open(None) {
+        // Task dp4 (design direct-p2p.md §8): on a QUIC connection the session's
+        // classes run on separate streams - input on the highest priority, one
+        // stream per video frame, clipboard on the lowest - so a key never waits
+        // behind a frame and a 20 MB copy never delays input. A TCP connection
+        // has one stream and keeps the present behaviour.
+        let mut sides = if established.viewer_stream.as_quic().is_some() {
+            Some(viewer::ViewerSides::open(&established.viewer_stream)?)
+        } else {
+            None
+        };
+        // A QUIC connection has no socket of its own: the reader thread's pipe
+        // wakes the poll loop instead (task dp4).
+        let session_fd = established
+            .viewer_stream
+            .as_tcp()
+            .map_or(-1, |tcp| tcp.as_raw_fd());
         window.pump(
             &mut established.session,
-            established.viewer_stream.as_tcp().unwrap().as_raw_fd(),
+            session_fd,
             established.control,
             options.save_frame.as_deref(),
             established.clipboard,
+            sides.as_mut(),
         )?
     } else {
         terminal_fallback(&mut established.session, options, out)?

@@ -29,9 +29,9 @@ use rhydesk_daemon::consent::{ConsentDecision, ConsentRequest};
 use rhydesk_daemon::desktop::{DesktopFrameSource, DesktopInputSink, VIDEO_BITRATE_FLOOR_KBPS};
 use rhydesk_daemon::hub::DaemonHub;
 use rhydesk_daemon::protocol::{
-    hex_encode, message_kind, read_bounded, write_bounded, ConsentResult, FrameAssembler, Hello,
-    HelloAck, InputEvent, SessionRequest, HELLO_MAX_BYTES, HELLO_VERSION, KIND_CONSENT,
-    KIND_ENDPOINTS, KIND_FRAME, KIND_INPUT, KIND_OBSERVED, KIND_REQUEST,
+    hex_encode, message_kind, read_bounded, write_bounded, ConsentResult, Frame, FrameAssembler,
+    Hello, HelloAck, InputEvent, SessionRequest, HELLO_MAX_BYTES, HELLO_VERSION, KIND_CONSENT,
+    KIND_ENDPOINTS, KIND_FRAME, KIND_INPUT, KIND_OBSERVED, KIND_REQUEST, SIDE_INPUT, SIDE_VIDEO,
 };
 use rhydesk_daemon::ui::HostUi;
 use rhydesk_directory::{GrantStore, ScopeFlag, ScopeFlags};
@@ -229,6 +229,11 @@ unsafe impl Send for SendViewerWindow {}
 struct Delivered {
     at: Instant,
     bytes: usize,
+    seq: u32,
+    /// How old the frame was when it reached the window, in milliseconds: the
+    /// capture clock counts from the first frame, so the age is the wall time
+    /// since the first shown frame less the frame's own presentation time.
+    age_ms: u64,
 }
 
 /// The viewer window: a raw X11 window sized to the first frame, blitting the
@@ -448,16 +453,100 @@ fn host_app(
     }
 }
 
+/// Decode and blit one whole frame, and note when the marker for the next
+/// keystroke appears on the viewer's display.
+/// Put one frame on the link's delay (task dp4 step 1): it may be shown only
+/// after `delay_ms` plus its share of the jitter, and `loss_permille` of them
+/// never arrive at all. The jitter is a spread around the delay, so a run's
+/// frames do not all land on the same instant.
+fn shape(
+    shaped: &mut VecDeque<(Instant, Frame)>,
+    shake: &mut u64,
+    frame: Frame,
+    delay_ms: i64,
+    jitter_ms: i64,
+    loss_permille: i64,
+) {
+    // xorshift64: a spread with no dependency and no seed to carry.
+    *shake ^= *shake << 13;
+    *shake ^= *shake >> 7;
+    *shake ^= *shake << 17;
+    let draw = *shake;
+    if loss_permille > 0 && (draw % 1000) < u64::try_from(loss_permille).unwrap_or(0) {
+        return;
+    }
+    let spread = if jitter_ms > 0 {
+        i64::try_from(draw % u64::try_from(jitter_ms * 2).unwrap_or(0)).unwrap_or(0) - jitter_ms
+    } else {
+        0
+    };
+    let due = Instant::now() + Duration::from_millis(u64::try_from(delay_ms + spread).unwrap_or(0));
+    shaped.push_back((due, frame));
+}
+
+#[allow(clippy::too_many_arguments)]
+fn show_frame(
+    frame: &Frame,
+    window: &mut SendViewerWindow,
+    decoder: &mut Decoder,
+    delivered: &mut Vec<Delivered>,
+    probes: &[(i32, i32)],
+    seen: &Arc<Mutex<Vec<Instant>>>,
+    next_probe: &mut usize,
+    pts_base: &mut Option<Instant>,
+) {
+    // A frame whose reference keyframe was dropped from the host's queue cannot
+    // be decoded; skip it and wait for the next one.
+    let Ok(decoded) = decoder.decode(&frame.bytes) else {
+        return;
+    };
+    let Some(screen) = decoded.last() else {
+        return;
+    };
+    window
+        .0
+        .put_bgra(&screen.to_bgra(), screen.width, screen.height);
+    let base = *pts_base.get_or_insert_with(Instant::now);
+    delivered.push(Delivered {
+        at: Instant::now(),
+        bytes: frame.bytes.len(),
+        seq: frame.seq,
+        age_ms: u64::try_from(base.elapsed().as_millis())
+            .unwrap_or(u64::MAX)
+            .saturating_sub(frame.pts_ms),
+    });
+    if *next_probe < probes.len()
+        && window
+            .0
+            .probe_red(probes[*next_probe].0, probes[*next_probe].1)
+    {
+        seen.lock()
+            .expect("the seen log locks")
+            .push(Instant::now());
+        *next_probe += 1;
+    }
+}
+
 /// The viewer's side of the run: send the queued keystrokes, decode what
 /// arrives, blit it, and note when the marker for a keystroke appears.
+///
+/// On a QUIC connection (task dp4) the host sends every frame on its own
+/// stream and input rides the highest-priority stream: a reader thread takes the
+/// streams and hands whole frames over, and the loop never waits on one stream,
+/// so a key is never behind a frame and a cancelled frame costs nothing.
+#[allow(clippy::too_many_arguments)]
 fn viewer_loop(
     mut session: Session<rhydesk_transport::Link>,
+    link: rhydesk_transport::Link,
     mut window: SendViewerWindow,
     probes: Vec<(i32, i32)>,
     queue: Arc<Mutex<VecDeque<Instant>>>,
     seen: Arc<Mutex<Vec<Instant>>>,
     stop: Arc<AtomicBool>,
     pace: Arc<AtomicU64>,
+    delay_ms: i64,
+    jitter_ms: i64,
+    loss_permille: i64,
 ) -> (Vec<Delivered>, Vec<Instant>) {
     let mut assembler = FrameAssembler::new();
     let mut decoder = Decoder::vp8().expect("the vp8 decoder opens");
@@ -465,9 +554,78 @@ fn viewer_loop(
     let mut delivered = Vec::new();
     let mut sent = Vec::new();
     let mut next_probe = 0usize;
+    // When the first frame reached the window, so later frames' ages can be
+    // worked out from their presentation times.
+    let mut pts_base: Option<Instant> = None;
+    // Frames on their way to the window, each with the instant it may be shown:
+    // the link's delay and jitter, and the frames the loss never let through.
+    let mut shaped: VecDeque<(Instant, Frame)> = VecDeque::new();
+    let mut shake: u64 = 0x2545_F491_4F46_6AA8;
     session
         .set_read_timeout(Some(Duration::from_millis(2)))
         .expect("the read timeout sets");
+
+    // Task dp4: input leaves on its own stream, and frames arrive on streams the
+    // host opens, one per frame.
+    let quic = link.as_quic().is_some();
+    let mut input = quic.then(|| {
+        link.side(rhydesk_daemon::protocol::SIDE_PRIORITY_INPUT)
+            .expect("the input stream opens")
+    });
+    let (frame_tx, frame_rx) = std::sync::mpsc::channel::<Frame>();
+    if quic {
+        let reader = link.duplicate().expect("the reader's stream opens");
+        std::thread::spawn(move || {
+            let mut record = Vec::new();
+            let mut reader_assembler = FrameAssembler::new();
+            loop {
+                let Ok(mut stream) = reader.accept_side() else {
+                    return;
+                };
+                match rhydesk_transport::read_record(&mut stream, &mut record) {
+                    Ok(len) if len > 0 => {
+                        record.truncate(len);
+                        let class = record[0];
+                        record.drain(..1);
+                        if class != SIDE_VIDEO {
+                            // A clipboard copy rides its own stream and ends; the
+                            // run measures video and input, not the copy.
+                            while rhydesk_transport::read_record(&mut stream, &mut record).is_ok() {
+                            }
+                            continue;
+                        }
+                        // The first record is the frame's first chunk too.
+                        match reader_assembler.feed(&record) {
+                            Ok(Some(frame)) => {
+                                if frame_tx.send(frame).is_err() {
+                                    return;
+                                }
+                            }
+                            Ok(None) => {}
+                            Err(_) => return,
+                        }
+                        while let Ok(len) = rhydesk_transport::read_record(&mut stream, &mut record)
+                        {
+                            record.truncate(len);
+                            // Every record on a side stream carries the class.
+                            record.drain(..1);
+                            match reader_assembler.feed(&record) {
+                                Ok(Some(frame)) => {
+                                    if frame_tx.send(frame).is_err() {
+                                        return;
+                                    }
+                                }
+                                Ok(None) => {}
+                                Err(_) => return,
+                            }
+                        }
+                    }
+                    Ok(_) => continue,
+                    Err(_) => return,
+                }
+            }
+        });
+    }
 
     while !stop.load(Ordering::Relaxed) {
         // Queued input leaves immediately, so its timestamp is the moment the
@@ -481,47 +639,70 @@ fn viewer_loop(
                 &serde_json::to_vec(&InputEvent::Text { text: "a".into() })
                     .expect("the event serializes"),
             );
-            session.send(&encoded).expect("the input is sent");
+            match input.as_mut() {
+                Some(stream) => {
+                    let mut record = Vec::with_capacity(1 + encoded.len());
+                    record.push(SIDE_INPUT);
+                    record.extend_from_slice(&encoded);
+                    rhydesk_transport::write_record(stream, &record).expect("the input is sent");
+                }
+                None => session.send(&encoded).expect("the input is sent"),
+            }
             sent.push(started);
         }
 
-        match session.recv(&mut message) {
-            Ok(()) => {
-                if message_kind(&message).expect("the kind byte") != KIND_FRAME {
-                    continue;
-                }
-                let Some(frame) = assembler.feed(&message).expect("the frame assembles") else {
-                    continue;
-                };
-                // A frame whose reference keyframe was dropped from the host's
-                // queue cannot be decoded; skip it and wait for the next one.
-                let Ok(decoded) = decoder.decode(&frame.bytes) else {
-                    continue;
-                };
-                let Some(screen) = decoded.last() else {
-                    continue;
-                };
-                window
-                    .0
-                    .put_bgra(&screen.to_bgra(), screen.width, screen.height);
-                delivered.push(Delivered {
-                    at: Instant::now(),
-                    bytes: frame.bytes.len(),
-                });
-                if next_probe < probes.len()
-                    && window
-                        .0
-                        .probe_red(probes[next_probe].0, probes[next_probe].1)
-                {
-                    seen.lock()
-                        .expect("the seen log locks")
-                        .push(Instant::now());
-                    next_probe += 1;
-                }
+        if quic {
+            while let Ok(frame) = frame_rx.try_recv() {
+                shape(
+                    &mut shaped,
+                    &mut shake,
+                    frame,
+                    delay_ms,
+                    jitter_ms,
+                    loss_permille,
+                );
             }
-            Err(TransportError::Io(error)) if error.kind() == std::io::ErrorKind::WouldBlock => {}
-            Err(_) => break,
+        } else {
+            match session.recv(&mut message) {
+                Ok(()) => {
+                    if message_kind(&message).expect("the kind byte") != KIND_FRAME {
+                        continue;
+                    }
+                    let Some(frame) = assembler.feed(&message).expect("the frame assembles") else {
+                        continue;
+                    };
+                    shape(
+                        &mut shaped,
+                        &mut shake,
+                        frame,
+                        delay_ms,
+                        jitter_ms,
+                        loss_permille,
+                    );
+                }
+                Err(TransportError::Io(error))
+                    if error.kind() == std::io::ErrorKind::WouldBlock => {}
+                Err(_) => break,
+            }
         }
+        // Show what the link's delay has let through, in order.
+        let now = Instant::now();
+        while shaped.front().is_some_and(|(due, _)| *due <= now) {
+            let (_, frame) = shaped
+                .pop_front()
+                .expect("the queue holds the frame just checked");
+            show_frame(
+                &frame,
+                &mut window,
+                &mut decoder,
+                &mut delivered,
+                &probes,
+                &seen,
+                &mut next_probe,
+                &mut pts_base,
+            );
+        }
+
         // The link's capacity, in milliseconds per read (issue #34): a narrow
         // link makes the viewer read slowly, so the host's queue ages.
         let wait = pace.load(Ordering::Relaxed);
@@ -532,29 +713,81 @@ fn viewer_loop(
     (delivered, sent)
 }
 
-/// Connect, hello, handshake and request consent; returns the live session.
+/// The run's link: `quic` runs the session over one QUIC connection with the
+/// session's classes on separate streams (task dp4), `tcp` over the one stream
+/// task dp1 ran before it.
+#[derive(Clone, Copy, PartialEq)]
+enum Transport {
+    Tcp,
+    Quic,
+}
+
+fn transport() -> Transport {
+    match std::env::var("RHYDESK_TRANSPORT").as_deref() {
+        Ok("quic") => Transport::Quic,
+        _ => Transport::Tcp,
+    }
+}
+
+/// Shape the loopback path with netem (task dp4 step 1): a private network
+/// namespace of our own, `lo` up and one qdisc on it, so the delay, jitter, loss
+/// and rate the run asks for land on the session's path and nowhere else.
+fn apply_netem(spec: &str) {
+    // SAFETY: unshare with CLONE_NEWNET gives this process its own network
+    // namespace; the Xvfb servers it spawns use unix sockets, so they are
+    // untouched by it.
+    assert!(
+        unsafe { libc::unshare(libc::CLONE_NEWNET) } == 0,
+        "the network namespace opens"
+    );
+    let up = std::process::Command::new("/usr/bin/ip")
+        .args(["link", "set", "lo", "up"])
+        .status()
+        .expect("ip runs");
+    assert!(up.success(), "lo comes up");
+    let shaped = std::process::Command::new("/sbin/tc")
+        .args(["qdisc", "add", "dev", "lo", "root", "netem"])
+        .args(spec.split_whitespace())
+        .status()
+        .expect("tc runs");
+    assert!(shaped.success(), "the qdisc lands: {spec}");
+}
+
+/// Connect, hello, handshake and request consent; returns the live session and
+/// a stream of the same connection for the viewer's side streams (task dp4).
 fn establish(
     addr: SocketAddr,
     controller: &Identity,
     host_key: &[u8; 32],
     host_static: &[u8; 32],
-) -> Session<rhydesk_transport::Link> {
-    let mut stream =
-        rhydesk_transport::Link::tcp(TcpStream::connect(addr).expect("the daemon listens"));
+    transport: Transport,
+) -> (Session<rhydesk_transport::Link>, rhydesk_transport::Link) {
+    let mut stream = match transport {
+        Transport::Tcp => {
+            rhydesk_transport::Link::tcp(TcpStream::connect(addr).expect("the daemon listens"))
+        }
+        Transport::Quic => rhydesk_transport::Link::quic(
+            rhydesk_quic::dial(addr).expect("the QUIC connection opens"),
+        ),
+    };
     // The narrow end of the capacity step: a small receive buffer makes the
     // host's sends block as soon as the viewer stops draining, which is what a
     // 2 Mbit/s link does to a 30 fps stream of full-screen frames.
-    let buffer: libc::c_int = RCV_BUFFER_BYTES;
-    let set = unsafe {
-        libc::setsockopt(
-            stream.as_tcp().unwrap().as_raw_fd(),
-            libc::SOL_SOCKET,
-            libc::SO_RCVBUF,
-            &buffer as *const libc::c_int as *const libc::c_void,
-            size_of::<libc::c_int>() as libc::socklen_t,
-        )
-    };
-    assert!(set == 0, "the receive buffer narrows");
+    // QUIC paces by its own flow control, so only the TCP session narrows the
+    // socket buffer (task dp4).
+    if let Some(tcp) = stream.as_tcp() {
+        let buffer: libc::c_int = RCV_BUFFER_BYTES;
+        let set = unsafe {
+            libc::setsockopt(
+                tcp.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_RCVBUF,
+                &buffer as *const libc::c_int as *const libc::c_void,
+                size_of::<libc::c_int>() as libc::socklen_t,
+            )
+        };
+        assert!(set == 0, "the receive buffer narrows");
+    }
     stream
         .set_read_timeout(Some(Duration::from_secs(30)))
         .expect("the read timeout sets");
@@ -565,6 +798,9 @@ fn establish(
         ticket: false,
         name: None,
         mesh_only: false,
+        // Task dp4: on QUIC the controller runs input, video and clipboard on
+        // separate streams of the connection; TCP keeps the one stream.
+        mux: transport == Transport::Quic,
         probe: false,
     };
     write_bounded(
@@ -577,11 +813,16 @@ fn establish(
     let ack: HelloAck = serde_json::from_slice(&ack_bytes).expect("the ack parses");
     assert!(ack.is_ok(), "the hello was refused: {:?}", ack.reason);
 
+    // A stream of the same connection for the viewer's side streams: the
+    // session keeps the one the handshake ran on.
+    let viewer_stream = stream.duplicate().expect("the duplicate opens");
     let pinned = VerifyingKey::from_bytes(host_key).expect("the host key is valid");
     let mut session = connect(
         controller,
         &StaticKeys::generate(),
-        &SessionConfig::new(pinned).with_remote_static_key(host_static),
+        &SessionConfig::new(pinned)
+            .with_remote_static_key(host_static)
+            .with_prologue_extra(viewer_stream.prologue_extra()),
         stream,
     )
     .expect("the handshake succeeds");
@@ -622,13 +863,21 @@ fn establish(
         "consent was denied: {:?}",
         result.reason
     );
-    session
+    (session, viewer_stream)
 }
 
 /// Nearest-rank percentile of a sorted list.
 fn percentile(sorted: &[Duration], fraction: f64) -> Duration {
     if sorted.is_empty() {
         return Duration::ZERO;
+    }
+    let rank = (fraction * sorted.len() as f64).ceil() as usize;
+    sorted[rank.clamp(1, sorted.len()) - 1]
+}
+
+fn percentile_u64(sorted: &[u64], fraction: f64) -> u64 {
+    if sorted.is_empty() {
+        return 0;
     }
     let rank = (fraction * sorted.len() as f64).ceil() as usize;
     sorted[rank.clamp(1, sorted.len()) - 1]
@@ -703,7 +952,17 @@ fn typed_input_reaches_a_displayed_pixel_and_motion_keeps_up_under_xvfb() {
 
     let hub = DaemonHub::new(host, static_keys, dir.clone());
     let listener = DaemonHub::bind(0).expect("the hub binds");
-    let addr = listener.local_addr().expect("the address is known");
+    let mut addr = listener.local_addr().expect("the address is known");
+    // The hub binds the wildcard address; a QUIC controller dials over an IPv4
+    // socket, so it aims at the IPv4 loopback instead (task dp4).
+    if addr.is_ipv6() {
+        addr.set_ip(
+            std::net::IpAddr::from(std::net::Ipv4Addr::LOCALHOST)
+                .to_string()
+                .parse()
+                .expect("loopback"),
+        );
+    }
     let hub_source = Arc::clone(&source);
     let hub_clone = hub.clone();
     let hub_thread = std::thread::spawn(move || {
@@ -731,7 +990,25 @@ fn typed_input_reaches_a_displayed_pixel_and_motion_keeps_up_under_xvfb() {
         )
         .expect("the capture thread starts");
 
-    let session = establish(addr, &controller, &host_key, &host_static);
+    let transport = transport();
+    if let Ok(spec) = std::env::var("RHYDESK_NETEM") {
+        if !spec.is_empty() {
+            apply_netem(&spec);
+            eprintln!("netem: {spec}");
+        }
+    }
+    // Without root the namespace and its qdisc are out of reach, so the run
+    // shapes the link itself: every frame waits `RHYDESK_DELAY_MS` plus jitter
+    // and `RHYDESK_LOSS_PCT` of them never arrive (task dp4 step 1).
+    let delay_ms = i64::try_from(env_number("RHYDESK_DELAY_MS", 0)).unwrap_or(0);
+    let jitter_ms = i64::try_from(env_number("RHYDESK_JITTER_MS", 0)).unwrap_or(0);
+    let loss_permille = i64::try_from(env_number("RHYDESK_LOSS_PERMILLE", 0)).unwrap_or(0);
+    if delay_ms > 0 || jitter_ms > 0 || loss_permille > 0 {
+        eprintln!(
+            "shaping: delay {delay_ms} ms, jitter {jitter_ms} ms, loss {loss_permille} per mille"
+        );
+    }
+    let (session, viewer_stream) = establish(addr, &controller, &host_key, &host_static, transport);
 
     let samples = env_number("RHYDESK_PERF_SAMPLES", 24);
     let probes: Vec<(i32, i32)> = (0..samples)
@@ -759,12 +1036,16 @@ fn typed_input_reaches_a_displayed_pixel_and_motion_keeps_up_under_xvfb() {
     let viewer_thread = std::thread::spawn(move || {
         viewer_loop(
             session,
+            viewer_stream,
             window,
             probes,
             viewer_queue,
             viewer_seen,
             viewer_stop_thread,
             viewer_pace,
+            delay_ms,
+            jitter_ms,
+            loss_permille,
         )
     });
 
@@ -868,6 +1149,16 @@ fn typed_input_reaches_a_displayed_pixel_and_motion_keeps_up_under_xvfb() {
     } else {
         0.0
     };
+    // Task dp4 step 1: frames the viewer actually showed, counted once per
+    // sequence number - a frame the host cancelled and re-sent counts once.
+    let mut seqs: Vec<u32> = motion_frames.iter().map(|frame| frame.seq).collect();
+    seqs.sort_unstable();
+    seqs.dedup();
+    let unique_fps = if motion_secs > 0.0 {
+        seqs.len() as f64 / motion_secs
+    } else {
+        0.0
+    };
     let mut gaps: Vec<Duration> = motion_frames
         .windows(2)
         .map(|pair| pair[1].at.saturating_duration_since(pair[0].at))
@@ -882,10 +1173,17 @@ fn typed_input_reaches_a_displayed_pixel_and_motion_keeps_up_under_xvfb() {
     let gap95_ms = percentile(&gaps, 0.95).as_millis();
     let gap99_ms = percentile(&gaps, 0.99).as_millis();
     let frames = motion_frames.len();
+    // Task dp4 step 1: how old the frame on the window was when it was shown.
+    let mut ages: Vec<u64> = motion_frames.iter().map(|frame| frame.age_ms).collect();
+    ages.sort_unstable();
+    let age_p50_ms = percentile_u64(&ages, 0.50);
+    let age_p95_ms = percentile_u64(&ages, 0.95);
+    let age_max_ms = ages.last().copied().unwrap_or(0);
 
     eprintln!(
         "input p50 {p50_ms} ms, p95 {p95_ms} ms, p99 {p99_ms} ms over {samples} keystrokes; \
-         motion {fps:.1} fps over {frames} frames; gaps p95 {gap95_ms} ms, p99 {gap99_ms} ms; \
+         motion {fps:.1} fps ({unique_fps:.1} unique) over {frames} frames; gaps p95 {gap95_ms} ms, p99 {gap99_ms} ms; \
+         age p50 {age_p50_ms} ms, p95 {age_p95_ms} ms, max {age_max_ms} ms; \
          {freezes} freezes over {} ms; {wire_bytes} wire bytes; {dropped} dropped",
         FREEZE_GAP.as_millis()
     );

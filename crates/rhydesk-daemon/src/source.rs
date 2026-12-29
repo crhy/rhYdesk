@@ -26,6 +26,11 @@ pub enum PumpWake {
     Frame,
     /// One complete framed record from the controller, still encrypted.
     Record(Vec<u8>),
+    /// One complete message off a QUIC side stream (task dp4): the class byte
+    /// ([`SIDE_INPUT`] or [`SIDE_CLIPBOARD`] from the protocol) and the raw
+    /// rhYdesk message. Input and clipboard ride their own streams of the
+    /// connection, so they never wait behind video.
+    Side(u8, Vec<u8>),
     /// The controller stream ended, or its framing failed: the transport's
     /// verdict on how.
     End(TransportError),
