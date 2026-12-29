@@ -26,7 +26,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use rhydesk_daemon::consent::{ConsentDecision, ConsentRequest};
-use rhydesk_daemon::desktop::{DesktopFrameSource, DesktopInputSink, VIDEO_BITRATE_FLOOR_KBPS};
+use rhydesk_daemon::desktop::{
+    DesktopFrameSource, DesktopInputSink, InputWake, VIDEO_BITRATE_FLOOR_KBPS,
+};
 use rhydesk_daemon::hub::DaemonHub;
 use rhydesk_daemon::protocol::{
     hex_encode, message_kind, read_bounded, write_bounded, ConsentResult, Frame, FrameAssembler,
@@ -34,13 +36,13 @@ use rhydesk_daemon::protocol::{
     KIND_ENDPOINTS, KIND_FRAME, KIND_INPUT, KIND_OBSERVED, KIND_REQUEST, SIDE_INPUT, SIDE_VIDEO,
 };
 use rhydesk_daemon::ui::HostUi;
-use rhydesk_directory::{GrantStore, ScopeFlag, ScopeFlags};
+use rhydesk_directory::{Computers, GrantStore, PeerRecord, Platform, ScopeFlag, ScopeFlags};
 use rhydesk_identity::{Identity, VerifyingKey};
 use rhydesk_session::xvfb::{
     fill_rect, init_x_threads, lookup_string, next_event, pending, x_access, TestConn, TestWindow,
     Xvfb, KEY_PRESS,
 };
-use rhydesk_session::{Decoder, VideoCodec};
+use rhydesk_session::{DecodedFrame, Decoder, H264Decoder, VideoCodec};
 use rhydesk_transport::{connect, Session, SessionConfig, StaticKeys, TransportError};
 
 /// The scope every run grants and requests.
@@ -76,9 +78,10 @@ const NARROWED_MS: u64 = 16000;
 /// the capacity returns: the host must first push the backlog it queued while
 /// the link was narrow through the socket, then stop dropping.
 const RECOVERY_LIMIT_MS: u64 = 120000;
-/// The host captures faster than the production interval so the narrow leg
-/// has enough bytes per second to fill the host's socket buffers.
-const CAPTURE_INTERVAL: Duration = Duration::from_millis(16);
+/// The host's configured capture period, the production default
+/// (`VIDEO_INTERVAL`): the viewer's advertised rate caps it from above, so a run
+/// with no advertisement keeps this schedule and one with it runs at the refresh.
+const CAPTURE_INTERVAL: Duration = Duration::from_millis(33);
 /// The host's configured video bitrate for this run. High enough that a narrow
 /// link cannot drain the frames into its socket buffers: the queue has to age.
 const CAPACITY_BITRATE_KBPS: u32 = 20_000;
@@ -484,11 +487,35 @@ fn shape(
     shaped.push_back((due, frame));
 }
 
+/// The viewer's decoder, as the host's request decided: H.264 from the host's
+/// GPU (openh264, what the shipped viewer asks for first) or VP8 from libvpx.
+enum ViewerDecoder {
+    Vp8(Decoder),
+    H264(H264Decoder),
+}
+
+impl ViewerDecoder {
+    fn open(h264: bool) -> Self {
+        if h264 {
+            Self::H264(H264Decoder::new().expect("the h264 decoder opens"))
+        } else {
+            Self::Vp8(Decoder::vp8().expect("the vp8 decoder opens"))
+        }
+    }
+
+    fn decode(&mut self, packet: &[u8]) -> Option<Vec<DecodedFrame>> {
+        match self {
+            Self::Vp8(decoder) => decoder.decode(packet).ok(),
+            Self::H264(decoder) => decoder.decode(packet).ok(),
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn show_frame(
     frame: &Frame,
     window: &mut SendViewerWindow,
-    decoder: &mut Decoder,
+    decoder: &mut ViewerDecoder,
     delivered: &mut Vec<Delivered>,
     probes: &[(i32, i32)],
     seen: &Arc<Mutex<Vec<Instant>>>,
@@ -497,7 +524,7 @@ fn show_frame(
 ) {
     // A frame whose reference keyframe was dropped from the host's queue cannot
     // be decoded; skip it and wait for the next one.
-    let Ok(decoded) = decoder.decode(&frame.bytes) else {
+    let Some(decoded) = decoder.decode(&frame.bytes) else {
         return;
     };
     let Some(screen) = decoded.last() else {
@@ -549,7 +576,11 @@ fn viewer_loop(
     loss_permille: i64,
 ) -> (Vec<Delivered>, Vec<Instant>) {
     let mut assembler = FrameAssembler::new();
-    let mut decoder = Decoder::vp8().expect("the vp8 decoder opens");
+    // The shipped viewer asks for the codecs this build decodes, H.264 first, and
+    // advertises its display's rate and size (issue #33), so the host runs the
+    // GPU encoder at the refresh rate. `RHYDESK_H264=0` keeps the old VP8 run.
+    let h264 = env_number("RHYDESK_H264", 1) != 0;
+    let mut decoder = ViewerDecoder::open(h264);
     let mut message = Vec::new();
     let mut delivered = Vec::new();
     let mut sent = Vec::new();
@@ -753,11 +784,16 @@ fn apply_netem(spec: &str) {
     assert!(shaped.success(), "the qdisc lands: {spec}");
 }
 
-/// Connect, hello, handshake and request consent; returns the live session and
-/// a stream of the same connection for the viewer's side streams (task dp4).
+/// Connect, knock, hello, handshake and request consent; returns the live
+/// session and a stream of the same connection for the viewer's side streams
+/// (task dp4). On QUIC the controller knocks the host on the socket it dials
+/// on, so the host's knock filter marks the source and the Initial passes
+/// (design direct-p2p.md §3, §5); the pair's key comes from the host's
+/// computer list, so the controller is paired here too.
 fn establish(
     addr: SocketAddr,
     controller: &Identity,
+    controller_keys: &StaticKeys,
     host_key: &[u8; 32],
     host_static: &[u8; 32],
     transport: Transport,
@@ -766,9 +802,33 @@ fn establish(
         Transport::Tcp => {
             rhydesk_transport::Link::tcp(TcpStream::connect(addr).expect("the daemon listens"))
         }
-        Transport::Quic => rhydesk_transport::Link::quic(
-            rhydesk_quic::dial(addr).expect("the QUIC connection opens"),
-        ),
+        Transport::Quic => {
+            let socket = std::net::UdpSocket::bind((std::net::Ipv4Addr::UNSPECIFIED, 0))
+                .expect("the dial socket binds");
+            let source = socket.local_addr().expect("the source is known");
+            let key = rhydesk_quic::KnockKey::from_statics(controller_keys.secret(), host_static);
+            let mut nonce = [0u8; 12];
+            nonce[..4].copy_from_slice(&0u32.to_be_bytes());
+            let stamp = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            // The clone shares the source port, so the marked source covers the
+            // dial; the sends keep going while the listener binds.
+            let knock_socket = socket.try_clone().expect("the knock socket clones");
+            let knock = rhydesk_quic::knock::build_knock(&key, source, stamp, nonce);
+            std::thread::spawn(move || {
+                for _ in 0..50 {
+                    if knock_socket.send_to(&knock, addr).is_err() {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            });
+            rhydesk_transport::Link::quic(
+                rhydesk_quic::dial_on_socket(addr, socket).expect("the QUIC connection opens"),
+            )
+        }
     };
     // The narrow end of the capacity step: a small receive buffer makes the
     // host's sends block as soon as the viewer stops draining, which is what a
@@ -819,7 +879,7 @@ fn establish(
     let pinned = VerifyingKey::from_bytes(host_key).expect("the host key is valid");
     let mut session = connect(
         controller,
-        &StaticKeys::generate(),
+        controller_keys,
         &SessionConfig::new(pinned)
             .with_remote_static_key(host_static)
             .with_prologue_extra(viewer_stream.prologue_extra()),
@@ -828,10 +888,20 @@ fn establish(
     .expect("the handshake succeeds");
 
     let names = vec!["view".to_string(), "control".to_string()];
+    // What the shipped viewer sends (crates/rhydesk-core/src/client.rs): the
+    // codecs this build decodes, H.264 first, and its display's rate and size, so
+    // the host caps its capture to the refresh and runs the GPU encoder.
+    // `RHYDESK_H264=0` asks for nothing, the older viewer's VP8/VP9 run.
+    let mut request_json = if env_number("RHYDESK_H264", 1) != 0 {
+        SessionRequest::with_viewer_codecs(&names)
+    } else {
+        SessionRequest::new(&names)
+    };
+    request_json.rate_hz = Some(env_number("RHYDESK_VIEWER_RATE_HZ", 60) as u16);
+    request_json.width = Some(HOST_WIDTH as u32);
+    request_json.height = Some(HOST_HEIGHT as u32);
     let mut request = vec![KIND_REQUEST];
-    request.extend_from_slice(
-        &serde_json::to_vec(&SessionRequest::new(&names)).expect("the request serializes"),
-    );
+    request.extend_from_slice(&serde_json::to_vec(&request_json).expect("the request serializes"));
     session.send(&request).expect("the request is sent");
 
     let mut buffer = Vec::new();
@@ -925,6 +995,7 @@ fn typed_input_reaches_a_displayed_pixel_and_motion_keeps_up_under_xvfb() {
     let static_keys = StaticKeys::generate();
     let host_static = *static_keys.public();
     let controller = Identity::generate();
+    let controller_keys = StaticKeys::generate();
 
     GrantStore::open(&dir)
         .expect("the grant store opens")
@@ -937,15 +1008,38 @@ fn typed_input_reaches_a_displayed_pixel_and_motion_keeps_up_under_xvfb() {
         )
         .expect("the grant is issued");
 
+    // Paired, so the host's knock filter holds the pair's key and the QUIC way
+    // opens (task dp2 repair: an empty key list answers nobody).
+    Computers::open(&dir)
+        .expect("the computer list opens")
+        .add(PeerRecord::new(
+            *controller.device_id(),
+            *controller.public_key().as_bytes(),
+            *controller_keys.public(),
+            "Performance harness",
+            "Performance harness",
+            Platform::Linux,
+        ))
+        .expect("the controller is paired");
+
     let host_conn =
         SendTestConn(TestConn::open(&host_xvfb.display).expect("the host display answers"));
     let _host_window = TestWindow::new(&host_conn.0);
     let window =
         SendViewerWindow(ViewerWindow::open(&viewer_xvfb.display).expect("the viewer opens"));
 
-    let source = Arc::new(DesktopFrameSource::new());
-    let sink =
-        Arc::new(DesktopInputSink::open(Some(&host_xvfb.display)).expect("the input sink opens"));
+    let source = Arc::new(DesktopFrameSource::with_input_wake(Arc::new(
+        InputWake::default(),
+    )));
+    // Task tr1 A/B: `RHYDESK_INPUT_WAKE=0` leaves the sink without the capture
+    // thread's wake, so the same run measures the scheduled tick alone.
+    let wake_on = env_number("RHYDESK_INPUT_WAKE", 1) != 0;
+    let sink = Arc::new(if wake_on {
+        DesktopInputSink::open_with(Some(&host_xvfb.display), source.input_wake())
+            .expect("the input sink opens")
+    } else {
+        DesktopInputSink::open(Some(&host_xvfb.display)).expect("the input sink opens")
+    });
     let ui = Arc::new(FixedDecisionUi {
         decision: ConsentDecision::approved(scope()),
     });
@@ -1008,7 +1102,14 @@ fn typed_input_reaches_a_displayed_pixel_and_motion_keeps_up_under_xvfb() {
             "shaping: delay {delay_ms} ms, jitter {jitter_ms} ms, loss {loss_permille} per mille"
         );
     }
-    let (session, viewer_stream) = establish(addr, &controller, &host_key, &host_static, transport);
+    let (session, viewer_stream) = establish(
+        addr,
+        &controller,
+        &controller_keys,
+        &host_key,
+        &host_static,
+        transport,
+    );
 
     let samples = env_number("RHYDESK_PERF_SAMPLES", 24);
     let probes: Vec<(i32, i32)> = (0..samples)
@@ -1071,6 +1172,25 @@ fn typed_input_reaches_a_displayed_pixel_and_motion_keeps_up_under_xvfb() {
 
     // The motion phase: the host paints a moving block and the viewer must keep
     // blitting what arrives.
+    // The host's own stage times while it moves (issue #33's counters): where a
+    // frame's milliseconds go before it reaches the wire, so the input-to-display
+    // number can be read against grab, conversion, encode and queue wait.
+    let stage_source = Arc::clone(&source);
+    let stage_stop = Arc::clone(&motion);
+    let stage_log = Arc::new(Mutex::new(Vec::<(u64, u64, u64, u64)>::new()));
+    let stage_thread_log = Arc::clone(&stage_log);
+    let stage_thread = std::thread::spawn(move || {
+        while stage_stop.load(Ordering::Relaxed) {
+            let stage = stage_source.stage_micros();
+            stage_thread_log.lock().expect("the stage log locks").push((
+                stage.capture,
+                stage.convert,
+                stage.encode,
+                stage.queue,
+            ));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    });
     let motion_started = Instant::now();
     motion.store(true, Ordering::Relaxed);
     let motion_ms = env_secs("RHYDESK_PERF_MOTION_MS", 3000);
@@ -1080,6 +1200,29 @@ fn typed_input_reaches_a_displayed_pixel_and_motion_keeps_up_under_xvfb() {
     motion.store(false, Ordering::Relaxed);
     let motion_end = Instant::now();
     let motion_secs = motion_started.elapsed().as_secs_f64();
+    let _ = stage_thread.join();
+    let stages = stage_log.lock().expect("the stage log locks").clone();
+    let mut capture_ms: Vec<u64> = stages.iter().map(|(c, _, _, _)| c / 1000).collect();
+    let mut convert_ms: Vec<u64> = stages.iter().map(|(_, v, _, _)| v / 1000).collect();
+    let mut encode_ms: Vec<u64> = stages.iter().map(|(_, _, e, _)| e / 1000).collect();
+    let mut queue_ms: Vec<u64> = stages.iter().map(|(_, _, _, q)| q / 1000).collect();
+    capture_ms.sort_unstable();
+    convert_ms.sort_unstable();
+    encode_ms.sort_unstable();
+    queue_ms.sort_unstable();
+    eprintln!(
+        "host stages over {} samples: grab p50 {} p95 {} ms, convert p50 {} p95 {} ms, \
+encode p50 {} p95 {} ms, queue p50 {} p95 {} ms",
+        stages.len(),
+        percentile_u64(&capture_ms, 0.50),
+        percentile_u64(&capture_ms, 0.95),
+        percentile_u64(&convert_ms, 0.50),
+        percentile_u64(&convert_ms, 0.95),
+        percentile_u64(&encode_ms, 0.50),
+        percentile_u64(&encode_ms, 0.95),
+        percentile_u64(&queue_ms, 0.50),
+        percentile_u64(&queue_ms, 0.95),
+    );
 
     // The capacity step (issue #34): the link narrows to about 2 Mbit/s for a
     // 40 kB frame, then returns to about 20. The host's queue must stay within
@@ -1138,6 +1281,14 @@ fn typed_input_reaches_a_displayed_pixel_and_motion_keeps_up_under_xvfb() {
         .zip(seen.lock().expect("the seen log locks").iter())
         .map(|(start, arrived)| arrived.saturating_duration_since(*start))
         .collect();
+    if env_number("RHYDESK_PERF_DETAIL", 0) != 0 {
+        let ordered: Vec<u64> = sent
+            .iter()
+            .zip(seen.lock().expect("the seen log locks").iter())
+            .map(|(start, arrived)| arrived.saturating_duration_since(*start).as_millis() as u64)
+            .collect();
+        eprintln!("per keystroke ms: {ordered:?}");
+    }
     latencies.sort_unstable();
 
     let motion_frames: Vec<&Delivered> = delivered

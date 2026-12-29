@@ -23,7 +23,7 @@ use rhydesk_daemon::protocol::{
 };
 use rhydesk_daemon::source::InputSink;
 use rhydesk_daemon::ui::HostUi;
-use rhydesk_directory::{GrantStore, ScopeFlag, ScopeFlags};
+use rhydesk_directory::{Computers, GrantStore, PeerRecord, Platform, ScopeFlag, ScopeFlags};
 use rhydesk_identity::{Identity, VerifyingKey};
 use rhydesk_transport::{
     connect, read_record, write_record, Link, Session, SessionConfig, StaticKeys, TransportError,
@@ -81,6 +81,7 @@ fn run_backlog(route: Route) -> usize {
     let host_key: VerifyingKey = host.public_key();
     let host_keys = StaticKeys::generate();
     let controller = Identity::generate();
+    let controller_keys = StaticKeys::generate();
 
     GrantStore::open(&dir)
         .unwrap()
@@ -92,6 +93,7 @@ fn run_backlog(route: Route) -> usize {
             None,
         )
         .unwrap();
+    pair(&dir, &controller, &controller_keys, "Mux harness");
 
     let source = Arc::new(DesktopFrameSource::new());
     let (tx, rx) = mpsc::channel();
@@ -105,7 +107,14 @@ fn run_backlog(route: Route) -> usize {
         sink,
     );
 
-    let (mut session, viewer) = establish(&addr, &controller, host_key, host_keys.public(), route);
+    let (mut session, viewer) = establish(
+        &addr,
+        &controller,
+        &controller_keys,
+        host_key,
+        host_keys.public(),
+        route,
+    );
     let consent = wait_consent(&mut session);
     assert!(
         consent.is_approved(),
@@ -256,6 +265,7 @@ fn a_twenty_megabyte_copy_does_not_delay_a_keystroke() {
     let host_key: VerifyingKey = host.public_key();
     let host_keys = StaticKeys::generate();
     let controller = Identity::generate();
+    let controller_keys = StaticKeys::generate();
 
     GrantStore::open(&dir)
         .unwrap()
@@ -267,6 +277,7 @@ fn a_twenty_megabyte_copy_does_not_delay_a_keystroke() {
             None,
         )
         .unwrap();
+    pair(&dir, &controller, &controller_keys, "Mux clipboard");
 
     let source = Arc::new(DesktopFrameSource::new());
     let (tx, rx) = mpsc::channel();
@@ -280,8 +291,14 @@ fn a_twenty_megabyte_copy_does_not_delay_a_keystroke() {
         sink,
     );
 
-    let (mut session, viewer) =
-        establish(&addr, &controller, host_key, host_keys.public(), Route::Mux);
+    let (mut session, viewer) = establish(
+        &addr,
+        &controller,
+        &controller_keys,
+        host_key,
+        host_keys.public(),
+        Route::Mux,
+    );
     let consent = wait_consent(&mut session);
     assert!(consent.is_approved());
 
@@ -398,6 +415,50 @@ fn spawn_hub(
     (hub, addr)
 }
 
+/// Pair the controller in the host's computer list: the pair's pinned static
+/// key gives the host's knock filter its one key (design direct-p2p.md §3), so
+/// the controller's knock passes and the QUIC way opens.
+fn pair(dir: &Path, controller: &Identity, controller_keys: &StaticKeys, name: &str) {
+    Computers::open(dir.to_path_buf())
+        .unwrap()
+        .add(PeerRecord::new(
+            *controller.device_id(),
+            *controller.public_key().as_bytes(),
+            *controller_keys.public(),
+            name,
+            name,
+            Platform::Linux,
+        ))
+        .unwrap();
+}
+
+/// Knock the host on the socket the QUIC dial then uses (design §5): the pair's
+/// key from the host's list, sent while the listener binds, so the knock filter
+/// marks the source and the QUIC Initial passes it.
+fn knock_and_dial(addr: &SocketAddr, controller_keys: &StaticKeys, host_static: &[u8; 32]) -> Link {
+    let socket = std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).expect("the socket binds");
+    let source = socket.local_addr().expect("the source is known");
+    let key = rhydesk_quic::KnockKey::from_statics(controller_keys.secret(), host_static);
+    let mut nonce = [0u8; 12];
+    nonce[..4].copy_from_slice(&0u32.to_be_bytes());
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let knock_socket = socket.try_clone().expect("the knock socket clones");
+    let knock = rhydesk_quic::knock::build_knock(&key, source, stamp, nonce);
+    let target = *addr;
+    std::thread::spawn(move || {
+        for _ in 0..50 {
+            if knock_socket.send_to(&knock, target).is_err() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    });
+    Link::quic(rhydesk_quic::dial_on_socket(*addr, socket).expect("the QUIC connection opens"))
+}
+
 /// Connect a controller on the route: hello (with `mux` on a muxing QUIC
 /// controller only), ack, handshake pinning the hub's static key, request, and
 /// the consent result. Returns the session and a stream of the same connection
@@ -405,15 +466,14 @@ fn spawn_hub(
 fn establish(
     addr: &SocketAddr,
     controller: &Identity,
+    controller_keys: &StaticKeys,
     host_key: VerifyingKey,
     host_static: &[u8; 32],
     route: Route,
 ) -> (Session<Link>, Link) {
     let mut stream = match route {
         Route::Tcp => Link::tcp(TcpStream::connect(*addr).expect("the daemon listens")),
-        Route::Mux | Route::Legacy => {
-            Link::quic(rhydesk_quic::dial(*addr).expect("the QUIC connection opens"))
-        }
+        Route::Mux | Route::Legacy => knock_and_dial(addr, controller_keys, host_static),
     };
     stream
         .set_read_timeout(Some(Duration::from_secs(30)))
