@@ -157,6 +157,14 @@ pub const KIND_MESH_REQUEST: u8 = 0x0A;
 /// understand the kind ignores the record.
 pub const KIND_MESH_REPLY: u8 = 0x0B;
 
+/// Kind byte: the UDP address the sender sees the other side from (design
+/// direct-p2p.md §4 item 5): "you come from X:Y" for this same UDP port. Both
+/// sides send it right after the handshake and remember it, so the next opening
+/// can aim at the address the path actually answered on. The payload is a
+/// bounded [`Observed`]; an older peer that does not understand the kind ignores
+/// the record and the session carries on.
+pub const KIND_OBSERVED: u8 = 0x0C;
+
 /// Largest warning message one [`KIND_WARNING`] carries, in bytes: the who,
 /// address, place, time and reason of one attempt, bounded before parsing.
 pub const WARNING_MAX_BYTES: usize = 2048;
@@ -715,6 +723,41 @@ pub fn endpoint_hints(addresses: &[std::net::IpAddr], port: u16) -> Vec<String> 
         .take(MAX_ENDPOINTS)
         .map(|addr| std::net::SocketAddr::from((*addr, port)).to_string())
         .collect()
+}
+
+/// The UDP address one side sees the other from, for this session's port
+/// (design direct-p2p.md §4 item 5): the observed address a paired device reports.
+/// Both sides exchange it after the handshake and remember it, so the next
+/// opening aims at the address the path actually answered on.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Observed {
+    pub addr: String,
+}
+
+impl Observed {
+    /// The observed message for `addr`, as the bytes a [`KIND_OBSERVED`] carries.
+    pub fn message(addr: std::net::SocketAddr) -> Vec<u8> {
+        let mut out = Vec::with_capacity(1 + 64);
+        out.push(KIND_OBSERVED);
+        let Ok(encoded) = serde_json::to_vec(&Observed {
+            addr: addr.to_string(),
+        }) else {
+            return out;
+        };
+        out.extend_from_slice(&encoded);
+        out
+    }
+
+    /// The observed address inside one [`KIND_OBSERVED`] message, or none when the
+    /// payload is malformed or too long.
+    pub fn parse(message: &[u8]) -> Option<std::net::SocketAddr> {
+        if message.len() < 2 || message[0] != KIND_OBSERVED || message.len() > 128 {
+            return None;
+        }
+        let observed: Observed = serde_json::from_slice(&message[1..]).ok()?;
+        observed.addr.parse().ok()
+    }
 }
 
 /// One streamed video frame: a seq, a presentation timestamp in milliseconds,
@@ -1336,6 +1379,23 @@ mod tests {
 
         let unknown = br#"{"v":1,"status":"ok","extra":1}"#;
         assert!(serde_json::from_slice::<HelloAck>(unknown).is_err());
+    }
+
+    /// Task dp2 step 5: the observed-address message round-trips, carries the
+    /// kind byte, and a malformed or over-long payload parses to none.
+    #[test]
+    fn the_observed_address_round_trips_and_garbage_is_none() {
+        let addr: std::net::SocketAddr = "10.77.0.3:41000".parse().unwrap();
+        let message = Observed::message(addr);
+        assert_eq!(message[0], KIND_OBSERVED);
+        assert_eq!(Observed::parse(&message), Some(addr));
+
+        // Not the observed kind, or too long: none.
+        let mut wrong = message.clone();
+        wrong[0] = KIND_ENDPOINTS;
+        assert_eq!(Observed::parse(&wrong), None);
+        let long = vec![KIND_OBSERVED; 200];
+        assert_eq!(Observed::parse(&long), None);
     }
 
     #[test]

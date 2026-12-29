@@ -142,6 +142,11 @@ pub struct DaemonHub {
     /// the QUIC listener hands them over one by one, and the accept loop picks
     /// them up between polls. `None` when the port has no UDP listener.
     udp: Arc<Mutex<Option<rhydesk_quic::UdpListener>>>,
+    /// A second handle on the listener's UDP socket (design direct-p2p.md §5):
+    /// the daemon opens from the very port it answers on, so the peer's router
+    /// sees our knocks and the session on one outside port. `None` when the port
+    /// has no UDP listener or no second handle could be taken.
+    open_socket: Arc<Mutex<Option<std::net::UdpSocket>>>,
     /// The seven-day record of refused connection attempts (issue #40 step 2).
     attempts: Arc<AttemptLog>,
     /// The offline place lookup (issue #40 step 3): the user's city database
@@ -211,6 +216,7 @@ impl DaemonHub {
             notifier: Arc::new(Mutex::new(None)),
             mesh: Arc::new(Mutex::new(None)),
             udp: Arc::new(Mutex::new(None)),
+            open_socket: Arc::new(Mutex::new(None)),
             attempts,
             place,
             blocks,
@@ -288,11 +294,29 @@ impl DaemonHub {
         // with no local address, so the port is given to each session rather
         // than read from its stream.
         let service_port = listener.local_addr()?.port();
-        // Task dp1 step 5: the same port number over UDP, while incoming
-        // connections are on. A host that cannot bind it simply has no QUIC
-        // way; the TCP listener below still answers.
-        if let Ok(udp) = rhydesk_quic::listen_udp(service_port) {
-            *lock_state(&self.udp, "udp listener") = Some(udp);
+        // Task dp2 step 1: the same port number over UDP, behind the knock
+        // filter (design direct-p2p.md §3), while incoming connections are on. A
+        // host that cannot bind it simply has no QUIC way; the TCP listener
+        // below still answers. The knock keys are the paired devices' (empty
+        // until one is paired, so the QUIC path is open then).
+        let keys = self.knock_keys();
+        if let Ok(mut sockets) = rhydesk_quic::udp_sockets(service_port) {
+            // Keep a second handle on the first socket so opening leaves from the
+            // port the listener answers on (design §5): the peer's router then
+            // has one established entry covering both our knocks and the session.
+            if let Some(first) = sockets.pop() {
+                if let Ok((listening, opening)) = rhydesk_quic::dup_udp(first) {
+                    sockets.push(listening);
+                    *lock_state(&self.open_socket, "opening socket") = Some(opening);
+                }
+            }
+            if let Ok(udp) = rhydesk_quic::listen_udp_knocked_on(
+                sockets,
+                keys,
+                Arc::new(rhydesk_quic::SystemClock),
+            ) {
+                *lock_state(&self.udp, "udp listener") = Some(udp);
+            }
         }
         while !self.stop.load(Ordering::Relaxed) {
             self.watch_access();
@@ -494,6 +518,27 @@ impl DaemonHub {
         &self.data_dir
     }
 
+    /// The knock keys (design direct-p2p.md §3): one per paired device, derived
+    /// from this machine's static secret and the device's pinned X25519 public
+    /// key. The knocked QUIC listener accepts a knock from any of them; with no
+    /// paired device yet the list is empty and the QUIC path is open until a key
+    /// arrives.
+    pub fn knock_keys(&self) -> Vec<rhydesk_quic::KnockKey> {
+        let secret = *self.keys.secret();
+        Computers::open(self.data_dir.clone())
+            .map(|computers| {
+                computers
+                    .list()
+                    .iter()
+                    .filter(|record| !record.static_key().iter().all(|&byte| byte == 0))
+                    .map(|record| {
+                        rhydesk_quic::KnockKey::from_statics(&secret, record.static_key())
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
     /// The current grant for `device`, checked against the hub's clock: fails
     /// when there is no grant, it is revoked, or it has expired. The session
     /// pump re-evaluates its rights with this on every pass, so a grant change
@@ -562,6 +607,70 @@ impl DaemonHub {
         if let Ok(mut computers) = Computers::open(self.data_dir.clone()) {
             let _ = computers.set_system(&device, system);
         }
+    }
+
+    /// Remember the UDP address a connected computer is seen from (design
+    /// direct-p2p.md §4 item 5): the observed address becomes a remembered route
+    /// for the next opening, so the path the session actually answered on is
+    /// aimed at again. Best effort - a list that cannot be read changes nothing
+    /// and the session goes on.
+    pub fn remember_observed(&self, device: DeviceId, addr: std::net::SocketAddr) {
+        if let Ok(mut computers) = Computers::open(self.data_dir.clone()) {
+            let _ = computers.add_route(&device, &addr.to_string());
+        }
+    }
+
+    /// Open the way to one address of a paired computer (design
+    /// direct-p2p.md §5: both sides knock, so each router has an established
+    /// entry for the other's traffic before the other dials). The knocks leave
+    /// from the daemon's own listener socket, on the opener's schedule, for at
+    /// most 8 s, on their own thread so the session they belong to is not held
+    /// up. The socket is only sent from: reading it would take QUIC packets away
+    /// from the listener.
+    pub fn open_toward(&self, addr: std::net::SocketAddr) {
+        let key = match self.knock_keys().into_iter().next() {
+            Some(key) => key,
+            None => return,
+        };
+        let socket = match lock_state(&self.open_socket, "opening socket").take() {
+            Some(socket) => socket,
+            None => match std::net::UdpSocket::bind((std::net::Ipv4Addr::UNSPECIFIED, 0)) {
+                Ok(socket) => socket,
+                Err(_) => return,
+            },
+        };
+        let hub = self.clone();
+        std::thread::spawn(move || {
+            let start = std::time::Instant::now();
+            let mut round = 0u32;
+            while start.elapsed() < std::time::Duration::from_millis(rhydesk_quic::OPEN_MAX_MS) {
+                let nonce = {
+                    let mut nonce = [0u8; 12];
+                    nonce[..4].copy_from_slice(&round.to_be_bytes());
+                    nonce
+                };
+                let stamp = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis() as u64 / 1000)
+                    .unwrap_or(0);
+                let source = socket.local_addr().unwrap_or(addr);
+                let _ = socket.send_to(
+                    &rhydesk_quic::knock::build_knock(&key, source, stamp, nonce),
+                    addr,
+                );
+                round = round.wrapping_add(1);
+                let waited = if start.elapsed()
+                    < std::time::Duration::from_millis(rhydesk_quic::FIRST_PHASE_MS)
+                {
+                    rhydesk_quic::OPEN_INTERVAL_MS
+                } else {
+                    rhydesk_quic::SLOW_PHASE_MS
+                };
+                std::thread::sleep(std::time::Duration::from_millis(waited));
+            }
+            // Give the handle back for the next opening.
+            *lock_state(&hub.open_socket, "opening socket") = Some(socket);
+        });
     }
 
     /// The name the inbound list knows for `device`, whatever its state: a
@@ -1391,7 +1500,8 @@ mod tests {
         hex_encode, ConsentResult, EndpointList, Frame, FrameAssembler, Hello, HelloAck,
         InputEvent, MouseButton, SessionRequest, TicketMessage, Warning, CODEC_VP9,
         HELLO_MAX_BYTES, HELLO_VERSION, KIND_CONSENT, KIND_ENDPOINTS, KIND_FRAME, KIND_INPUT,
-        KIND_KEYFRAME, KIND_REQUEST, KIND_TICKET, KIND_WARNING, MAX_CHUNK_BODY, MAX_ENDPOINTS,
+        KIND_KEYFRAME, KIND_OBSERVED, KIND_REQUEST, KIND_TICKET, KIND_WARNING, MAX_CHUNK_BODY,
+        MAX_ENDPOINTS,
     };
     use crate::source::{
         FrameQueue, FrameSource, InputSink, NoopInputSink, NullFrameSource, RecordingSink,
@@ -1639,9 +1749,10 @@ mod tests {
                 .recv(&mut buffer)
                 .map_err(|error| error.to_string())?;
             match buffer.first().copied() {
-                // The host may offer endpoint hints right after the handshake
-                // (design 04); they are not the consent result.
-                Some(KIND_ENDPOINTS) => continue,
+                // The host may offer endpoint hints and its observed address
+                // right after the handshake (design 04); they are not the
+                // consent result.
+                Some(KIND_ENDPOINTS) | Some(KIND_OBSERVED) => continue,
                 Some(KIND_CONSENT) => break,
                 _ => return Err("expected a consent result".to_string()),
             }
@@ -1734,7 +1845,7 @@ mod tests {
         loop {
             session.recv(&mut buffer).unwrap();
             match buffer.first().copied() {
-                Some(KIND_ENDPOINTS) => continue,
+                Some(KIND_ENDPOINTS) | Some(KIND_OBSERVED) => continue,
                 Some(KIND_CONSENT) => break,
                 _ => panic!("expected a consent result"),
             }
@@ -2395,7 +2506,7 @@ mod tests {
                         }
                     }
                     Some(KIND_MESH_REPLY) => panic!("the reply must not precede the frame"),
-                    Some(KIND_ENDPOINTS) => {}
+                    Some(KIND_ENDPOINTS) | Some(KIND_OBSERVED) => {}
                     other => panic!("unexpected message kind {other:?}"),
                 }
             }
@@ -2418,7 +2529,7 @@ mod tests {
                     Some(KIND_FRAME) => {
                         let _ = assembler.feed(&buffer);
                     }
-                    Some(KIND_ENDPOINTS) => {}
+                    Some(KIND_ENDPOINTS) | Some(KIND_OBSERVED) => {}
                     other => panic!("unexpected message kind {other:?}"),
                 }
             }
@@ -2919,8 +3030,8 @@ mod tests {
         session.send(&message).unwrap();
 
         // The host offers its hints right after the handshake when it has a
-        // usable interface; a host without one offers nothing, so the test
-        // accepts either the hints or the consent result.
+        // usable interface, then the address it saw us at, so the test skips
+        // both before the consent result.
         let mut buffer = Vec::new();
         session.recv(&mut buffer).unwrap();
         if buffer.first().copied() == Some(KIND_ENDPOINTS) {
@@ -2932,6 +3043,9 @@ mod tests {
                 assert!(!parsed.ip().is_unspecified());
                 assert_eq!(parsed.port(), addr.port());
             }
+            session.recv(&mut buffer).unwrap();
+        }
+        if buffer.first().copied() == Some(KIND_OBSERVED) {
             session.recv(&mut buffer).unwrap();
         }
         assert_eq!(

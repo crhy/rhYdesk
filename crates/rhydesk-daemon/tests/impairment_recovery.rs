@@ -19,7 +19,7 @@ use rhydesk_daemon::desktop::{
 use rhydesk_daemon::hub::DaemonHub;
 use rhydesk_daemon::protocol::{
     hex_encode, ConsentResult, Frame, FrameAssembler, Hello, HelloAck, SessionRequest,
-    HELLO_MAX_BYTES, HELLO_VERSION, KIND_CONSENT, KIND_ENDPOINTS, KIND_REQUEST,
+    HELLO_MAX_BYTES, HELLO_VERSION, KIND_CONSENT, KIND_ENDPOINTS, KIND_OBSERVED, KIND_REQUEST,
 };
 use rhydesk_daemon::source::{FrameSource, NoopInputSink};
 use rhydesk_daemon::ui::HostUi;
@@ -570,9 +570,9 @@ fn establish(
     let consent = loop {
         session.recv(&mut buffer).expect("the consent arrives");
         match buffer.first().copied() {
-            // The host may offer endpoint hints right after the handshake;
-            // they are not the consent result.
-            Some(KIND_ENDPOINTS) => continue,
+            // The host may offer endpoint hints and its observed address right
+            // after the handshake; they are not the consent result.
+            Some(KIND_ENDPOINTS) | Some(KIND_OBSERVED) => continue,
             Some(KIND_CONSENT) => break serde_json::from_slice(&buffer[1..]).expect("decodes"),
             _ => panic!("expected a consent result"),
         }
