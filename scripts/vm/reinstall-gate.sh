@@ -182,7 +182,7 @@ gtk_wait() {  # sshfn dir marker tries; sets GTK_OUT
 }
 
 xclip_probe() {  # sshfn: the machine's real X clipboard text, read outside the helper
-    "$1" 'python3 - <<PY 2>/dev/null
+    "$1" 'DISPLAY=:0 XAUTHORITY=/home/user/.Xauthority python3 - <<PY 2>/dev/null
 import gi; gi.require_version("Gtk", "3.0")
 from gi.repository import Gtk, Gdk
 c = Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD)
@@ -253,7 +253,11 @@ start_vm() {  # name disk cdrom vars ssh_port [hostfwd-target ...]
     local cdarg=() fwds="hostfwd=tcp:127.0.0.1:$port-:22" f
     [ -n "$cdrom" ] && cdarg=(-cdrom "$cdrom" -boot order=d)
     for f in "$@"; do
+        # Both protocols: the session falls back to TCP, but the QUIC sides
+        # (input, clipboard, frame pipe) only work when the guest's UDP to the
+        # forwarded port reaches the daemon's QUIC listener.
         fwds="$fwds,hostfwd=tcp:127.0.0.1:$f"
+        fwds="$fwds,hostfwd=udp:127.0.0.1:$f"
     done
     qemu-system-x86_64 -enable-kvm -cpu host -m "$VM_RAM_MB" -smp "$VM_CPUS" \
         -vga std -display none \
