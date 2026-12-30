@@ -23,6 +23,18 @@ PORT=${RHYDESKD_PORT:-21001}
 USER=${RHYDESKD_USER:-root}
 DATA_DIR=${RHYDESKD_DATA_DIR:-/var/lib/rhydesk}
 
+# The administrator's choices for this machine (task rk12): the account the
+# daemon runs as, the data directory it reads, and the runtime directory its
+# one-per-user lock lives in. Without the runtime directory the init script's
+# daemon locks in /tmp while the desktop's locks in the session's runtime dir,
+# and two daemons fight for the port.
+if [ -f /etc/default/rhydeskd ]; then
+    . /etc/default/rhydeskd
+    USER=${RHYDESKD_USER:-$USER}
+    DATA_DIR=${RHYDESKD_DATA_DIR:-$DATA_DIR}
+    [ -n "${RHYDESKD_XDG_RUNTIME_DIR:-}" ] && export XDG_RUNTIME_DIR="$RHYDESKD_XDG_RUNTIME_DIR"
+fi
+
 [ -x "$DAEMON" ] || exit 0
 
 rhydeskd_running() {

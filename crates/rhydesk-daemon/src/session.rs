@@ -1579,7 +1579,15 @@ fn refuse_attempt(
 /// A human reason for a failed grant check.
 fn grant_reason(error: &AccessError) -> String {
     match error {
-        AccessError::NoGrant(_) => "no access grant: pair this computer first".to_string(),
+        // Task rk12 step 4: a machine that arrives without its saved folder has
+        // no grant, and the refusal must say in plain words what to do about
+        // it, not only that something is missing.
+        AccessError::NoGrant(_) => {
+            "no access grant: this computer is not paired with the host yet - \
+             on the host open rhYdesk and show a QR code (or run rhydesk share), \
+             then here run rhydesk add with that QR"
+                .to_string()
+        }
         AccessError::Revoked(_) => "access revoked".to_string(),
         AccessError::Expired(_) => "access grant expired".to_string(),
         AccessError::Directory(error) => format!("access list unreadable: {error}"),
@@ -1589,7 +1597,30 @@ fn grant_reason(error: &AccessError) -> String {
 #[cfg(test)]
 mod tests {
     use super::peer_label;
+    use rhydesk_directory::AccessError;
     use std::net::SocketAddr;
+
+    /// Task rk12 step 4: a machine that arrives without its saved folder is
+    /// told in plain words what to do, and the words name both halves of the
+    /// pairing.
+    #[test]
+    fn a_machine_without_a_grant_is_told_in_plain_words_what_to_do() {
+        let reason = super::grant_reason(&AccessError::NoGrant(
+            rhydesk_identity::DeviceId::from_public_key(&[7u8; 32]),
+        ));
+        assert!(
+            reason.contains("no access grant"),
+            "the refusal must still name the missing grant, got {reason:?}"
+        );
+        assert!(
+            reason.contains("rhydesk share"),
+            "the refusal must name the host's half, got {reason:?}"
+        );
+        assert!(
+            reason.contains("rhydesk add"),
+            "the refusal must name the controller's half, got {reason:?}"
+        );
+    }
 
     /// Task rk3n step 7: a mesh visitor (the loopback sentinel the hub hands a
     /// tsnet socketpair) logs as "over the mesh", a LAN peer as its address.
