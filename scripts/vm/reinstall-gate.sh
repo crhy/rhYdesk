@@ -340,6 +340,19 @@ log ".deb: $DEB ($DEB_VERSION)"
 
 mkdir -p "$WORKDIR" || fail "cannot create $WORKDIR"
 
+# A kept workdir leaves its VMs running, and their forwarded ports collide with
+# the next run, so stop them and clear the stale disks and sockets first.
+for pass in -0 -9; do
+    for pid in $(pgrep -f "qemu-system-x86_64.*$WORKDIR"); do
+        kill "$pass" "$pid" 2>/dev/null
+    done
+    sleep 2
+done
+chmod -R u+w "$WORKDIR"
+rm -f "$WORKDIR"/*.qcow2 "$WORKDIR"/qemu-*.log "$WORKDIR"/qmp-*.sock \
+      "$WORKDIR"/vars-*.fd "$WORKDIR"/serial-*.log "$WORKDIR"/saved-rhydesk.tar.gz \
+      "$WORKDIR"/wins-lap2-before
+
 # ---------------------------------------------------------------- install
 log "installing Spaced once into the base disk"
 BASE="$WORKDIR/base.qcow2"
