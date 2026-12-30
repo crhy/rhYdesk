@@ -865,8 +865,15 @@ done
 [ "$CONNECT4" = 1 ] || fail "S6: the cut-session never started"
 # Taking eth0 down also kills the ssh connection that carries the command, so the
 # cut runs on the host with its own timer and marks the serial console.
-timeout 25 ssh_host 'setsid sh -c "echo rk12-cut-down >/dev/ttyS0; ip link set eth0 down; sleep 60; echo rk12-cut-up >/dev/ttyS0; ip link set eth0 up" </dev/null >/dev/ttyS0 2>&1 &' >/dev/null 2>&1 \
-    || fail "S6: the host's NIC would not go down"
+# Dropping eth0 also kills the ssh connection, so its exit code is a race; the
+# serial markers are the proof that the cut ran and that the NIC came back.
+ssh_host 'setsid sh -c "echo rk12-cut-down >/dev/ttyS0; ip link set eth0 down; sleep 60; echo rk12-cut-up >/dev/ttyS0; ip link set eth0 up" </dev/null >/dev/ttyS0 2>&1 &' >/dev/null 2>&1 || true
+CUT_DOWN=0
+for _ in $(seq 1 12); do
+    grep -q rk12-cut-down "$WORKDIR/serial-host.log" 2>/dev/null && { CUT_DOWN=1; break; }
+    sleep 5
+done
+[ "$CUT_DOWN" = 1 ] || fail "S6: the host's NIC would not go down"
 log "S6: the host's network is cut for 60 s"
 CUT_BACK=0
 for _ in $(seq 1 30); do
