@@ -859,7 +859,7 @@ wait_desktop ssh_host host || fail "S6: the host's desktop never came back"
 # wait for a run to appear instead of checking the instant the panel comes up.
 DAEMON_PS=""
 for _ in $(seq 1 40); do
-    DAEMON_PS=$(ssh_host 'ps -eo pid,ppid,user,comm --no-headers | awk "$4 == \"rhydeskd\""' | tr -s ' ')
+    DAEMON_PS=$(ssh_host 'ps -eo pid,ppid,user,comm --no-headers | awk "\$4 == \"rhydeskd\""' | tr -s ' ')
     [ -n "$DAEMON_PS" ] && break
     sleep 1
 done
@@ -869,7 +869,7 @@ done
 # and the XDG autostart entry both fire at boot; the per-user lock must leave
 # exactly one of them running.
 echo "--- rhydeskd after the reboot:" >>"$GATE_LOG"
-ssh_host 'ps -eo pid,ppid,user,comm,args --no-headers | awk "$4 == \"rhydeskd\""; \
+ssh_host 'ps -eo pid,ppid,user,comm,args --no-headers | awk "\$4 == \"rhydeskd\""; \
     ls -ld /run/user/1000 2>&1; ls -l /run/user/1000/*rhydesk* /tmp/*rhydesk* /run/rhydeskd.pid 2>/dev/null; \
     cat /run/rhydeskd.pid 2>/dev/null; /etc/init.d/rhydeskd status 2>&1' >>"$GATE_LOG" 2>&1
 LISTENING=$(ssh_host 'ss -ltn 2>/dev/null | grep -c ":21001 " || netstat -ltn 2>/dev/null | grep -c ":21001 "' | tr -d '[:space:]')
