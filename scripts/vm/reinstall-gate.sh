@@ -811,12 +811,12 @@ pull_lap2 /tmp/rk12-frame.ppm "$EVIDENCE/frame-s5.ppm" >/dev/null 2>&1 || fail "
 log "S5: frames still arrive resized and full screen"
 
 ssh_lap2 'pkill -9 -x rhydesk 2>/dev/null; true' >/dev/null 2>&1
-# The daemon names the session with the name the laptop claims in its hello,
-# not the name the host's grant carries, so the device id is what identifies it;
-# the approval line carries the same id, so the line must be the session's own.
-wait_daemon_log ssh_host "$HOST_OFF_S5" "session with .* $LAP2_DEVICE" 30 \
+# The daemon names the session with the name the laptop claims in its hello and
+# the grant carries its own id, so the session's own line - the one that ends
+# with its tally - is what identifies it inside this window.
+wait_daemon_log ssh_host "$HOST_OFF_S5" "session with .* frames streamed" 30 \
     || { daemon_since ssh_host "$HOST_OFF_S5" >>"$GATE_LOG" 2>&1; fail "S5: the host's session did not end"; }
-SESS=$(grep "session with .* $LAP2_DEVICE" <<<"$LAST_LOG" | tail -1)
+SESS=$(grep "session with .* frames streamed" <<<"$LAST_LOG" | tail -1)
 FRAMES=$(grep -oE '[0-9]+ frames streamed' <<<"$SESS" | head -1 | awk '{print $1}')
 [ "${FRAMES:-0}" -ge 1 ] || fail "S5: no frames streamed ($SESS)"
 log "S5: $SESS"
