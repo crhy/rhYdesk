@@ -10,7 +10,8 @@ import 'package:rhydesk/src/fake_backend.dart';
 import 'package:rhydesk/src/native/api.dart';
 import 'package:rhydesk/src/native/flows.dart';
 
-/// Design 03: the share window — QR (a white card in both themes, task rq1),
+/// Design 03: the share window — QR (white card in light, inverted in dark,
+/// issue #1),
 /// the twelve words of a protected invitation, the expiry countdown, the host's
 /// pairing prompt and "Revoke and new QR" behind an "Are you sure?".
 const int nowSecs = 1700000000;
@@ -147,18 +148,18 @@ void main() {
     expect(dark, greaterThan(100));
   });
 
-  testWidgets('the QR stays a white card in the dark theme',
-      (tester) async {
-    // Task rq1: the read table measured light-on-dark QRs reading worse than
-    // a white card (0.2-0.3 vs 0.3-0.5 of the frame), so the dark window keeps
-    // the white card with dark modules instead of inverting.
+  testWidgets('the QR is inverted in the dark theme', (tester) async {
+    // Issue #1 (rhY): "the QR code should be inverted in dark mode obviously" -
+    // light modules (#eef5ff) on the dark surface (#060c18), the pair theme.dart
+    // already names for the inverted share QR. Task rq1's read table measured
+    // light-on-dark reading worse; rhY's spec wins over that measurement.
     final backend = FakeBackend(machine: machine('dark'), share: waiting());
     await openShare(tester, backend);
 
     final (corner, dark, light) = await renderQr(tester);
-    // The corner is the white card (#FFFFFF); the modules are dark.
-    expect(corner, greaterThan(200));
-    expect(dark, greaterThan(100));
+    // The corner is the dark surface (#060c18); the modules are light (#eef5ff).
+    expect(corner, lessThan(100));
+    expect(light, greaterThan(200));
   });
 
   testWidgets('a protected invitation shows the twelve words',
