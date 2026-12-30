@@ -787,9 +787,12 @@ fi
 [ "$FOCUS" = password ] || fail "S5: Shift+Tab left focus on $FOCUS, expected password"
 log "S5: Shift+Tab moved focus from the plain field to the password field"
 
-
 # Resize, then full screen: the session keeps serving frames at both.
-ssh_lap2 "DISPLAY=:0 XAUTHORITY=$LAP2_XAUTH wmctrl -i -r $WIN_ID -e 0,0,0,800,600 >/dev/null 2>&1 || true" >/dev/null 2>&1
+# wmctrl -i reads a hex id, and the viewer opens maximised, so the maximised
+# states are cleared before the size is asked for.
+WIN_ID_HEX=$(printf '0x%08x' "$WIN_ID")
+ssh_lap2 "DISPLAY=:0 XAUTHORITY=$LAP2_XAUTH wmctrl -i -r $WIN_ID_HEX -b remove,maximized_vert,maximized_horz >/dev/null 2>&1 || true
+    DISPLAY=:0 XAUTHORITY=$LAP2_XAUTH wmctrl -i -r $WIN_ID_HEX -e 0,0,0,800,600 >/dev/null 2>&1 || true" >/dev/null 2>&1
 sleep 2
 RESIZED=$(ssh_lap2 "DISPLAY=:0 XAUTHORITY=$LAP2_XAUTH python3 /tmp/xwin-list.py 2>/dev/null" | awk -v id="$WIN_ID" '$1 == id {split($4, wh, "x"); print wh[1], wh[2]; exit}')
 read -r RW RH <<<"$RESIZED"
@@ -798,7 +801,7 @@ log "S5: the viewer resized to ${RW}x${RH}"
 python3 "$VM_SCRIPTS/qmp-screendump.py" "$WORKDIR/qmp-lap2.sock" "$EVIDENCE/resized.ppm" >>"$GATE_LOG" 2>&1 || true
 python3 "$VM_SCRIPTS/screen-check.py" "$EVIDENCE/resized.ppm" >>"$GATE_LOG" 2>&1 || fail "S5: the resized screen is blank"
 
-ssh_lap2 "DISPLAY=:0 XAUTHORITY=$LAP2_XAUTH wmctrl -i -r $WIN_ID -b add,fullscreen >/dev/null 2>&1 || true" >/dev/null 2>&1
+ssh_lap2 "DISPLAY=:0 XAUTHORITY=$LAP2_XAUTH wmctrl -i -r $WIN_ID_HEX -b add,fullscreen >/dev/null 2>&1 || true" >/dev/null 2>&1
 sleep 3
 FULL=$(ssh_lap2 "DISPLAY=:0 XAUTHORITY=$LAP2_XAUTH python3 /tmp/xwin-list.py 2>/dev/null" | awk -v id="$WIN_ID" '{print $4}' | head -1)
 log "S5: full screen geometry now $FULL"
