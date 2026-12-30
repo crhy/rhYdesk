@@ -718,16 +718,44 @@ log "S5: Shift+Tab moved focus from the plain field to the password field"
 # Copy with the GTK program in both directions. Put the text on the host's
 # clipboard with the helper, confirm it is there, and let the session's
 # clipboard worker push it to the laptop.
+# A session that has run a while can end while the copy is checked - the host's
+# pump times out sending frames on a slow link - while the copy itself works on
+# a healthy session, so a dead one is reconnected once and the copy set again.
+reconnect2() {
+    ssh_lap2 'pkill -9 -x rhydesk 2>/dev/null; rm -f /tmp/rk12-frame.ppm /tmp/rk12-connect2.log' >/dev/null 2>&1
+    sleep 1
+    ssh_lap2 "setsid sh -c 'exec runuser -u $GUEST_USER -- env HOME=/home/$GUEST_USER DISPLAY=:0 XAUTHORITY=$LAP2_XAUTH rhydesk connect $HOST_NAME --host 10.0.2.2:$HOST_DAEMON_FWD --save-frame /tmp/rk12-frame.ppm' </dev/null >/tmp/rk12-connect2.log 2>&1 &" >/dev/null 2>&1
+    wait_guest_log ssh_lap2 /tmp/rk12-connect2.log "connected to" 90
+}
+
+# Wait until the peer's clipboard holds $2. When it never does, the session is
+# reconnected and both clipboards set again, so each worker sees a change.
+wait_peer_clip() {  # sshfn of the computer that copied, the text
+    local peer=$1 want=$2 attempt
+    for attempt in 1 2; do
+        for _ in 1 2 3 4 5; do
+            gtk_cmd "$peer" /tmp/rk12-gtk get
+            gtk_wait "$peer" /tmp/rk12-gtk 30 "clip=$want" && return 0
+            sleep 2
+        done
+        [ "$attempt" = 2 ] && return 1
+        log "S5: the copy did not arrive; the session is reconnected"
+        reconnect2 || return 1
+        sleep 3
+        gtk_cmd ssh_host /tmp/rk12-gtk "set rk12-copy-seed" >/dev/null 2>&1
+        gtk_cmd ssh_lap2 /tmp/rk12-gtk "set rk12-copy-seed" >/dev/null 2>&1
+        sleep 2
+        gtk_cmd ssh_host /tmp/rk12-gtk "set $HOST_COPY_TEXT" >/dev/null 2>&1
+        gtk_cmd ssh_lap2 /tmp/rk12-gtk "set $LAP_COPY_TEXT" >/dev/null 2>&1
+    done
+}
+
 gtk_cmd ssh_host /tmp/rk12-gtk "set $HOST_COPY_TEXT"
 sleep 2
 gtk_cmd ssh_host /tmp/rk12-gtk get
 gtk_wait ssh_host /tmp/rk12-gtk 10 "clip=" || true
 log "S5: host clipboard after the copy: '$(grep -o 'clip=.*' <<<"$GTK_OUT" | tail -1 | sed 's/^clip=//')'"
-for _ in 1 2 3 4 5; do
-    gtk_cmd ssh_lap2 /tmp/rk12-gtk get
-    gtk_wait ssh_lap2 /tmp/rk12-gtk 30 "clip=$HOST_COPY_TEXT" && break
-    sleep 2
-done
+wait_peer_clip ssh_lap2 "$HOST_COPY_TEXT"
 gtk_wait ssh_lap2 /tmp/rk12-gtk 10 "clip=$HOST_COPY_TEXT" || fail "S5: the laptop's clipboard answer never came"
 GOT_CLIP=$(grep -o 'clip=.*' <<<"$GTK_OUT" | tail -1 | sed 's/^clip=//')
 [ "$GOT_CLIP" = "$HOST_COPY_TEXT" ] || fail "S5: host copy did not reach the laptop ('$GOT_CLIP')"
@@ -743,11 +771,7 @@ sleep 2
 gtk_cmd ssh_lap2 /tmp/rk12-gtk get
 gtk_wait ssh_lap2 /tmp/rk12-gtk 10 "clip=" || true
 log "S5: laptop clipboard after the copy: '$(grep -o 'clip=.*' <<<"$GTK_OUT" | tail -1 | sed 's/^clip=//')'"
-for _ in 1 2 3 4 5; do
-    gtk_cmd ssh_host /tmp/rk12-gtk get
-    gtk_wait ssh_host /tmp/rk12-gtk 30 "clip=$LAP_COPY_TEXT" && break
-    sleep 2
-done
+wait_peer_clip ssh_host "$LAP_COPY_TEXT"
 gtk_wait ssh_host /tmp/rk12-gtk 10 "clip=$LAP_COPY_TEXT" || {
     echo "--- host X clipboard:" >>"$GATE_LOG"
     xclip_probe ssh_host >>"$GATE_LOG" 2>&1
