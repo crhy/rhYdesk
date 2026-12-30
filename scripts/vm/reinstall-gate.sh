@@ -806,10 +806,21 @@ log "S5: the viewer resized to ${RW}x${RH}"
 python3 "$VM_SCRIPTS/qmp-screendump.py" "$WORKDIR/qmp-lap2.sock" "$EVIDENCE/resized.ppm" >>"$GATE_LOG" 2>&1 || true
 python3 "$VM_SCRIPTS/screen-check.py" "$EVIDENCE/resized.ppm" >>"$GATE_LOG" 2>&1 || fail "S5: the resized screen is blank"
 
+# Full screen must cover the laptop's own screen. The geometry is read from the
+# viewer's own line in the listing: the old read took the first window in the
+# tree, which on this desktop is a small unmanaged one (10x10), not the viewer.
+LAP_SCREEN=$(ssh_lap2 "DISPLAY=:0 XAUTHORITY=$LAP2_XAUTH xdotool getdisplaygeometry 2>&1" | tail -1 | tr -s ' ')
+read -r SW SH <<<"$LAP_SCREEN"
+[ -n "$SW" ] && [ -n "$SH" ] || fail "S5: the laptop's screen size is unknown ('$LAP_SCREEN')"
 ssh_lap2 "DISPLAY=:0 XAUTHORITY=$LAP2_XAUTH wmctrl -i -r $WIN_ID_HEX -b add,fullscreen >/dev/null 2>&1 || true" >/dev/null 2>&1
-sleep 3
-FULL=$(ssh_lap2 "DISPLAY=:0 XAUTHORITY=$LAP2_XAUTH python3 /tmp/xwin-list.py 2>/dev/null" | awk -v id="$WIN_ID" '{print $4}' | head -1)
-log "S5: full screen geometry now $FULL"
+FULL=""
+for _ in $(seq 1 20); do
+    FULL=$(ssh_lap2 "DISPLAY=:0 XAUTHORITY=$LAP2_XAUTH python3 /tmp/xwin-list.py 2>/dev/null" | awk -v id="$WIN_ID" '$1 == id {split($4, wh, "x"); print wh[1], wh[2]; exit}')
+    [ "$FULL" = "$LAP_SCREEN" ] && break
+    sleep 1
+done
+log "S5: full screen geometry now ${FULL:-none} (screen $LAP_SCREEN)"
+[ "$FULL" = "$LAP_SCREEN" ] || fail "S5: the viewer is ${FULL:-none} in full screen, the screen is $LAP_SCREEN"
 sleep 2
 pull_lap2 /tmp/rk12-frame.ppm "$EVIDENCE/frame-s5.ppm" >/dev/null 2>&1 || fail "S5: the saved frame is missing"
 [ -s "$EVIDENCE/frame-s5.ppm" ] || fail "S5: the saved frame is empty"
@@ -819,7 +830,10 @@ ssh_lap2 'pkill -9 -x rhydesk 2>/dev/null; true' >/dev/null 2>&1
 # The daemon names the session with the name the laptop claims in its hello and
 # the grant carries its own id, so the session's own line - the one that ends
 # with its tally - is what identifies it inside this window.
-wait_daemon_log ssh_host "$HOST_OFF_S5" "session with .* frames streamed" 30 \
+# The host notices a killed viewer through its transport timeout, and the
+# daemon's log is block-buffered, so the session's own line can come well after
+# the kill: wait a minute, not fifteen seconds.
+wait_daemon_log ssh_host "$HOST_OFF_S5" "session with .* frames streamed" 120 \
     || { daemon_since ssh_host "$HOST_OFF_S5" >>"$GATE_LOG" 2>&1; fail "S5: the host's session did not end"; }
 SESS=$(grep "session with .* frames streamed" <<<"$LAST_LOG" | tail -1)
 FRAMES=$(grep -oE '[0-9]+ frames streamed' <<<"$SESS" | head -1 | awk '{print $1}')
@@ -836,13 +850,38 @@ for _ in $(seq 1 240); do
     sleep 2
 done
 [ -n "${NEW_ID:-}" ] && [ "$NEW_ID" != "$HOST_BOOT_ID" ] || fail "S6: the host did not reboot"
+# The runtime dir the daemon locks in is the desktop account's; at boot it may
+# not exist yet, which is what decides whether the init script's start can work.
+BOOT_RUNTIME=$(ssh_host 'ls -ld /run/user/1000 2>&1 | head -1' | tr -d '\n')
+log "S6: at boot the runtime dir is '$BOOT_RUNTIME'"
 wait_desktop ssh_host host || fail "S6: the host's desktop never came back"
-DAEMON_UP=$(ssh_host 'pgrep -x rhydeskd >/dev/null 2>&1 && echo yes || echo no' | tr -d '[:space:]')
-[ "$DAEMON_UP" = yes ] || { ssh_host 'cat /tmp/rhydeskd.log 2>/dev/null; ls -l /etc/rc2.d/ | grep rhydeskd' >>"$GATE_LOG" 2>&1; fail "S6: the daemon did not come back by itself"; }
+# The desktop's autostart entry starts the daemon a moment after the session, so
+# wait for a run to appear instead of checking the instant the panel comes up.
+DAEMON_PS=""
+for _ in $(seq 1 40); do
+    DAEMON_PS=$(ssh_host 'ps -eo pid,ppid,user,comm --no-headers | awk "$4 == \"rhydeskd\""' | tr -s ' ')
+    [ -n "$DAEMON_PS" ] && break
+    sleep 1
+done
+# One run per user, not one process: a supervised daemon is two processes with
+# the same name (the supervisor and the child it restarts), so the process count
+# says nothing. A run is a rhydeskd whose parent is not one. The sysvinit script
+# and the XDG autostart entry both fire at boot; the per-user lock must leave
+# exactly one of them running.
+echo "--- rhydeskd after the reboot:" >>"$GATE_LOG"
+ssh_host 'ps -eo pid,ppid,user,comm,args --no-headers | awk "$4 == \"rhydeskd\""; \
+    ls -ld /run/user/1000 2>&1; ls -l /run/user/1000/*rhydesk* /tmp/*rhydesk* /run/rhydeskd.pid 2>/dev/null; \
+    cat /run/rhydeskd.pid 2>/dev/null; /etc/init.d/rhydeskd status 2>&1' >>"$GATE_LOG" 2>&1
 LISTENING=$(ssh_host 'ss -ltn 2>/dev/null | grep -c ":21001 " || netstat -ltn 2>/dev/null | grep -c ":21001 "' | tr -d '[:space:]')
-[ "${LISTENING:-0}" -ge 1 ] || fail "S6: nothing listens on the daemon port after the reboot"
-ONE_DAEMON=$(ssh_host 'pgrep -x rhydeskd | wc -l' | tr -d '[:space:]')
-log "S6: the daemon is back by itself ($ONE_DAEMON rhydeskd, port 21001 listening)"
+[ "${LISTENING:-0}" -ge 1 ] || { ssh_host 'cat /tmp/rhydeskd.log 2>/dev/null; ls -l /etc/rc2.d/ | grep rhydeskd' >>"$GATE_LOG" 2>&1; fail "S6: nothing listens on the daemon port after the reboot"; }
+RUNS=$(awk '{ pid[$1] = $2; user[$1] = $3 }
+    END { for (x in pid) if (!(pid[x] in pid)) runs[user[x]]++
+          for (u in runs) printf "%s=%d ", u, runs[u] }' <<<"$DAEMON_PS")
+RUN_TOTAL=$(awk '{ pid[$1] = $2; user[$1] = $3 }
+    END { for (x in pid) if (!(pid[x] in pid)) n++ ; print n + 0 }' <<<"$DAEMON_PS")
+log "S6: the daemon is back by itself ($RUN_TOTAL run(s) [$RUNS], ${LISTENING} listener(s) on 21001)"
+[ "${RUN_TOTAL:-0}" -ge 1 ] || fail "S6: no rhydeskd run is up after the reboot"
+[ "${RUN_TOTAL:-0}" -eq 1 ] || fail "S6: $RUN_TOTAL rhydeskd runs are up after the reboot ($RUNS); one per user"
 
 # The laptop reconnects without signing in to the laptop again.
 CONNECT3=0
