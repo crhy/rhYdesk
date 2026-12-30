@@ -106,13 +106,14 @@ def main() -> int:
         else:
             answer(f"unknown={command}")
 
-    # The whole file is read on every poll and every line handled: the commands
-    # are idempotent for the gate (a repeated query just answers again), and
-    # this cannot lose a command the way a byte offset can.
+    # Every line is handled once and then dropped: re-handling the old lines put
+    # an earlier focusplain back over the focus Shift+Tab had just moved.
     def poll_commands():
         try:
-            with open(cmd_path, "r", encoding="utf-8", errors="replace") as handle_file:
+            with open(cmd_path, "r+", encoding="utf-8", errors="replace") as handle_file:
                 data = handle_file.read()
+                handle_file.seek(0)
+                handle_file.truncate()
             for line in data.splitlines():
                 try:
                     handle(line)
