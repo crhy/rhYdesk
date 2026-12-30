@@ -254,6 +254,24 @@ void main() {
     expect(backend.daemonRunning, isTrue);
   });
 
+  // The phone supervises no daemon process (design 08: it runs the host in
+  // process), so its first app start must not ask for a program the phone
+  // cannot spawn - that would put the desktop's "runs on the computer" error
+  // on the phone's home screen (task xd3, issue #3 fix item 3).
+  test('a fresh phone starts no daemon process at the first app start', () async {
+    final backend = FakeBackend(supervisedDaemon: false);
+    final controller = Controller(
+      backend: backend,
+      clock: () => now,
+      deviceName: DeviceName(read: () async => 'Pixel 8'),
+    )..refresh();
+    addTearDown(controller.dispose);
+    await pumpEventQueue();
+    expect(controller.error, isNull);
+    expect(controller.machine?.displayName, 'Pixel 8');
+    expect(backend.daemonRunning, isFalse);
+  });
+
   // Item 6: a version the app cannot read passes the scanner's filter and
   // reaches the bridge, which names it too old; a URL stays the scanner's
   // denial.

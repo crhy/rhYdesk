@@ -156,6 +156,11 @@ abstract class Backend {
   /// "Add computer": redeem a pasted invitation with `rhydesk add`.
   void addComputer(String invitation, String? words);
 
+  /// Whether this platform supervises a host daemon process. The phone has
+  /// none - it runs the host in process (design 08) - so its first app start
+  /// skips starting one instead of asking for a program it cannot spawn.
+  bool daemonSupervised();
+
   /// Whether the supervised daemon is running.
   DaemonStatus daemonStatus();
 

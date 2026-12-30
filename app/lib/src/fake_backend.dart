@@ -21,6 +21,7 @@ class FakeBackend implements Backend {
     List<AccessRow> access = const [],
     List<WalletRow> wallet = const [],
     this.daemonRunning = false,
+    this.supervisedDaemon = true,
     this.share = const ShareState(phase: '', incomingOff: false),
     this.shareStartFailure,
     this.linkJoinFailure,
@@ -53,6 +54,10 @@ class FakeBackend implements Backend {
 
   /// Whether the supervised daemon is running.
   bool daemonRunning;
+
+  /// Whether this platform supervises a host daemon process (task xd3): the
+  /// phone runs the host in process and supervises none. Tests set it false.
+  bool supervisedDaemon;
 
   /// Whether this machine holds a 100.64.x.x mesh address (task rd57);
   /// tests set it false to drive the phone's "not on your mesh" advice and
@@ -434,6 +439,9 @@ class FakeBackend implements Backend {
         ? ['add', invitation]
         : ['add', invitation, '--words', words]);
   }
+
+  @override
+  bool daemonSupervised() => supervisedDaemon;
 
   @override
   DaemonStatus daemonStatus() => DaemonStatus(running: daemonRunning);
