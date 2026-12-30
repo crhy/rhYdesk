@@ -304,6 +304,11 @@ run_guest_setup() {  # sshfn evidence-log LAN_IP role [host-daemon]
             "$fn" 'cat /tmp/rk12-setup.log' >"$evidence" 2>&1
             return 0
         fi
+        # A setup that died says so; waiting out the poll hides the reason.
+        if "$fn" 'grep -q "FATAL" /tmp/rk12-setup.log 2>/dev/null' >/dev/null 2>&1; then
+            "$fn" 'cat /tmp/rk12-setup.log' >"$evidence" 2>&1
+            return 1
+        fi
         sleep 10
     done
     "$fn" 'cat /tmp/rk12-setup.log' >"$evidence" 2>&1 || true
