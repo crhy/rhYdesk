@@ -92,11 +92,13 @@ setsid runuser -u "$USER_NAME" -- env \
     DISPLAY=:0 XAUTHORITY="$XAUTH" XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" \
     /usr/bin/rhydeskd --supervise \
     < /tmp/rk12-consent-in > /tmp/rhydeskd.log 2>&1 &
+# The daemon's stdout is block-buffered into the log, so "listening on" may not
+# appear there in time; the port being bound is the real signal.
 for _ in $(seq 1 60); do
-    grep -q "listening on" /tmp/rhydeskd.log 2>/dev/null && break
+    ss -lntu 2>/dev/null | grep -q ':21001 ' && break
     sleep 0.5
 done
-grep -q "listening on" /tmp/rhydeskd.log 2>/dev/null || { cat /tmp/rhydeskd.log; die "daemon did not start listening"; }
+ss -lntu 2>/dev/null | grep -q ':21001 ' || { cat /tmp/rhydeskd.log; die "daemon did not start listening"; }
 log "daemon listening: $(grep 'capturing' /tmp/rhydeskd.log | head -1)"
 
 # 6. The host brings its daemon back by itself after a reboot: the sysvinit
