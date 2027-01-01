@@ -180,7 +180,7 @@ boot_guest() {  # $1: disk to boot, $2: DISK_INSTALLED flag for the boot script
 }
 make_overlay() {
     rm -f "$OVERLAY"
-    qemu-img create -f qcow2 -b "$BASE" "$OVERLAY" >/dev/null || fail "overlay creation failed"
+    qemu-img create -f qcow2 -F qcow2 -b "$BASE" "$OVERLAY" >/dev/null || fail "overlay creation failed"
     log "overlay $OVERLAY created from the read-only base $BASE"
 }
 
@@ -193,12 +193,21 @@ if [ "$FRESH" = 1 ] || [ ! -f "$BASE" ]; then
     cp "$WORKDIR/serial-win.log" "$EVIDENCE/serial-fresh.log" 2>/dev/null || true
     record clean-install-ssh 1 "the answer file installed Windows and brought OpenSSH up hands-off (serial markers RD47_WINDOWS_READY and RD47_SSHD_UP)"
     # Shut the guest down cleanly and keep the installed disk read-only as base.
+    # The guest's sshd session channel closes on exec, so an in-guest shutdown
+    # never runs; drive ACPI powerdown over HMP and force-kill as the backstop
+    # so the fresh base is always kept, even when Windows ignores ACPI.
     ssh_win 'shutdown /s /t 0' >/dev/null 2>&1 || true
+    python3 - "$WORKDIR/hmp-win.sock" <<'PY' >/dev/null 2>&1 || true
+import socket, sys
+s = socket.socket(socket.AF_UNIX); s.settimeout(5); s.connect(sys.argv[1])
+s.recv(65536); s.sendall(b"system_powerdown\n")
+PY
     WIN_PID=$(cat "$WORKDIR/qemu-win.pid" 2>/dev/null || true)
-    for _ in $(seq 1 120); do
+    for _ in $(seq 1 90); do
         [ -z "$WIN_PID" ] || kill -0 "$WIN_PID" 2>/dev/null || break
         sleep 1
     done
+    [ -z "$WIN_PID" ] || kill -9 "$WIN_PID" 2>/dev/null || true
     rm -f "$WORKDIR/qemu-win.pid"
     chmod 444 "$BASE" || fail "could not make the installed base disk read-only"
     log "fresh install kept as a read-only base: $BASE"

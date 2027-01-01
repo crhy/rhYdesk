@@ -234,34 +234,61 @@ move /Y C:\rd47\OpenSSH-Win64 "C:\Program Files\OpenSSH"
 >COM1 echo RD47_STEP_OSSH_OK
 cd /d "C:\Program Files\OpenSSH"
 ssh-keygen.exe -A
-if not exist C:\ProgramData\ssh\sshd_config copy /Y sshd_config_default C:\ProgramData\ssh\sshd_config >nul
->>C:\ProgramData\ssh\sshd_config echo PasswordAuthentication yes
+rem Write a minimal sshd_config using Match user rd47 instead of the default's
+rem Match Group administrators. The group SID lookup fails on this fresh eval
+rem install (ERROR_NONE_MAPPED), killing sshd during auth setup; a user-based
+rem Match rule avoids the group SID entirely.
+(
+echo Port 22
+echo PermitRootLogin yes
+echo PasswordAuthentication yes
+echo PubkeyAuthentication yes
+echo Match user rd47
+echo     AuthorizedKeysFile __PROGRAMDATA__/ssh/rd47_authorized_keys
+echo     PasswordAuthentication yes
+echo     ForceCommand C:\Windows\System32\cmd.exe
+) > C:\ProgramData\ssh\sshd_config
 for %%f in (C:\ProgramData\ssh\ssh_host_*_key) do icacls "%%f" /setowner "NT AUTHORITY\SYSTEM" >nul
 netsh advfirewall firewall delete rule name=sshd >nul 2>&1
 netsh advfirewall firewall add rule name=RD47sshd dir=in action=allow program="C:\Program Files\OpenSSH\sshd.exe" profile=any >nul
-sc.exe delete sshd >nul 2>&1
-sc.exe create sshd binPath= "C:\Program Files\OpenSSH\sshd.exe" start= auto
-sc.exe start sshd
+rem Win32-OpenSSH sshd needs an explicit default shell. With DefaultShell unset
+rem the session channel for rd47 closes the instant it opens (ssh rc 255, no
+rem output) even though password auth succeeds; point it at cmd.exe.
+reg add "HKLM\SOFTWARE\OpenSSH" /v DefaultShell /t REG_SZ /d "C:\Windows\System32\cmd.exe" /f
+rem sshd's lookup_sid() fails with 1332 (ERROR_NONE_MAPPED) on this fresh eval
+rem install: rd47's SID is not in the local SAM yet when sshd starts, so sshd
+rem sees the user as (null) and the auth child stalls. Updating the password
+rem and forcing a SID lookup via icacls on a test file registers the SID.
+net user rd47 Rd47-gate-Passw0rd /y >nul 2>&1
+echo sidtest > C:\rd47\sidtest.txt
+icacls C:\rd47\sidtest.txt /setowner rd47 >nul 2>&1
+whoami /user >nul 2>&1
+rem Primary listener: the sshd service as LocalSystem. The logon-user sshd
+rem authenticates rd47 but CreateProcessAsUserW fails with 1314 (no logon
+rem session for the duplicated token in a workgroup); the SYSTEM service
+rem issues rd47's token through the LSA and the session process starts. The
+rem earlier 1067 service failures had user-owned host keys and the default
+rem config's Match Group administrators; both are fixed above.
+taskkill /im sshd.exe /f >nul 2>&1
+sc.exe create sshd binPath= "C:\Program Files\OpenSSH\sshd.exe" start= auto obj= "LocalSystem" DisplayName= "OpenSSH SSH Server" >nul
+sc.exe description sshd "rhYdesk gate sshd" >nul
+sc.exe failure sshd reset= 86400 actions= restart/5000/restart/5000/restart/5000 >nul
+net start sshd
+reg add "HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Run" /v rd47sshd /d "C:\Progra~1\OpenSSH\sshd.exe" /f >nul
 >COM1 echo RD47_STEP_SSHD_START
 set TRY=0
 :poll
-sc.exe query sshd | find "RUNNING" >nul && goto up
+netstat -ano | findstr ":22" | findstr "LISTENING" >nul && goto up
 set /a TRY+=1
-if %TRY% geq 60 goto down
+if %TRY% geq 40 goto down
 ping -n 3 127.0.0.1 >nul
 goto poll
 :up
 >COM1 echo RD47_SSHD_UP
 >COM1 echo RD47_STEP_NETSTAT
 netstat -ano | findstr ":22" >C:\rd47\net.log 2>&1
-netstat -ano | findstr /C:LISTENING >>C:\rd47\net.log 2>&1
 for /f "usebackq delims=" %%l in (C:\rd47\net.log) do >COM1 echo RD47_NET %%l
-netstat -ano | findstr ":22" | findstr "LISTENING" >nul 2>&1
-if errorlevel 1 (
-    >COM1 echo RD47_STEP_SSHD_DIRECT
-    start "" /b "C:\Program Files\OpenSSH\sshd.exe"
-    ping -n 4 127.0.0.1 >nul
-)
+rem Exit immediately; the /min sshd persists and the gate's ssh probe connects.
 exit /b 0
 :down
 >COM1 echo RD47_STEP_SSHD_DIAG
