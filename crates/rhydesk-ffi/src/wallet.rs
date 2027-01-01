@@ -2396,6 +2396,7 @@ mod tests {
     #[cfg(unix)]
     use rhydesk_directory::GrantStore;
     use rhydesk_directory::{Access, FixedClock};
+    use rhydesk_invite::{seal, InvitationWords};
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -2796,6 +2797,54 @@ mod tests {
         let (host_identity, invitation) = issue_host_invitation(&host_dir, "Studio PC", vec![]);
         let added =
             wallet_add_qr_in(&phone_dir, &encode_qr(&invitation, &host_identity), None).unwrap();
+        assert!(!added.paired, "the invitation carries no reachable address");
+
+        // Pair the entry directly, as the successful add-time claim would.
+        let id = parse_device_id(&added.device_id).unwrap();
+        Wallet::open(&phone_dir).unwrap().mark_paired(&id).unwrap();
+
+        let sent = wallet_send_in(
+            &phone_dir,
+            &file_request(&bundle_path, Some(vec![added.device_id.clone()])),
+        )
+        .unwrap();
+        assert_eq!(sent.entry_count, 1);
+
+        let raw = std::fs::read(&bundle_path).unwrap();
+        let mut computers = Computers::open(&computer_dir).unwrap();
+        let summary = import_bundle(&raw, &mut computers, &SystemClock).unwrap();
+        assert_eq!(summary.added(), 1);
+        assert_eq!(summary.ready(), 1, "the paired entry carries a ticket");
+        assert!(computers.get(&id).unwrap().ticket().is_some());
+
+        cleanup(&host_dir);
+        cleanup(&phone_dir);
+        cleanup(&computer_dir);
+        cleanup(&bundle_dir);
+    }
+
+    /// dp6 (issue #39's "12 words" row, which had no test): the typed twelve
+    /// words open a protected invitation end to end. The controller types the
+    /// host's words instead of scanning with a phone; the entry pairs and
+    /// carries a ticket exactly like a scanned QR.
+    #[test]
+    fn typed_twelve_words_pair_a_protected_invitation_and_carry_a_ticket() {
+        let host_dir = temp_dir("words-host");
+        let phone_dir = temp_dir("words-phone");
+        let computer_dir = temp_dir("words-computer");
+        let bundle_dir = temp_dir("words-bundle");
+        crate::api::complete_first_run_in(phone_dir.to_path_buf(), "Pixel").unwrap();
+        let bundle_path = bundle_dir.join("bundle.bin");
+        let (host_identity, invitation) = issue_host_invitation(&host_dir, "Studio PC", vec![]);
+
+        // What the host's words share prints (crates/rhydesk-cli/src/host.rs):
+        // the sealed envelope QR and its fresh twelve words.
+        let words = InvitationWords::generate();
+        let sealed = seal(&invitation, &host_identity, &words);
+        assert!(sealed.qr_text().starts_with(ENVELOPE_QR_PREFIX));
+
+        let added =
+            wallet_add_qr_in(&phone_dir, sealed.qr_text(), Some(&words.to_words())).unwrap();
         assert!(!added.paired, "the invitation carries no reachable address");
 
         // Pair the entry directly, as the successful add-time claim would.

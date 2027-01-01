@@ -29,8 +29,24 @@ permissions:
   contents: read
 
 jobs:
+  gate:
+    # Task dp6 step 6: the release gate runs before anything builds or
+    # publishes. It prints each point as PASS or MISSING and exits 1 while any
+    # is missing, so no release goes out until every point passes (including
+    # rhY's approval file, which only rhY adds). Today it is expected to say
+    # MISSING - that is a correct result.
+    name: Release gate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 0
+      - name: Release gate
+        run: bash scripts/release-gate.sh
+
   rust:
     name: Rust checks
+    needs: gate
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -50,6 +66,7 @@ jobs:
 
   flutter:
     name: Flutter tests
+    needs: gate
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -65,6 +82,7 @@ jobs:
 
   linux:
     name: Linux bundle (tar.gz + .deb)
+    needs: gate
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -119,6 +137,7 @@ jobs:
 
   android:
     name: Android APK (bridge + libvpx + mesh client for arm64-v8a, armeabi-v7a and x86_64)
+    needs: gate
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
