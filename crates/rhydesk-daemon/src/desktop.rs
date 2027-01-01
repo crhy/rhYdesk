@@ -22,7 +22,7 @@
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -385,6 +385,47 @@ impl Ages {
     }
 }
 
+/// Wakes the capture thread when the controller's input lands (task tr1): the
+/// next grab starts at once instead of after the rest of the period, so a
+/// keystroke is captured by the frame that follows it rather than by one a full
+/// period later. TailRemote's capture is stream-driven the same way - a frame is
+/// grabbed when the screen produces one, never on a fixed sleep - and on a 60 Hz
+/// host that difference is half the input-to-display delay.
+#[derive(Default)]
+pub struct InputWake {
+    noted: Mutex<bool>,
+    wake: Condvar,
+}
+
+impl InputWake {
+    /// Note that input arrived: the capture thread's wait ends early.
+    pub fn note(&self) {
+        let mut noted = lock_state(&self.noted, "input wake");
+        *noted = true;
+        self.wake.notify_one();
+    }
+
+    /// Wait for up to `timeout`, ending early when input is noted. Returns true
+    /// when a note was taken (the capture thread grabs now), false on timeout.
+    pub fn wait(&self, timeout: Duration) -> bool {
+        let mut noted = lock_state(&self.noted, "input wake");
+        loop {
+            if *noted {
+                *noted = false;
+                return true;
+            }
+            let (guarded, waited) = self
+                .wake
+                .wait_timeout(noted, timeout)
+                .unwrap_or_else(|error| panic!("the input wake lock failed: {error}"));
+            noted = guarded;
+            if waited.timed_out() {
+                return false;
+            }
+        }
+    }
+}
+
 /// Captures the desktop screen, encodes it and queues the packets for the
 /// session; [`FrameSource`] pops them in order. While a session pump is
 /// attached, every queued frame also wakes it (task rd33).
@@ -392,6 +433,9 @@ pub struct DesktopFrameSource {
     queue: Mutex<Queue>,
     clock: Arc<dyn Clock>,
     wake: Mutex<FrameWaker>,
+    /// The controller's input lands here, so the capture thread grabs at once
+    /// instead of after the rest of its period (task tr1).
+    input_wake: Arc<InputWake>,
     dropped: AtomicU64,
     keyframes: AtomicU64,
     ages: Mutex<Ages>,
@@ -455,6 +499,7 @@ impl Default for DesktopFrameSource {
             queue: Mutex::new(Queue::default()),
             clock: Arc::new(SystemClock),
             wake: Mutex::new(FrameWaker::default()),
+            input_wake: Arc::new(InputWake::default()),
             dropped: AtomicU64::new(0),
             keyframes: AtomicU64::new(0),
             ages: Mutex::new(Ages::default()),
@@ -484,6 +529,20 @@ impl DesktopFrameSource {
     /// A new empty source with no thread started yet.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// A source whose capture thread wakes on the input the sink notes (task
+    /// tr1): the daemon gives the same wake to the sink and the source.
+    pub fn with_input_wake(input_wake: Arc<InputWake>) -> Self {
+        Self {
+            input_wake,
+            ..Self::default()
+        }
+    }
+
+    /// The wake the capture thread waits on, for the input sink to note.
+    pub fn input_wake(&self) -> Arc<InputWake> {
+        Arc::clone(&self.input_wake)
     }
 
     /// A source whose ages come from `clock` (tests step one by hand).
@@ -826,12 +885,15 @@ impl DesktopFrameSource {
                 // Deadline pacing (issue #33): the next capture is one period
                 // after this one started, so work that outlasted the period
                 // misses its deadline instead of catching up in a burst. A
-                // growing queue stretches the period too (issue #34).
+                // growing queue stretches the period too (issue #34). The wait
+                // ends early when the controller's input lands (task tr1), so a
+                // keystroke is grabbed by the next frame instead of one a full
+                // period later.
                 let period = pacer.period() * pacing.factor / 1000;
                 let deadline = started + period;
                 let now = Instant::now();
                 if deadline > now {
-                    std::thread::sleep(deadline - now);
+                    source.input_wake.wait(deadline - now);
                 }
             }
             // Drain the encoder so the last frames are not lost on stop.
@@ -1366,14 +1428,24 @@ impl CapturePacer {
 /// Windows.
 pub struct DesktopInputSink {
     input: Mutex<InputController<InputBackend>>,
+    /// The capture thread's wake, so injected input starts a grab at once
+    /// (task tr1).
+    wake: Arc<InputWake>,
 }
 
 impl DesktopInputSink {
     /// Open the desktop for injection (`None` uses `$DISPLAY` on desktop Unix).
     pub fn open(display: Option<&str>) -> Result<Self, DaemonError> {
+        Self::open_with(display, Arc::new(InputWake::default()))
+    }
+
+    /// Open the desktop for injection, noting the source's wake on every event
+    /// (task tr1): the daemon passes the same wake to the source and the sink.
+    pub fn open_with(display: Option<&str>, wake: Arc<InputWake>) -> Result<Self, DaemonError> {
         let backend = open_input_backend(display)?;
         Ok(Self {
             input: Mutex::new(InputController::new(backend)),
+            wake,
         })
     }
 }
@@ -1411,6 +1483,9 @@ impl InputSink for DesktopInputSink {
             // reports it.
             eprintln!("input injection failed: {error}");
         }
+        // The screen moved because of this event: the capture thread grabs now
+        // instead of after the rest of its period (task tr1).
+        self.wake.note();
     }
 
     fn release_all(&self) {
@@ -2106,9 +2181,16 @@ mod tests {
         };
         let conn = TestConn::open(&xvfb.display).expect("the host display answers");
         let window = TestWindow::new(&conn);
-        let sink = DesktopInputSink::open(Some(&xvfb.display)).expect("the input sink opens");
+        // Task tr1: the sink notes the capture thread's wake on every event.
+        let wake = Arc::new(InputWake::default());
+        let sink = DesktopInputSink::open_with(Some(&xvfb.display), Arc::clone(&wake))
+            .expect("the sink opens");
 
         sink.apply(&InputEvent::Text { text: "Hi".into() });
+        assert!(
+            wake.wait(Duration::from_millis(100)),
+            "injected input ends the capture thread's wait"
+        );
 
         // 'H' is Shift + 'h': Shift press, 'h' press, 'h' release, Shift
         // release, then 'i' press and release - six events, two text presses.
@@ -2126,6 +2208,30 @@ mod tests {
             }
         }
         assert_eq!(typed, "Hi");
+    }
+
+    /// Task tr1: input noted by the sink ends the capture thread's wait at once,
+    /// and a wait with nothing to do runs to its deadline.
+    #[test]
+    fn noted_input_ends_the_capture_wait_early() {
+        let wake = InputWake::default();
+        assert!(
+            !wake.wait(Duration::from_millis(20)),
+            "a wait with no input runs to its deadline"
+        );
+
+        wake.note();
+        let started = Instant::now();
+        assert!(wake.wait(Duration::from_secs(5)), "a noted wait ends early");
+        assert!(
+            started.elapsed() < Duration::from_millis(100),
+            "the noted wait ended at once, took {:?}",
+            started.elapsed()
+        );
+        assert!(
+            !wake.wait(Duration::from_millis(20)),
+            "the note is taken once, so the next wait runs on"
+        );
     }
 
     /// Issue #9: a panicking holder poisons the frame source's state locks;
