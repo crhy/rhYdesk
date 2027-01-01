@@ -504,17 +504,23 @@ check_selftest() {
   grep -q v6probe "$LOGS/v6-both.txt" 2>/dev/null && echo "PASS ipv6-both (client reaches host v6 direct)" || { echo "FAIL ipv6-both"; fail=1; }
 
   run_case upnp-on sc_upnp_on
-  # No app runs in the self-test: send the PCP request the app would send.
+  # No app runs in the self-test: send the PCP request the app would send —
+  # the RFC 6887 60-byte MAP packet (issue #44): 24-byte header (version,
+  # opcode, reserved, lifetime, the client's IPv4-mapped address), then the
+  # 12-byte nonce, protocol + reserved, the two ports and the 16-byte
+  # suggested external address.
   nsx host "python3 - <<'EOF'
 import socket, struct
 s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-pkt = bytes([2,1,0,0]) + b'\x00'*8 + struct.pack('>I',3600) + bytes([6,0]) + struct.pack('>H',21000) + b'\x00\x00' + struct.pack('>H',21000) + b'\x00'*4
+pkt = bytes([2,1,0,0]) + struct.pack('>I',3600) + b'\x00'*10 + b'\xff\xff' + socket.inet_aton('10.10.1.5') + b'\x00'*12 + bytes([6,0,0,0]) + struct.pack('>H',21000) + struct.pack('>H',21000) + b'\x00'*16
+assert len(pkt) == 60
 s.sendto(pkt, ('10.10.1.1', 5351))
 EOF"
   nsx client "python3 - <<'EOF'
 import socket, struct
 s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-pkt = bytes([2,1,0,0]) + b'\x00'*8 + struct.pack('>I',3600) + bytes([6,0]) + struct.pack('>H',21000) + b'\x00\x00' + struct.pack('>H',21000) + b'\x00'*4
+pkt = bytes([2,1,0,0]) + struct.pack('>I',3600) + b'\x00'*10 + b'\xff\xff' + socket.inet_aton('10.20.1.5') + b'\x00'*12 + bytes([6,0,0,0]) + struct.pack('>H',21000) + struct.pack('>H',21000) + b'\x00'*16
+assert len(pkt) == 60
 s.sendto(pkt, ('10.20.1.1', 5351))
 EOF"
   sleep 0.5
