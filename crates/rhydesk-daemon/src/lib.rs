@@ -149,6 +149,18 @@ impl From<CoreError> for DaemonError {
     }
 }
 
+/// What `rhydeskd --version` prints (task rk4): the workspace version and the
+/// commit the binary was built from, so a running host names its source. The
+/// commit comes from build.rs (`RHYDESK_COMMIT`, "unknown" outside a git
+/// checkout); the workspace version is a compile-time constant.
+pub fn version_line() -> String {
+    format!(
+        "rhydeskd {} ({})",
+        env!("CARGO_PKG_VERSION"),
+        env!("RHYDESK_COMMIT")
+    )
+}
+
 /// Where this machine keeps its identity and directory files:
 /// `$XDG_DATA_HOME/rhydesk`, defaulting to `~/.local/share/rhydesk`. On Windows
 /// the per-user local app data directory (task rd29) — not roaming, so the
@@ -227,5 +239,17 @@ mod tests {
         let result = load_identity(&dir);
         assert!(matches!(result, Err(DaemonError::NoIdentity)), "{result:?}");
         testutil::cleanup(&dir);
+    }
+
+    #[test]
+    fn version_line_names_the_binary_and_a_commit() {
+        let line = version_line();
+        assert!(line.starts_with("rhydeskd "), "{line}");
+        assert!(line.contains('(') && line.ends_with(')'), "{line}");
+        let commit = line
+            .rsplit_once('(')
+            .map(|(_, rest)| rest.trim_end_matches(')'))
+            .unwrap_or("");
+        assert!(!commit.is_empty(), "{line}");
     }
 }

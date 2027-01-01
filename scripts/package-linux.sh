@@ -49,6 +49,15 @@ if [ -z "$version" ]; then
     echo "error: no workspace version in Cargo.toml" >&2
     exit 1
 fi
+# The app shows its own version and the commit it was built from (task rk4):
+# the pubspec version (0.1.0+2) for the app, the workspace version for the
+# daemon (embedded in rhydeskd by its build.rs), and the short commit for both.
+app_version="$(sed -n 's/^version: \([^[:space:]]*\).*/\1/p' app/pubspec.yaml | head -1)"
+if [ -z "$app_version" ]; then
+    echo "error: no version in app/pubspec.yaml" >&2
+    exit 1
+fi
+commit="$(git rev-parse --short HEAD 2>/dev/null || echo unknown)"
 
 # Increment the Debian revision when publishing another build of the same
 # workspace version. A filename alone does not affect APT upgrade ordering.
@@ -88,7 +97,9 @@ for f in target/release/rhydesk target/release/rhydeskd target/release/rhydesk-m
 done
 
 echo "== building the Flutter desktop bundle =="
-( cd app && "$flutter" build linux )
+( cd app && "$flutter" build linux \
+    --dart-define=RHYDESK_VERSION="$app_version" \
+    --dart-define=RHYDESK_COMMIT="$commit" )
 bundle="app/build/linux/x64/release/bundle"
 if [ ! -x "$bundle/rhydesk" ]; then
     echo "error: $bundle/rhydesk missing after flutter build" >&2

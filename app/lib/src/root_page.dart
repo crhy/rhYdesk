@@ -2,6 +2,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 
 import 'access_tab.dart';
+import 'build_info.dart';
 import 'computers_tab.dart';
 import 'controller.dart';
 import 'dialogs.dart';
@@ -446,6 +447,12 @@ class _BottomStrip extends StatelessWidget {
                           fontWeight: FontWeight.w600,
                         ),
                       ),
+                      Text(
+                        buildLabel(),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: Theme.of(context).textTheme.bodySmall,
+                      ),
                     ],
                   ),
                 ),
@@ -559,6 +566,7 @@ class _DetailsColumn extends StatelessWidget {
           Text('Fingerprint: ${machine.fingerprint}'),
           Text('Device ID: ${machine.deviceId}'),
           Text('Incoming: ${machine.incomingEnabled ? 'on' : 'off'}'),
+          Text(buildLabel()),
           if (startup != null) ...[
             const SizedBox(height: 8),
             Row(
