@@ -31,15 +31,15 @@ different external ports and classifies the mapping (`build/netlab/logs/`).
 |---|---|---|---|
 | 1. Same network | mDNS + direct LAN IP | `same_lan` | **Pairs and connects.** Claim from `10.10.1.6`, approved (`same_lan-share.log`); the session runs over the daemon. |
 | 2. IPv6 | Dial the host's global IPv6 directly | `ipv6_one`, `ipv6_both` | **Works when both sides have IPv6** (`ipv6_both` pairs and connects). `ipv6_one` still fails — the client side has no IPv6 at all. |
-| 3. Router opens the port | PCP / NAT-PMP / UPnP IGD mapping | `upnp_on` | **Built** (task rz2 step 4): `rhydesk-core/src/router.rs` speaks PCP, then NAT-PMP, then UPnP IGD; with `router.json {"opening": true}` the app asks its own router — `share` opens the pairing port, the daemon opens the session port on its tick. The bench's `upnp_on` proves the app's own PCP request lands (`PCP MAPPING ext=21000`, `ext=21001` in the stand-in log). On by default (task rz2 step 5); the daemon runs the open off its accept loop so a silent router never delays a connection. |
+| 3. Router opens the port | PCP / NAT-PMP / UPnP IGD mapping | `upnp_on` | **Built** (task rz2 step 4): `rhydesk-core/src/router.rs` speaks PCP, then NAT-PMP, then UPnP IGD; with `router.json {"opening": true}` the app asks its own router — `share` opens the pairing port, the daemon opens the session port on its tick. The bench's `upnp_on` proves the app's own PCP request lands (`PCP MAPPING ext=21000`, `ext=21001` in the stand-in log). Off by default; `router.json {"opening": true}` turns it on. The daemon runs the open off its accept loop so a silent router never delays a connection, and with the meeting off the DHT-router lookup no longer delays that first tick (task rf10, issue #41). |
 | 4. No mapping at all | Port stays closed | `upnp_off` | **Fails.** No claim arrives; the WAN port is closed (`upnp-off (no mapping, port closed)`). |
 | 5. Both sides open at once | UDP hole punching, phone carries the addresses | `symmetric`, `double_nat` | **Not yet.** rhYdesk is TCP-only today; see §5 and [direct-p2p.md](direct-p2p.md). |
 
 Rung 1 works today. Rung 2 works when both sides have IPv6 (task rz2 step 3).
 Rung 3 is built (task rz2 step 4): rhYdesk asks its own router — PCP, then
-NAT-PMP, then UPnP IGD — when the opening setting is on, which it is by default
-(task rz2 step 5); the bench's `upnp_on` turns the setting on and the stand-in
-log shows the app's request. Rung 4 is
+NAT-PMP, then UPnP IGD — when the opening setting is on, which is off by default
+and turned on by `router.json {"opening": true}`; the bench's `upnp_on` turns the
+setting on and the stand-in log shows the app's request. Rung 4 is
 exactly the case hole punching exists for. Rung 5 is the general case and is
 the next real step (§5, task rz3), built as the link in
 [direct-p2p.md](direct-p2p.md).
