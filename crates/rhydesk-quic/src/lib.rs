@@ -793,8 +793,8 @@ mod tests {
         let server = std::thread::spawn(move || listen(addr).unwrap());
         let mut client = dial(addr).unwrap();
         client.write_all(b"hello").unwrap();
-        client.shutdown().unwrap();
         let mut server_stream = server.join().unwrap();
+        client.shutdown().unwrap();
         let mut got = Vec::new();
         server_stream.read_to_end(&mut got).unwrap();
         assert_eq!(got, b"hello");
