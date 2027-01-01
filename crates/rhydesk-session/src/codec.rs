@@ -131,8 +131,8 @@ impl VideoEncoder {
 
     /// Encode one frame, timing the stages separately (issue #33): the
     /// software encoder splits its BGRA→I420 conversion from the codec pass;
-    /// NVENC does its row copy inside the encode, so the conversion reads as
-    /// zero and the whole pass as the encode.
+    /// NVENC splits its upload into the encoder (the "convert" stage, task
+    /// tr2) from the codec pass.
     pub fn encode_timed(
         &mut self,
         pts_ms: i64,
@@ -142,9 +142,10 @@ impl VideoEncoder {
             VideoEncoder::Vpx { encoder, .. } => encoder.encode_timed(pts_ms, bgra),
             #[cfg(target_os = "linux")]
             VideoEncoder::Nvenc(encoder) => {
-                let started = std::time::Instant::now();
-                let packets = encoder.encode(pts_ms, bgra)?;
-                Ok((packets, std::time::Duration::ZERO, started.elapsed()))
+                // NVENC has no I420 conversion: its "convert" stage is the
+                // upload of the frame into the encoder (task tr2), timed on its
+                // own next to the codec pass.
+                encoder.encode_timed(pts_ms, bgra)
             }
         }
     }
