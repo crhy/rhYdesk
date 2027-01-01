@@ -378,17 +378,40 @@ fn run(args: &[String]) -> Result<(), DaemonError> {
     hub.run(listener, ui, source, sink)
 }
 
-/// The name this machine shows on the owner's mesh: the platform's own host
-/// name, else a plain fallback. Never a key, never an address.
+/// The name this machine shows on the owner's mesh: the computer's own host
+/// name (sanitized for a tailnet name), else the plain fallback when none is
+/// known (task rf11 step 3). Never a key, never an address.
 fn mesh_hostname() -> String {
-    for var in ["COMPUTERNAME", "HOSTNAME"] {
-        if let Ok(name) = std::env::var(var) {
-            if !name.trim().is_empty() {
-                return name;
+    rhydesk_daemon::mesh::sanitize_hostname(&raw_hostname())
+        .unwrap_or_else(|| "rhydesk-host".to_string())
+}
+
+/// The platform's own host name: the system's on Unix (the COMPUTERNAME and
+/// HOSTNAME environment variables are shell variables there and rarely reach
+/// the daemon), the environment's on Windows. Empty when nothing is known.
+fn raw_hostname() -> String {
+    #[cfg(unix)]
+    {
+        let mut buffer = [0u8; 256];
+        // SAFETY: the buffer is 256 bytes, the documented length argument, and
+        // gethostname NUL-terminates what it writes.
+        let rc = unsafe { libc::gethostname(buffer.as_mut_ptr().cast(), buffer.len()) };
+        if rc == 0 {
+            let end = buffer.iter().position(|&b| b == 0).unwrap_or(buffer.len());
+            return String::from_utf8_lossy(&buffer[..end]).into_owned();
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        for var in ["COMPUTERNAME", "HOSTNAME"] {
+            if let Ok(name) = std::env::var(var) {
+                if !name.trim().is_empty() {
+                    return name;
+                }
             }
         }
     }
-    "rhydesk-host".to_string()
+    String::new()
 }
 
 /// Read the value that follows a flag, advancing the index past it.
@@ -414,4 +437,47 @@ usage:
 app answers the prompts on the control port (default 21002); without an app
 the local UI takes over."#
     );
+}
+
+#[cfg(test)]
+mod tests {
+    /// Task rf11 step 3: the mesh name is the computer's own name in the shape
+    /// a tailnet node name takes - lower case, hyphens, no spaces or dots.
+    #[test]
+    fn the_mesh_name_is_the_sanitized_computer_name() {
+        assert_eq!(
+            rhydesk_daemon::mesh::sanitize_hostname("BigBoy"),
+            Some("bigboy".to_string())
+        );
+        assert_eq!(
+            rhydesk_daemon::mesh::sanitize_hostname("my_pc-1"),
+            Some("my-pc-1".to_string())
+        );
+        assert_eq!(
+            rhydesk_daemon::mesh::sanitize_hostname("a..b---c"),
+            Some("a-b-c".to_string())
+        );
+        assert_eq!(rhydesk_daemon::mesh::sanitize_hostname("  "), None);
+        assert_eq!(rhydesk_daemon::mesh::sanitize_hostname(""), None);
+    }
+
+    /// The plain fallback stands only when no name is known.
+    #[test]
+    fn the_plain_fallback_stands_only_when_no_name_is_known() {
+        let name = rhydesk_daemon::mesh::sanitize_hostname("")
+            .unwrap_or_else(|| "rhydesk-host".to_string());
+        assert_eq!(name, "rhydesk-host");
+        let named = rhydesk_daemon::mesh::sanitize_hostname("desk")
+            .unwrap_or_else(|| "rhydesk-host".to_string());
+        assert_eq!(named, "desk");
+    }
+
+    /// A tailnet name is at most 63 characters: the long name is cut, not
+    /// rejected.
+    #[test]
+    fn the_mesh_name_is_capped_at_the_tailnet_length() {
+        let long = "x".repeat(100);
+        let name = rhydesk_daemon::mesh::sanitize_hostname(&long).expect("the name must survive");
+        assert_eq!(name.len(), 63);
+    }
 }

@@ -31,6 +31,24 @@ pub fn invite_member(
     name: &str,
     expected_sha256: &str,
 ) -> Result<String, MeshError> {
+    let (server_url, key) = issue_member_key(binary, config_path, name, expected_sha256)?;
+    Ok(member_command(login_server(&server_url), &key, name))
+}
+
+/// Mint one single-use preauth key for `name` on the owner's mesh and return
+/// the owner's enroll URL with the key (task rf11 step 2): what the owner's own
+/// daemon joins with - no invite, no user step. The key is single use and
+/// expires after [`INVITE_KEY_EXPIRY`], like every other invite key.
+///
+/// When the mesh user already exists (the owner rejoined after losing its
+/// membership), the existing user's id is looked up instead of failing: the
+/// key is minted for it the same way.
+pub fn issue_member_key(
+    binary: &Path,
+    config_path: &Path,
+    name: &str,
+    expected_sha256: &str,
+) -> Result<(String, String), MeshError> {
     verify_binary(binary, expected_sha256)?;
     validate_member_name(name)?;
     let config = std::fs::read_to_string(config_path)?;
@@ -40,10 +58,17 @@ pub fn invite_member(
             config_path.display()
         ))
     })?;
-    let user = headscale_cli(binary, config_path, &["users", "create", name])?;
-    let user_id = json_u64(&user, "id").ok_or_else(|| {
-        MeshError::Argument("the headscale CLI did not report the new user's id".to_string())
-    })?;
+    let user_id = match headscale_cli(binary, config_path, &["users", "create", name]) {
+        Ok(created) => json_u64(&created, "id").ok_or_else(|| {
+            MeshError::Argument("the headscale CLI did not report the new user's id".to_string())
+        })?,
+        Err(create_failed) => {
+            // The user may already exist: find its id in the listing, and only
+            // then report the original failure.
+            let listing = headscale_cli(binary, config_path, &["users", "list"])?;
+            user_id_of(&listing, name).ok_or(create_failed)?
+        }
+    };
     let key = headscale_cli(
         binary,
         config_path,
@@ -59,7 +84,37 @@ pub fn invite_member(
     let key = json_str(&key, "key").ok_or_else(|| {
         MeshError::Argument("the headscale CLI did not report the preauth key".to_string())
     })?;
-    Ok(member_command(login_server(&server_url), &key, name))
+    Ok((server_url, key))
+}
+
+/// The id of the mesh user named `name` in a `users list -o json` listing.
+/// Headscale's field names have drifted across versions, so the walk is by
+/// content: any object whose `name` field equals `name` and carries an `id`.
+fn user_id_of(listing: &str, name: &str) -> Option<u64> {
+    fn walk(value: &serde_json::Value, name: &str) -> Option<u64> {
+        match value {
+            serde_json::Value::Array(items) => items.iter().find_map(|item| walk(item, name)),
+            serde_json::Value::Object(fields) => {
+                let named = fields
+                    .get("name")
+                    .and_then(|name| name.as_str())
+                    .is_some_and(|found| found == name);
+                if named {
+                    fields.get("id").and_then(|id| match id {
+                        serde_json::Value::Number(number) => number.as_u64(),
+                        serde_json::Value::String(text) => text.parse().ok(),
+                        _ => None,
+                    })
+                } else {
+                    fields.values().find_map(|value| walk(value, name))
+                }
+            }
+            _ => None,
+        }
+    }
+    serde_json::from_str::<serde_json::Value>(listing)
+        .ok()
+        .and_then(|value| walk(&value, name))
 }
 
 /// The exact command the member runs to enroll (task rd38): the owner's name
@@ -318,6 +373,64 @@ mod tests {
             "the CLI must create the user and one single-use 12 h key on the unix socket"
         );
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Task rf11 step 2: issue_member_key returns the owner's enroll URL and
+    /// the single-use key itself - what the owner's own daemon joins with, with
+    /// no invite and no user step.
+    #[test]
+    fn issue_member_key_returns_the_server_and_the_key() {
+        let dir = temp_dir("self-key");
+        let record = dir.join("args.txt");
+        let binary = fake_headscale(&dir, &record);
+        let config = owner_config(&dir, "https://owner.example:8443");
+        let expected = sha256_of(&binary).unwrap();
+        let (server_url, key) =
+            issue_member_key(&binary, &config, "owner-desk", &expected).unwrap();
+        assert_eq!(server_url, "https://owner.example:8443");
+        assert_eq!(key, "nodekey-abc");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Task rf11 step 2: when the owner rejoins and its mesh user already
+    /// exists, the existing user's id is looked up in the listing and the key
+    /// is minted for it - the join happens again, with no user step.
+    #[test]
+    fn issue_member_key_reuses_an_existing_user() {
+        let dir = temp_dir("self-key-existing");
+        let record = dir.join("args.txt");
+        write_executable(
+            &dir,
+            "fake-headscale",
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" >> {}\ncase \"$*\" in\n  *\"users create\"*) echo \"user owner-desk already exists\" >&2; exit 1 ;;\n  *\"users list\"*) echo '[{{\"id\": 9, \"name\": \"owner-desk\"}}, {{\"id\": 10, \"name\": \"other\"}}]' ;;\n  *preauthkeys*) echo '{{\"id\": 1, \"key\": \"nodekey-re\", \"reusable\": false}}' ;;\nesac\n",
+                record.display()
+            ),
+        );
+        let binary = dir.join("fake-headscale");
+        let config = owner_config(&dir, "https://owner.example:443");
+        let expected = sha256_of(&binary).unwrap();
+        let (server_url, key) =
+            issue_member_key(&binary, &config, "owner-desk", &expected).unwrap();
+        assert_eq!(server_url, "https://owner.example:443");
+        assert_eq!(key, "nodekey-re");
+        let args = recorded(&record);
+        assert!(
+            args.windows(4)
+                .any(|w| w == ["--user", "9", "--expiration", INVITE_KEY_EXPIRY]),
+            "the key must be minted for the existing user's id: {args:?}"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The id lookup reads the listing by content: the named user's id, whether
+    /// Headscale reports it as a number or a string.
+    #[test]
+    fn user_id_of_finds_the_named_users_id_in_the_listing() {
+        let listing = r#"[{"id": 9, "name": "owner-desk"}, {"id": "10", "name": "other"}]"#;
+        assert_eq!(user_id_of(listing, "owner-desk"), Some(9));
+        assert_eq!(user_id_of(listing, "other"), Some(10));
+        assert_eq!(user_id_of(listing, "nobody"), None);
     }
 
     #[test]

@@ -226,7 +226,22 @@ fn join_mesh_with_ticket(
         mux: false,
     };
     write_bounded(&mut stream, &serde_json::to_vec(&hello)?, HELLO_MAX_BYTES)?;
-    let ack_bytes = read_bounded(&mut stream, HELLO_MAX_BYTES)?;
+    // A freshly joined node dials a cold mesh path: the first hello may not be
+    // answered within the poll window, so retry the ack until the path warms
+    // (bounded), rather than failing the join on one slow round trip.
+    let ack_deadline = Instant::now() + Duration::from_secs(15);
+    let ack_bytes = loop {
+        match read_bounded(&mut stream, HELLO_MAX_BYTES) {
+            Ok(bytes) => break bytes,
+            Err(CoreError::Io(error))
+                if error.kind() == std::io::ErrorKind::WouldBlock
+                    && Instant::now() < ack_deadline =>
+            {
+                std::thread::sleep(POLL);
+            }
+            Err(error) => return Err(error),
+        }
+    };
     let ack: HelloAck = serde_json::from_slice(&ack_bytes)
         .map_err(|_| CoreError::Protocol("malformed hello ack".into()))?;
     if !ack.is_ok() {

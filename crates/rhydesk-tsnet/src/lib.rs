@@ -78,8 +78,13 @@ mod ffi {
         pub fn TsnetSetAuthKey(sd: c_int, authkey: *const c_char) -> c_int;
         pub fn TsnetSetControlURL(sd: c_int, url: *const c_char) -> c_int;
         pub fn TsnetSetLogFD(sd: c_int, fd: c_int) -> c_int;
+        /// The node's status as one JSON line (libtailscale's own export): the
+        /// `NeedLogin` field is what tells a spent or expired invite from a
+        /// server that never answered (task rf11 step 1).
+        pub fn TsnetStatusJSON(sd: c_int, json_out: *mut *mut c_char) -> c_int;
         #[cfg(unix)]
         pub fn close(fd: c_int) -> c_int;
+        pub fn free(ptr: *mut std::ffi::c_void);
         // The Winsock handles cross as 64-bit integers: a Windows SOCKET is
         // wider than a C int, so a c_int would truncate it (task rk3n step 1).
         // -1 (INVALID_SOCKET) means failure and is never handed over.
@@ -324,6 +329,29 @@ impl Node {
             .ok_or_else(|| TsnetError("the node has no tailnet IPv4 address yet".into()))
     }
 
+    /// Whether the node is in the NeedsLogin state (task rf11 step 1): the
+    /// control server answered and put the node at the login step - a spent or
+    /// expired invite - which is different from a server that never answered.
+    /// Read from libtailscale's own status JSON (`"NeedLogin":true`); a status
+    /// that cannot be read is `false`, so a caller falls back to its own
+    /// unreachable reading.
+    pub fn needs_login(&self) -> Result<bool, TsnetError> {
+        let mut raw: *mut std::ffi::c_char = std::ptr::null_mut();
+        // SAFETY: self.sd is this node's live handle; TsnetStatusJSON writes a
+        // NUL-terminated JSON string into raw, allocated by the Go side.
+        let rc = unsafe { ffi::TsnetStatusJSON(self.sd, &mut raw) };
+        if rc != 0 || raw.is_null() {
+            return Err(TsnetError(errmsg(self.sd)));
+        }
+        // SAFETY: raw points at the NUL-terminated string the Go side wrote.
+        let status = unsafe { std::ffi::CStr::from_ptr(raw) }
+            .to_string_lossy()
+            .into_owned();
+        // SAFETY: raw is the C.CString the Go side allocated for this call.
+        unsafe { ffi::free(raw.cast()) };
+        Ok(status.contains("\"NeedLogin\":true"))
+    }
+
     /// Connect to a tailnet address, `ip:port` on the owner's mesh. The
     /// connection is an ordinary `TcpStream`: on Unix over a socketpair fd, on
     /// Windows over the loopback pair the Go side hands back (task rk3m). No
@@ -413,6 +441,13 @@ impl Node {
 
 #[cfg(not(has_libtailscale))]
 impl Node {
+    /// The node's login state: never, on a build with no embedded mesh.
+    pub fn needs_login(&self) -> Result<bool, TsnetError> {
+        Err(TsnetError(
+            "this build has no embedded mesh client".to_string(),
+        ))
+    }
+
     /// The node's tailnet IPv4 address: never, on a build with no embedded
     /// mesh ([`start`] fails before a node exists).
     pub fn ip4(&self) -> Result<Ipv4Addr, TsnetError> {

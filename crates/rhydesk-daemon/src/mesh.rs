@@ -33,6 +33,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 use crate::hub::DaemonHub;
+use rhydesk_mesh::{MeshOwnerPointer, HEADSCALE_SHA256};
 use rhydesk_tsnet::{Node, TsnetError};
 
 /// The persisted membership record's file, beside the identity vault.
@@ -51,7 +52,7 @@ pub const STATE_DIR_NAME: &str = STATE_DIR;
 pub enum MeshError {
     #[error("the owner's mesh server could not be reached")]
     ControlUnreachable,
-    #[error("the mesh invite has expired; ask the owner for a new one")]
+    #[error("the mesh invite was used or has expired; ask the owner for a new one")]
     InviteExpired,
     #[error("this machine was removed from the mesh; ask the owner for a new invite")]
     Revoked,
@@ -65,6 +66,14 @@ impl MeshError {
     pub fn from_tsnet(error: TsnetError) -> Self {
         let detail = error.0.to_lowercase();
         if detail.contains("expired") || detail.contains("expiration") {
+            MeshError::InviteExpired
+        } else if detail.contains("authkey already used") {
+            // The control plane answered and rejected the spent key
+            // (task rf11 step 1): used, never unreachable.
+            MeshError::InviteExpired
+        } else if detail.contains("needs login") || detail.contains("needslogin") {
+            // The control server answered and put the node at the login step
+            // (task rf11 step 1): a spent or expired invite, never unreachable.
             MeshError::InviteExpired
         } else if detail.contains("revoked")
             || detail.contains("unauthorized")
@@ -105,9 +114,9 @@ pub enum MeshOutcome {
 /// join (the boot path); the control channel supplies one.
 #[derive(Clone)]
 pub struct PendingJoin {
-    server: String,
-    key: String,
-    reply: Option<mpsc::Sender<MeshOutcome>>,
+    pub server: String,
+    pub key: String,
+    pub reply: Option<mpsc::Sender<MeshOutcome>>,
 }
 
 /// The membership record: public values only.
@@ -215,8 +224,18 @@ fn bring_up(
     });
     let up_result = rx.recv_timeout(timeout).ok();
     let Some(up_result) = up_result else {
+        // The attempt ran out of time. When the control server answered and
+        // left the node in NeedsLogin (a spent or expired invite - tsnet sits
+        // at StartLoginInteractive and Up never completes), that is
+        // InviteExpired, not ControlUnreachable (task rf11 step 1): only a
+        // server that never answered stays unreachable.
+        let needs_login = node.needs_login().unwrap_or(false);
         node.shutdown();
-        return Err(MeshError::ControlUnreachable);
+        return Err(if needs_login {
+            MeshError::InviteExpired
+        } else {
+            MeshError::ControlUnreachable
+        });
     };
     if let Err(error) = up_result {
         node.shutdown();
@@ -341,6 +360,96 @@ pub fn listen(dir: &Path, port: u16) -> Result<Option<MeshRun>, MeshError> {
         return Ok(None);
     };
     run_with(dir, &member, "", port).map(Some)
+}
+
+/// Whether the mesh is enabled in the owner data directory's settings record.
+fn owner_mesh_enabled(data_dir: &Path) -> Result<bool, MeshError> {
+    let settings = rhydesk_mesh::config::settings_path(data_dir);
+    match std::fs::read_to_string(&settings) {
+        Ok(text) => {
+            let settings: rhydesk_mesh::config::MeshSettings =
+                serde_json::from_str(&text).map_err(|e| MeshError::Other(e.to_string()))?;
+            Ok(settings.enabled)
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(MeshError::Other(error.to_string())),
+    }
+}
+
+/// The name the owner's own machine takes on the mesh: `owner-` plus the
+/// computer's sanitized name, which always passes headscale's username rule.
+fn owner_username(hostname: &str) -> String {
+    match sanitize_hostname(hostname) {
+        Some(name) => format!("owner-{name}"),
+        None => "owner".to_string(),
+    }
+}
+
+/// The owner joins its own mesh (task rf11 step 2): when this machine runs the
+/// mesh server - the owner pointer ([`MeshOwnerPointer`]) in the rhYdesk
+/// directory with the mesh enabled - the daemon mints its own single-use
+/// preauth key through the owner's headscale CLI and joins with it: no invite,
+/// no user step. `Ok(None)` when this machine is not the owner (no pointer, or
+/// the mesh is off), so the mesh stays off until an invite arrives; the
+/// supervisor runs it again when the membership is lost.
+fn owner_self_join(dir: &Path, hostname: &str, port: u16) -> Result<Option<MeshRun>, MeshError> {
+    let Some(pointer) = MeshOwnerPointer::load(dir).map_err(|e| MeshError::Other(e.to_string()))?
+    else {
+        return Ok(None);
+    };
+    let config = pointer.config_path();
+    if !config.is_file() || !owner_mesh_enabled(&pointer.data_dir)? {
+        return Ok(None);
+    }
+    let (server_url, key) = rhydesk_mesh::invite::issue_member_key(
+        &pointer.binary,
+        &config,
+        &owner_username(hostname),
+        HEADSCALE_SHA256,
+    )
+    .map_err(|e| MeshError::Other(e.to_string()))?;
+    Ok(Some(join_within(
+        dir,
+        &server_url,
+        &key,
+        hostname,
+        port,
+        FIRST_ATTEMPT_TIMEOUT,
+    )?))
+}
+
+/// The computer's name in the shape a tailnet node name takes (task rf11
+/// step 3): lower-case letters, digits and hyphens, runs of them collapsed,
+/// edges trimmed, at most 63 characters. `None` when nothing usable is known,
+/// so the caller falls back to its own plain name.
+pub fn sanitize_hostname(raw: &str) -> Option<String> {
+    let mut name = String::with_capacity(raw.len().min(63));
+    let mut last_was_hyphen = true;
+    for ch in raw.chars() {
+        if name.len() >= 63 {
+            break;
+        }
+        let ch = if ch.is_ascii_uppercase() {
+            ch.to_ascii_lowercase()
+        } else {
+            ch
+        };
+        if ch.is_ascii_alphanumeric() {
+            name.push(ch);
+            last_was_hyphen = false;
+        } else if !last_was_hyphen {
+            name.push('-');
+            last_was_hyphen = true;
+        }
+    }
+    while name.ends_with('-') {
+        name.pop();
+    }
+    if name.is_empty() {
+        None
+    } else {
+        Some(name)
+    }
 }
 
 /// The dial the control channel uses (task rk3o step 4): the running node's
@@ -557,7 +666,10 @@ pub fn spawn(
                     )
                     .map(Some),
                     (None, Some(member)) => run_with(&dir_c, &member, "", port).map(Some),
-                    (None, None) => Ok(None),
+                    // No record and no invite: the owner joins its own mesh
+                    // when this machine runs the mesh server (task rf11 step
+                    // 2); elsewhere the mesh stays off until an invite arrives.
+                    (None, None) => owner_self_join(&dir_c, &hostname_c, port),
                 };
                 let _ = tx.send(result);
             });
@@ -654,6 +766,43 @@ pub(crate) static TSNET_SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(())
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Task rf11 step 1: NeedsLogin from the control server - the answer to a
+    /// spent or expired invite - is InviteExpired, never ControlUnreachable; a
+    /// real connect failure stays ControlUnreachable.
+    #[test]
+    fn a_needs_login_answer_is_invite_expired_not_unreachable() {
+        assert!(matches!(
+            MeshError::from_tsnet(TsnetError("tsnet: backend needs login".to_string())),
+            MeshError::InviteExpired
+        ));
+        assert!(matches!(
+            MeshError::from_tsnet(TsnetError("tsnet: backend in state NeedsLogin".to_string())),
+            MeshError::InviteExpired
+        ));
+        assert!(matches!(
+            MeshError::from_tsnet(TsnetError(
+                "tsnet.Up: backend: authkey already used".to_string()
+            )),
+            MeshError::InviteExpired
+        ));
+        assert!(matches!(
+            MeshError::from_tsnet(TsnetError(
+                "dial tcp 127.0.0.1:18443: connect: connection refused".to_string()
+            )),
+            MeshError::ControlUnreachable
+        ));
+    }
+
+    /// Task rf11 step 2: the owner's own machine takes a mesh name that
+    /// passes headscale's username rule whatever the computer is named.
+    #[test]
+    fn the_owner_takes_a_name_that_passes_the_mesh_name_rule() {
+        assert_eq!(owner_username("BigBoy"), "owner-bigboy");
+        assert_eq!(owner_username("my_pc-1"), "owner-my-pc-1");
+        assert_eq!(owner_username(""), "owner");
+        assert_eq!(owner_username("..."), "owner");
+    }
 
     /// A new invite that does not work leaves the computer on its old mesh.
     #[test]

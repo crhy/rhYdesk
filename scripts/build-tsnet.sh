@@ -167,8 +167,13 @@ build_target() {  # abi goos goarch cc library-name
         fi
         # GOARM only matters for GOARCH=arm; 7 is the app's ABI (armeabi-v7a).
         if [ "$goarch" = "arm" ]; then export GOARM=7; fi
+        # The Windows compat include (the one-line sys/socket.h stub) shadows
+        # glibc's on every target that gets it, so it rides on the Windows
+        # build alone - the Unix targets compile against the real headers.
+        local cflags=""
+        if [ "$goos" = "windows" ]; then cflags="-I$CACHE/wincompat"; fi
         env CGO_ENABLED=1 GOOS="$goos" GOARCH="$goarch" CC="$cc" \
-            CGO_CFLAGS="-I$CACHE/wincompat" \
+            CGO_CFLAGS="$cflags" \
             "$GO" build -buildmode=c-shared -ldflags="-w -s" -o "$lib.part"
         mv "$lib.part" "$lib"
     )

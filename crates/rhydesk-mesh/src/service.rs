@@ -78,6 +78,100 @@ pub fn spawn_pinned(binary: &Path, config: &Path) -> Result<Child, MeshError> {
     spawn(binary, config, HEADSCALE_SHA256)
 }
 
+/// The configuration the running headscale process serves from (task rf11
+/// step 4): every process's command line is read for `headscale serve -c
+/// <config>`, the first running server wins. `None` when no headscale is
+/// running or the platform has no process table, so the recorded configuration
+/// stands.
+#[cfg(unix)]
+pub fn running_headscale_config() -> Option<PathBuf> {
+    let processes = std::fs::read_dir("/proc").ok()?;
+    for entry in processes.flatten() {
+        let pid = entry.file_name().to_string_lossy().into_owned();
+        if !pid.chars().all(|c| c.is_ascii_digit()) {
+            continue;
+        }
+        // A process that exits between the listing and the read must not
+        // end the scan: the next one is still worth looking at.
+        let cmdline = match std::fs::read(format!("/proc/{pid}/cmdline")) {
+            Ok(cmdline) => cmdline,
+            Err(_) => continue,
+        };
+        let args: Vec<String> = cmdline
+            .split(|byte| *byte == 0)
+            .map(|arg| String::from_utf8_lossy(arg).into_owned())
+            .filter(|arg| !arg.is_empty())
+            .collect();
+        // The program's own name first: its basename must be headscale.
+        let is_headscale = args
+            .first()
+            .map(|name| {
+                Path::new(name)
+                    .file_name()
+                    .is_some_and(|base| base == "headscale")
+            })
+            .unwrap_or(false);
+        if !is_headscale {
+            continue;
+        }
+        // `serve` then `-c <config>`: the config the server actually reads.
+        for index in 0..args.len() {
+            if args[index] != "serve" {
+                continue;
+            }
+            for pair in args[index + 1..].windows(2) {
+                if pair[0] == "-c" {
+                    let config = PathBuf::from(&pair[1]);
+                    if config.is_file() {
+                        return Some(config);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// No process table to read: the recorded configuration stands everywhere else.
+#[cfg(not(unix))]
+pub fn running_headscale_config() -> Option<PathBuf> {
+    None
+}
+
+/// Refuse when the headscale actually running serves a different server than
+/// the recorded configuration (task rf11 step 4): an invite minted against the
+/// recorded one would be keys for a server nobody uses. `Ok(())` when no
+/// headscale is running, the running one is this very configuration, or both
+/// serve the same URL; a clear refusal names both servers and both paths.
+pub fn check_running_owner(config_path: &Path) -> Result<(), MeshError> {
+    check_running_owner_with(running_headscale_config(), config_path)
+}
+
+/// The comparison behind [`check_running_owner`], with the running
+/// configuration injected so the tests decide it without a process table.
+fn check_running_owner_with(running: Option<PathBuf>, config_path: &Path) -> Result<(), MeshError> {
+    let Some(running) = running else {
+        return Ok(());
+    };
+    if running == config_path {
+        return Ok(());
+    }
+    let running_url =
+        crate::invite::config_string_value(&std::fs::read_to_string(&running)?, "server_url");
+    let recorded_url =
+        crate::invite::config_string_value(&std::fs::read_to_string(config_path)?, "server_url");
+    if running_url == recorded_url && running_url.is_some() {
+        return Ok(());
+    }
+    Err(MeshError::Argument(format!(
+        "the running headscale serves {} from {}; {} says {}; point --data-dir at the running server's directory",
+        running_url.unwrap_or_else(|| "an unknown server".to_string()),
+        running.display(),
+        config_path.display(),
+        recorded_url.unwrap_or_else(|| "an unknown server".to_string()),
+    )))
+}
+
 #[cfg(test)]
 mod tests {
     use rhydesk_directory::{GrantStore, ScopeFlag, ScopeFlags};
@@ -256,6 +350,75 @@ mod tests {
             .expect("the owner setup must record the owner pointer");
         assert_eq!(pointer.binary, binary);
         assert_eq!(pointer.data_dir, dir.join("owner"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Task rf11 step 4: the running server's configuration is found from the
+    /// process table - a headscale (named by `exec -a`) serving a config path.
+    #[cfg(unix)]
+    #[test]
+    fn the_running_headscale_config_is_found_from_the_process_table() {
+        let dir = temp_dir("running");
+        let config = dir.join("config.yaml");
+        std::fs::write(&config, "server_url: \"https://owner:8443\"\n").unwrap();
+        // A real program under the name headscale (exec -a, bash's), serving
+        // the config: the process table shows it as the owner's server does.
+        // A shebang-less script would show the interpreter's name instead.
+        let mut child = std::process::Command::new("/bin/bash")
+            .arg("-c")
+            .arg("exec -a headscale /bin/sh -c \"sleep 30\" serve -c \"$0\"")
+            .arg(&config)
+            .spawn()
+            .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let found = loop {
+            if let Some(found) = running_headscale_config() {
+                break found;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the fake headscale must be found in the process table"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        };
+        // On a machine running its own headscale the scan may find that one
+        // first; either way a real configuration path comes back.
+        assert!(
+            found.is_file(),
+            "the found configuration must exist: {}",
+            found.display()
+        );
+        child.kill().unwrap();
+        child.wait().unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Task rf11 step 4: the running server decides. No running server: the
+    /// recorded configuration stands. The running one is this very config or
+    /// serves the same server: it stands. Different servers: a clear refusal
+    /// naming both.
+    #[test]
+    fn the_running_owner_check_accepts_matching_servers_and_refuses_mismatched_ones() {
+        let dir = temp_dir("running-check");
+        let written = |name: &str, url: &str| {
+            let path = dir.join(name);
+            std::fs::write(&path, format!("server_url: \"{url}\"\n")).unwrap();
+            path
+        };
+        let running = written("running.yaml", "https://running.invalid");
+        let recorded = written("recorded.yaml", "https://recorded.invalid");
+        assert!(check_running_owner_with(None, &recorded).is_ok());
+        assert!(check_running_owner_with(Some(running.clone()), &running).is_ok());
+        let same = written("same.yaml", "https://running.invalid");
+        assert!(check_running_owner_with(Some(running.clone()), &same).is_ok());
+        let error = check_running_owner_with(Some(running), &recorded)
+            .expect_err("mismatched servers must be refused");
+        let message = error.to_string();
+        assert!(
+            message.contains("https://running.invalid")
+                && message.contains("https://recorded.invalid"),
+            "the refusal must name both servers: {message}"
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

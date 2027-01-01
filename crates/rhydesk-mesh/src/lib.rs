@@ -32,7 +32,7 @@ pub mod prereq;
 pub mod service;
 
 pub use config::{MeshSettings, OwnerConfig};
-pub use invite::invite_member;
+pub use invite::{invite_member, issue_member_key};
 pub use pairing::{bind_phone, PairingWindow, PAIRING_WINDOW_SECS};
 pub use phone::{
     cancel_phone_key, invite_phone, mesh_owner_for_invite, phone_has_address, phone_nodes,
@@ -44,7 +44,7 @@ pub use policy::{
     mesh_username, policy_for_directory, policy_for_directory_with_clock, render_policy, MeshRule,
     DESK_PORT,
 };
-pub use service::{spawn, spawn_pinned};
+pub use service::{check_running_owner, running_headscale_config, spawn, spawn_pinned};
 
 use std::path::Path;
 use thiserror::Error;

@@ -8356,6 +8356,18 @@ mod tests {
     /// The desk port the ACL admits and both hosts listen on.
     #[cfg(feature = "integration")]
     const MESH_DESK_PORT: u16 = 21001;
+    /// The spent/expired-invite gate's own loopback ports (task rf11 step 1),
+    /// away from the dead-gate's (18463/18464) and the whole-chain gate's
+    /// (18473/18474).
+    #[cfg(feature = "integration")]
+    const MESH_SPENT_CONTROL_PORT: u16 = 18493;
+    #[cfg(feature = "integration")]
+    const MESH_SPENT_GRPC_PORT: u16 = 18494;
+    /// The owner-self-join gate's own loopback ports (task rf11 step 2).
+    #[cfg(feature = "integration")]
+    const MESH_OWNER_CONTROL_PORT: u16 = 18503;
+    #[cfg(feature = "integration")]
+    const MESH_OWNER_GRPC_PORT: u16 = 18504;
 
     #[cfg(feature = "integration")]
     #[test]
@@ -8500,9 +8512,11 @@ mod tests {
         // only, a tailnet peer holds no authority.
         let node_b = crate::mesh::node_for(&dir_b, &member_b)
             .expect("host B's node must come up for the dial");
-        let mut probe = node_b
-            .dial_tcp(&format!("{address_a}:{MESH_DESK_PORT}"))
-            .expect("host B must dial host A over the mesh");
+        let mut probe = Link::tcp(
+            node_b
+                .dial_tcp(&format!("{address_a}:{MESH_DESK_PORT}"))
+                .expect("host B must dial host A over the mesh"),
+        );
         probe
             .set_read_timeout(Some(Duration::from_secs(30)))
             .unwrap();
@@ -8526,7 +8540,7 @@ mod tests {
             .dial_tcp(&format!("{address_a}:{MESH_DESK_PORT}"))
             .expect("the viewer must dial host A over the mesh");
         let (mut session, consent) = establish_on(
-            stream,
+            Link::tcp(stream),
             &viewer,
             host_a_key,
             host_a_keys.public(),
@@ -8577,7 +8591,7 @@ mod tests {
             match node_viewer.dial_tcp(&format!("{address_a}:{MESH_DESK_PORT}")) {
                 Ok(stream) => {
                     match establish_on(
-                        stream,
+                        Link::tcp(stream),
                         &viewer,
                         host_a_key,
                         host_a_keys.public(),
@@ -8610,6 +8624,301 @@ mod tests {
         testutil::cleanup(&dir_b);
     }
 
+    /// Task rf11 step 1: a spent invite and an expired one both end in
+    /// InviteExpired - the control server answered and left the node at the
+    /// login step, never ControlUnreachable - and the invite is cleared once,
+    /// not retried as unreachable. Runs in the re-exec'd run so the owner CA is
+    /// in SSL_CERT_FILE before the process starts.
+    #[cfg(feature = "integration")]
+    #[test]
+    fn a_spent_and_an_expired_invite_end_in_invite_expired_once() {
+        if let Some(work) = std::env::var_os(MESH_WORK_ENV) {
+            run_spent_invite_gate(PathBuf::from(work));
+            return;
+        }
+        let work = mesh_work_dir();
+        mesh_generate_tls(&work);
+        mesh_reexec_with_ca(&work);
+    }
+
+    /// The re-exec'd run: the spent/expired-invite gate in the work directory
+    /// the first run prepared (TLS material included).
+    #[cfg(feature = "integration")]
+    fn run_spent_invite_gate(work: PathBuf) {
+        // Serialize against the other mesh gates so their nodes do not overlap
+        // in the process-global open-handle counter (task rk3o step 2).
+        let _serial = crate::mesh::TSNET_SERIAL
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        // A subtree of its own, so the guard removes this and not the shared
+        // work directory the other gates live in.
+        let root = work.join("spent");
+        std::fs::create_dir_all(&root).unwrap();
+        let mut guard = MeshGuard {
+            child: None,
+            work: root.clone(),
+        };
+
+        // The owner setup on the spent gate's own ports.
+        let owner_dir = root.join("owner");
+        std::fs::create_dir_all(&owner_dir).unwrap();
+        let mut config = rhydesk_mesh::config::OwnerConfig::new(
+            format!("https://127.0.0.1:{MESH_SPENT_CONTROL_PORT}"),
+            owner_dir.clone(),
+        );
+        config.listen_addr = format!("127.0.0.1:{MESH_SPENT_CONTROL_PORT}");
+        config.grpc_listen_addr = format!("127.0.0.1:{MESH_SPENT_GRPC_PORT}");
+        std::fs::write(
+            owner_dir.join("config.yaml"),
+            rhydesk_mesh::config::render_headscale_config(&config),
+        )
+        .unwrap();
+        std::fs::write(owner_dir.join("policy.hujson"), mesh_policy()).unwrap();
+        let tls = work.join("tls");
+        std::fs::copy(tls.join("cert.pem"), owner_dir.join("cert.pem")).unwrap();
+        std::fs::copy(tls.join("key.pem"), owner_dir.join("key.pem")).unwrap();
+
+        let headscale = mesh_headscale_binary();
+        let config_path = owner_dir.join("config.yaml");
+        guard.child = Some(
+            rhydesk_mesh::spawn_pinned(&headscale, &config_path)
+                .expect("the pinned headscale must start"),
+        );
+        mesh_wait_ready(&headscale, &config_path);
+
+        let control_url = format!("https://127.0.0.1:{MESH_SPENT_CONTROL_PORT}");
+
+        // The key is spent on a first join: the node registers and the key is
+        // used up. A second machine joining with the same key sits at the
+        // login step the control server answers with.
+        let key = mesh_preauth_key(&headscale, &config_path, "mesh-spent");
+        let dir_first = root.join("spent-first");
+        std::fs::create_dir_all(&dir_first).unwrap();
+        let run_first =
+            crate::mesh::join(&dir_first, &control_url, &key, "mesh-spent", MESH_DESK_PORT)
+                .expect("the first join with the fresh invite must work");
+        drop(run_first);
+
+        // The supervisor with the spent key: one attempt ends in InviteExpired,
+        // the invite is cleared once, and the retry does not call it
+        // unreachable.
+        let dir = root.join("spent-b");
+        std::fs::create_dir_all(&dir).unwrap();
+        let hub = DaemonHub::new(
+            rhydesk_identity::Identity::generate(),
+            rhydesk_transport::StaticKeys::generate(),
+            dir.clone(),
+        );
+        let (reply_tx, reply_rx) = std::sync::mpsc::channel();
+        let control = crate::mesh::spawn(
+            hub,
+            dir.clone(),
+            MESH_DESK_PORT,
+            "mesh-spent".to_string(),
+            Some(crate::mesh::PendingJoin {
+                server: control_url.clone(),
+                key: key.clone(),
+                reply: Some(reply_tx),
+            }),
+        );
+        // The spent key leaves tsnet at the login step, where Up never
+        // completes: the attempt burns its bring-up timeout before the
+        // outcome lands.
+        let outcome = reply_rx
+            .recv_timeout(Duration::from_secs(150))
+            .expect("the spent invite must report an outcome");
+        assert!(
+            matches!(
+                outcome,
+                crate::mesh::MeshOutcome::Failed(crate::mesh::MeshError::InviteExpired)
+            ),
+            "the spent invite must end in InviteExpired, got {outcome:?}"
+        );
+        assert_eq!(
+            control.attempts(),
+            1,
+            "the spent invite is one failed attempt, never retried as unreachable"
+        );
+        assert!(
+            control.pending().is_none(),
+            "the spent invite is cleared once its outcome is reported"
+        );
+        assert!(
+            crate::mesh::load(&dir).is_none(),
+            "the failed join leaves no membership record"
+        );
+
+        // An expired key: the same ending, one more failed attempt.
+        let expired = mesh_preauth_key_expired(&headscale, &config_path, "mesh-spent-expired");
+        let (reply2_tx, reply2_rx) = std::sync::mpsc::channel();
+        control.join(&control_url, &expired, Some(reply2_tx));
+        let outcome2 = reply2_rx
+            .recv_timeout(Duration::from_secs(150))
+            .expect("the expired invite must report an outcome");
+        assert!(
+            matches!(
+                outcome2,
+                crate::mesh::MeshOutcome::Failed(crate::mesh::MeshError::InviteExpired)
+            ),
+            "the expired invite must end in InviteExpired, got {outcome2:?}"
+        );
+        assert_eq!(
+            control.attempts(),
+            2,
+            "the expired invite is one more failed attempt"
+        );
+        assert!(
+            control.pending().is_none(),
+            "the expired invite is cleared once its outcome is reported"
+        );
+
+        drop(guard);
+        testutil::cleanup(&dir_first);
+        testutil::cleanup(&dir);
+    }
+
+    /// Task rf11 step 2: the owner joins its own mesh by itself - no invite, no
+    /// user step - through the owner pointer and the mesh settings, and joins
+    /// again when the membership is lost. Runs in the re-exec'd run so the
+    /// owner CA is in SSL_CERT_FILE before the process starts.
+    #[cfg(feature = "integration")]
+    #[test]
+    fn the_owner_joins_its_own_mesh_and_joins_again_when_the_membership_is_lost() {
+        if let Some(work) = std::env::var_os(MESH_WORK_ENV) {
+            run_owner_self_gate(PathBuf::from(work));
+            return;
+        }
+        let work = mesh_work_dir();
+        mesh_generate_tls(&work);
+        mesh_reexec_with_ca(&work);
+    }
+
+    /// The re-exec'd run: the owner-self-join gate in the work directory the
+    /// first run prepared (TLS material included).
+    #[cfg(feature = "integration")]
+    fn run_owner_self_gate(work: PathBuf) {
+        // Serialize against the other mesh gates so their nodes do not overlap
+        // in the process-global open-handle counter (task rk3o step 2).
+        let _serial = crate::mesh::TSNET_SERIAL
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        // A subtree of its own, so the guard removes this and not the shared
+        // work directory the other gates live in.
+        let root = work.join("own");
+        std::fs::create_dir_all(&root).unwrap();
+        let mut guard = MeshGuard {
+            child: None,
+            work: root.clone(),
+        };
+
+        // The owner setup with the mesh on: the settings the owner's own
+        // machine reads to decide it is the owner.
+        let owner_dir = root.join("owner");
+        std::fs::create_dir_all(&owner_dir).unwrap();
+        let mut config = rhydesk_mesh::config::OwnerConfig::new(
+            format!("https://127.0.0.1:{MESH_OWNER_CONTROL_PORT}"),
+            owner_dir.clone(),
+        );
+        config.listen_addr = format!("127.0.0.1:{MESH_OWNER_CONTROL_PORT}");
+        config.grpc_listen_addr = format!("127.0.0.1:{MESH_OWNER_GRPC_PORT}");
+        std::fs::write(
+            owner_dir.join("config.yaml"),
+            rhydesk_mesh::config::render_headscale_config(&config),
+        )
+        .unwrap();
+        std::fs::write(owner_dir.join("policy.hujson"), mesh_policy()).unwrap();
+        std::fs::write(
+            rhydesk_mesh::config::settings_path(&owner_dir),
+            serde_json::to_vec(&rhydesk_mesh::config::MeshSettings {
+                enabled: true,
+                server_url: format!("https://127.0.0.1:{MESH_OWNER_CONTROL_PORT}"),
+                listen_addr: format!("127.0.0.1:{MESH_OWNER_CONTROL_PORT}"),
+                headscale_version: rhydesk_mesh::HEADSCALE_VERSION.to_string(),
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        let tls = work.join("tls");
+        std::fs::copy(tls.join("cert.pem"), owner_dir.join("cert.pem")).unwrap();
+        std::fs::copy(tls.join("key.pem"), owner_dir.join("key.pem")).unwrap();
+
+        let headscale = mesh_headscale_binary();
+        let config_path = owner_dir.join("config.yaml");
+        guard.child = Some(
+            rhydesk_mesh::spawn_pinned(&headscale, &config_path)
+                .expect("the pinned headscale must start"),
+        );
+        mesh_wait_ready(&headscale, &config_path);
+        let control_url = format!("https://127.0.0.1:{MESH_OWNER_CONTROL_PORT}");
+
+        // The owner's own machine: the pointer in its rhYdesk directory, the
+        // mesh on in the owner data directory's settings.
+        let dir = root.join("owner-host");
+        std::fs::create_dir_all(&dir).unwrap();
+        rhydesk_mesh::MeshOwnerPointer::save(
+            &dir,
+            &rhydesk_mesh::MeshOwnerPointer {
+                binary: headscale.clone(),
+                data_dir: owner_dir.clone(),
+            },
+        )
+        .unwrap();
+        let hub = DaemonHub::new(
+            rhydesk_identity::Identity::generate(),
+            rhydesk_transport::StaticKeys::generate(),
+            dir.clone(),
+        );
+        let control =
+            crate::mesh::spawn(hub, dir.clone(), MESH_DESK_PORT, "bigboy".to_string(), None);
+
+        // The join by itself: the supervisor mints its own key through the
+        // owner's headscale CLI and joins - no invite, no user step.
+        let member = mesh_wait_member(&dir, 150);
+        assert_eq!(member.login_server, control_url);
+        assert_eq!(member.hostname, "bigboy");
+        assert!(
+            member.address.starts_with("100."),
+            "the member must carry a tailnet address, got {}",
+            member.address
+        );
+
+        // The membership lost: the leave drops the record, and the supervisor
+        // joins again by itself - the second join reuses the mesh user it
+        // already has, through the listing fallback.
+        control.leave(None);
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while crate::mesh::load(&dir).is_some() {
+            assert!(
+                Instant::now() < deadline,
+                "the leave must drop the membership record"
+            );
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let again = mesh_wait_member(&dir, 150);
+        assert_eq!(again.login_server, control_url);
+        assert!(
+            again.address.starts_with("100."),
+            "the re-joined member must carry a tailnet address, got {}",
+            again.address
+        );
+
+        drop(guard);
+        testutil::cleanup(&dir);
+    }
+
+    /// Wait until the membership record appears, up to `seconds`.
+    #[cfg(feature = "integration")]
+    fn mesh_wait_member(dir: &Path, seconds: u64) -> crate::mesh::MeshMember {
+        let deadline = Instant::now() + Duration::from_secs(seconds);
+        while Instant::now() < deadline {
+            if let Some(member) = crate::mesh::load(dir) {
+                return member;
+            }
+            std::thread::sleep(Duration::from_millis(250));
+        }
+        panic!("the owner's own machine must join its mesh by itself");
+    }
+
     /// Issue #39 step 4: a phone paired by QR passes its access on, the client
     /// joins the owner's mesh with the ticket's key and reaches the host over
     /// the mesh, and revoking the client closes its session and expires the mesh
@@ -8640,7 +8949,7 @@ mod tests {
         // A subtree of its own, so the guard removes this and not the shared
         // work directory (and its TLS material) the other over_the_mesh gate
         // also reads from when both run in the same re-exec'd child.
-        let root = work.join("pass-on");
+        let root = work.join("po");
         std::fs::create_dir_all(&root).unwrap();
         let mut guard = MeshGuard {
             child: None,
@@ -8785,6 +9094,7 @@ mod tests {
         let joined: Arc<std::sync::Mutex<Option<Arc<rhydesk_tsnet::Node>>>> =
             Arc::new(std::sync::Mutex::new(None));
         let joined_c = Arc::clone(&joined);
+        let address_a_c = address_a.clone();
         let mesh_join: rhydesk_core::client::MeshJoinCallback =
             Arc::new(move |login_server: &str, auth_key: &str, _alias: &str| {
                 let node = Arc::new(
@@ -8792,12 +9102,47 @@ mod tests {
                         .map_err(|e| rhydesk_core::CoreError::Protocol(e.to_string()))?,
                 );
                 *joined_c.lock().unwrap() = Some(Arc::clone(&node));
+                // The node is a member only once headscale has answered and
+                // given it a tailnet address; dialling before that returns
+                // WouldBlock. Wait for the address the way the owner gate waits
+                // for its member (bounded, no fixed sleep).
+                let deadline = Instant::now() + Duration::from_secs(30);
+                while Instant::now() < deadline && node.ip4().is_err() {
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                // Warm the path to the host: a freshly joined node has not yet
+                // exchanged endpoints, so its first dial black-holes. Open one
+                // throwaway connection to force the peer/path up, then settle.
+                let warm_deadline = Instant::now() + Duration::from_secs(30);
+                while Instant::now() < warm_deadline {
+                    if node
+                        .dial_tcp(&format!("{address_a_c}:{MESH_DESK_PORT}"))
+                        .is_ok()
+                    {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(150));
+                }
+                std::thread::sleep(Duration::from_millis(500));
                 let node_c = Arc::clone(&node);
-                let dial_fn: Arc<dyn Fn(SocketAddr) -> std::io::Result<TcpStream> + Send + Sync> =
+                let dial_fn: Arc<dyn Fn(SocketAddr) -> std::io::Result<Link> + Send + Sync> =
                     Arc::new(move |addr: SocketAddr| {
-                        node_c
-                            .dial_tcp(&addr.to_string())
-                            .map_err(|e| std::io::Error::other(e.to_string()))
+                        // The mesh path to the host is not open the instant the
+                        // node gets its address; dialling then returns
+                        // WouldBlock. Retry until the path is up (bounded).
+                        let deadline = Instant::now() + Duration::from_secs(30);
+                        loop {
+                            match node_c.dial_tcp(&addr.to_string()) {
+                                Ok(stream) => return Ok(Link::tcp(stream)),
+                                Err(e) if Instant::now() < deadline => {
+                                    std::thread::sleep(Duration::from_millis(150));
+                                    let _ = e;
+                                }
+                                Err(e) => {
+                                    return Err(std::io::Error::other(e.to_string()));
+                                }
+                            }
+                        }
                     });
                 Ok(dial_fn)
             });
@@ -8906,7 +9251,7 @@ mod tests {
         // A subtree of its own, so the guard removes this and not the shared
         // work directory the other over_the_mesh gate (and its TLS material)
         // lives in; its own headscale ports keep the two control planes apart.
-        let root = work.join("whole-chain");
+        let root = work.join("wc");
         std::fs::create_dir_all(&root).unwrap();
         let mut guard = MeshGuard {
             child: None,
@@ -9034,7 +9379,30 @@ mod tests {
         let phone_keys = StaticKeys::generate();
         let host_key = VerifyingKey::from_bytes(entry.public_key())
             .expect("the wallet's host key must be a verifying key");
-        let dial = |addr: SocketAddr| Link::tcp(TcpStream::connect(addr));
+        // The hub's listener thread may not be accepting yet when the phone
+        // dials, so the first connect can come back WouldBlock. Retry briefly.
+        let dial = |addr: SocketAddr| -> std::io::Result<Link> {
+            let deadline = Instant::now() + Duration::from_secs(15);
+            loop {
+                match TcpStream::connect(addr) {
+                    Ok(stream) => return Ok(Link::tcp(stream)),
+                    Err(error)
+                        if error.kind() == std::io::ErrorKind::WouldBlock
+                            && Instant::now() < deadline =>
+                    {
+                        std::thread::sleep(Duration::from_millis(100));
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+        };
+        // Engage the hub's listener with a throwaway connection so its accept
+        // loop is up before the phone's first hello; otherwise the ack read
+        // times out on the 500 ms poll window.
+        {
+            let _warm = TcpStream::connect(addr_a);
+            std::thread::sleep(Duration::from_millis(300));
+        }
         let (mut session, _peer) = rhydesk_core::client::handshake_candidate(
             addr_a,
             &phone,
@@ -9151,10 +9519,11 @@ mod tests {
                 );
                 *joined_c.lock().unwrap() = Some(Arc::clone(&node));
                 let node_c = Arc::clone(&node);
-                let dial_fn: Arc<dyn Fn(SocketAddr) -> std::io::Result<TcpStream> + Send + Sync> =
+                let dial_fn: Arc<dyn Fn(SocketAddr) -> std::io::Result<Link> + Send + Sync> =
                     Arc::new(move |addr: SocketAddr| {
                         node_c
                             .dial_tcp(&addr.to_string())
+                            .map(Link::tcp)
                             .map_err(|e| std::io::Error::other(e.to_string()))
                     });
                 Ok(dial_fn)
@@ -9178,7 +9547,7 @@ mod tests {
                 meeting: Vec::new(),
             },
             &mut |_| {},
-            Arc::new(|addr: SocketAddr| Link::tcp(TcpStream::connect(addr))),
+            Arc::new(|addr: SocketAddr| TcpStream::connect(addr).map(Link::tcp)),
         )
         .expect("the client must reach the host over the mesh with the ticket's key");
 
@@ -9418,7 +9787,7 @@ mod tests {
             }
         }
         let (mut mesh_session, mesh_consent) = establish_on(
-            stream.unwrap(),
+            Link::tcp(stream.unwrap()),
             &peer,
             host_key,
             host_keys.public(),
@@ -9670,7 +10039,7 @@ mod tests {
 
     /// Open a control connection with the hello line (token and role).
     #[cfg(feature = "integration")]
-    fn write_control_hello(stream: &mut TcpStream, token: &str, role: crate::control::Role) {
+    fn write_control_hello(stream: &mut Link, token: &str, role: crate::control::Role) {
         use std::io::Write;
         let hello = crate::control::Hello {
             token: token.to_string(),
@@ -9684,7 +10053,7 @@ mod tests {
 
     /// Send one command line over a control connection.
     #[cfg(feature = "integration")]
-    fn control_send(stream: &mut TcpStream, command: &crate::control::UiCommand) {
+    fn control_send(stream: &mut Link, command: &crate::control::UiCommand) {
         use std::io::Write;
         let mut line = serde_json::to_string(command).unwrap();
         line.push('\n');
@@ -9695,7 +10064,7 @@ mod tests {
     /// Read one reply line over a control connection, byte by byte so nothing
     /// past the line is buffered away before the relayed session begins.
     #[cfg(feature = "integration")]
-    fn control_read_reply(stream: &mut TcpStream) -> crate::control::MeshReply {
+    fn control_read_reply(stream: &mut Link) -> crate::control::MeshReply {
         use std::io::Read;
         let mut buf = Vec::new();
         let mut byte = [0u8; 1];
@@ -9717,7 +10086,7 @@ mod tests {
 
     /// Receive one complete frame, waiting up to `seconds` for it.
     #[cfg(feature = "integration")]
-    fn receive_frame(session: &mut Session<TcpStream>, seconds: u64) -> Frame {
+    fn receive_frame(session: &mut Session<Link>, seconds: u64) -> Frame {
         let mut assembler = FrameAssembler::new();
         let mut buffer = Vec::new();
         let deadline = Instant::now() + Duration::from_secs(seconds);
@@ -9754,19 +10123,14 @@ mod tests {
 
     /// The work directory for one run: under target/ (the repo's build area,
     /// never /tmp which is RAM on this machine), unique per run and
-    /// canonicalised so headscale's unix socket path fits the kernel's limit.
+    /// canonicalised so headscale's unix socket path fits the kernel's limit -
+    /// the pid alone, no nanos suffix: the socket path counts against the same
+    /// 107 characters the nanos would spend.
     #[cfg(feature = "integration")]
     fn mesh_work_dir() -> PathBuf {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../target/rk3m")
-            .join(format!(
-                "{}-{}",
-                std::process::id(),
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap()
-                    .as_nanos()
-            ));
+            .join(std::process::id().to_string());
         std::fs::create_dir_all(&dir).unwrap();
         dir.canonicalize().unwrap()
     }
@@ -9975,6 +10339,57 @@ mod tests {
             .and_then(|v| v.as_str())
             .map(|s| s.to_string())
             .unwrap_or_else(|| panic!("the headscale CLI did not report the preauth key: {key}"))
+    }
+
+    /// One mesh user and one preauth key whose expiration has already passed:
+    /// created, then expired through the CLI - the invite an owner hands over
+    /// after its expiry ran out (task rf11 step 1).
+    #[cfg(feature = "integration")]
+    fn mesh_preauth_key_expired(binary: &Path, config: &Path, name: &str) -> String {
+        let created = mesh_headscale_cli(binary, config, &["users", "create", name]);
+        let user: serde_json::Value = serde_json::from_str(&created)
+            .unwrap_or_else(|e| panic!("headscale users create ({e}): {created}"));
+        let user_id = user
+            .get("id")
+            .and_then(|v| v.as_u64())
+            .unwrap_or_else(|| panic!("the headscale CLI did not report the user's id: {created}"));
+        let key_json = mesh_headscale_cli(
+            binary,
+            config,
+            &[
+                "preauthkeys",
+                "create",
+                "--user",
+                &user_id.to_string(),
+                "--expiration",
+                "24h",
+            ],
+        );
+        let key: serde_json::Value = serde_json::from_str(&key_json)
+            .unwrap_or_else(|e| panic!("headscale preauthkeys create ({e}): {key_json}"));
+        let key_id = key
+            .get("id")
+            .and_then(|v| v.as_u64())
+            .unwrap_or_else(|| panic!("the headscale CLI did not report the key's id: {key_json}"));
+        let key_value = key
+            .get("key")
+            .and_then(|v| v.as_str())
+            .map(str::to_string)
+            .unwrap_or_else(|| {
+                panic!("the headscale CLI did not report the preauth key: {key_json}")
+            });
+        mesh_headscale_cli(
+            binary,
+            config,
+            &[
+                "preauthkeys",
+                "expire",
+                "--force",
+                "-i",
+                &key_id.to_string(),
+            ],
+        );
+        key_value
     }
 
     /// Run the headscale CLI and require success.

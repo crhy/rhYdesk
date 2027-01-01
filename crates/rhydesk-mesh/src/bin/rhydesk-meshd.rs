@@ -293,6 +293,11 @@ fn run_invite_member(args: &[String]) -> Result<(), String> {
             config.display()
         ));
     }
+    // Task rf11 step 4: the invite is minted on the server that is actually
+    // running. When a headscale runs from another configuration serving
+    // another server, refuse with both named instead of minting keys for a
+    // server nobody uses.
+    rhydesk_mesh::check_running_owner(&config).map_err(|error| error.to_string())?;
     let command =
         rhydesk_mesh::invite_member(&binary, &config, &name, rhydesk_mesh::HEADSCALE_SHA256)
             .map_err(|error| error.to_string())?;
