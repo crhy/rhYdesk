@@ -12,10 +12,14 @@
          typing the code or pasting the QR text. -->
     <uses-feature android:name="android.hardware.camera" android:required="false"/>
     <uses-feature android:name="android.hardware.camera.any" android:required="false"/>
+    <!-- The private directory holds the sealed identity vault and the mesh
+         state, whose node private key is a secret, so nothing of the app is
+         copied into cloud backup or moved to another phone (design 03, 08). -->
     <application
         android:label="rhYdesk Wallet"
         android:name="${applicationName}"
-        android:icon="@mipmap/ic_launcher">
+        android:icon="@mipmap/ic_launcher"
+        android:allowBackup="false">
         <activity
             android:name=".MainActivity"
             android:exported="true"

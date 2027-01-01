@@ -380,7 +380,10 @@ class Controller extends ChangeNotifier {
       // run yet, so the first app start brings the host up itself - app and
       // host run without signing out and in (the Linux package rule; the
       // Windows installer's last page launches the app, which lands here).
-      if (!backend.daemonStatus().running &&
+      // The phone supervises no daemon process (design 08), so it skips this
+      // instead of asking the bridge for a program it cannot spawn (task xd3).
+      if (backend.daemonSupervised() &&
+          !backend.daemonStatus().running &&
           !backend.daemonUiState().connected) {
         backend.startDaemon();
       }

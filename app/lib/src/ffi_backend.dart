@@ -202,6 +202,9 @@ class FfiBackend implements Backend {
       api.addComputer(invitation: invitation, words: words);
 
   @override
+  bool daemonSupervised() => !Platform.isAndroid;
+
+  @override
   DaemonStatus daemonStatus() => api.daemonStatus();
 
   @override
