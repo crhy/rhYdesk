@@ -1566,9 +1566,10 @@ fn file_mtime(data_dir: &Path) -> Option<SystemTime> {
 
 #[cfg(test)]
 mod tests {
+    use std::io::{Read, Write};
     use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
     use std::path::{Path, PathBuf};
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::mpsc;
     use std::sync::Arc;
     use std::time::{Duration, Instant};
@@ -4076,6 +4077,1020 @@ mod tests {
                 .as_deref()
                 .is_some_and(|reason| reason.contains("revoked")),
             "{consent:?}"
+        );
+
+        hub.stop();
+        testutil::cleanup(&dir);
+    }
+
+    // Task tr3 step 3: the pre-approval surface, fuzzed. Everything below the
+    // consent prompt is parsed from bytes a stranger controls: the plaintext
+    // hello, the Noise handshake, the ticket message and the session request.
+    // Each test feeds one parser a broken input and proves the daemon refuses
+    // it without opening a session and without raising the consent prompt.
+
+    /// A UI that counts how many times the consent prompt was raised, so a fuzz
+    /// test can prove a refused or replayed session asked nothing.
+    struct CountingUi {
+        inner: FixedHostUi,
+        asked: AtomicUsize,
+    }
+
+    impl CountingUi {
+        fn new(decision: ConsentDecision) -> Self {
+            Self {
+                inner: FixedHostUi::new(decision),
+                asked: AtomicUsize::new(0),
+            }
+        }
+    }
+
+    impl HostUi for CountingUi {
+        fn ask_consent(&self, request: &ConsentRequest) -> ConsentDecision {
+            self.asked.fetch_add(1, Ordering::SeqCst);
+            self.inner.ask_consent(request)
+        }
+
+        fn show_strip(&self, name: &str, scope: &[String]) {
+            self.inner.show_strip(name, scope)
+        }
+
+        fn hide_strip(&self) {
+            self.inner.hide_strip()
+        }
+    }
+
+    /// Write one length-prefixed plaintext frame (the hello/ack framing): a
+    /// four-byte big-endian length, then the body.
+    fn raw_write_frame(stream: &mut TcpStream, body: &[u8]) {
+        use std::io::Write;
+        let mut record = Vec::with_capacity(4 + body.len());
+        record.extend_from_slice(&(body.len() as u32).to_be_bytes());
+        record.extend_from_slice(body);
+        stream.write_all(&record).unwrap();
+        stream.flush().unwrap();
+    }
+
+    /// Read one length-prefixed plaintext frame; `None` once the peer is gone.
+    fn raw_read_frame(stream: &mut TcpStream) -> Option<Vec<u8>> {
+        use std::io::Read;
+        let mut len_buf = [0u8; 4];
+        match stream.read_exact(&mut len_buf) {
+            Ok(()) => {}
+            Err(_) => return None,
+        }
+        let len = u32::from_be_bytes(len_buf) as usize;
+        let mut body = vec![0u8; len];
+        match stream.read_exact(&mut body) {
+            Ok(()) => Some(body),
+            Err(_) => None,
+        }
+    }
+
+    /// A hello carrying the controller's key, with the ticket flag and version
+    /// the test decides.
+    fn fuzz_hello(controller: &Identity, ticket: bool, version: u8) -> Hello {
+        Hello {
+            v: version,
+            public_key: hex_encode(controller.public_key().as_bytes()),
+            ticket,
+            name: None,
+            mesh_only: false,
+            mux: false,
+            probe: false,
+        }
+    }
+
+    /// A stranger with no grant, so the daemon reaches the parsers it must
+    /// survive without a prompt. Returns the hub, its address and the UI.
+    fn fuzz_hub(
+        dir: &std::path::Path,
+        host: Identity,
+        host_keys: &StaticKeys,
+    ) -> (DaemonHub, SocketAddr, Arc<CountingUi>) {
+        let (tx, _rx) = mpsc::channel();
+        let ui = Arc::new(CountingUi::new(ConsentDecision::denied("the host asked")));
+        let (hub, addr) = spawn_hub(
+            dir,
+            host,
+            host_keys,
+            ui.clone(),
+            Arc::new(NullFrameSource),
+            Arc::new(ChannelSink { tx }),
+        );
+        (hub, addr, ui)
+    }
+
+    /// A truncated hello body: the declared length arrives, then the stream
+    /// ends before the body. The bounded deadline read hits end-of-file and the
+    /// connection closes with no session and no prompt.
+    #[test]
+    fn a_cut_off_hello_ends_the_connection_without_a_prompt() {
+        let dir = testutil::temp_dir("fuzz-cut-hello");
+        let host = Identity::generate();
+        let host_keys = StaticKeys::generate();
+        let (hub, addr, ui) = fuzz_hub(&dir, host.clone(), &host_keys);
+
+        let mut stream = TcpStream::connect(addr).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        // Declare a 200-byte hello, send only 40, then close the write side.
+        let body = [b'x'; 200];
+        let mut frame = Vec::with_capacity(4 + 40);
+        frame.extend_from_slice(&200u32.to_be_bytes());
+        frame.extend_from_slice(&body[..40]);
+        stream.write_all(&frame).unwrap();
+        stream.flush().unwrap();
+        stream.shutdown(std::net::Shutdown::Write).unwrap();
+
+        // The daemon reads the length, waits for the body, hits end-of-file and
+        // gives up: nothing is parsed, no session opens, no prompt is raised.
+        let mut sink = [0u8; 16];
+        let _ = stream.read(&mut sink);
+        assert_eq!(
+            ui.asked.load(Ordering::SeqCst),
+            0,
+            "a cut-off hello asks nothing"
+        );
+        assert!(
+            hub.active_device().is_none(),
+            "a cut-off hello opens no session"
+        );
+
+        hub.stop();
+        testutil::cleanup(&dir);
+    }
+
+    /// An oversized hello length: the declared length is above the 512-byte cap,
+    /// so the daemon rejects it before reading any body - no four-gigabyte
+    /// allocation, no stall.
+    #[test]
+    fn an_oversized_hello_length_is_rejected_before_any_allocation() {
+        let dir = testutil::temp_dir("fuzz-big-hello");
+        let host = Identity::generate();
+        let host_keys = StaticKeys::generate();
+        let (hub, addr, ui) = fuzz_hub(&dir, host.clone(), &host_keys);
+
+        let mut stream = TcpStream::connect(addr).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        // Declare 0xFFFFFFFF (four gigabytes) and send nothing else.
+        stream.write_all(&0xFFFF_FFFFu32.to_be_bytes()).unwrap();
+        stream.flush().unwrap();
+
+        let started = Instant::now();
+        let mut sink = [0u8; 16];
+        let _ = stream.read(&mut sink);
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "the oversized length is rejected at once, not read as gigabytes"
+        );
+        assert_eq!(
+            ui.asked.load(Ordering::SeqCst),
+            0,
+            "an oversized hello asks nothing"
+        );
+        assert!(
+            hub.active_device().is_none(),
+            "an oversized hello opens no session"
+        );
+
+        hub.stop();
+        testutil::cleanup(&dir);
+    }
+
+    /// A hello that is not JSON at all: the parse fails and the connection
+    /// closes before the handshake, with no prompt.
+    #[test]
+    fn a_malformed_hello_json_is_rejected_without_a_prompt() {
+        let dir = testutil::temp_dir("fuzz-bad-hello-json");
+        let host = Identity::generate();
+        let host_keys = StaticKeys::generate();
+        let (hub, addr, ui) = fuzz_hub(&dir, host.clone(), &host_keys);
+
+        let mut stream = TcpStream::connect(addr).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        raw_write_frame(&mut stream, b"this is not json at all");
+
+        let mut sink = [0u8; 16];
+        let _ = stream.read(&mut sink);
+        assert_eq!(
+            ui.asked.load(Ordering::SeqCst),
+            0,
+            "a malformed hello asks nothing"
+        );
+        assert!(
+            hub.active_device().is_none(),
+            "a malformed hello opens no session"
+        );
+
+        hub.stop();
+        testutil::cleanup(&dir);
+    }
+
+    /// A hello with the wrong version: refused silently (a stranger gets no byte
+    /// back), no session, no prompt.
+    #[test]
+    fn a_wrong_hello_version_is_refused_silently() {
+        let dir = testutil::temp_dir("fuzz-bad-version");
+        let host = Identity::generate();
+        let host_keys = StaticKeys::generate();
+        let controller = Identity::generate();
+        let (hub, addr, ui) = fuzz_hub(&dir, host.clone(), &host_keys);
+
+        let mut stream = TcpStream::connect(addr).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        raw_write_frame(
+            &mut stream,
+            &serde_json::to_vec(&fuzz_hello(&controller, false, HELLO_VERSION + 1)).unwrap(),
+        );
+
+        let mut sink = [0u8; 16];
+        let _ = stream.read(&mut sink);
+        assert_eq!(
+            ui.asked.load(Ordering::SeqCst),
+            0,
+            "a wrong version asks nothing"
+        );
+        assert!(
+            hub.active_device().is_none(),
+            "a wrong version opens no session"
+        );
+
+        hub.stop();
+        testutil::cleanup(&dir);
+    }
+
+    /// A hello whose public key is thirty-two bytes that are not a curve point:
+    /// the key check refuses it before the handshake, no prompt.
+    #[test]
+    fn a_malformed_hello_public_key_is_refused_without_a_prompt() {
+        let dir = testutil::temp_dir("fuzz-bad-key");
+        let host = Identity::generate();
+        let host_keys = StaticKeys::generate();
+        let (hub, addr, ui) = fuzz_hub(&dir, host.clone(), &host_keys);
+
+        let mut stream = TcpStream::connect(addr).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let hello = Hello {
+            v: HELLO_VERSION,
+            // Thirty-two bytes that are not a valid Ed25519 point.
+            public_key: hex_encode(&[0xABu8; 32]),
+            ticket: false,
+            name: None,
+            mesh_only: false,
+            mux: false,
+            probe: false,
+        };
+        raw_write_frame(&mut stream, &serde_json::to_vec(&hello).unwrap());
+
+        let mut sink = [0u8; 16];
+        let _ = stream.read(&mut sink);
+        assert_eq!(
+            ui.asked.load(Ordering::SeqCst),
+            0,
+            "a malformed key asks nothing"
+        );
+        assert!(
+            hub.active_device().is_none(),
+            "a malformed key opens no session"
+        );
+
+        hub.stop();
+        testutil::cleanup(&dir);
+    }
+
+    /// A ticket claimant whose Noise handshake is garbage: the hello is accepted
+    /// and acked, then the handshake records are nonsense and the session dies
+    /// at the handshake, before any ticket or request is read. No prompt.
+    #[test]
+    fn a_garbage_handshake_from_a_ticket_claimant_fails_the_session() {
+        let dir = testutil::temp_dir("fuzz-garbage-handshake");
+        let host = Identity::generate();
+        let host_keys = StaticKeys::generate();
+        let controller = Identity::generate();
+        let (hub, addr, ui) = fuzz_hub(&dir, host.clone(), &host_keys);
+
+        let mut stream = TcpStream::connect(addr).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        raw_write_frame(
+            &mut stream,
+            &serde_json::to_vec(&fuzz_hello(&controller, true, HELLO_VERSION)).unwrap(),
+        );
+        // The ack arrives, then garbage stands in for the Noise flight.
+        let ack = raw_read_frame(&mut stream);
+        assert!(ack.is_some(), "the ticket hello is acked");
+        // A fifty-byte record of noise where the handshake flight belongs.
+        raw_write_frame(&mut stream, &[0xA5u8; 50]);
+
+        let mut sink = [0u8; 16];
+        let _ = stream.read(&mut sink);
+        assert_eq!(
+            ui.asked.load(Ordering::SeqCst),
+            0,
+            "a garbage handshake asks nothing"
+        );
+        assert!(
+            hub.active_device().is_none(),
+            "a garbage handshake opens no session"
+        );
+
+        hub.stop();
+        testutil::cleanup(&dir);
+    }
+
+    /// An oversized Noise frame: the length prefix is above the 65535-byte cap,
+    /// so the transport rejects it before reading the body. The session dies at
+    /// the handshake, no prompt.
+    #[test]
+    fn an_oversized_noise_frame_is_rejected() {
+        let dir = testutil::temp_dir("fuzz-big-noise-frame");
+        let host = Identity::generate();
+        let host_keys = StaticKeys::generate();
+        let controller = Identity::generate();
+        // A plain grant, so the hello is acked and the handshake begins.
+        GrantStore::open(&dir)
+            .unwrap()
+            .issue(
+                *host.device_id(),
+                *controller.device_id(),
+                "Road laptop",
+                ScopeFlags::VIEW,
+                None,
+            )
+            .unwrap();
+        let (hub, addr, ui) = fuzz_hub(&dir, host.clone(), &host_keys);
+
+        let mut stream = TcpStream::connect(addr).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        raw_write_frame(
+            &mut stream,
+            &serde_json::to_vec(&fuzz_hello(&controller, false, HELLO_VERSION)).unwrap(),
+        );
+        let ack = raw_read_frame(&mut stream);
+        assert!(ack.is_some(), "the hello is acked");
+        // A frame declaring seventy thousand bytes, above the 65535 cap.
+        let mut frame = Vec::with_capacity(4 + 100);
+        frame.extend_from_slice(&70_000u32.to_be_bytes());
+        frame.extend_from_slice(&[0x00u8; 100]);
+        stream.write_all(&frame).unwrap();
+        stream.flush().unwrap();
+
+        let mut sink = [0u8; 16];
+        let _ = stream.read(&mut sink);
+        assert_eq!(
+            ui.asked.load(Ordering::SeqCst),
+            0,
+            "an oversized frame asks nothing"
+        );
+        assert!(
+            hub.active_device().is_none(),
+            "an oversized frame opens no session"
+        );
+
+        hub.stop();
+        testutil::cleanup(&dir);
+    }
+
+    /// A Noise frame truncated mid-body: the declared length arrives, then the
+    /// stream ends. The transport hits end-of-file and the session dies. No
+    /// prompt.
+    #[test]
+    fn a_truncated_noise_frame_is_rejected() {
+        let dir = testutil::temp_dir("fuzz-truncated-noise");
+        let host = Identity::generate();
+        let host_keys = StaticKeys::generate();
+        let controller = Identity::generate();
+        // A plain grant, so the hello is acked and the handshake begins.
+        GrantStore::open(&dir)
+            .unwrap()
+            .issue(
+                *host.device_id(),
+                *controller.device_id(),
+                "Road laptop",
+                ScopeFlags::VIEW,
+                None,
+            )
+            .unwrap();
+        let (hub, addr, ui) = fuzz_hub(&dir, host.clone(), &host_keys);
+
+        let mut stream = TcpStream::connect(addr).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        raw_write_frame(
+            &mut stream,
+            &serde_json::to_vec(&fuzz_hello(&controller, false, HELLO_VERSION)).unwrap(),
+        );
+        let ack = raw_read_frame(&mut stream);
+        assert!(ack.is_some(), "the hello is acked");
+        // Declare a sixty-byte frame, send only twenty, then close.
+        let mut frame = Vec::with_capacity(4 + 20);
+        frame.extend_from_slice(&60u32.to_be_bytes());
+        frame.extend_from_slice(&[0xA5u8; 20]);
+        stream.write_all(&frame).unwrap();
+        stream.flush().unwrap();
+        stream.shutdown(std::net::Shutdown::Write).unwrap();
+
+        let mut sink = [0u8; 16];
+        let _ = stream.read(&mut sink);
+        assert_eq!(
+            ui.asked.load(Ordering::SeqCst),
+            0,
+            "a truncated frame asks nothing"
+        );
+        assert!(
+            hub.active_device().is_none(),
+            "a truncated frame opens no session"
+        );
+
+        hub.stop();
+        testutil::cleanup(&dir);
+    }
+
+    /// The whole controller flight, replayed byte for byte on a fresh
+    /// connection: the hello is accepted again, the replayed Noise records fail
+    /// their AEAD tags against the fresh handshake keys, and the connection ends.
+    /// No second session, no second prompt.
+    #[test]
+    fn a_replayed_session_never_opens_a_second_session() {
+        let dir = testutil::temp_dir("fuzz-replay");
+        let host = Identity::generate();
+        let host_key = host.public_key();
+        let host_keys = StaticKeys::generate();
+        let host_static = *host_keys.public();
+        let device = Identity::generate();
+
+        // A plain (non-standing) grant, so the first session goes through the
+        // consent prompt and the counter reads one.
+        GrantStore::open(&dir)
+            .unwrap()
+            .issue(
+                *host.device_id(),
+                *device.device_id(),
+                "Road laptop",
+                ScopeFlags::VIEW,
+                None,
+            )
+            .unwrap();
+
+        let (tx, _rx) = mpsc::channel();
+        let ui = Arc::new(CountingUi::new(ConsentDecision::denied("the host asked")));
+        let (hub, addr) = spawn_hub(
+            &dir,
+            host.clone(),
+            &host_keys,
+            ui.clone(),
+            Arc::new(NullFrameSource),
+            Arc::new(ChannelSink { tx }),
+        );
+
+        // A recording proxy between the controller and the hub: every byte the
+        // controller sends is captured verbatim, and the hub's replies flow back.
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let proxy_addr = listener.local_addr().unwrap();
+        let recorded = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let rec = Arc::clone(&recorded);
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut client) = stream else { continue };
+                let Ok(mut uplink) = TcpStream::connect(addr) else {
+                    continue;
+                };
+                let mut up = uplink.try_clone().unwrap();
+                let mut client2 = client.try_clone().unwrap();
+                let rec2 = Arc::clone(&rec);
+                std::thread::spawn(move || {
+                    use std::io::Read;
+                    let mut buf = [0u8; 4096];
+                    loop {
+                        match client.read(&mut buf) {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => {
+                                rec2.lock().unwrap().extend_from_slice(&buf[..n]);
+                                let _ = up.write_all(&buf[..n]);
+                            }
+                        }
+                    }
+                    let _ = up.shutdown(std::net::Shutdown::Write);
+                });
+                std::thread::spawn(move || {
+                    use std::io::Read;
+                    let mut buf = [0u8; 4096];
+                    loop {
+                        match uplink.read(&mut buf) {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => {
+                                let _ = client2.write_all(&buf[..n]);
+                            }
+                        }
+                    }
+                    let _ = client2.shutdown(std::net::Shutdown::Write);
+                });
+            }
+        });
+
+        let (_session, _consent) =
+            establish(&proxy_addr, &device, host_key, &host_static, &["view"]).unwrap();
+        let asked_after_first = ui.asked.load(Ordering::SeqCst);
+        assert_eq!(asked_after_first, 1, "the first session asked once");
+
+        let replay = recorded.lock().unwrap().clone();
+        assert!(!replay.is_empty(), "the controller flight was recorded");
+
+        // The same bytes, verbatim, on a fresh connection. Read until the daemon
+        // ends the connection: the replayed records fail their AEAD tags against
+        // the fresh handshake keys.
+        let mut stream = TcpStream::connect(addr).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        stream.write_all(&replay).unwrap();
+        stream.flush().unwrap();
+        let mut sink = [0u8; 4096];
+        loop {
+            use std::io::Read;
+            match stream.read(&mut sink) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => continue,
+            }
+        }
+        assert_eq!(
+            ui.asked.load(Ordering::SeqCst),
+            asked_after_first,
+            "the replay raises no second prompt"
+        );
+        assert!(hub.active_device().is_none(), "the replay opens no session");
+
+        hub.stop();
+        testutil::cleanup(&dir);
+    }
+
+    /// A ticket message over the 2048-byte cap: the daemon refuses it as a
+    /// protocol error, no session, no prompt.
+    #[test]
+    fn an_oversized_ticket_message_is_rejected() {
+        let dir = testutil::temp_dir("fuzz-big-ticket");
+        let host = Identity::generate();
+        let host_key = host.public_key();
+        let host_keys = StaticKeys::generate();
+        let host_static = *host_keys.public();
+        let controller = Identity::generate();
+
+        let (tx, _rx) = mpsc::channel();
+        let ui = Arc::new(CountingUi::new(ConsentDecision::denied("the host asked")));
+        let (hub, addr) = spawn_hub(
+            &dir,
+            host.clone(),
+            &host_keys,
+            ui.clone(),
+            Arc::new(NullFrameSource),
+            Arc::new(ChannelSink { tx }),
+        );
+
+        let mut stream = Link::tcp(TcpStream::connect(addr).unwrap());
+        stream
+            .set_read_timeout(Some(Duration::from_secs(30)))
+            .unwrap();
+        let hello = fuzz_hello(&controller, true, HELLO_VERSION);
+        crate::protocol::write_bounded(
+            &mut stream,
+            &serde_json::to_vec(&hello).unwrap(),
+            HELLO_MAX_BYTES,
+        )
+        .unwrap();
+        let ack_bytes = crate::protocol::read_bounded(&mut stream, HELLO_MAX_BYTES).unwrap();
+        let ack: HelloAck = serde_json::from_slice(&ack_bytes).unwrap();
+        assert!(ack.is_ok(), "the ticket hello is acked");
+        let mut session = connect(
+            &controller,
+            &StaticKeys::generate(),
+            &SessionConfig::new(host_key)
+                .with_remote_static_key(&host_static)
+                .with_prologue_extra(stream.prologue_extra()),
+            stream,
+        )
+        .unwrap();
+        // A ticket message whose hex is three thousand bytes, over the cap.
+        let ticket = TicketMessage {
+            ticket: "a".repeat(3000),
+            name: "Road laptop".to_string(),
+        };
+        let mut message = vec![KIND_TICKET];
+        message.extend_from_slice(&serde_json::to_vec(&ticket).unwrap());
+        session.send(&message).unwrap();
+
+        // The daemon rejects the oversized ticket and closes.
+        let mut buffer = Vec::new();
+        let _ = session.recv(&mut buffer);
+        assert_eq!(
+            ui.asked.load(Ordering::SeqCst),
+            0,
+            "an oversized ticket asks nothing"
+        );
+        assert!(
+            hub.active_device().is_none(),
+            "an oversized ticket opens no session"
+        );
+
+        hub.stop();
+        testutil::cleanup(&dir);
+    }
+
+    /// A ticket message whose JSON is truncated mid-object: the parse fails and
+    /// the session dies as a protocol error, no prompt.
+    #[test]
+    fn a_truncated_ticket_json_is_rejected() {
+        let dir = testutil::temp_dir("fuzz-bad-ticket-json");
+        let host = Identity::generate();
+        let host_key = host.public_key();
+        let host_keys = StaticKeys::generate();
+        let host_static = *host_keys.public();
+        let controller = Identity::generate();
+
+        let (tx, _rx) = mpsc::channel();
+        let ui = Arc::new(CountingUi::new(ConsentDecision::denied("the host asked")));
+        let (hub, addr) = spawn_hub(
+            &dir,
+            host.clone(),
+            &host_keys,
+            ui.clone(),
+            Arc::new(NullFrameSource),
+            Arc::new(ChannelSink { tx }),
+        );
+
+        let mut stream = Link::tcp(TcpStream::connect(addr).unwrap());
+        stream
+            .set_read_timeout(Some(Duration::from_secs(30)))
+            .unwrap();
+        let hello = fuzz_hello(&controller, true, HELLO_VERSION);
+        crate::protocol::write_bounded(
+            &mut stream,
+            &serde_json::to_vec(&hello).unwrap(),
+            HELLO_MAX_BYTES,
+        )
+        .unwrap();
+        let ack_bytes = crate::protocol::read_bounded(&mut stream, HELLO_MAX_BYTES).unwrap();
+        let ack: HelloAck = serde_json::from_slice(&ack_bytes).unwrap();
+        assert!(ack.is_ok(), "the ticket hello is acked");
+        let mut session = connect(
+            &controller,
+            &StaticKeys::generate(),
+            &SessionConfig::new(host_key)
+                .with_remote_static_key(&host_static)
+                .with_prologue_extra(stream.prologue_extra()),
+            stream,
+        )
+        .unwrap();
+        // A ticket frame whose body is truncated JSON: {"ticket":"... (no close).
+        let mut message = vec![KIND_TICKET];
+        message.extend_from_slice(br#"{"ticket":"deadbeef"#);
+        session.send(&message).unwrap();
+
+        let mut buffer = Vec::new();
+        let _ = session.recv(&mut buffer);
+        assert_eq!(
+            ui.asked.load(Ordering::SeqCst),
+            0,
+            "a truncated ticket asks nothing"
+        );
+        assert!(
+            hub.active_device().is_none(),
+            "a truncated ticket opens no session"
+        );
+
+        hub.stop();
+        testutil::cleanup(&dir);
+    }
+
+    /// One ticket, two devices: the first is admitted on the standing grant the
+    /// ticket issues, the second presents the same spent ticket and is refused.
+    /// Neither prompt is raised.
+    #[test]
+    fn a_ticket_replayed_across_devices_admits_the_first_and_refuses_the_second() {
+        let dir = testutil::temp_dir("fuzz-ticket-replay");
+        let host = Identity::generate();
+        let host_key = host.public_key();
+        let host_keys = StaticKeys::generate();
+        let host_static = *host_keys.public();
+        let phone = Identity::generate();
+        let first = Identity::generate();
+        let second = Identity::generate();
+
+        GrantStore::open(&dir)
+            .unwrap()
+            .issue_standing(
+                *host.device_id(),
+                *phone.device_id(),
+                "Phone",
+                ScopeFlags::VIEW,
+                None,
+                None,
+            )
+            .unwrap();
+
+        let mut ticket_id_bytes = [0u8; 16];
+        ticket_id_bytes[0] = 77;
+        let ticket = Ticket::issue(
+            TicketId::from_bytes(ticket_id_bytes),
+            &phone,
+            *host.device_id(),
+            ScopeFlags::VIEW,
+            Some(*first.device_id()),
+            SystemClock.now_unix_secs(),
+            None,
+        );
+        let ticket_hex = hex_encode(ticket.signed_bytes());
+
+        let (tx, _rx) = mpsc::channel();
+        let ui = Arc::new(CountingUi::new(ConsentDecision::denied("the host asked")));
+        let (hub, addr) = spawn_hub(
+            &dir,
+            host.clone(),
+            &host_keys,
+            ui.clone(),
+            Arc::new(NullFrameSource),
+            Arc::new(ChannelSink { tx }),
+        );
+
+        let (_session, consent) = establish_with_ticket(
+            &addr,
+            &first,
+            host_key,
+            &host_static,
+            &["view"],
+            &ticket_hex,
+        )
+        .unwrap();
+        assert!(
+            consent.is_approved(),
+            "the first device is admitted on the ticket"
+        );
+
+        // End the first session so the second is not refused as "somebody is
+        // already connected" before it reaches the ticket.
+        hub.stop_active();
+        for _ in 0..2000 {
+            if hub.active_device().is_none() {
+                break;
+            }
+            std::thread::yield_now();
+        }
+
+        let (_session2, consent2) = establish_with_ticket(
+            &addr,
+            &second,
+            host_key,
+            &host_static,
+            &["view"],
+            &ticket_hex,
+        )
+        .unwrap();
+        assert!(
+            !consent2.is_approved(),
+            "the second device is refused on the spent ticket"
+        );
+        assert_eq!(
+            ui.asked.load(Ordering::SeqCst),
+            0,
+            "neither device is prompted"
+        );
+
+        hub.stop();
+        testutil::cleanup(&dir);
+    }
+
+    /// A session request whose JSON is malformed: the daemon denies in plain
+    /// words that it cannot read the request, without a prompt.
+    #[test]
+    fn a_malformed_request_is_denied_in_plain_words() {
+        let dir = testutil::temp_dir("fuzz-bad-request");
+        let host = Identity::generate();
+        let host_key = host.public_key();
+        let host_keys = StaticKeys::generate();
+        let host_static = *host_keys.public();
+        let controller = Identity::generate();
+
+        // A standing grant so the controller reaches the request parser.
+        GrantStore::open(&dir)
+            .unwrap()
+            .issue_standing(
+                *host.device_id(),
+                *controller.device_id(),
+                "Road laptop",
+                ScopeFlags::VIEW,
+                None,
+                None,
+            )
+            .unwrap();
+
+        let (tx, _rx) = mpsc::channel();
+        let ui = Arc::new(CountingUi::new(ConsentDecision::denied("the host asked")));
+        let (hub, addr) = spawn_hub(
+            &dir,
+            host.clone(),
+            &host_keys,
+            ui.clone(),
+            Arc::new(NullFrameSource),
+            Arc::new(ChannelSink { tx }),
+        );
+
+        let mut stream = Link::tcp(TcpStream::connect(addr).unwrap());
+        stream
+            .set_read_timeout(Some(Duration::from_secs(30)))
+            .unwrap();
+        let hello = fuzz_hello(&controller, false, HELLO_VERSION);
+        crate::protocol::write_bounded(
+            &mut stream,
+            &serde_json::to_vec(&hello).unwrap(),
+            HELLO_MAX_BYTES,
+        )
+        .unwrap();
+        let ack_bytes = crate::protocol::read_bounded(&mut stream, HELLO_MAX_BYTES).unwrap();
+        let ack: HelloAck = serde_json::from_slice(&ack_bytes).unwrap();
+        assert!(ack.is_ok(), "the hello is acked");
+        let mut session = connect(
+            &controller,
+            &StaticKeys::generate(),
+            &SessionConfig::new(host_key)
+                .with_remote_static_key(&host_static)
+                .with_prologue_extra(stream.prologue_extra()),
+            stream,
+        )
+        .unwrap();
+        // A request frame whose body is not a SessionRequest.
+        let mut message = vec![KIND_REQUEST];
+        message.extend_from_slice(br#"{"scope": [oops]}"#);
+        session.send(&message).unwrap();
+
+        let consent = recv_consent(&mut session).unwrap();
+        assert!(!consent.is_approved(), "the malformed request is denied");
+        assert_eq!(
+            ui.asked.load(Ordering::SeqCst),
+            0,
+            "the malformed request raises no prompt"
+        );
+
+        hub.stop();
+        testutil::cleanup(&dir);
+    }
+
+    /// A request with a sixty-thousand-character name, inside the frame cap: the
+    /// daemon handles it (trims and keeps it) and the session proceeds to consent.
+    #[test]
+    fn a_huge_request_name_within_the_frame_cap_is_handled() {
+        let dir = testutil::temp_dir("fuzz-huge-name");
+        let host = Identity::generate();
+        let host_key = host.public_key();
+        let host_keys = StaticKeys::generate();
+        let host_static = *host_keys.public();
+        let controller = Identity::generate();
+
+        GrantStore::open(&dir)
+            .unwrap()
+            .issue_standing(
+                *host.device_id(),
+                *controller.device_id(),
+                "Road laptop",
+                ScopeFlags::VIEW,
+                None,
+                None,
+            )
+            .unwrap();
+
+        let (tx, _rx) = mpsc::channel();
+        let ui = Arc::new(CountingUi::new(ConsentDecision::denied("the host asked")));
+        let (hub, addr) = spawn_hub(
+            &dir,
+            host.clone(),
+            &host_keys,
+            ui.clone(),
+            Arc::new(NullFrameSource),
+            Arc::new(ChannelSink { tx }),
+        );
+
+        let mut stream = Link::tcp(TcpStream::connect(addr).unwrap());
+        stream
+            .set_read_timeout(Some(Duration::from_secs(30)))
+            .unwrap();
+        let hello = fuzz_hello(&controller, false, HELLO_VERSION);
+        crate::protocol::write_bounded(
+            &mut stream,
+            &serde_json::to_vec(&hello).unwrap(),
+            HELLO_MAX_BYTES,
+        )
+        .unwrap();
+        let ack_bytes = crate::protocol::read_bounded(&mut stream, HELLO_MAX_BYTES).unwrap();
+        let ack: HelloAck = serde_json::from_slice(&ack_bytes).unwrap();
+        assert!(ack.is_ok(), "the hello is acked");
+        let mut session = connect(
+            &controller,
+            &StaticKeys::generate(),
+            &SessionConfig::new(host_key)
+                .with_remote_static_key(&host_static)
+                .with_prologue_extra(stream.prologue_extra()),
+            stream,
+        )
+        .unwrap();
+        let mut request = SessionRequest::new(&["view".to_string()]);
+        request.name = Some("n".repeat(60_000));
+        let mut message = vec![KIND_REQUEST];
+        message.extend_from_slice(&serde_json::to_vec(&request).unwrap());
+        session.send(&message).unwrap();
+
+        let consent = recv_consent(&mut session).unwrap();
+        assert!(
+            consent.is_approved(),
+            "the huge name is handled and the session proceeds"
+        );
+
+        hub.stop();
+        testutil::cleanup(&dir);
+    }
+
+    /// A garbage KIND_OBSERVED frame is skipped, then the request is read: the
+    /// session proceeds to consent. The observed parser returns nothing on
+    /// garbage and the loop simply moves on.
+    #[test]
+    fn a_garbage_observed_frame_is_skipped_and_the_request_is_read() {
+        let dir = testutil::temp_dir("fuzz-garbage-observed");
+        let host = Identity::generate();
+        let host_key = host.public_key();
+        let host_keys = StaticKeys::generate();
+        let host_static = *host_keys.public();
+        let controller = Identity::generate();
+
+        GrantStore::open(&dir)
+            .unwrap()
+            .issue_standing(
+                *host.device_id(),
+                *controller.device_id(),
+                "Road laptop",
+                ScopeFlags::VIEW,
+                None,
+                None,
+            )
+            .unwrap();
+
+        let (tx, _rx) = mpsc::channel();
+        let ui = Arc::new(CountingUi::new(ConsentDecision::denied("the host asked")));
+        let (hub, addr) = spawn_hub(
+            &dir,
+            host.clone(),
+            &host_keys,
+            ui.clone(),
+            Arc::new(NullFrameSource),
+            Arc::new(ChannelSink { tx }),
+        );
+
+        let mut stream = Link::tcp(TcpStream::connect(addr).unwrap());
+        stream
+            .set_read_timeout(Some(Duration::from_secs(30)))
+            .unwrap();
+        let hello = fuzz_hello(&controller, false, HELLO_VERSION);
+        crate::protocol::write_bounded(
+            &mut stream,
+            &serde_json::to_vec(&hello).unwrap(),
+            HELLO_MAX_BYTES,
+        )
+        .unwrap();
+        let ack_bytes = crate::protocol::read_bounded(&mut stream, HELLO_MAX_BYTES).unwrap();
+        let ack: HelloAck = serde_json::from_slice(&ack_bytes).unwrap();
+        assert!(ack.is_ok(), "the hello is acked");
+        let mut session = connect(
+            &controller,
+            &StaticKeys::generate(),
+            &SessionConfig::new(host_key)
+                .with_remote_static_key(&host_static)
+                .with_prologue_extra(stream.prologue_extra()),
+            stream,
+        )
+        .unwrap();
+        // A garbage observed frame, then a real request.
+        let mut observed = vec![KIND_OBSERVED];
+        observed.extend_from_slice(&[0x77u8; 40]);
+        session.send(&observed).unwrap();
+        let request = SessionRequest::new(&["view".to_string()]);
+        let mut message = vec![KIND_REQUEST];
+        message.extend_from_slice(&serde_json::to_vec(&request).unwrap());
+        session.send(&message).unwrap();
+
+        let consent = recv_consent(&mut session).unwrap();
+        assert!(
+            consent.is_approved(),
+            "the garbage observed frame is skipped"
         );
 
         hub.stop();

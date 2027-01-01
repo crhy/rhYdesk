@@ -19,7 +19,7 @@ mod win_sealer;
 pub use device_id::{DeviceId, DeviceIdError};
 pub use ed25519_dalek::{Signature, VerifyingKey};
 pub use identity::Identity;
-pub use vault::{active_sealer, set_sealer, Sealer, Vault, VaultError};
+pub use vault::{active_sealer, ensure_private_dir, set_sealer, Sealer, Vault, VaultError};
 
 /// Install this platform's secure store sealer at a production entry point.
 ///

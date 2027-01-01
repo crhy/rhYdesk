@@ -153,7 +153,9 @@ fn run(args: &[String]) -> Result<(), DaemonError> {
     rhydesk_identity::install_platform_sealer();
 
     let dir = data_dir_arg.unwrap_or(data_dir()?);
-    std::fs::create_dir_all(&dir)?;
+    // The data directory holds the vault, the grants and the control token:
+    // created 0700, repaired to 0700 when it already exists (task tr3).
+    rhydesk_identity::ensure_private_dir(&dir, true)?;
     // The notifier reads the host's setting from the data directory itself,
     // so it keeps its own copy of the path (task rd44).
     #[cfg(any(all(unix, not(target_os = "android")), target_os = "windows"))]
