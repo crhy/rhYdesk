@@ -4,6 +4,9 @@
 //! session the poll loop watches no socket of its own, so the reader thread's
 //! End is the only sign it gets.
 
+// The viewer it drives exists only where the CLI has an X11 window (lib.rs: not Windows, not Android).
+#![cfg(all(unix, not(target_os = "android")))]
+
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::thread;
 use std::time::Duration;

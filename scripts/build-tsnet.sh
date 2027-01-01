@@ -167,8 +167,12 @@ build_target() {  # abi goos goarch cc library-name
         fi
         # GOARM only matters for GOARCH=arm; 7 is the app's ABI (armeabi-v7a).
         if [ "$goarch" = "arm" ]; then export GOARM=7; fi
+        # The wincompat headers are for the Windows target only: on Linux and Android its
+        # sys/socket.h shadows the real one (AF_INET undefined, netinet/in.h __SOCKADDR_COMMON).
+        cflags=""
+        if [ "$goos" = windows ]; then cflags="-I$CACHE/wincompat"; fi
         env CGO_ENABLED=1 GOOS="$goos" GOARCH="$goarch" CC="$cc" \
-            CGO_CFLAGS="-I$CACHE/wincompat" \
+            CGO_CFLAGS="$cflags" \
             "$GO" build -buildmode=c-shared -ldflags="-w -s" -o "$lib.part"
         mv "$lib.part" "$lib"
     )
