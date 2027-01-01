@@ -676,25 +676,29 @@ class _ShareDialogState extends State<_ShareDialog> {
   }
 
   // Task rq1 step 3: the share QR is the window's main element - an integer
-  // number of pixels per module and a 4-module white quiet zone. The read
-  // table measured light-on-dark measurably worse than the white card (mesh:
-  // 0.2 vs 0.3 of the frame at 1080p), so the card is white even in the dark
-  // window. Tapping it opens it full screen. The box is passed in (task rn2
-  // item 1) so the whole card fits the window; the fixed box keeps the
-  // AlertDialog's IntrinsicWidth from asking the QR's LayoutBuilder for
-  // intrinsic dimensions, which a LayoutBuilder cannot compute.
+  // number of pixels per module and a 4-module quiet zone. Issue #1 (rhY): in
+  // dark mode the QR is inverted - light modules on the dark surface (the
+  // kDarkSurface/kDarkText pair theme.dart names for it); the light theme keeps
+  // the white card with dark modules. Tapping it opens it full screen. The box
+  // is passed in (task rn2 item 1) so the whole card fits the window; the fixed
+  // box keeps the AlertDialog's IntrinsicWidth from asking the QR's
+  // LayoutBuilder for intrinsic dimensions, which a LayoutBuilder cannot
+  // compute.
   Widget _qr(String data, {double box = 420}) {
     final code = _shareQrCode(data);
     if (code == null) {
       return SizedBox(width: box, height: box);
     }
+    final dark = Theme.of(context).brightness == Brightness.dark;
+    final surface = dark ? kDarkSurface : Colors.white;
+    final module = dark ? kDarkText : Colors.black;
     final modulePx = (box / (code.moduleCount + 8)).floor();
     final content = modulePx * code.moduleCount.toDouble();
     final pad = modulePx * 4.0;
     return GestureDetector(
       onTap: () => _showFullScreenQr(data),
       child: Container(
-        color: Colors.white,
+        color: surface,
         padding: EdgeInsets.all(pad),
         child: SizedBox(
           width: content,
@@ -704,12 +708,12 @@ class _ShareDialogState extends State<_ShareDialog> {
             size: content,
             padding: EdgeInsets.zero,
             errorCorrectionLevel: QrErrorCorrectLevel.M,
-            backgroundColor: Colors.white,
-            eyeStyle: const QrEyeStyle(
-                eyeShape: QrEyeShape.square, color: Colors.black),
-            dataModuleStyle: const QrDataModuleStyle(
+            backgroundColor: surface,
+            eyeStyle: QrEyeStyle(
+                eyeShape: QrEyeShape.square, color: module),
+            dataModuleStyle: QrDataModuleStyle(
                 dataModuleShape: QrDataModuleShape.square,
-                color: Colors.black),
+                color: module),
             semanticsLabel: 'Share invitation QR code',
           ),
         ),
