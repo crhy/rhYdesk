@@ -14,7 +14,8 @@
 # nonzero on any failure.
 set -u
 
-LAN_IP=${1:?usage: guest-setup.sh LAN_IP}
+LAN_IP=${1:?usage: guest-setup.sh LAN_IP [NAME]}
+NAME=${2:-}
 
 export DISPLAY=:0
 export XAUTHORITY=/home/user/.Xauthority
@@ -22,6 +23,15 @@ export XDG_RUNTIME_DIR=/run/user/1000
 
 log() { echo "[guest-setup] $*"; }
 die() { log "FATAL: $*"; exit 1; }
+
+# The display name this install presents when it pairs: claimant_name uses the
+# machine.json display name when there is one, else the hostname, so set the
+# hostname to the gate's name (rd23-a / rd23-b) and the two guests carry
+# distinct names in the daemon logs instead of both being "spaced".
+if [ -n "$NAME" ]; then
+    hostname "$NAME" >/dev/null 2>&1 || hostnamectl set-hostname "$NAME" >/dev/null 2>&1 || true
+    log "hostname set to $(cat /proc/sys/kernel/hostname 2>/dev/null)"
+fi
 
 # 1. Identify the WAN (default-route) and LAN interfaces.
 WAN_IF=$(ip -4 route show default 2>/dev/null | awk '{print $5; exit}')
@@ -100,10 +110,27 @@ log "IPv6 disabled on $WAN_IF and $LAN_IF"
 install -m 0755 /tmp/rhydesk /usr/local/bin/rhydesk
 install -m 0755 /tmp/rhydeskd /usr/local/bin/rhydeskd
 log "binaries installed to /usr/local/bin"
+# The embedded mesh client (rk3m): the binaries link libtailscale.so and find
+# it through their $ORIGIN/../lib/rhydesk/lib rpath, the same layout the .deb's
+# payload uses (usr/lib/rhydesk/lib/). From /usr/local/bin that is
+# /usr/local/lib/rhydesk/lib.
+[ -f /tmp/libtailscale.so ] || die "/tmp/libtailscale.so missing (the gate must copy it first)"
+mkdir -p /usr/local/lib/rhydesk/lib
+install -m 0644 /tmp/libtailscale.so /usr/local/lib/rhydesk/lib/libtailscale.so
+log "libtailscale.so installed to /usr/local/lib/rhydesk/lib"
 
 # 7. Create this install's identity in the default data dir.
 rhydesk init >/tmp/rhydesk-init.log 2>&1 || { cat /tmp/rhydesk-init.log; die "rhydesk init failed"; }
 log "identity created"
+# claimant_name prefers machine.json's display_name over the hostname, and the
+# image ships one naming the machine "spaced"; set it to this guest's name so
+# the two guests are distinct on the wire and the gate can match them by name.
+if [ -n "$NAME" ]; then
+    DATA_DIR=/root/.local/share/rhydesk
+    mkdir -p "$DATA_DIR"
+    python3 -c 'import json,os,sys; p=sys.argv[1]; d=json.load(open(p)) if os.path.exists(p) else {}; d["display_name"]=sys.argv[2]; json.dump(d,open(p,"w"))' "$DATA_DIR/machine.json" "$NAME"
+    log "machine.json display_name set to $NAME"
+fi
 
 # 8. Start the daemon (port 21001, default data dir) with its consent stdin on
 #    a FIFO. A persistent writer (tail -f /dev/null) holds the FIFO open so the

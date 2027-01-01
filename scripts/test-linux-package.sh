@@ -149,6 +149,10 @@ Exec=/usr/bin/rhydeskd
 Terminal=false
 Categories=Utility;
 OLDAUTOSTART
+# The old-era files the preinst knows carry no trailing newline; the heredoc
+# adds one, so strip the last byte of each to reproduce the shipped bytes.
+truncate -s -1 "$WORK/old-tree/etc/init.d/rhydeskd" \
+    "$WORK/old-tree/etc/xdg/autostart/rhydeskd.desktop"
 INIT_MD5=$(md5sum "$WORK/old-tree/etc/init.d/rhydeskd" | cut -d' ' -f1)
 AUTO_MD5=$(md5sum "$WORK/old-tree/etc/xdg/autostart/rhydeskd.desktop" | cut -d' ' -f1)
 if [ "$INIT_MD5" != "37bcf545c99e8ecea08634df09570d78" ] || [ "$AUTO_MD5" != "5b4da2e8f4b297b6952e67796e72ef59" ]; then
@@ -184,9 +188,13 @@ dpkg-deb --build --root-owner-group "$WORK/old-tree" "$WORK/old.deb"
 install_into() {
     local root="$1" deb="$2"
     mkdir -p "$root/etc"
+    # --force-confold keeps a conffile the administrator changed (phase C) and
+    # never prompts: the run has no tty, and dpkg's conffile question would hit
+    # end of file. Phase B's old-era file is removed by the preinst before dpkg
+    # runs, so the new conffile installs fresh there regardless.
     DEBIAN_FRONTEND=noninteractive PATH=/usr/local/sbin:/usr/sbin:/sbin:/usr/bin:/bin \
         unshare -rm bash -c "mount --bind '$root/etc' /etc && \
-            dpkg --root='$root' --force-depends --force-script-chrootless -i '$deb'"
+            dpkg --root='$root' --force-depends --force-confold --force-script-chrootless -i '$deb'"
 }
 
 remove_from() {

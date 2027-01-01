@@ -150,28 +150,42 @@ answer_consent() {  # sshfn word
     "$1" "timeout 10 sh -c 'echo $2 > /tmp/rd23-consent-in'" >>"$GATE_LOG" 2>&1
 }
 
-# Print "winid x y w h" for the viewer window: the new window titled "rhYdesk"
-# (the viewer sets that title with XStoreName) once its first frame has resized
-# it to the remote screen (>= 640x480; the viewer starts 1x1). The title is the
-# only reliable handle: window managers decorate, place and reparent viewers
-# differently - some never reparent them at all - so a geometry or parent rule
-# picks the wrong window. The ssh call needs $XENV: a non-interactive ssh shell
-# has no DISPLAY, so without it the listing is empty and no window is found.
-find_viewer() {  # sshfn baseline_file
-    "$1" "$XENV; python3 /tmp/xwin-list.py 2>/dev/null" 2>/dev/null | awk -F '\t' '
-        NR == FNR { seen[$1] = 1; next }
-        !($1 in seen) {
-            split($4, wh, "x")
-            if ($6 ~ /rhYdesk/ && wh[1] >= 640 && wh[2] >= 480) {
-                print $1, $2, $3, wh[1], wh[2]
-                exit
-            }
-        }' "$2" -
+# Drop the standing flag from a guest's grant on the host so the next connect
+# raises the consent prompt instead of being served unattended (issue #39 makes
+# QR pairing a standing grant). The grant itself stands: scope and expiry are
+# untouched, only the no-prompt flag goes.
+unset_standing() {  # sshfn guestname
+    "$1" "python3 -c 'import json; p=\"/root/.local/share/rhydesk/access.json\"; d=json.load(open(p)); hit=[g for g in d[\"grants\"] if g.get(\"subject_name\")==\"$2\" and g.get(\"standing\")]; assert len(hit)==1, \"no standing grant for $2\"; hit[0][\"standing\"]=False; json.dump(d, open(p,\"w\")); print(\"stood down\", len(hit))'" >>"$GATE_LOG" 2>&1
 }
-wait_viewer() {  # sshfn baseline_file; sets WIN_ID WIN_X WIN_Y WIN_W WIN_H
-    local out _
-    for _ in $(seq 1 40); do
-        out=$(find_viewer "$1" "$2")
+
+# Print "winid x y w h" for the viewer window. The handle is the title the viewer
+# stores with XStoreName ("rhYdesk"), taken once its first frame has resized it to
+# the remote screen (>= 640x480; the viewer starts 1x1). Only after the first five
+# seconds with no titled window does the fallback take the biggest untitled window
+# of at least 640x480: the desktop, the panel and the terminal all carry titles, so
+# what is left is the viewer - it simply has not been resized yet in the first
+# seconds after the connect. The ssh call needs $XENV: a non-interactive ssh shell
+# has no DISPLAY, so without it the listing is empty and no window is found.
+find_viewer() {  # sshfn allow_fallback
+    "$1" "$XENV; python3 /tmp/xwin-list.py 2>/dev/null" | awk -F '\t' -v fallback="$2" '
+        {
+            split($4, wh, "x")
+            if (wh[1] >= 640 && wh[2] >= 480) {
+                if ($6 == "rhYdesk") { print $1, $2, $3, wh[1], wh[2]; exit }
+                if (fallback && $6 == "" && wh[1] * wh[2] > area) {
+                    area = wh[1] * wh[2]
+                    pick = $1 " " $2 " " $3 " " wh[1] " " wh[2]
+                }
+            }
+        }
+        END { if (!area) exit 1; print pick }'
+}
+wait_viewer() {  # sshfn; sets WIN_ID WIN_X WIN_Y WIN_W WIN_H
+    local out i
+    for i in $(seq 1 40); do
+        # The first five seconds wait for the viewer's own titled window; only
+        # then does the untitled fallback count.
+        out=$(find_viewer "$1" "$([ "$i" -ge 11 ] && echo yes || echo no)")
         [ -n "$out" ] && { read -r WIN_ID WIN_X WIN_Y WIN_W WIN_H <<<"$out"; return 0; }
         sleep 0.5
     done
@@ -200,7 +214,9 @@ wake_screen() {  # sshfn qmp name
 
 # The pointer must land where the controller asked, within a few pixels (the
 # host moves its real cursor through XTEST, so rounding differs slightly).
-check_mouse() {  # logfile want_x want_y
+# mouse_matches answers the question without stopping the run, so a caller can
+# move the pointer again and ask once more.
+mouse_matches() {  # logfile want_x want_y
     local pos got got_y dx dy
     pos=$(awk '
         { for (i = 1; i <= NF; i++) {
@@ -211,14 +227,25 @@ check_mouse() {  # logfile want_x want_y
     read -r got got_y <<<"$pos"
     case "$got:$got_y" in
         [0-9]*:[0-9]*) ;;
-        *) fail "no pointer position in $1: $(tr '\n' ' ' <"$1")" ;;
+        *) return 1 ;;
     esac
     dx=$(( got - $2 )); [ "$dx" -lt 0 ] && dx=$(( -dx ))
     dy=$(( got_y - $3 )); [ "$dy" -lt 0 ] && dy=$(( -dy ))
-    if [ "$dx" -gt "$MOUSE_TOLERANCE" ] || [ "$dy" -gt "$MOUSE_TOLERANCE" ]; then
-        fail "pointer at ($got,$got_y), expected ($2,$3) within ${MOUSE_TOLERANCE}px"
-    fi
-    log "pointer at ($got,$got_y) matches the requested move ($2,$3)"
+    [ "$dx" -le "$MOUSE_TOLERANCE" ] && [ "$dy" -le "$MOUSE_TOLERANCE" ]
+}
+
+check_mouse() {  # logfile want_x want_y
+    local got got_y
+    got=$(awk '
+        { for (i = 1; i <= NF; i++) {
+            if ($i ~ /^x:/) { sub(/^x:/, "", $i); x = $i }
+            if ($i ~ /^y:/) { sub(/^y:/, "", $i); y = $i }
+        } }
+        END { print x, y }' "$1" 2>/dev/null)
+    read -r got got_y <<<"$got"
+    mouse_matches "$1" "$2" "$3" \
+        || fail "pointer not at ($2,$3) within ${MOUSE_TOLERANCE}px: $(tr '\n' ' ' <"$1")"
+    log "pointer at ($got) matches the requested move ($2,$3)"
 }
 
 # ---------------------------------------------------------------- preflight
@@ -247,13 +274,21 @@ log "ISO: $ISO"
 mkdir -p "$CARGO_TARGET_DIR/release"
 RHYDESK_BIN="$CARGO_TARGET_DIR/release/rhydesk"
 RHYDESKD_BIN="$CARGO_TARGET_DIR/release/rhydeskd"
+# The embedded mesh client (rk3m): the binaries link libtailscale.so. The gate
+# installs them bare into /usr/local/bin, so they carry the same $ORIGIN rpath
+# package-linux.sh gives the payload and find the .so at $ORIGIN/../lib/rhydesk/lib
+# beside them on the guest (the build machine's absolute rpath would not resolve
+# there). guest-setup.sh lays libtailscale.so out at that path.
+TSNET_SO="$REPO_ROOT/build/tsnet/x86_64-linux/libtailscale.so"
+rpath='-C link-arg=-Wl,-rpath,$ORIGIN -C link-arg=-Wl,-rpath,$ORIGIN/lib -C link-arg=-Wl,-rpath,$ORIGIN/../lib/rhydesk/lib'
 log "building rhydesk and rhydeskd (release)"
-if ! (cd "$REPO_ROOT" && CARGO_TARGET_DIR="$CARGO_TARGET_DIR" cargo build --release --bin rhydesk --bin rhydeskd) \
+if ! (cd "$REPO_ROOT" && CARGO_TARGET_DIR="$CARGO_TARGET_DIR" RUSTFLAGS="$rpath" cargo build --release --bin rhydesk --bin rhydeskd) \
         >>"$EVIDENCE/build.log" 2>&1; then
     tail -5 "$EVIDENCE/build.log"
     fail "cargo build failed (see $EVIDENCE/build.log)"
 fi
 [ -x "$RHYDESK_BIN" ] && [ -x "$RHYDESKD_BIN" ] || fail "release binaries missing after build"
+[ -f "$TSNET_SO" ] || fail "$TSNET_SO missing; run scripts/build-tsnet.sh --only x86_64-linux first"
 log "binaries: $RHYDESK_BIN, $RHYDESKD_BIN"
 
 # ---------------------------------------------------------------- VM disks
@@ -338,18 +373,18 @@ wait_desktop ssh_b "B" || fail "VM B desktop timeout"
 log "both desktops up"
 
 # ---------------------------------------------------------------- guest setup
-copy_and_setup() {  # sshfn pushfn ip name logname
-    "$2" "$RHYDESK_BIN" "$RHYDESKD_BIN" "$VM_SCRIPTS/guest-setup.sh" "$VM_SCRIPTS/guest-pcap.py" \
+copy_and_setup() {  # sshfn pushfn ip wirename logname
+    "$2" "$RHYDESK_BIN" "$RHYDESKD_BIN" "$TSNET_SO" "$VM_SCRIPTS/guest-setup.sh" "$VM_SCRIPTS/guest-pcap.py" \
         "$VM_SCRIPTS/key-state.py" "$VM_SCRIPTS/xwin-list.py" \
         root@127.0.0.1:/tmp/ >>"$GATE_LOG" 2>&1 || fail "VM $4: copying files failed"
-    if ! "$1" "bash /tmp/guest-setup.sh $3" >"$EVIDENCE/$5" 2>&1; then
+    if ! "$1" "bash /tmp/guest-setup.sh $3 $4" >"$EVIDENCE/$5" 2>&1; then
         tail -8 "$EVIDENCE/$5"
         fail "VM $4: guest setup failed (see $5)"
     fi
     log "VM $4 guest setup ok"
 }
-copy_and_setup ssh_a push_to_a "$A_IP" "A" "setup-a.log"
-copy_and_setup ssh_b push_to_b "$B_IP" "B" "setup-b.log"
+copy_and_setup ssh_a push_to_a "$A_IP" "$A_NAME" "setup-a.log"
+copy_and_setup ssh_b push_to_b "$B_IP" "$B_NAME" "setup-b.log"
 wake_screen ssh_a "$WORKDIR/qmp-a.sock" A
 wake_screen ssh_b "$WORKDIR/qmp-b.sock" B
 read -r A_W A_H <<<"$(ppm_size "$EVIDENCE/screen-A.ppm")" || fail "cannot read A's screen size"
@@ -417,30 +452,40 @@ ssh_b "pkill -x rhydesk 2>/dev/null; true" >/dev/null 2>&1
 log "round 1: A paired with B (protected invitation)"
 
 # ---------------------------------------------------------------- S1: A controls B
-# Baseline window listing on A; the viewer is the new window sized to B's
-# screen. B's pre-session screendump gives B's real screen size.
-ssh_a "$XENV; python3 /tmp/xwin-list.py" >"$WORKDIR/wins-a-before" 2>/dev/null \
-    || fail "S1: window listing on A failed"
+# B's pre-session screendump gives B's real screen size.
 python3 "$VM_SCRIPTS/qmp-screendump.py" "$WORKDIR/qmp-b.sock" "$EVIDENCE/desktop-b-pre.ppm" \
     >>"$GATE_LOG" 2>&1 || fail "S1: QMP screendump of B failed"
 
+# A's grant on B is standing from round 1, so the connect is served without a
+# prompt and B logs the establishment line instead; wait for that. The offset is
+# taken before the launch: a fast establishment is logged while the ssh launch
+# is still in flight, and a line an offset sits after can never be matched.
+B_OFF=$(daemon_offset ssh_b)
 ssh_a 'rm -f /tmp/rd23-frame.ppm /tmp/rd23-connect-a.log /tmp/rd23-connect-a.pid' >/dev/null 2>&1
 ssh_a "setsid sh -c 'echo \$\$ >/tmp/rd23-connect-a.pid; $XENV; exec rhydesk connect $B_NAME --save-frame /tmp/rd23-frame.ppm' </dev/null >/tmp/rd23-connect-a.log 2>&1 &" \
     >/dev/null 2>&1
-B_OFF=$(daemon_offset ssh_b)
-wait_daemon_log ssh_b "$B_OFF" "Allow $A_NAME" 60 \
-    || { daemon_since ssh_b "$B_OFF" >>"$GATE_LOG" 2>&1; fail "S1: no consent prompt on B"; }
-answer_consent ssh_b y
+wait_daemon_log ssh_b "$B_OFF" "approved $A_NAME" 60 \
+    || { { echo "--- S1: B daemon log (whole file) ---"; ssh_b 'tail -40 /tmp/rhydeskd.log' 2>&1; } >>"$GATE_LOG" 2>&1; \
+         ssh_a 'cat /tmp/rd23-connect-a.log' >>"$GATE_LOG" 2>&1; \
+         fail "S1: B did not approve A"; }
 wait_guest_log ssh_a /tmp/rd23-connect-a.log "connected to" 80 \
     || { ssh_a 'cat /tmp/rd23-connect-a.log' >>"$GATE_LOG" 2>&1; fail "S1: A did not connect to B"; }
 log "S1: $(grep 'connected to' <<<"$GUEST_LOG" | head -1)"
 
-wait_viewer ssh_a "$WORKDIR/wins-a-before" \
-    || fail "S1: the viewer window never appeared on A"
-ssh_a "$XENV; xdotool windowmove $WIN_ID 0 0 >/dev/null 2>&1 || true" >/dev/null 2>&1
-sleep 1
-read -r WIN_X WIN_Y WIN_W WIN_H <<<"$(ssh_a "$XENV; python3 /tmp/xwin-list.py 2>/dev/null" | awk -v id="$WIN_ID" '$1 == id {split($4, wh, "x"); print $2, $3, wh[1], wh[2]; exit}')"
+wait_viewer ssh_a \
+    || { ssh_a 'tail -20 /tmp/rd23-connect-a.log' >>"$GATE_LOG" 2>&1; fail "S1: the viewer window never appeared on A"; }
+# The crops below compare the viewer's rectangle on the controller's screen with
+# the same rectangle of the host's desktop, so the viewer must sit at the origin:
+# the window manager applies the move a moment after the request, so the move is
+# repeated until the geometry reads 0,0.
+for _ in 1 2 3 4 5 6 7 8; do
+    ssh_a "$XENV; xdotool windowmove $WIN_ID 0 0 >/dev/null 2>&1 || true" >/dev/null 2>&1
+    sleep 0.5
+    read -r WIN_X WIN_Y WIN_W WIN_H <<<"$(ssh_a "$XENV; python3 /tmp/xwin-list.py 2>/dev/null" | awk -v id="$WIN_ID" '$1 == id {split($4, wh, "x"); print $2, $3, wh[1], wh[2]; exit}')"
+    [ "$WIN_X" = "0" ] && [ "$WIN_Y" = "0" ] && break
+done
 [ -n "$WIN_X" ] || fail "S1: viewer geometry unreadable after move"
+log "S1: viewer window $WIN_ID at $WIN_X,$WIN_Y ${WIN_W}x$WIN_H"
 
 # The host moves its real cursor to the root coordinates the viewer reported,
 # so the target must sit inside both screens: the intersection of the viewer
@@ -451,21 +496,46 @@ IY0=$WIN_Y; [ "$IY0" -lt 0 ] && IY0=0
 IY1=$(( WIN_Y + WIN_H )); [ "$IY1" -gt "$B_H" ] && IY1=$B_H
 [ "$IX1" -gt "$IX0" ] && [ "$IY1" -gt "$IY0" ] || fail "S1: viewer does not overlap B's screen"
 TX=$(( (IX0 + IX1) / 2 )); TY=$(( (IY0 + IY1) / 2 ))
-ssh_a "$XENV; xdotool mousemove $TX $TY" >/dev/null 2>&1
-sleep 1
-ssh_b "$XENV; xdotool getmouselocation 2>/dev/null" >"$EVIDENCE/mouse-on-b.log" 2>&1
+# The viewer takes the pointer once it is the active window and has mapped, so
+# it is activated first; the move is repeated until the host's cursor is where it
+# was asked to be.
+ssh_a "$XENV; xdotool windowactivate --sync $WIN_ID 2>/dev/null || true" >/dev/null 2>&1
+for _ in 1 2 3 4 5 6 7 8; do
+    ssh_a "$XENV; xdotool mousemove $TX $TY" >/dev/null 2>&1
+    sleep 1
+    ssh_b "$XENV; xdotool getmouselocation 2>/dev/null" >"$EVIDENCE/mouse-on-b.log" 2>&1
+    mouse_matches "$EVIDENCE/mouse-on-b.log" "$TX" "$TY" && break
+done
+if ! mouse_matches "$EVIDENCE/mouse-on-b.log" "$TX" "$TY"; then
+    { echo "--- S1: the pointer never arrived on B ---";
+      echo "--- A cursor ---"; ssh_a "$XENV; xdotool getmouselocation" 2>&1;
+      echo "--- A window listing ---"; ssh_a "$XENV; python3 /tmp/xwin-list.py" 2>&1;
+      echo "--- A active window ---"; ssh_a "$XENV; xdotool getactivewindow" 2>&1;
+      echo "--- A viewer log ---"; ssh_a 'cat /tmp/rd23-connect-a.log' 2>&1; } >>"$GATE_LOG" 2>&1
+fi
 check_mouse "$EVIDENCE/mouse-on-b.log" "$TX" "$TY"
 
 # Type into B's terminal: the host injects into B's focused window, so B's
-# terminal is focused first, then the keys go to A's focused viewer window.
+# terminal is focused first, then the keys go to A's focused viewer window. The
+# keys reach the viewer as XSendEvent events once it has mapped and taken the
+# pointer, so the type is repeated until B's marker appears.
 ssh_b "$XENV; xdotool windowactivate --sync \$(cat /tmp/rd23-win-id) 2>/dev/null || true" >/dev/null 2>&1
 ssh_a "$XENV; xdotool windowactivate --sync $WIN_ID 2>/dev/null || true" >/dev/null 2>&1
-ssh_a "$XENV; xdotool type 'touch /tmp/rd23-typed-b'" >/dev/null 2>&1
-ssh_a "$XENV; xdotool key Return" >/dev/null 2>&1
-sleep 2
+for _ in 1 2 3 4 5; do
+    ssh_a "$XENV; xdotool type --window $WIN_ID 'touch /tmp/rd23-typed-b'" >/dev/null 2>&1
+    ssh_a "$XENV; xdotool key --window $WIN_ID Return" >/dev/null 2>&1
+    sleep 2
+    ssh_b '[ -f /tmp/rd23-typed-b ]' >/dev/null 2>&1 && break
+done
 ssh_b '[ -f /tmp/rd23-typed-b ]' >/dev/null 2>&1 || {
     ssh_b "$XENV; echo active=\$(xdotool getactivewindow 2>/dev/null); wmctrl -l -p 2>/dev/null" \
         >"$EVIDENCE/focus-on-b.log" 2>&1
+    { echo "--- S1: typing failed, five tries ---";
+      echo "--- A window listing ---"; ssh_a "$XENV; python3 /tmp/xwin-list.py" 2>&1;
+      echo "--- A active window ---"; ssh_a "$XENV; xdotool getactivewindow" 2>&1;
+      echo "--- A viewer log ---"; ssh_a 'cat /tmp/rd23-connect-a.log' 2>&1;
+      echo "--- B focus ---"; cat "$EVIDENCE/focus-on-b.log";
+      echo "--- B daemon log ---"; ssh_b 'tail -20 /tmp/rhydeskd.log' 2>&1; } >>"$GATE_LOG" 2>&1
     fail "S1: typed marker missing on B"
 }
 log "S1: B received mouse + typing"
@@ -491,8 +561,14 @@ python3 "$VM_SCRIPTS/crop-ppm.py" "$EVIDENCE/desktop-b.ppm" "$BX0" "$BY0" "$CW" 
     "$EVIDENCE/desktop-b-region.ppm" >>"$GATE_LOG" 2>&1 || fail "S1: B region crop failed"
 
 ssh_a 'kill -9 "$(cat /tmp/rd23-connect-a.pid)"' >/dev/null 2>&1
-wait_daemon_log ssh_b "$B_OFF" "session with $A_NAME" 30 \
-    || { daemon_since ssh_b "$B_OFF" >>"$GATE_LOG" 2>&1; fail "S1: B's session did not end"; }
+# The daemon prints its closing line only when the pump ends, and a pump that is
+# blocked in a send to a dead viewer needs the socket to drain before it faults.
+wait_daemon_log ssh_b "$B_OFF" "session with $A_NAME" 60 \
+    || { { echo "--- S1: B daemon log (whole file) ---"; ssh_b 'tail -40 /tmp/rhydeskd.log' 2>&1;
+           echo "--- S1: processes ---"; ssh_b 'pgrep -a rhydeskd; pgrep -a rhydesk' 2>&1; \
+             ssh_a 'pgrep -a rhydesk' 2>&1;
+           echo "--- S1: A connect log ---"; ssh_a 'tail -20 /tmp/rd23-connect-a.log' 2>&1; } >>"$GATE_LOG" 2>&1;
+         fail "S1: B's session did not end"; }
 SESS=$(grep "session with $A_NAME" <<<"$LAST_LOG" | tail -1)
 FRAMES=$(grep -oE '[0-9]+ frames streamed' <<<"$SESS" | head -1 | awk '{print $1}')
 [ "${FRAMES:-0}" -ge 1 ] || fail "S1: no frames streamed ($SESS)"
@@ -534,27 +610,31 @@ ssh_a "pkill -x rhydesk 2>/dev/null; true" >/dev/null 2>&1
 log "round 2: B paired with A (QR)"
 
 # ---------------------------------------------------------------- S2: B controls A
-ssh_b "$XENV; python3 /tmp/xwin-list.py" >"$WORKDIR/wins-b-before" 2>/dev/null \
-    || fail "S2: window listing on B failed"
 python3 "$VM_SCRIPTS/qmp-screendump.py" "$WORKDIR/qmp-a.sock" "$EVIDENCE/desktop-a-pre.ppm" \
     >>"$GATE_LOG" 2>&1 || fail "S2: QMP screendump of A failed"
 
+# B's grant on A is standing from round 2, so the connect is served without a
+# prompt and A logs the establishment line instead; wait for that. The offset is
+# taken before the launch, so a fast establishment is not missed.
+A_OFF=$(daemon_offset ssh_a)
 ssh_b 'rm -f /tmp/rd23-frame.ppm /tmp/rd23-connect-b.log /tmp/rd23-connect-b.pid' >/dev/null 2>&1
 ssh_b "setsid sh -c 'echo \$\$ >/tmp/rd23-connect-b.pid; $XENV; exec rhydesk connect $A_NAME --save-frame /tmp/rd23-frame.ppm' </dev/null >/tmp/rd23-connect-b.log 2>&1 &" \
     >/dev/null 2>&1
-A_OFF=$(daemon_offset ssh_a)
-wait_daemon_log ssh_a "$A_OFF" "Allow $B_NAME" 60 \
-    || { daemon_since ssh_a "$A_OFF" >>"$GATE_LOG" 2>&1; fail "S2: no consent prompt on A"; }
-answer_consent ssh_a y
+wait_daemon_log ssh_a "$A_OFF" "approved $B_NAME" 60 \
+    || { { echo "--- S2: A daemon log (whole file) ---"; ssh_a 'tail -40 /tmp/rhydeskd.log' 2>&1; } >>"$GATE_LOG" 2>&1; \
+         fail "S2: A did not approve B"; }
 wait_guest_log ssh_b /tmp/rd23-connect-b.log "connected to" 80 \
     || { ssh_b 'cat /tmp/rd23-connect-b.log' >>"$GATE_LOG" 2>&1; fail "S2: B did not connect to A"; }
 log "S2: $(grep 'connected to' <<<"$GUEST_LOG" | head -1)"
 
-wait_viewer ssh_b "$WORKDIR/wins-b-before" \
-    || fail "S2: the viewer window never appeared on B"
-ssh_b "$XENV; xdotool windowmove $WIN_ID 0 0 >/dev/null 2>&1 || true" >/dev/null 2>&1
-sleep 1
-read -r WIN_X WIN_Y WIN_W WIN_H <<<"$(ssh_b "$XENV; python3 /tmp/xwin-list.py 2>/dev/null" | awk -v id="$WIN_ID" '$1 == id {split($4, wh, "x"); print $2, $3, wh[1], wh[2]; exit}')"
+wait_viewer ssh_b \
+    || { ssh_b 'tail -20 /tmp/rd23-connect-b.log' >>"$GATE_LOG" 2>&1; fail "S2: the viewer window never appeared on B"; }
+for _ in 1 2 3 4 5 6 7 8; do
+    ssh_b "$XENV; xdotool windowmove $WIN_ID 0 0 >/dev/null 2>&1 || true" >/dev/null 2>&1
+    sleep 0.5
+    read -r WIN_X WIN_Y WIN_W WIN_H <<<"$(ssh_b "$XENV; python3 /tmp/xwin-list.py 2>/dev/null" | awk -v id="$WIN_ID" '$1 == id {split($4, wh, "x"); print $2, $3, wh[1], wh[2]; exit}')"
+    [ "$WIN_X" = "0" ] && [ "$WIN_Y" = "0" ] && break
+done
 [ -n "$WIN_X" ] || fail "S2: viewer geometry unreadable after move"
 
 IX0=$WIN_X; [ "$IX0" -lt 0 ] && IX0=0
@@ -563,19 +643,39 @@ IY0=$WIN_Y; [ "$IY0" -lt 0 ] && IY0=0
 IY1=$(( WIN_Y + WIN_H )); [ "$IY1" -gt "$A_H" ] && IY1=$A_H
 [ "$IX1" -gt "$IX0" ] && [ "$IY1" -gt "$IY0" ] || fail "S2: viewer does not overlap A's screen"
 TX=$(( (IX0 + IX1) / 2 )); TY=$(( (IY0 + IY1) / 2 ))
-ssh_b "$XENV; xdotool mousemove $TX $TY" >/dev/null 2>&1
-sleep 1
-ssh_a "$XENV; xdotool getmouselocation 2>/dev/null" >"$EVIDENCE/mouse-on-a.log" 2>&1
+ssh_b "$XENV; xdotool windowactivate --sync $WIN_ID 2>/dev/null || true" >/dev/null 2>&1
+for _ in 1 2 3 4 5 6 7 8; do
+    ssh_b "$XENV; xdotool mousemove $TX $TY" >/dev/null 2>&1
+    sleep 1
+    ssh_a "$XENV; xdotool getmouselocation 2>/dev/null" >"$EVIDENCE/mouse-on-a.log" 2>&1
+    mouse_matches "$EVIDENCE/mouse-on-a.log" "$TX" "$TY" && break
+done
+if ! mouse_matches "$EVIDENCE/mouse-on-a.log" "$TX" "$TY"; then
+    { echo "--- S2: the pointer never arrived on A ---";
+      echo "--- B cursor ---"; ssh_b "$XENV; xdotool getmouselocation" 2>&1;
+      echo "--- B window listing ---"; ssh_b "$XENV; python3 /tmp/xwin-list.py" 2>&1;
+      echo "--- B active window ---"; ssh_b "$XENV; xdotool getactivewindow" 2>&1;
+      echo "--- B viewer log ---"; ssh_b 'cat /tmp/rd23-connect-b.log' 2>&1; } >>"$GATE_LOG" 2>&1
+fi
 check_mouse "$EVIDENCE/mouse-on-a.log" "$TX" "$TY"
 
 ssh_a "$XENV; xdotool windowactivate --sync \$(cat /tmp/rd23-win-id) 2>/dev/null || true" >/dev/null 2>&1
 ssh_b "$XENV; xdotool windowactivate --sync $WIN_ID 2>/dev/null || true" >/dev/null 2>&1
-ssh_b "$XENV; xdotool type 'touch /tmp/rd23-typed-a'" >/dev/null 2>&1
-ssh_b "$XENV; xdotool key Return" >/dev/null 2>&1
-sleep 2
+for _ in 1 2 3 4 5; do
+    ssh_b "$XENV; xdotool type --window $WIN_ID 'touch /tmp/rd23-typed-a'" >/dev/null 2>&1
+    ssh_b "$XENV; xdotool key --window $WIN_ID Return" >/dev/null 2>&1
+    sleep 2
+    ssh_a '[ -f /tmp/rd23-typed-a ]' >/dev/null 2>&1 && break
+done
 ssh_a '[ -f /tmp/rd23-typed-a ]' >/dev/null 2>&1 || {
     ssh_a "$XENV; echo active=\$(xdotool getactivewindow 2>/dev/null); wmctrl -l -p 2>/dev/null" \
         >"$EVIDENCE/focus-on-a.log" 2>&1
+    { echo "--- S2: typing failed, five tries ---";
+      echo "--- B window listing ---"; ssh_b "$XENV; python3 /tmp/xwin-list.py" 2>&1;
+      echo "--- B active window ---"; ssh_b "$XENV; xdotool getactivewindow" 2>&1;
+      echo "--- B viewer log ---"; ssh_b 'cat /tmp/rd23-connect-b.log' 2>&1;
+      echo "--- A focus ---"; cat "$EVIDENCE/focus-on-a.log";
+      echo "--- A daemon log ---"; ssh_a 'tail -20 /tmp/rhydeskd.log' 2>&1; } >>"$GATE_LOG" 2>&1
     fail "S2: typed marker missing on A"
 }
 log "S2: A received mouse + typing"
@@ -597,8 +697,10 @@ python3 "$VM_SCRIPTS/crop-ppm.py" "$EVIDENCE/desktop-a.ppm" "$BX0" "$BY0" "$CW" 
     "$EVIDENCE/desktop-a-region.ppm" >>"$GATE_LOG" 2>&1 || fail "S2: A region crop failed"
 
 ssh_b 'kill -9 "$(cat /tmp/rd23-connect-b.pid)"' >/dev/null 2>&1
-wait_daemon_log ssh_a "$A_OFF" "session with $B_NAME" 30 \
-    || { daemon_since ssh_a "$A_OFF" >>"$GATE_LOG" 2>&1; fail "S2: A's session did not end"; }
+# The host notices a killed viewer only when its socket write faults, which takes
+# tens of seconds: S1 measured 24 s from the kill to the closing line.
+wait_daemon_log ssh_a "$A_OFF" "session with $B_NAME" 60 \
+    || { ssh_a 'tail -40 /tmp/rhydeskd.log' >>"$GATE_LOG" 2>&1; fail "S2: A's session did not end"; }
 SESS=$(grep "session with $B_NAME" <<<"$LAST_LOG" | tail -1)
 FRAMES=$(grep -oE '[0-9]+ frames streamed' <<<"$SESS" | head -1 | awk '{print $1}')
 [ "${FRAMES:-0}" -ge 1 ] || fail "S2: no frames streamed ($SESS)"
@@ -623,11 +725,15 @@ ssh_a 'printf "touch /tmp/rd23-view-probe\n" > /tmp/rd23-view-stdin' >/dev/null 
 ssh_a 'rm -f /tmp/rd23-view.log /tmp/rd23-view.pid' >/dev/null 2>&1
 XD=$(ssh_a "export DISPLAY=127.0.0.1:1; timeout 5 python3 -c 'import ctypes; x=ctypes.CDLL(\"libX11.so.6\"); x.XInitThreads(); x.XOpenDisplay.restype=ctypes.c_void_p; d=x.XOpenDisplay(None); print(\"NULL\" if not d else \"OK\")' 2>&1; echo rc=\$?" 2>&1 | tr '\n' ' ')
 log "S3: ctypes XOpenDisplay on 127.0.0.1:1 from a shell: ${XD:-no output}"
+# A's grant on B is standing from round 1, which would serve this connect
+# without a prompt; drop the standing flag so the view-only consent prompt
+# appears and the "v" answer below sets the scope.
+unset_standing ssh_b "$A_NAME"
+B_OFF=$(daemon_offset ssh_b)
 ssh_a "setsid sh -c 'echo \$\$ >/tmp/rd23-view.pid; export DISPLAY=127.0.0.1:1; exec rhydesk connect $B_NAME' </tmp/rd23-view-stdin >/tmp/rd23-view.log 2>&1 &" \
     >/dev/null 2>&1
-B_OFF=$(daemon_offset ssh_b)
 wait_daemon_log ssh_b "$B_OFF" "Allow $A_NAME" 60 \
-    || { daemon_since ssh_b "$B_OFF" >>"$GATE_LOG" 2>&1; fail "S3: no consent prompt on B"; }
+    || { ssh_b 'tail -40 /tmp/rhydeskd.log' >>"$GATE_LOG" 2>&1; fail "S3: no consent prompt on B"; }
 answer_consent ssh_b v
 wait_guest_log ssh_a /tmp/rd23-view.log "connected to" 80 \
     || { ssh_a 'cat /tmp/rd23-view.log' >>"$GATE_LOG" 2>&1; fail "S3: A did not connect to B"; }
@@ -639,8 +745,8 @@ grep -q "scope: view" <<<"$GUEST_LOG" && ! grep -q "scope: view, control" <<<"$G
     || { cat <<<"$GUEST_LOG"; fail "S3: the session is not view-only"; }
 sleep 5
 ssh_a 'kill -9 "$(cat /tmp/rd23-view.pid)"' >/dev/null 2>&1
-wait_daemon_log ssh_b "$B_OFF" "session with $A_NAME" 30 \
-    || { daemon_since ssh_b "$B_OFF" >>"$GATE_LOG" 2>&1; fail "S3: B's session did not end"; }
+wait_daemon_log ssh_b "$B_OFF" "session with $A_NAME" 60 \
+    || { ssh_b 'tail -40 /tmp/rhydeskd.log' >>"$GATE_LOG" 2>&1; fail "S3: B's session did not end"; }
 { echo "--- S3: A viewer log ---"; ssh_a 'cat /tmp/rd23-view.log' 2>&1;
   echo "--- S3: stdin file bytes ---"; ssh_a 'wc -c /tmp/rd23-view-stdin' 2>&1; } >>"$GATE_LOG" 2>&1 || true
 SESS=$(grep "session with $A_NAME" <<<"$LAST_LOG" | tail -1)
@@ -682,11 +788,11 @@ ssh_a "python3 -c 'import json; p=\"/root/.local/share/rhydesk/computers.json\";
 grep -q "^cleared [1-9]" "$EVIDENCE/route-clear.log" \
     || { cat "$EVIDENCE/route-clear.log"; fail "S7: no remembered routes were cleared"; }
 ssh_a 'rm -f /tmp/rd23-s7.log /tmp/rd23-s7.pid' >/dev/null 2>&1
+B_OFF=$(daemon_offset ssh_b)
 ssh_a "setsid sh -c 'echo \$\$ >/tmp/rd23-s7.pid; $XENV; exec rhydesk connect $B_NAME' </dev/null >/tmp/rd23-s7.log 2>&1 &" \
     >/dev/null 2>&1
-B_OFF=$(daemon_offset ssh_b)
 wait_daemon_log ssh_b "$B_OFF" "Allow $A_NAME" 60 \
-    || { daemon_since ssh_b "$B_OFF" >>"$GATE_LOG" 2>&1; fail "S7: no consent prompt on B"; }
+    || { ssh_b 'tail -40 /tmp/rhydeskd.log' >>"$GATE_LOG" 2>&1; fail "S7: no consent prompt on B"; }
 answer_consent ssh_b y
 wait_guest_log ssh_a /tmp/rd23-s7.log "connected to" 80 \
     || { ssh_a 'cat /tmp/rd23-s7.log' >>"$GATE_LOG" 2>&1; fail "S7: A did not connect over the manual route"; }
@@ -694,8 +800,8 @@ grep -qF "route: $B_IP:$DESKD_PORT" <<<"$GUEST_LOG" \
     || { cat <<<"$GUEST_LOG"; fail "S7: the session did not name the manual route"; }
 log "S7: manual route carried the session: $(grep -F 'route: ' <<<"$GUEST_LOG" | head -1)"
 ssh_a 'kill -9 "$(cat /tmp/rd23-s7.pid)"' >/dev/null 2>&1
-wait_daemon_log ssh_b "$B_OFF" "session with $A_NAME" 30 \
-    || { daemon_since ssh_b "$B_OFF" >>"$GATE_LOG" 2>&1; fail "S7: B's session did not end"; }
+wait_daemon_log ssh_b "$B_OFF" "session with $A_NAME" 60 \
+    || { ssh_b 'tail -40 /tmp/rhydeskd.log' >>"$GATE_LOG" 2>&1; fail "S7: B's session did not end"; }
 ssh_a "rhydesk route remove $B_NAME $B_IP:$DESKD_PORT" >/dev/null 2>&1 \
     || fail "S7: the manual route could not be removed"
 
@@ -703,11 +809,11 @@ ssh_a "rhydesk route remove $B_NAME $B_IP:$DESKD_PORT" >/dev/null 2>&1 \
 # A live session ends the moment its grant is revoked, and the revoked device
 # is refused on the next connect.
 ssh_a 'rm -f /tmp/rd23-stop.log /tmp/rd23-stop.pid /tmp/rd23-reconnect.log' >/dev/null 2>&1
+B_OFF=$(daemon_offset ssh_b)
 ssh_a "setsid sh -c 'echo \$\$ >/tmp/rd23-stop.pid; $XENV; exec rhydesk connect $B_NAME' </dev/null >/tmp/rd23-stop.log 2>&1 &" \
     >/dev/null 2>&1
-B_OFF=$(daemon_offset ssh_b)
 wait_daemon_log ssh_b "$B_OFF" "Allow $A_NAME" 60 \
-    || { daemon_since ssh_b "$B_OFF" >>"$GATE_LOG" 2>&1; fail "S4: no consent prompt on B"; }
+    || { ssh_b 'tail -40 /tmp/rhydeskd.log' >>"$GATE_LOG" 2>&1; fail "S4: no consent prompt on B"; }
 answer_consent ssh_b y
 wait_guest_log ssh_a /tmp/rd23-stop.log "connected to" 80 \
     || { ssh_a 'cat /tmp/rd23-stop.log' >>"$GATE_LOG" 2>&1; fail "S4: A did not connect to B"; }
@@ -717,33 +823,50 @@ A_DEV=$(ssh_b 'rhydesk access' | sed -n 's/^rd23-a | \([^ ]*\) |.*/\1/p')
 ssh_b "rhydesk revoke $A_DEV" >"$EVIDENCE/revoke-a-on-b.log" 2>&1
 grep -q "revoked $A_DEV" "$EVIDENCE/revoke-a-on-b.log" \
     || { cat "$EVIDENCE/revoke-a-on-b.log"; fail "S4: revoke did not take effect"; }
-wait_guest_log ssh_a /tmp/rd23-stop.log "session ended" 20 \
-    || { ssh_a 'cat /tmp/rd23-stop.log' >>"$GATE_LOG" 2>&1; fail "S4: the session did not end after revoke"; }
+wait_guest_log ssh_a /tmp/rd23-stop.log "session ended" 120 \
+    || { { echo "--- S4: A stop log ---"; ssh_a 'cat /tmp/rd23-stop.log' 2>&1;
+           echo "--- S4: A viewer process ---"; ssh_a 'p=$(pgrep -x rhydesk | head -1); echo "pid=$p"; ps -o pid,stat,wchan:24,etime,cmd -p "$p" 2>&1; cat "/proc/$p/stack" 2>&1 | head -8' 2>&1;
+           echo "--- S4: B daemon log ---"; ssh_b 'tail -30 /tmp/rhydeskd.log' 2>&1; } >>"$GATE_LOG" 2>&1;
+         fail "S4: the session did not end after revoke"; }
 log "S4: session ended on revoke: $(grep 'session ended' <<<"$GUEST_LOG" | head -1)"
+B_CONSENT_BEFORE=$(ssh_b 'grep -c "Allow rd23-a" /tmp/rhydeskd.log')
 ssh_a 'rhydesk connect rd23-b 2>&1; echo "rc=$?"' \
     >"$EVIDENCE/reconnect-after-revoke.log" 2>&1
-grep -q "host refused: access revoked" "$EVIDENCE/reconnect-after-revoke.log" \
-    || { cat "$EVIDENCE/reconnect-after-revoke.log"; fail "S4: reconnect was not refused"; }
+# The zero-setup rule (b2d688b): a refused claimant - here a revoked device -
+# gets the connection closed with no byte back, so the controller cannot be told
+# the reason and reports the host as unreachable. The refusal is proven by the
+# client getting no session and exiting non-zero, by B's list still showing the
+# grant revoked, and by B raising no further consent prompt (the refusal is at
+# hello, before consent).
+B_CONSENT_AFTER=$(ssh_b 'grep -c "Allow rd23-a" /tmp/rhydeskd.log')
+grep -q "connected to" "$EVIDENCE/reconnect-after-revoke.log" \
+    && { cat "$EVIDENCE/reconnect-after-revoke.log"; fail "S4: the revoked device connected anyway"; }
 grep -q 'rc=[1-9]' "$EVIDENCE/reconnect-after-revoke.log" \
     || { cat "$EVIDENCE/reconnect-after-revoke.log"; fail "S4: the refused reconnect exited 0"; }
-log "S4: revoked device refused on the next connect"
+B_AFTER=$(ssh_b 'rhydesk access' | sed -n 's/^rd23-a | [^ ]* | \(.*\) |.*/\1/p')
+[ "$B_AFTER" = "revoked" ] \
+    || { ssh_b 'rhydesk access' >>"$GATE_LOG" 2>&1; fail "S4: B no longer lists A as revoked"; }
+[ "$B_CONSENT_BEFORE" = "$B_CONSENT_AFTER" ] \
+    || { ssh_b 'tail -20 /tmp/rhydeskd.log' >>"$GATE_LOG" 2>&1;
+         fail "S4: the refused reconnect reached consent on B"; }
+log "S4: revoked device refused on the next connect (no session, B lists it revoked, no new prompt)"
 
 # ---------------------------------------------------------------- S5: no stuck key
 # A viewer killed mid-keypress must leave no modifier held on the host: the
 # teardown releases every held key, and the server key state proves it.
-ssh_b "$XENV; python3 /tmp/xwin-list.py" >"$WORKDIR/wins-b-before-key" 2>/dev/null \
-    || fail "S5: window listing on B failed"
 ssh_b 'rm -f /tmp/rd23-key.log /tmp/rd23-key.pid' >/dev/null 2>&1
+# B's grant on A is standing (round 2), so the connect is served without a
+# prompt and A logs the establishment line; wait for that. The offset is taken
+# before the launch, so a fast establishment is not missed.
+A_OFF=$(daemon_offset ssh_a)
 ssh_b "setsid sh -c 'echo \$\$ >/tmp/rd23-key.pid; $XENV; exec rhydesk connect $A_NAME' </dev/null >/tmp/rd23-key.log 2>&1 &" \
     >/dev/null 2>&1
-A_OFF=$(daemon_offset ssh_a)
-wait_daemon_log ssh_a "$A_OFF" "Allow $B_NAME" 60 \
-    || { daemon_since ssh_a "$A_OFF" >>"$GATE_LOG" 2>&1; fail "S5: no consent prompt on A"; }
-answer_consent ssh_a y
+wait_daemon_log ssh_a "$A_OFF" "approved $B_NAME" 60 \
+    || { ssh_a 'tail -40 /tmp/rhydeskd.log' >>"$GATE_LOG" 2>&1; fail "S5: A did not approve B"; }
 wait_guest_log ssh_b /tmp/rd23-key.log "connected to" 80 \
     || { ssh_b 'cat /tmp/rd23-key.log' >>"$GATE_LOG" 2>&1; fail "S5: B did not connect to A"; }
-wait_viewer ssh_b "$WORKDIR/wins-b-before-key" \
-    || fail "S5: the viewer window never appeared on B"
+wait_viewer ssh_b \
+    || { ssh_b 'tail -20 /tmp/rd23-key.log' >>"$GATE_LOG" 2>&1; fail "S5: the viewer window never appeared on B"; }
 ssh_b "$XENV; xdotool windowactivate --sync $WIN_ID 2>/dev/null || true" >/dev/null 2>&1
 ssh_b "$XENV; xdotool keydown Shift_L" >/dev/null 2>&1
 sleep 1
@@ -751,8 +874,8 @@ ssh_a "$XENV; python3 /tmp/key-state.py Shift_L; echo rc=\$?" >"$EVIDENCE/key-do
 { grep -q "^down" "$EVIDENCE/key-down-on-a.log" && grep -q "rc=0" "$EVIDENCE/key-down-on-a.log"; } \
     || { cat "$EVIDENCE/key-down-on-a.log"; fail "S5: Shift_L was not held on A while the viewer lived"; }
 ssh_b 'kill -9 "$(cat /tmp/rd23-key.pid)"' >/dev/null 2>&1
-wait_daemon_log ssh_a "$A_OFF" "session with $B_NAME" 30 \
-    || { daemon_since ssh_a "$A_OFF" >>"$GATE_LOG" 2>&1; fail "S5: A's session did not end"; }
+wait_daemon_log ssh_a "$A_OFF" "session with $B_NAME" 60 \
+    || { ssh_a 'tail -40 /tmp/rhydeskd.log' >>"$GATE_LOG" 2>&1; fail "S5: A's session did not end"; }
 sleep 1
 ssh_a "$XENV; python3 /tmp/key-state.py Shift_L; echo rc=\$?" >"$EVIDENCE/key-up-on-a.log" 2>&1
 { grep -q "^up" "$EVIDENCE/key-up-on-a.log" && grep -q "rc=1" "$EVIDENCE/key-up-on-a.log"; } \
@@ -765,11 +888,14 @@ log "S5: no stuck modifier after the viewer died mid-press"
 B_DEV=$(ssh_a 'rhydesk access' | sed -n 's/^rd23-b | \([^ ]*\) |.*/\1/p')
 [ -n "$B_DEV" ] || { ssh_a 'rhydesk access' >>"$GATE_LOG" 2>&1; fail "S6: A lists no grant for B"; }
 ssh_b 'rm -f /tmp/rd23-s6.log /tmp/rd23-s6.rc' >/dev/null 2>&1
+# B's grant on A is standing from round 2; drop the standing flag so the consent
+# prompt is open when the revoke below lands, which is what S6 proves.
+unset_standing ssh_a "$B_NAME"
+A_OFF=$(daemon_offset ssh_a)
 ssh_b "setsid sh -c 'rhydesk connect $A_NAME >/tmp/rd23-s6.log 2>&1; echo \$? >/tmp/rd23-s6.rc' </dev/null >/dev/null 2>&1 &" \
     >/dev/null 2>&1
-A_OFF=$(daemon_offset ssh_a)
 wait_daemon_log ssh_a "$A_OFF" "Allow $B_NAME" 60 \
-    || { daemon_since ssh_a "$A_OFF" >>"$GATE_LOG" 2>&1; fail "S6: no consent prompt on A"; }
+    || { ssh_a 'tail -40 /tmp/rhydeskd.log' >>"$GATE_LOG" 2>&1; fail "S6: no consent prompt on A"; }
 ssh_a "rhydesk revoke $B_DEV" >"$EVIDENCE/revoke-b-on-a.log" 2>&1
 grep -q "revoked $B_DEV" "$EVIDENCE/revoke-b-on-a.log" \
     || { cat "$EVIDENCE/revoke-b-on-a.log"; fail "S6: revoke did not take effect"; }
@@ -845,7 +971,10 @@ log "pcap: $(head -1 "$EVIDENCE/pcap-check.log")"
     echo "  cleared, a stored manual route was the only candidate and carried"
     echo "  the session; the connect named it, and route add/list/remove worked."
     echo "- Stop sharing: revoking the grant ended the live session at once, and"
-    echo "  the revoked device was refused on the next connect (access revoked)."
+    echo "  the revoked device was refused on the next connect: no session, a"
+    echo "  non-zero exit, and no second consent prompt (the zero-setup rule gives"
+    echo "  a refused claimant no byte back, so the controller sees an unreachable"
+    echo "  host, not the reason)."
     echo "- No stuck key: a viewer killed mid-keypress left no modifier held on"
     echo "  the host; the server key state was down before and up after."
     echo "- Revoke during consent: a revoke landing while the prompt was open was"

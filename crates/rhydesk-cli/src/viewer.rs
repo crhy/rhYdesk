@@ -368,6 +368,10 @@ pub enum FrameFeedItem {
     Frame(Frame),
     /// Text the host copied, reassembled from its chunks.
     Text(String),
+    /// The connection is over and no more items will come. A QUIC session has no
+    /// socket of its own for the poll loop to watch, so this is the only sign
+    /// that a session the host ended has ended here too.
+    End,
 }
 
 /// The streams a QUIC session runs the classes on (task dp4): frames and
@@ -408,61 +412,76 @@ impl ViewerSides {
         let wake_fd = pipe[1];
         let reader = link.duplicate()?;
         std::thread::spawn(move || {
-            let stream = reader;
-            let mut assembler = FrameAssembler::new();
-            let mut clipboard_reassembler = ClipboardReassembler::default();
-            let mut record = Vec::new();
-            loop {
-                let Ok(mut accepted) = stream.accept_side() else {
-                    return;
-                };
-                // The first record says what the stream carries.
-                let Some(len) = read_side_record(&mut accepted, &mut record) else {
-                    return;
-                };
-                record.truncate(len);
-                let class = record[0];
-                record.drain(..1);
-                match class {
-                    // The first record is the class's first message too, so it
-                    // joins the stream's own reads instead of being dropped.
-                    SIDE_VIDEO => {
-                        if feed_video(&record, &mut assembler, &tx, wake_fd).is_err() {
-                            return;
-                        }
-                        while let Some(len) = read_side_record(&mut accepted, &mut record) {
-                            record.truncate(len);
-                            // Every record on a side stream carries the class.
-                            record.drain(..1);
-                            if feed_video(&record, &mut assembler, &tx, wake_fd).is_err() {
-                                return;
-                            }
-                        }
-                    }
-                    SIDE_CLIPBOARD => {
-                        if feed_clipboard(&record, &mut clipboard_reassembler, &tx, wake_fd)
-                            .is_err()
-                        {
-                            return;
-                        }
-                        while let Some(len) = read_side_record(&mut accepted, &mut record) {
-                            record.truncate(len);
-                            record.drain(..1);
-                            if feed_clipboard(&record, &mut clipboard_reassembler, &tx, wake_fd)
-                                .is_err()
-                            {
-                                return;
-                            }
-                        }
-                    }
-                    _ => {}
-                }
-            }
+            take_side_streams(reader, &tx, wake_fd);
+            // The connection is over. Say so once: on a QUIC session the poll
+            // loop watches no socket of its own, so without this sign a session
+            // the host ended (a revoke, a stop, a close) would leave the viewer
+            // running and its "session ended" line never printed.
+            let _ = tx.send(FrameFeedItem::End);
+            let byte = [1u8];
+            // SAFETY: the pipe's write end is open for the whole run and the byte
+            // is a single one, so the write either lands or the pipe is gone.
+            let _ = unsafe { libc::write(wake_fd, byte.as_ptr().cast(), byte.len()) };
         });
         Ok(Self {
             feed: FrameFeed { fd: pipe[0], rx },
             input,
         })
+    }
+}
+
+/// Take the streams the host opens - one per video frame, plus its own clipboard
+/// stream - until the connection ends, and hand what they carry to the poll loop
+/// (task dp4). The first record of a stream says which class it carries.
+fn take_side_streams(
+    stream: Link,
+    tx: &std::sync::mpsc::Sender<FrameFeedItem>,
+    wake_fd: raw::c_int,
+) {
+    let mut assembler = FrameAssembler::new();
+    let mut clipboard_reassembler = ClipboardReassembler::default();
+    let mut record = Vec::new();
+    loop {
+        let Ok(mut accepted) = stream.accept_side() else {
+            return;
+        };
+        // The first record says what the stream carries.
+        let Some(len) = read_side_record(&mut accepted, &mut record) else {
+            return;
+        };
+        record.truncate(len);
+        let class = record[0];
+        record.drain(..1);
+        match class {
+            // The first record is the class's first message too, so it joins the
+            // stream's own reads instead of being dropped.
+            SIDE_VIDEO => {
+                if feed_video(&record, &mut assembler, tx, wake_fd).is_err() {
+                    return;
+                }
+                while let Some(len) = read_side_record(&mut accepted, &mut record) {
+                    record.truncate(len);
+                    // Every record on a side stream carries the class.
+                    record.drain(..1);
+                    if feed_video(&record, &mut assembler, tx, wake_fd).is_err() {
+                        return;
+                    }
+                }
+            }
+            SIDE_CLIPBOARD => {
+                if feed_clipboard(&record, &mut clipboard_reassembler, tx, wake_fd).is_err() {
+                    return;
+                }
+                while let Some(len) = read_side_record(&mut accepted, &mut record) {
+                    record.truncate(len);
+                    record.drain(..1);
+                    if feed_clipboard(&record, &mut clipboard_reassembler, tx, wake_fd).is_err() {
+                        return;
+                    }
+                }
+            }
+            _ => {}
+        }
     }
 }
 
@@ -902,6 +921,9 @@ impl Window {
                                     frames += 1;
                                     self.show_frame(&mut decoder, frame, save)?;
                                 }
+                                // The host ended the session: the viewer is over
+                                // too, and its caller prints the closing line.
+                                FrameFeedItem::End => return Ok(frames),
                             }
                         }
                     }

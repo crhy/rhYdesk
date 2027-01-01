@@ -21,7 +21,10 @@ written on PASS; evidence lands in build/two-vm-gate/<date>/).
   cleared, a stored manual route was the only candidate and carried
   the session; the connect named it, and route add/list/remove worked.
 - Stop sharing: revoking the grant ended the live session at once, and
-  the revoked device was refused on the next connect (access revoked).
+  the revoked device was refused on the next connect: no session, a
+  non-zero exit, and no second consent prompt (the zero-setup rule gives
+  a refused claimant no byte back, so the controller sees an unreachable
+  host, not the reason).
 - No stuck key: a viewer killed mid-keypress left no modifier held on
   the host; the server key state was down before and up after.
 - Revoke during consent: a revoke landing while the prompt was open was
@@ -50,6 +53,8 @@ written on PASS; evidence lands in build/two-vm-gate/<date>/).
 
 build/two-vm-gate/<date>/ holds gate.log, the pairing and control logs,
 the daemon logs, the QMP screendumps (PPM), the saved frames, the
+viewer crops, the SSIM results, the key-state logs, the pcap and the
+pcap-check output, and the PASS marker.
 viewer crops, the SSIM results, the key-state logs, the pcap and the
 pcap-check output, and the PASS marker.
 
@@ -183,3 +188,29 @@ their pcap-check output, the default-deny probe logs, and the PASS marker.
 ## Run 2026-12-18: release/0.1.0 (b46ac22)
 
 The two-VM gate above re-run on the 0.1.0 release tree, Spaced Linux 12.26.2 live guests: ALL CHECKS PASSED (rounds 1 and 2, frame SSIM 0.994, view-only 24 frames and input dropped, manual route, revoke, no stuck modifier, revoke during consent, 5525 captured packets all A<->B). Evidence: build/two-vm-gate/2026-12-18/.
+
+### 2026-12-29 - task rf4-rhydesk-test-build (test build 0.1.0-12)
+
+- Two-VM gate: `bash scripts/vm/two-vm-gate.sh` - PASS (build/rf4-two-vm22.log,
+  evidence build/two-vm-gate/2026-12-29/), on the test-build tree
+  (strata/rf4-rhydesk-test-build, deb 0.1.0-12) with Spaced Linux 12.26.4
+  guests. Round 1 SSIM 0.995431 and the viewer's own pixels 0.997659, round 2
+  0.995083 / 0.997658, view-only S3 streamed frames and dropped every input
+  event, the manual route S7 carried the session, revoke ended the live session
+  (65 frames) and refused the next connect (no session, a non-zero exit, no new
+  consent prompt, B still lists the device revoked), S5 left no stuck modifier,
+  S6 refused a revoke during consent, and the LAN pcap saw 18644 IPv4 packets,
+  A<->B only.
+- Two product defects were fixed to get there: the viewer never noticed a
+  session the host ended on a QUIC link (its reader thread finished without
+  signalling, and the poll loop watched no socket, so the window sat there as if
+  still connected - crates/rhydesk-cli/src/viewer.rs), and
+  scripts/test-linux-package.sh could not install the old-era conffile, so the
+  package check failed before it tested anything.
+- The gate's S4 check was stale: it demanded the controller be told "access
+  revoked", but the zero-setup rule (b2d688b) gives a refused claimant no byte
+  back, so the controller sees an unreachable host. It now proves the refusal by
+  the missing session, the non-zero exit, the unchanged access list and the
+  absence of a further consent prompt.
+- The mesh section and the rd40/rd38b/rd41 run-log entries were re-appended
+  after this run: two-vm-gate.sh rewrites this file wholesale on PASS.
