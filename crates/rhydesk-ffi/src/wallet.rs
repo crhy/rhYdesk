@@ -2396,7 +2396,7 @@ mod tests {
     #[cfg(unix)]
     use rhydesk_directory::GrantStore;
     use rhydesk_directory::{Access, FixedClock};
-    use std::net::{IpAddr, Ipv4Addr};
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     static COUNTER: AtomicUsize = AtomicUsize::new(0);
@@ -3277,10 +3277,10 @@ mod tests {
 
     /// Task rk11 step 5 (rz2b rejection): `wallet_link_start` carries the same
     /// explicit dual-stack listener as the daemon's and the CLI's - one IPv6
-    /// socket with `IPV6_V6ONLY` off, or the two-listener fallback - so an IPv4
-    /// dial on the link port is answered.
+    /// socket with `IPV6_V6ONLY` off, or the two-listener fallback - so a dial
+    /// on either stack reaches the same link port.
     #[test]
-    fn the_wallet_link_listener_answers_an_ipv4_dial() {
+    fn the_wallet_link_listener_answers_a_dial_on_each_stack() {
         let _lock = run_lock();
         let dir = temp_dir("link-dualstack");
         crate::api::complete_first_run_in(dir.to_path_buf(), "Studio PC").unwrap();
@@ -3295,8 +3295,13 @@ mod tests {
         // The IPv4 dial lands on the dual-stack listener's port: the "::"
         // socket carries IPV6_V6ONLY off, so 127.0.0.1 arrives as a mapped
         // address on Linux and Windows alike.
-        let stream = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
-        drop(stream);
+        let v4 = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        drop(v4);
+        // The IPv6 dial reaches the same port on the same listener (task rz2b:
+        // every listener answers both stacks), which an IPv4-only bind never
+        // does.
+        let v6 = std::net::TcpStream::connect((Ipv6Addr::LOCALHOST, port)).unwrap();
+        drop(v6);
         wallet_link_cancel().unwrap();
         machine::set_data_dir_override(None);
         cleanup(&dir);
