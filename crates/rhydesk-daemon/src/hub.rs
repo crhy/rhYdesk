@@ -354,6 +354,16 @@ impl DaemonHub {
         let on_found = Arc::new(move |device: DeviceId, found: Vec<SocketAddr>| {
             meeting_hub.open_toward(&device, &found);
         });
+        // Resolving the DHT routers is a DNS lookup that can block for seconds
+        // on a host with no resolver. While the meeting setting is off, start_all
+        // returns before it uses them, so resolving them here only delays the
+        // accept loop's first tick - the tick that maps the daemon's port. So the
+        // lookup is skipped when the meeting is off.
+        let routers = if rhydesk_core::router::meeting(&self.data_dir) {
+            crate::meeting::routers()
+        } else {
+            Vec::new()
+        };
         let meetings = crate::meeting::start_all(
             &self.data_dir,
             self.keys.secret(),
@@ -361,7 +371,7 @@ impl DaemonHub {
             &self.meeting_peers(),
             candidates,
             service_port,
-            &crate::meeting::routers(),
+            &routers,
             on_found,
         );
         *lock_state(&self.meeting, "meeting clients") = meetings;
@@ -1682,6 +1692,33 @@ mod tests {
             hub.router.lock().unwrap().is_none(),
             "opening off: no maintainer is built, so no router packet is sent"
         );
+        testutil::cleanup(&dir);
+    }
+
+    /// Task rf10 issue #41: with opening ON and the meeting OFF, the daemon maps
+    /// its own port on the accept loop's first tick. Resolving the DHT routers is
+    /// a DNS lookup that can block for seconds on a host with no resolver; while
+    /// the meeting is off `start_all` returns before it uses them, so the lookup
+    /// is skipped and the first tick - the one that builds the maintainer for the
+    /// daemon's port - is not delayed. Before the fix that lookup ran before the
+    /// loop, so the tick never came and the port was never mapped.
+    #[test]
+    fn with_opening_on_and_the_meeting_off_the_daemon_maps_its_own_port() {
+        let dir = testutil::temp_dir("router-on-meeting-off");
+        rhydesk_core::router::set_opening(&dir, true).expect("write router.json");
+        assert!(rhydesk_core::router::opening(&dir));
+        assert!(
+            !rhydesk_core::router::meeting(&dir),
+            "opening on does not turn the meeting on, so the DHT lookup is skipped"
+        );
+        let hub = DaemonHub::new(Identity::generate(), StaticKeys::generate(), dir.clone());
+        hub.maintain_router_port();
+        if rhydesk_core::router::gateway().is_some() {
+            assert!(
+                hub.router.lock().unwrap().is_some(),
+                "opening on with a gateway: a maintainer for the daemon's own port is built on the first tick"
+            );
+        }
         testutil::cleanup(&dir);
     }
 

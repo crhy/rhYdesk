@@ -108,7 +108,7 @@ pub fn is_public(addr: IpAddr) -> bool {
 fn nonce() -> [u8; 12] {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|elapsed| elapsed.as_nanos() as u128)
+        .map(|elapsed| elapsed.as_nanos())
         .unwrap_or(0);
     let mut bytes = [0u8; 12];
     bytes.copy_from_slice(&nanos.to_be_bytes()[4..]);
@@ -242,7 +242,11 @@ pub fn natpmp_parse_map(answer: &[u8], internal: u16) -> Result<Mapping, RouterE
     let external_port = u16::from_be_bytes(answer[10..12].try_into().expect("2 bytes"));
     Ok(Mapping {
         external_ip: None,
-        external_port: if external_port == 0 { internal } else { external_port },
+        external_port: if external_port == 0 {
+            internal
+        } else {
+            external_port
+        },
     })
 }
 
@@ -391,7 +395,8 @@ pub fn upnp_map(
     lifetime: u32,
 ) -> Result<(), RouterError> {
     let (target, path) = location;
-    let description = http_get(target, &path).and_then(|description| upnp_control_url(&description));
+    let description =
+        http_get(target, &path).and_then(|description| upnp_control_url(&description));
     let control = description.ok_or(RouterError::Malformed)?;
     let body = format!(
         "<NewRemoteHost></NewRemoteHost><NewExternalPort>{internal}</NewExternalPort><NewProtocol>TCP</NewProtocol><NewInternalPort>{internal}</NewInternalPort><NewInternalClient>{internal_ip}</NewInternalClient><NewEnabled>1</NewEnabled><NewPortMappingDescription>rhYdesk</NewPortMappingDescription><NewLeaseDuration>{lifetime}</NewLeaseDuration>"
@@ -408,7 +413,8 @@ pub fn upnp_map(
 /// UPnP IGD removal of the same mapping.
 pub fn upnp_unmap(location: (SocketAddr, String), internal: u16) -> Result<(), RouterError> {
     let (target, path) = location;
-    let description = http_get(target, &path).and_then(|description| upnp_control_url(&description));
+    let description =
+        http_get(target, &path).and_then(|description| upnp_control_url(&description));
     let control = description.ok_or(RouterError::Malformed)?;
     let body = format!(
         "<NewRemoteHost></NewRemoteHost><NewExternalPort>{internal}</NewExternalPort><NewProtocol>TCP</NewProtocol>"
@@ -631,13 +637,23 @@ eth0\t0001A8C0\t00000000\t0001\t0\t0\t100\t00FFFFFF\t0\t0\t0\n";
         // Issue #44: the 24-byte header carries the client's address, then a
         // 12-byte nonce, protocol + reserved, the two ports and the 16-byte
         // suggested external address — 60 bytes, not 28.
-        let request = pcp_request([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12], Ipv4Addr::new(10, 0, 0, 5), 3600, 6, 21000, 21000);
+        let request = pcp_request(
+            [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12],
+            Ipv4Addr::new(10, 0, 0, 5),
+            3600,
+            6,
+            21000,
+            21000,
+        );
         assert_eq!(request.len(), 60);
         assert_eq!(request[0], 2);
         assert_eq!(request[1], 1);
         assert_eq!(&request[2..4], &[0, 0]);
         assert_eq!(&request[4..8], &3600u32.to_be_bytes());
-        assert_eq!(&request[8..24], &[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 10, 0, 0, 5]);
+        assert_eq!(
+            &request[8..24],
+            &[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 10, 0, 0, 5]
+        );
         assert_eq!(&request[24..36], &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
         assert_eq!(request[36], 6);
         assert_eq!(&request[40..42], &21000u16.to_be_bytes());
@@ -658,14 +674,13 @@ eth0\t0001A8C0\t00000000\t0001\t0\t0\t100\t00FFFFFF\t0\t0\t0\n";
             let mut buffer = [0u8; 96];
             let (count, from) = router.recv_from(&mut buffer).unwrap();
             assert_eq!(count, 60, "the request must be 60 bytes");
-            assert_eq!(&buffer[8..24], &[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 10, 0, 0, 5]);
+            assert_eq!(
+                &buffer[8..24],
+                &[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 10, 0, 0, 5]
+            );
             let nonce = &buffer[24..36];
             let lifetime = u32::from_be_bytes(buffer[4..8].try_into().unwrap());
-            let mut answer = Vec::new();
-            answer.push(2);
-            answer.push(0x81);
-            answer.push(0);
-            answer.push(0); // result code: success
+            let mut answer = vec![2, 0x81, 0, 0]; // version, R|opcode, reserved, result: success
             answer.extend_from_slice(&lifetime.to_be_bytes());
             answer.extend_from_slice(&0u32.to_be_bytes()); // epoch
             answer.extend_from_slice(&[0u8; 12]); // reserved
@@ -677,7 +692,14 @@ eth0\t0001A8C0\t00000000\t0001\t0\t0\t100\t00FFFFFF\t0\t0\t0\n";
             answer.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 203, 0, 118, 42]);
             router.send_to(&answer, from).unwrap();
         });
-        let mapping = pcp_open_at(Ipv4Addr::LOCALHOST, Ipv4Addr::new(10, 0, 0, 5), port, 21000, 3600).unwrap();
+        let mapping = pcp_open_at(
+            Ipv4Addr::LOCALHOST,
+            Ipv4Addr::new(10, 0, 0, 5),
+            port,
+            21000,
+            3600,
+        )
+        .unwrap();
         responder.join().unwrap();
         assert_eq!(
             mapping,
