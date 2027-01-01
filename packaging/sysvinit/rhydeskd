@@ -62,6 +62,21 @@ case "${1:-}" in
         # owned by the account that runs the daemon.
         mkdir -p "$DATA_DIR"
         chown "$USER" "$DATA_DIR" 2>/dev/null || true
+        # The daemon's one-per-user lock lives in $XDG_RUNTIME_DIR, and on a
+        # desktop that directory is a fresh tmpfs elogind mounts at login - after
+        # the runlevel scripts. Starting before it leaves the boot daemon locking
+        # in a directory login replaces, so the session's autostart entry starts
+        # a second daemon on the same port. Wait for the session's directory, so
+        # both paths lock on one file; a headless boot never gets one, and after
+        # the wait the daemon locks in /tmp as it always did.
+        if [ -n "${RHYDESKD_XDG_RUNTIME_DIR:-}" ]; then
+            waited=0
+            while [ ! -d "$RHYDESKD_XDG_RUNTIME_DIR" ] && [ "$waited" -lt 30 ]; do
+                sleep 1
+                waited=$((waited + 1))
+            done
+            [ -d "$RHYDESKD_XDG_RUNTIME_DIR" ] || export -n XDG_RUNTIME_DIR
+        fi
         # 8>&- keeps the daemon from inheriting the lock descriptor, which
         # would lock out every later start for the daemon's whole life.
         # --supervise (issue #14): the pidfile names the supervisor, which
